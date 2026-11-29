@@ -271,7 +271,10 @@ static void pending_deletion(void) {
     media_test_publish_channel(db, channel, inst->node_id, &download);
     assert(!media_download_start(inst, group, &download, destinations[0], root, inst->my_ed25519_pubkey,
                                  download_done, &completed, NULL, NULL));
-    assert(completed == 1); /* Нет суперузлов: completion уже вызван, dl освобождён. */
+    /* Без суперузлов ждём отклики от группы, даже если автор — этот узел. */
+    uint64_t end = get_time_tb() + 30000;
+    while (!completed && get_time_tb() < end) uasync_poll(ua, 5);
+    assert(completed == 1);
     assert(!media_index_delete_channel(db, channel, root));
     completed = 0;
     struct SC_MYKEYS author_keys; uint8_t author_ed[32], author_private[64];

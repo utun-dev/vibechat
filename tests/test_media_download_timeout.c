@@ -1,12 +1,10 @@
 // test_media_download_timeout.c — интеграционный тест watchdog-таймера скачивания
 //
 // Проверяет, что реальный uasync-таймер простоя срабатывает:
-//   - загрузка с недостижимым автором → watchdog (100ms) → re-QUERY → суперноды
-//     исчерпаны → done_cb(-1).
-//   - загрузка с держателем, который «завис» (нет чанков) → фейловер → 3 попытки →
-//     done_cb(-1).
+//   - недостижимый автор → групповая рассылка → окно без откликов → done_cb(-1).
+//   - каталог нашёл держателя, который «завис» (нет чанков) → фейловер → done_cb(-1).
 //
-// Таймауты укорочены (dl_stall_timeout_tb=100ms), фейковое время не используется —
+// Таймаут простоя блока укорочен до 100ms, фейковое время не используется —
 // гоняем реальный цикл uasync_poll.
 
 #include "media_delivery.h"
@@ -23,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "media_members_fixture.h"
+#include "../src/broadcast.h"
 
 /* Транспорт принимает пакет; недостижимый получатель не отвечает. */
 int __wrap_etcp_route_send_key(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t dst[32],
@@ -75,8 +74,8 @@ static void make_result(struct media_index_result* r, int num_blocks) {
 }
 
 static int poll_until_done(int max_ms) {
-    int el = 0;
-    while (!g_done && el < max_ms) { uasync_poll(g_ua, 5); el += 5; }
+    uint64_t end = get_time_tb() + (uint64_t)max_ms * 10;
+    while (!g_done && get_time_tb() < end) uasync_poll(g_ua, 5);
     return g_done;
 }
 
@@ -87,26 +86,31 @@ int main(void) {
     printf("=== test_media_download_timeout ===\n");
     g_ua = uasync_create();
 
-    /* ── 1. недостижимый автор → watchdog → done_cb(-1) ── */
-    TEST("unreachable author → watchdog → fail"); {
+    TEST("unreachable author → discovery deadline → fail"); {
         struct UTUN_INSTANCE* inst = make_minimal();
+        struct TOPO_GROUP* group = topo_groups_find(inst->topo_groups, 0x1234);
+        if (broadcast_init(group)) exit(1);
         struct media_index_result r; make_result(&r, 1);
         g_done = 0; g_err = 0;
         media_test_publish(inst->topo_sqlite_db, 0x1234, 0xBADF00D00000001ULL, &r);
         int rc = media_download_start(inst, 0x1234, &r, "/tmp/utun_mdt_1.bin", "/tmp", media_test_public(0xBADF00D00000001ULL, (uint8_t[32]){0}), done_cb, NULL, NULL, NULL);
         if (rc != 0) { FAIL("start rc=%d", rc); }
-        else if (poll_until_done(3000) && g_err != 0) OK();
+        else if (!g_done && poll_until_done(3000) && g_err != 0) OK();
         else FAIL("done=%d err=%d", g_done, g_err);
 
         media_index_result_free(&r);
         /* нет активной загрузки после finish */
         if (inst->md.downloads) { struct ll_entry* e = inst->md.downloads->head; int n = 0; while (e) { n++; e = e->next; } if (n != 0) FAIL("downloads leftover=%d", n); }
-        media_delivery_destroy(inst); media_test_groups_free(inst); sqlite3_close(inst->topo_sqlite_db); u_free(inst);
+        media_delivery_destroy(inst); broadcast_destroy(group); media_test_groups_free(inst); sqlite3_close(inst->topo_sqlite_db); u_free(inst);
     }
 
     /* ── 2. зависший держатель → фейловер → re-QUERY → fail ── */
     TEST("stalled holder → failover → fail"); {
         struct UTUN_INSTANCE* inst = make_minimal();
+        char sql[256];
+        snprintf(sql, sizeof(sql), "UPDATE peers_%s SET adm_tags='{\"supernode\":\"yes\"}' WHERE node_id=0xBADF00D00000002",
+            media_test_channel(0x1234, (char[65]){0}));
+        if (sqlite3_exec(inst->topo_sqlite_db, sql, NULL, NULL, NULL)) exit(1);
         struct media_index_result r; make_result(&r, 1);
         g_done = 0; g_err = 0;
         media_test_publish(inst->topo_sqlite_db, 0x1234, 0xBADF00D00000002ULL, &r);

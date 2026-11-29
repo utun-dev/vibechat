@@ -14,6 +14,7 @@
 #include "topo_group.h"
 #include "topo_node_rtt.h"
 #include "nat_detection.h"
+#include "../broadcast.h"
 #include "../lib/u_async.h"
 #include "../lib/ll_queue.h"
 #include "../lib/debug_config.h"
@@ -283,6 +284,7 @@ struct ETCP_CONN* etcp_connection_create(struct UTUN_INSTANCE* instance, char* n
 void etcp_fire_conn_status(struct ETCP_CONN* etcp, int status) {
     if (!etcp || !etcp->instance) return;
     if (etcp->state == 2 && status != ETCP_CONN_STATUS_DELETE) return;  // при state==2 допустим только DELETE
+    if (status == ETCP_CONN_STATUS_UP || status == ETCP_CONN_STATUS_REINIT) broadcast_peer_sleep_changed(etcp);
     static const char* names[] = { "NEW", "UP", "DOWN", "DELETE", "REINIT" };
     DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "[%s] Connection status changed to %s", etcp->log_name,
                (status >= 0 && status < (int)(sizeof(names)/sizeof(names[0]))) ? names[status] : "?");
@@ -456,6 +458,7 @@ void etcp_connection_close(struct ETCP_CONN* etcp) {
     }
 
     etcp->state = 2; // deleted — blocks ref_take and etcp_send immediately
+    broadcast_peer_close(etcp);
 
     if (etcp->peer_sleep_phase) {
         etcp->peer_sleep_phase = 0;

@@ -23,4 +23,4 @@ if [[ $(dpkg-deb -f "$deb" Package) != vibechat || $(dpkg-deb -f "$deb" Version)
     echo "ERROR: invalid VibeChat DEB metadata: $deb" >&2
     exit 1
 fi
-exec bash ../../html/publish_download.sh "$deb" 'Скачать DEB' --keep-parts --ftp
+exec bash ../../html/publish_download.sh "$deb" 'Скачать DEB' --key "vibechat_${architecture}.deb" --keep-parts --ftp

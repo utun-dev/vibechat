@@ -13,6 +13,7 @@
 #include "../routing_layer/etcp_router.h"
 #include "../routing_layer/conn_mgr.h"
 #include "../routing_layer/topo_group.h"
+#include "../routing_layer/topo_node.h"
 #include "../routing_layer/topo_node_sqlite.h"
 #include "../chat/group_policy.h"
 #include "../transport_layer/etcp_api.h"
@@ -172,11 +173,38 @@ static int md_dl_send_block_req(struct UTUN_INSTANCE* inst, const uint8_t dst[32
 static void md_dl_send_block_processing(struct UTUN_INSTANCE* inst, struct media_download* dl, int bi);
 static void md_dl_watchdog_cb(void* arg);
 static int md_dl_query_pump(struct media_download* dl, uint64_t now_tb);
+static int md_dl_discovery_pump(struct media_download* dl, uint64_t now);
 static void md_dl_finish(struct media_download* dl, int err);
 static int md_dl_arm_watchdog(struct media_download* dl);
 static void md_dl_pump_cb(void* arg);
 
+static int md_dl_author_online(const struct media_download* dl) {
+    struct TOPO_GROUP* group = topo_groups_find(dl->inst->topo_groups, dl->group_id);
+    const struct TOPO_NODEPATH* path = topo_node_best_path(topo_node_find_by_ed(group, dl->author_pubkey));
+    return path && topo_group_chat_key_allowed(dl->inst, dl->group_id, dl->author_pubkey);
+}
+
+static void md_dl_start_discovery(struct media_download* dl, uint64_t now, const char* reason) {
+    if (dl->discovery != MD_DISCOVERY_AUTHOR) return;
+    dl->discovery = MD_DISCOVERY_CLOSED;
+    struct TOPO_GROUP* group = topo_groups_find(dl->inst->topo_groups, dl->group_id);
+    if (media_index_generate_uuid(dl->query_id) || media_delivery_discover(group, dl->query_id, dl->media_id, dl->content_hash)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: discovery send failed group=%llx media=%02x%02x reason=%s",
+            MDL_ID, (unsigned long long)dl->group_id, dl->media_id[0], dl->media_id[1], reason);
+        return;
+    }
+    dl->discovery = MD_DISCOVERY_WAIT;
+    dl->query_deadline_tb = now + MEDIA_DISCOVERY_TIMEOUT_TB;
+    DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "%s: discovery sent group=%llx media=%02x%02x request=%02x%02x reason=%s",
+        MDL_ID, (unsigned long long)dl->group_id, dl->media_id[0], dl->media_id[1], dl->query_id[0], dl->query_id[1], reason);
+}
+
+static int md_dl_block_from_author(const struct media_download* dl, const struct media_download_block* b) {
+    return b->holder_idx >= 0 && b->holder_idx < b->num_holders && !memcmp(b->holders[b->holder_idx], dl->author_pubkey, 32);
+}
+
 static void md_dl_send_have_block(struct UTUN_INSTANCE* inst, struct media_download* dl, int bi) {
+    if (dl->discovery != MD_DISCOVERY_DISABLED) return;
     const uint8_t* super = dl->announce_peer;
     if (!memcmp(super, (const uint8_t[32]){0}, 32)) { DEBUG_WARN(DEBUG_CATEGORY_GENERAL, "%s: HAVE_BLOCK but no supernode available", MDL_ID); return; }
 
@@ -187,6 +215,7 @@ static void md_dl_send_have_block(struct UTUN_INSTANCE* inst, struct media_downl
 }
 
 static void md_dl_send_block_processing(struct UTUN_INSTANCE* inst, struct media_download* dl, int bi) {
+    if (dl->discovery != MD_DISCOVERY_DISABLED) return;
     const uint8_t* super = dl->announce_peer;
     if (!memcmp(super, (const uint8_t[32]){0}, 32)) { DEBUG_WARN(DEBUG_CATEGORY_GENERAL, "%s: BLOCK_PROCESSING but no supernode", MDL_ID); return; }
 
@@ -223,6 +252,11 @@ static int md_dl_request_block(struct media_download* dl, int bi) {
         DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: block holder denied group=%llx holder=%s", MDL_ID,
                    (unsigned long long)dl->group_id, sc_public_key_hex(holder, (char[65]){0})); return -1;
     }
+    int author_on_bgp = dl->discovery != MD_DISCOVERY_DISABLED && md_dl_block_from_author(dl, b);
+    if (author_on_bgp && !md_dl_author_online(dl)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: author BGP route unavailable block=%d group=%llx",
+            MDL_ID, bi, (unsigned long long)dl->group_id); return -1;
+    }
     struct media_download_peer* p = md_dl_get_peer(dl, holder);
     if (!p || p->pending_event) { b->state = MD_BLK_WAIT; b->wait_reason = MD_WAIT_SLOT; return 0; }
     if (md_dl_reset_block_file(dl, bi)) { dl->err = -1; return -1; }
@@ -232,7 +266,7 @@ static int md_dl_request_block(struct media_download* dl, int bi) {
     dl->inflight++;
     struct UTUN_INSTANCE* inst = dl->inst;
     int rc = 0;
-    if ((p->cm_handle && p->connected) || instance_find_conn_by_key(inst, x)) {
+    if (author_on_bgp || (p->cm_handle && p->connected) || instance_find_conn_by_key(inst, x)) {
         p->connected = 1; b->state = MD_BLK_REQ;
         rc = md_dl_send_block_req(inst, holder, dl, bi);
     } else if (!p->cm_handle) {
@@ -260,13 +294,15 @@ static int md_dl_pump(struct media_download* dl) {
         if (b->state != MD_BLK_IDLE && b->state != MD_BLK_WAIT) continue;
         if (md_dl_request_block(dl, bi) < 0 && (dl->err || md_dl_failover_block(dl, bi, get_time_tb()) < 0)) return -1;
     }
-    return 0;
+    return dl->discovery != MD_DISCOVERY_DISABLED ? md_dl_discovery_pump(dl, get_time_tb()) : 0;
 }
 
 /* Смена кандидата после реального провала; запрос новых держателей не обнуляет бюджет. */
 int md_dl_failover_block(struct media_download* dl, int bi, uint64_t now_tb) {
     struct media_download_block* b = &dl->blocks[bi];
     if (b->state == MD_BLK_DONE || b->state == MD_BLK_FAILED) return 0;
+    if (dl->discovery == MD_DISCOVERY_AUTHOR && md_dl_block_from_author(dl, b))
+        md_dl_start_discovery(dl, now_tb, "author_unavailable");
     md_dl_end_attempt(dl, bi);
     if (md_dl_block_inflight(b) && dl->inflight > 0) dl->inflight--;
     b->state = MD_BLK_IDLE; b->bytes_received = 0; b->last_progress_tb = now_tb; b->retry_at_tb = 0;
@@ -278,7 +314,7 @@ int md_dl_failover_block(struct media_download* dl, int bi, uint64_t now_tb) {
         int previous = b->holder_idx;
         if (previous >= 0) b->failed_holders |= UINT64_C(1) << previous;
         b->holder_idx = md_dl_select_holder(b, previous + 1, now_tb);
-        if (b->holder_idx < 0 && !b->retry_at_tb && b->attempts >= md_dl_max_attempts(dl->inst)
+        if (dl->discovery == MD_DISCOVERY_DISABLED && b->holder_idx < 0 && !b->retry_at_tb && b->attempts >= md_dl_max_attempts(dl->inst)
             && b->query_next >= dl->super_count && (b->author_tried || !dl->super_count)) {
             b->state = MD_BLK_FAILED;
             DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "%s: block attempts exhausted block=%d attempts=%d", MDL_ID, bi, b->attempts);
@@ -292,19 +328,32 @@ int md_dl_failover_block(struct media_download* dl, int bi, uint64_t now_tb) {
     return 0;
 }
 
+static int md_dl_check_author_route(struct media_download* dl, uint64_t now) {
+    if (dl->discovery == MD_DISCOVERY_DISABLED || md_dl_author_online(dl)) return 0;
+    for (int bi = 0; bi < dl->num_blocks; bi++) {
+        struct media_download_block* b = &dl->blocks[bi];
+        if (!md_dl_block_inflight(b) || !md_dl_block_from_author(dl, b)) continue;
+        md_dl_start_discovery(dl, now, "author_route_lost");
+        if (md_dl_failover_block(dl, bi, now) < 0) return -1;
+    }
+    return 0;
+}
+
 /* Дедлайн QUERY независим от трафика остальных блоков. Все переходы возвращают ошибку владельцу dl. */
 int md_dl_check_stall(struct media_download* dl, uint64_t now_tb) {
     if (dl->err) return -1;
     if (dl->assembled) return 0;
+    if (md_dl_check_author_route(dl, now_tb) < 0) return -1;
     uint64_t stall = md_dl_stall_tb(dl->inst);
     for (int bi = 0; bi < dl->num_blocks; bi++) {
         struct media_download_block* b = &dl->blocks[bi];
         if ((b->state == MD_BLK_REQ || b->state == MD_BLK_RECV) && now_tb - b->last_progress_tb >= stall) {
             DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: block stalled block=%d state=%u", MDL_ID, bi, b->state);
+            if (md_dl_block_from_author(dl, b)) md_dl_start_discovery(dl, now_tb, "author_stalled");
             if (md_dl_failover_block(dl, bi, now_tb) < 0) return -1;
         }
     }
-    if (dl->query_deadline_tb && now_tb >= dl->query_deadline_tb) {
+    if (dl->discovery == MD_DISCOVERY_DISABLED && dl->query_deadline_tb && now_tb >= dl->query_deadline_tb) {
         DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: QUERY timeout peer=%s blocks=%d",
                    MDL_ID, sc_public_key_hex(dl->query_peer, (char[65]){0}), dl->query_count);
         dl->query_deadline_tb = 0; dl->query_count = 0;
@@ -357,6 +406,10 @@ static void md_dl_finish(struct media_download* dl, int err) {
     DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "%s: finish media=%02x%02x err=%d validated=%d/%d inflight=%d peers=%d query=%d",
                 MDL_ID, dl->media_id[0], dl->media_id[1], err, dl->blocks_validated, dl->num_blocks,
                 dl->inflight, dl->num_peers, dl->query_count);
+    if (dl->discovery != MD_DISCOVERY_DISABLED)
+        DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "%s: author/discovery download finished group=%llx media=%02x%02x offers=%u blocks=%d/%d result=%d",
+            MDL_ID, (unsigned long long)dl->group_id, dl->media_id[0], dl->media_id[1],
+            dl->discovery_count, dl->blocks_validated, dl->num_blocks, err);
 
     dl->active = 0; dl->err = err;
     queue_remove_data(md->downloads, dl->entry);
@@ -454,32 +507,39 @@ static void md_dl_pump_cb(void* arg) {
             }
         }
     }
-    if (failed || md_dl_query_pump(dl, get_time_tb()) < 0 || md_dl_pump(dl) < 0 || md_dl_arm_watchdog(dl) < 0)
+    uint64_t now = get_time_tb();
+    if (failed || md_dl_check_author_route(dl, now) < 0 || md_dl_query_pump(dl, now) < 0 || md_dl_pump(dl) < 0 || md_dl_arm_watchdog(dl) < 0)
         md_dl_finish(dl, -1);
 }
 
 /* ── сбор суперузлов ── */
 
 /* Только суперузлы запрошенной CHAT-группы; автор всегда имеет отдельное последнее место. */
-static void md_dl_collect_supernodes(struct UTUN_INSTANCE* inst, struct media_download* dl) {
+static int md_dl_collect_supernodes(struct UTUN_INSTANCE* inst, struct media_download* dl) {
     dl->super_count = 0;
     struct TOPO_GROUP* g = inst->topo_groups ? topo_groups_find(inst->topo_groups, dl->group_id) : NULL;
     int rw = db_async_can_write(inst->db_worker);
+    int has_super = 0;
     if (g && g->group_type == TOPO_GROUP_TYPE_CHAT && !g->stopping && g->channel_id[0] && rw) {
         size_t cursor = 0; uint8_t ed[32];
-        while (dl->super_count < 9 && group_policy_role_key_next(inst, g->channel_id, GROUP_MEMBER_SUPERNODE, &cursor, ed))
+        while (dl->super_count < 9 && group_policy_role_key_next(inst, g->channel_id, GROUP_MEMBER_SUPERNODE, &cursor, ed)) {
+            has_super = 1;
             if (memcmp(ed, inst->my_ed25519_pubkey, 32) && memcmp(ed, dl->author_pubkey, 32))
                 memcpy(dl->super_nodes[dl->super_count++], ed, sizeof(ed));
+        }
     } else if (g && g->group_type == TOPO_GROUP_TYPE_CHAT && !g->stopping && g->channel_id[0] && inst->topo_sqlite_db && !rw) {
-        char sql[256];
-        snprintf(sql, sizeof(sql), "SELECT ed25519_pubkey FROM peers_%s WHERE record_state=0 AND node_type=4 ORDER BY ed25519_pubkey", g->channel_id);
+        char sql[384];
+        snprintf(sql, sizeof(sql), "SELECT ed25519_pubkey FROM peers_%s WHERE record_state=0 AND source=0 AND admitted=1"
+            " AND identity_verified=1 AND deleted=0 AND json_valid(adm_tags)"
+            " AND json_extract(adm_tags,'$.supernode')='yes' ORDER BY ed25519_pubkey", g->channel_id);
         sqlite3_stmt* st = NULL;
         int rc = sqlite3_prepare_v2(inst->topo_sqlite_db, sql, -1, &st, NULL);
         if (rc == SQLITE_OK) {
             while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
                 const uint8_t* ed = sqlite3_column_blob(st, 0);
-                if (ed && sqlite3_column_bytes(st, 0) == 32 && dl->super_count < 9 &&
-                    memcmp(ed, inst->my_ed25519_pubkey, 32) && memcmp(ed, dl->author_pubkey, 32))
+                if (!ed || sqlite3_column_bytes(st, 0) != 32) continue;
+                has_super = 1;
+                if (dl->super_count < 9 && memcmp(ed, inst->my_ed25519_pubkey, 32) && memcmp(ed, dl->author_pubkey, 32))
                     memcpy(dl->super_nodes[dl->super_count++], ed, 32);
             }
             int final_rc = sqlite3_finalize(st);
@@ -487,17 +547,38 @@ static void md_dl_collect_supernodes(struct UTUN_INSTANCE* inst, struct media_do
                 DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "%s: source list failed rc=%d finalize=%d", MDL_ID, rc, final_rc);
         } else DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "%s: source list prepare: %s", MDL_ID, sqlite3_errmsg(inst->topo_sqlite_db));
     }
+    if (!has_super) return 0;
     if (memcmp(dl->author_pubkey, inst->my_ed25519_pubkey, 32))
         memcpy(dl->super_nodes[dl->super_count++], dl->author_pubkey, 32);
     if (dl->super_count) memcpy(dl->announce_peer, dl->super_nodes[0], 32);
     DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "%s: lookup sources=%d group=%016llx", MDL_ID, dl->super_count,
                 (unsigned long long)dl->group_id);
+    return 1;
+}
+
+static int md_dl_discovery_pump(struct media_download* dl, uint64_t now) {
+    if (dl->discovery == MD_DISCOVERY_WAIT && now >= dl->query_deadline_tb) {
+        dl->discovery = MD_DISCOVERY_CLOSED;
+        dl->query_deadline_tb = 0;
+        DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "%s: discovery window closed group=%llx media=%02x%02x offers=%u",
+            MDL_ID, (unsigned long long)dl->group_id, dl->media_id[0], dl->media_id[1], dl->discovery_count);
+    }
+    if (dl->discovery != MD_DISCOVERY_CLOSED) return 0;
+    for (int bi = 0; bi < dl->num_blocks; bi++) {
+        struct media_download_block* b = &dl->blocks[bi];
+        if (b->state == MD_BLK_DONE || md_dl_block_inflight(b) || b->holder_idx >= 0 ||
+            md_dl_select_holder(b, bi, now) >= 0 || b->retry_at_tb) continue;
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "%s: discovery holders exhausted group=%llx media=%02x%02x block=%d offers=%u attempts=%d",
+            MDL_ID, (unsigned long long)dl->group_id, dl->media_id[0], dl->media_id[1], bi, dl->discovery_count, b->attempts);
+        return -1;
+    }
+    return 0;
 }
 
 /* Один запрос в полёте. У каждого блока свой курсор источников, продвигаемый до отправки:
  * потеря/ошибка ответа не повторяет источник бесконечно и не затрагивает другие пачки. */
 static int md_dl_query_pump(struct media_download* dl, uint64_t now_tb) {
-    if (dl->query_deadline_tb) return 0;
+    if (dl->discovery != MD_DISCOVERY_DISABLED || dl->query_deadline_tb) return 0;
     for (;;) {
         int source = -1;
         dl->query_count = 0;
@@ -559,7 +640,7 @@ void media_download_handle_query_resp(struct UTUN_INSTANCE* inst, uint64_t group
                    MDL_ID, r->status, r->num_blocks, len); return;
     }
     struct media_download* dl = md_dl_find(inst, group_id, r->media_id);
-    if (!dl || !dl->active || !dl->query_deadline_tb || get_time_tb() >= dl->query_deadline_tb
+    if (!dl || !dl->active || dl->discovery != MD_DISCOVERY_DISABLED || !dl->query_deadline_tb || get_time_tb() >= dl->query_deadline_tb
         || group_id != dl->group_id || memcmp(from_ed, dl->query_peer, sizeof(dl->query_peer))
         || memcmp(r->request_id, dl->query_id, 16)) {
         DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "%s: stale/unexpected QUERY_RESP peer=%s group=%016llx",
@@ -598,6 +679,35 @@ void media_download_handle_query_resp(struct UTUN_INSTANCE* inst, uint64_t group
     return;
 invalid:
     DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: QUERY_RESP invalid block/holder list", MDL_ID);
+}
+
+void media_download_handle_discovery_offer(struct UTUN_INSTANCE* inst, uint64_t group_id, const uint8_t from_ed[32],
+    const uint8_t* data, size_t len) {
+    if (!inst || !from_ed || !data || len != sizeof(struct media_pkt_discovery_offer)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: invalid discovery offer bytes=%zu", MDL_ID, len); return;
+    }
+    const struct media_pkt_discovery_offer* offer = (const void*)data;
+    struct media_download* dl = md_dl_find(inst, group_id, offer->media_id);
+    if (!dl || !dl->active || dl->assembled || dl->discovery != MD_DISCOVERY_WAIT ||
+        get_time_tb() >= dl->query_deadline_tb || memcmp(offer->request_id, dl->query_id, 16) ||
+        memcmp(offer->content_hash, dl->content_hash, 32)) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "%s: stale discovery offer group=%llx request=%02x%02x", MDL_ID,
+            (unsigned long long)group_id, offer->request_id[0], offer->request_id[1]); return;
+    }
+    if (!memcmp(from_ed, inst->my_ed25519_pubkey, 32) || !topo_group_chat_key_allowed(inst, group_id, from_ed)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: discovery offer denied group=%llx holder=%s",
+            MDL_ID, (unsigned long long)group_id, sc_public_key_hex(from_ed, (char[65]){0})); return;
+    }
+    if (dl->discovery_count == MEDIA_QUERY_MAX_HOLDERS) return;
+    for (unsigned i = 0; i < dl->discovery_count; i++)
+        if (!memcmp(dl->discovery_holders[i], from_ed, 32)) return;
+    memcpy(dl->discovery_holders[dl->discovery_count++], from_ed, 32);
+    for (int bi = 0; bi < dl->num_blocks; bi++)
+        if (dl->blocks[bi].state != MD_BLK_DONE) md_dl_add_holder(&dl->blocks[bi], from_ed);
+    DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "%s: discovery holder group=%llx media=%02x%02x holder=%s offers=%u",
+        MDL_ID, (unsigned long long)group_id, dl->media_id[0], dl->media_id[1],
+        sc_public_key_hex(from_ed, (char[65]){0}), dl->discovery_count);
+    if (md_dl_pump(dl) < 0 || md_dl_arm_watchdog(dl) < 0) md_dl_finish(dl, -1);
 }
 
 /* Проверяем всю принадлежность попытки до доступа к файлу/таймерам. chunk задаёт индекс O(1). */
@@ -870,6 +980,9 @@ void media_download_handle_overloaded(struct UTUN_INSTANCE* inst, uint64_t group
     if (delay > 30000) delay = 30000;
     DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: OVERLOADED block=%u peer=%s delay=%u",
                MDL_ID, ov->chunk, sc_public_key_hex(from_ed, (char[65]){0}), delay);
+    if (dl->discovery == MD_DISCOVERY_AUTHOR && md_dl_block_from_author(dl, b)) {
+        md_dl_reject_block(dl, (int)ov->chunk); return;
+    }
     md_dl_end_attempt(dl, (int)ov->chunk);
     dl->inflight--; b->bytes_received = 0;
     uint64_t now = get_time_tb();
@@ -905,6 +1018,7 @@ void media_download_handle_relay_full(struct UTUN_INSTANCE* inst, uint64_t group
         }
     }
     struct media_download_block* b = &dl->blocks[full->chunk];
+    if (md_dl_block_from_author(dl, b)) md_dl_start_discovery(dl, get_time_tb(), "author_relay_full");
     md_dl_end_attempt(dl, (int)full->chunk);
     dl->inflight--; b->bytes_received = 0;
     uint64_t now = get_time_tb();
@@ -920,7 +1034,15 @@ void media_download_handle_relay_full(struct UTUN_INSTANCE* inst, uint64_t group
 
 static void md_dl_begin(struct media_download* dl) {
     if (md_mkdir_parent(dl->dest_path)) { md_dl_finish(dl, -1); return; }
-    md_dl_collect_supernodes(dl->inst, dl);
+    if (!md_dl_collect_supernodes(dl->inst, dl)) {
+        dl->discovery = MD_DISCOVERY_AUTHOR;
+        int online = md_dl_author_online(dl);
+        DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "%s: no supernode group=%llx media=%02x%02x author_bgp_online=%d",
+            MDL_ID, (unsigned long long)dl->group_id, dl->media_id[0], dl->media_id[1], online);
+        if (online) {
+            for (int bi = 0; bi < dl->num_blocks; bi++) md_dl_add_holder(&dl->blocks[bi], dl->author_pubkey);
+        } else md_dl_start_discovery(dl, get_time_tb(), "author_offline");
+    }
     DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "%s: download started media=%02x%02x blocks=%d sources=%d after durable preparation", MDL_ID,
         dl->media_id[0], dl->media_id[1], dl->num_blocks, dl->super_count);
     if (md_dl_query_pump(dl, get_time_tb()) < 0 || md_dl_pump(dl) < 0 || md_dl_arm_watchdog(dl) < 0) md_dl_finish(dl, -1);
@@ -1111,7 +1233,8 @@ void media_download_peer_closed(struct UTUN_INSTANCE* inst, uint64_t group, cons
     for (struct ll_entry* e = inst->md.downloads ? inst->md.downloads->head : NULL; e; e = e->next) {
         struct media_download* dl = (struct media_download*)e->data;
         if (dl->group_id != group || dl->assembled) continue;
-        int affected = dl->query_deadline_tb && !memcmp(dl->query_peer, peer, sizeof(dl->query_peer));
+        int affected = dl->discovery == MD_DISCOVERY_DISABLED && dl->query_deadline_tb &&
+            !memcmp(dl->query_peer, peer, sizeof(dl->query_peer));
         if (affected) dl->query_deadline_tb = 0;
         for (int i = 0; i < dl->num_peers; i++) {
             struct media_download_peer* p = &dl->peers[i];
@@ -1124,6 +1247,20 @@ void media_download_peer_closed(struct UTUN_INSTANCE* inst, uint64_t group, cons
                    (unsigned long long)group, sc_public_key_hex(peer, (char[65]){0}));
         if (!dl->pump_timer) dl->pump_timer = uasync_call_soon(inst->ua, dl, md_dl_pump_cb);
         if (!dl->pump_timer) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "%s: cannot schedule closed peer", MDL_ID); dl->err = -1; }
+    }
+}
+
+void media_download_route_changed(struct TOPO_GROUP* group, const uint8_t ed[32], int event, void* arg) {
+    (void)event; (void)arg;
+    struct media_delivery_ctx* md = &group->instance->md;
+    if (!md->initialized || group->stopping) return;
+    for (struct ll_entry* e = md->downloads ? md->downloads->head : NULL; e; e = e->next) {
+        struct media_download* dl = (void*)e->data;
+        if (dl->group_id != group->group_id || dl->assembled || dl->discovery == MD_DISCOVERY_DISABLED ||
+            dl->pump_timer || memcmp(dl->author_pubkey, ed, 32) || md_dl_author_online(dl)) continue;
+        dl->pump_timer = uasync_call_soon(dl->inst->ua, dl, md_dl_pump_cb);
+        if (!dl->pump_timer) DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "%s: cannot schedule author route loss group=%llx",
+            MDL_ID, (unsigned long long)dl->group_id);
     }
 }
 

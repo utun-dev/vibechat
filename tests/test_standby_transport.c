@@ -21,6 +21,7 @@ static unsigned wait_after_packets;
 static int probe_delay_tb[3], fail_probe_rng;
 static const uint32_t* probe_random;
 static size_t probe_random_left;
+void etcp_fire_conn_status(struct ETCP_CONN* conn, int status);
 
 /* Перехватывает сформированный keepalive, сохраняя его реальные флаги и тайминг. */
 int __wrap_etcp_encrypt_send(struct ETCP_DGRAM* pkt) {
@@ -130,6 +131,7 @@ static void teardown(void) {
         if (links[i].ka_sleep_announce_timer) uasync_cancel_timeout(ua, links[i].ka_sleep_announce_timer);
     }
     while (inst.activity_cbks) utun_remove_activity_cbk(&inst, inst.activity_cbks->fn, inst.activity_cbks->arg);
+    while (inst.conn_status_cbks) etcp_remove_conn_status_cbk(&inst, inst.conn_status_cbks->fn, inst.conn_status_cbks->arg);
     queue_entry_free(udp_entry); queue_entry_free(tcp_entry);
     uasync_poll(ua, 0);
     assert(ua->timer_alloc_count == ua->timer_free_count);
@@ -269,11 +271,74 @@ static void check_timer_failures(void) {
     DEBUG_INFO(DEBUG_CATEGORY_KEEPALIVE, "[PASS] timer failure rollback and safe normal fallback");
 }
 
+static struct ll_entry* policy_frame(int mode) {
+    struct ll_entry* entry = ll_alloc_lldgram(2); assert(entry);
+    entry->dgram[0] = ETCP_ID_GROUP_SLEEP; entry->dgram[1] = mode; entry->len = 2;
+    return entry;
+}
+
+static void expect_policy(struct ETCP_CONN* conn, int mode) {
+    struct ll_entry* entry = queue_data_get(conn->send_input_q);
+    assert(entry && entry->len == 2 && entry->dgram[0] == ETCP_ID_GROUP_SLEEP && entry->dgram[1] == mode);
+    queue_dgram_free(entry); queue_entry_free(entry);
+}
+
+static void check_group_delivery_policy(void) {
+    setup();
+    udp.state = tcp.state = udp.initialized = tcp.initialized = udp.links_up = tcp.links_up = 1;
+    udp.send_input_q = queue_new(ua, 0, 0, 0, "udp_policy");
+    tcp.send_input_q = queue_new(ua, 0, 0, 0, "tcp_policy");
+    assert(udp.send_input_q && tcp.send_input_q);
+    etcp_fire_conn_status(&udp, ETCP_CONN_STATUS_UP); etcp_fire_conn_status(&tcp, ETCP_CONN_STATUS_UP);
+    expect_policy(&udp, ETCP_GROUP_SLEEP_SEND); expect_policy(&tcp, ETCP_GROUP_SLEEP_SEND);
+    assert(!udp.send_input_q->count && !tcp.send_input_q->count);
+    assert(chat_setting_set(&inst, "standby_group_limit", "0") == -2);
+    assert(!chat_setting_set(&inst, "standby_group_limit", "10"));
+    assert(chat_setting_get_int(&inst, "standby_group_delivery", -1) == ETCP_GROUP_SLEEP_LIMIT);
+
+    standby_set_intervals_ms(200, 660000, 0);
+    assert(!utun_set_client_activity(&inst, 0));
+    for (int i = 0; i < 12; i++) etcp_group_sleep_received(&inst);  // ACTIVE: не учитываются.
+    test_clock_run_for(ua, 2100); assert(standby_get_sleep_tb() > 0);
+    for (int i = 0; i < 10; i++) etcp_group_sleep_received(&inst);
+    assert(!udp.send_input_q->count && !tcp.send_input_q->count);
+    etcp_group_sleep_received(&inst);
+    expect_policy(&udp, ETCP_GROUP_SLEEP_DELAY); expect_policy(&tcp, ETCP_GROUP_SLEEP_DELAY);
+    etcp_group_sleep_received(&inst);
+    assert(!udp.send_input_q->count && !tcp.send_input_q->count);
+    etcp_fire_conn_status(&tcp, ETCP_CONN_STATUS_REINIT);
+    expect_policy(&tcp, ETCP_GROUP_SLEEP_DELAY);
+    test_clock_run_for(ua, 6001000);
+    assert(standby_get_sleep_tb() > 0);
+    etcp_fire_conn_status(&tcp, ETCP_CONN_STATUS_REINIT);
+    expect_policy(&tcp, ETCP_GROUP_SLEEP_DELAY);
+    assert(!udp.send_input_q->count);
+    test_clock_run_for(ua, standby_get_sleep_tb() + 20);
+    assert(!standby_get_sleep_tb());
+    expect_policy(&udp, ETCP_GROUP_SLEEP_SEND); expect_policy(&tcp, ETCP_GROUP_SLEEP_SEND);
+
+    assert(!chat_setting_set(&inst, "standby_group_delivery", "1"));
+    expect_policy(&udp, ETCP_GROUP_SLEEP_SKIP); expect_policy(&tcp, ETCP_GROUP_SLEEP_SKIP);
+    etcp_recv_fn receive = inst.api_bindings.callbacks[ETCP_ID_GROUP_SLEEP]; assert(receive);
+    receive(&udp, policy_frame(ETCP_GROUP_SLEEP_DELAY));
+    assert(etcp_group_sleep_action(&udp) == ETCP_GROUP_SLEEP_SEND);
+    udp.peer_sleep_phase = 1;
+    receive(&udp, policy_frame(ETCP_GROUP_SLEEP_LIMIT));
+    assert(etcp_group_sleep_action(&udp) == ETCP_GROUP_SLEEP_DELAY);
+    receive(&udp, policy_frame(ETCP_GROUP_SLEEP_SKIP));
+    assert(etcp_group_sleep_action(&udp) == ETCP_GROUP_SLEEP_SKIP);
+
+    queue_free(udp.send_input_q); queue_free(tcp.send_input_q);
+    teardown();
+    DEBUG_INFO(DEBUG_CATEGORY_KEEPALIVE, "[PASS] group sleep policy: default, 11th packet, window expiry, live change and reconnect");
+}
+
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_INFO);
     test_clock_init(1000);
     check_keepalive_jitter();
     check_transitions(); check_transitions(); check_foreground_wake(); check_timer_failures();
+    check_group_delivery_policy();
     DEBUG_INFO(DEBUG_CATEGORY_KEEPALIVE, "PASS: standby transport regression tests");
     test_clock_finish();
     return 0;

@@ -19,6 +19,7 @@ extern "C" {
 #include "media_delivery_proto.h"
 
 struct UTUN_INSTANCE;
+struct TOPO_GROUP;
 struct md_sql_job;
 
 /* Общая отправка медиа из delivery/download: копирует payload, проверяет допуск, подписывает и шифрует.
@@ -39,6 +40,7 @@ void media_delivery_send_processing(struct UTUN_INSTANCE* inst, uint64_t group, 
 #define MEDIA_REPL_POLL_TB         300000      // периодическая сверка 30s, включая потерю CHANGED
 #define MEDIA_REPL_WATCHDOG_TB     2000        // контроль дедлайна/очереди/CM каждые 200ms
 #define MEDIA_QUERY_TIMEOUT_TB     20000       // таймаут QUERY 2s
+#define MEDIA_DISCOVERY_TIMEOUT_TB 20000       // окно откликов на групповую рассылку 2s
 #define MEDIA_HAVE_BLOCK_TIMEOUT_TB 20000      // объявлен 2s; текущий HAVE_BLOCK не ждёт ACK и не ставит этот таймер
 #define MEDIA_DL_STALL_TIMEOUT_TB  20000       // таймаут простоя загрузки 2s (0.1ms)
 #define MEDIA_DL_MAX_ATTEMPTS      3           // попыток на блок до ошибки
@@ -152,6 +154,12 @@ void media_delivery_destroy(struct UTUN_INSTANCE* inst);
 
 // Вызывает init целиком; использовать вместо init, а не как следующий этап. 0/-1.
 int  media_delivery_bind(struct UTUN_INSTANCE* inst);
+
+/* Регистрирует поиск копии в CHAT-группе на весь её срок жизни; 0/-1, только uasync. */
+int media_delivery_group_init(struct TOPO_GROUP* group);
+/* Один подписанный broadcast поиска полной копии, 0/-1. Аргументы копируются до возврата. */
+int media_delivery_discover(struct TOPO_GROUP* group, const uint8_t request_id[16],
+    const uint8_t media_id[16], const uint8_t content_hash[32]);
 
 // Перечитать актуальные роли из peers_* и согласовать владение CM по каждой CHAT-группе; только uasync.
 // Обычно вызывается автоматически по member_sync и периодически; не изменяет подписанные роли в БД.

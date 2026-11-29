@@ -47,6 +47,7 @@
 #include "../chat/chat_attachment.h"
 #include "../member_files/member_files.h"
 #include "../media_delivery/file_transfer.h"
+#include "../media_delivery/media_delivery.h"
 #include "../dm/dm_media.h"
 #include "../group/member_log.h"
 #include "../local_transport/local_transport.h"
@@ -921,6 +922,7 @@ static struct TOPO_GROUP* topo_group_create(struct UTUN_INSTANCE* instance, uint
     if (!group->conn_mgr) goto fail;
 
     if (broadcast_init(group) < 0 || radio_init(group) < 0) goto fail;
+    if (group_type == TOPO_GROUP_TYPE_CHAT && media_delivery_group_init(group) < 0) goto fail;
 
     DEBUG_INFO(DEBUG_CATEGORY_BGP, "TOPO group created: group_id=%016llx", (unsigned long long)group_id);
     return group;

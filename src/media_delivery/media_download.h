@@ -5,6 +5,7 @@
  * FILE/RW: перед сетью worker фиксирует preparation, после durable файла — индекс. SQL не использует legacy.
  * В SQL-фазе dl удерживается ссылкой до callback; cancel снимает active, поздний результат не возобновляет загрузку.
  * QUERY: одна пачка до 32 блоков в полёте, отдельный UUID/дедлайн, источники только своей группы и автор.
+ * Без суперузлов: автор по живому BGP-пути, иначе одна рассылка поиска копий для всего файла.
  * До четырёх кандидатов в ответе QUERY; до десяти одновременно используемых узлов, слоты переиспользуются.
  * Кандидаты копятся из локального каталога и сети; OVERLOADED откладывает конкретного держателя.
  * Попытка имеет UUID и отдельный temp; принимается только непрерывный префикс от текущего узла своей группы.
@@ -25,6 +26,7 @@ extern "C" {
 #include "media_delivery_proto.h"
 
 struct UTUN_INSTANCE;
+struct TOPO_GROUP;
 struct media_index_result;
 struct CONN_MGR_HANDLE;
 struct media_block_source;
@@ -36,6 +38,7 @@ struct media_destination;
 #define MD_MAX_PEERS 10
 
 enum md_wait_reason { MD_WAIT_NONE, MD_WAIT_SEARCH, MD_WAIT_SLOT, MD_WAIT_RETRY };
+enum md_discovery_state { MD_DISCOVERY_DISABLED, MD_DISCOVERY_AUTHOR, MD_DISCOVERY_WAIT, MD_DISCOVERY_CLOSED };
 
 /* ── состояние блока в конечном автомате загрузки ── */
 enum md_block_state {
@@ -119,6 +122,9 @@ struct media_download {
     uint64_t query_deadline_tb; /* 0 — нет ожидающего QUERY; чанки не меняют дедлайн. */
     int      query_count;
     int      query_blocks[MEDIA_QUERY_MAX_BLOCKS]; /* Индексы пачки в blocks, в порядке QUERY. */
+    enum md_discovery_state discovery; /* Без суперузлов query_id/дедлайн заняты одним поиском файла. */
+    uint8_t  discovery_count;
+    uint8_t  discovery_holders[MEDIA_QUERY_MAX_HOLDERS][32];
     void*    pump_timer;        /* Отложенная обработка CM; отменяется до освобождения dl. */
     void*    watchdog_timer;    /* Ближайший QUERY/простой блока/retry_at; отменяется до done_cb. */
     int      num_peers;
@@ -131,7 +137,7 @@ struct media_download {
 /* Запустить непустой файл с корректной геометрией и массивами block_ids/block_sigs; блок до MEDIA_BLOCK_SIZE_MAX.
  * author_pubkey — 32 байта подтверждённого Ed25519 участника этой группы.
  * dest_path <1024, media_base <512 байт (UTF-8); назначение принадлежит общей базе БД, смена базы отклоняется.
- * Проверки идут до создания каталогов. 0 — принят: done_cb ровно один раз, в том числе синхронно при отсутствии суперузлов;
+ * Проверки идут до создания каталогов. 0 — принят: done_cb ровно один раз, возможно синхронно при ошибке старта;
  * Совпадающий объект, манифест и путь присоединяют callback к текущей загрузке.
  * -1 — отказ без done_cb. Аргументы callbacks заимствованы до done_cb.
  * Успех включает атомарную регистрацию блоков опубликованного файла в SQLite; общей транзакции ФС/БД нет.
@@ -157,6 +163,8 @@ int media_download_unsubscribe(struct UTUN_INSTANCE* inst, uint64_t group, const
 
 /* Router закрыл group/peer: отменить его CM, отложить failover активных попыток; callbacks загрузки здесь не вызываются. */
 void media_download_peer_closed(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t peer[32]);
+/* Отложить failover после потери живого BGP-пути к автору; group принадлежит топологии. */
+void media_download_route_changed(struct TOPO_GROUP* group, const uint8_t ed[32], int event, void* arg);
 
 /* ── handlers for incoming data, called from md_etcp_recv dispatch ── */
 /* Полный ответ пачки. group_id/from_ed — из router; несовпадающие/истёкшие попытки игнорируются.
@@ -164,6 +172,9 @@ void media_download_peer_closed(struct UTUN_INSTANCE* inst, uint64_t group, cons
  * Может завершить загрузку и вызвать done_cb; после возврата прежний dl может быть освобождён. */
 void media_download_handle_query_resp(struct UTUN_INSTANCE* inst,
                                       uint64_t group_id, const uint8_t from_ed[32], const uint8_t* data, size_t len);
+/* Обрабатывает отклик держателя на текущую групповую рассылку; может завершить загрузку. */
+void media_download_handle_discovery_offer(struct UTUN_INSTANCE* inst, uint64_t group_id,
+    const uint8_t from_ed[32], const uint8_t* data, size_t len);
 /* group_id/from_ed берутся из router. Длина/состояние/блок/chunk/UUID проверяются до записи и прогресса.
  * Повреждение текущей попытки меняет держателя, локальная ошибка завершает загрузку.
  * Чужие и устаревшие пакеты игнорируются; обработчики могут завершить загрузку синхронно. */

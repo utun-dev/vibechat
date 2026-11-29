@@ -203,9 +203,11 @@ static struct media_download* download(struct UTUN_INSTANCE* inst) {
     return inst->md.downloads && inst->md.downloads->head ? (struct media_download*)inst->md.downloads->head->data : NULL;
 }
 
-// Запустить загрузку r в directory/result.bin для GROUP/SERVER с callback completed; directory уже должен существовать.
+// Запустить тест каталога в directory/result.bin. SERVER отвечает за поиск держателей в этом стенде.
 static void start(struct UTUN_INSTANCE* inst, struct media_index_result* r) {
     char path[512]; snprintf(path, sizeof(path), "%s/result.bin", directory);
+    REQUIRE(!sqlite3_exec(inst->topo_sqlite_db, "UPDATE peers_" GROUP_KEY
+        " SET adm_tags='{\"supernode\":\"yes\"}' WHERE node_id=fixture_node(256)", NULL, NULL, NULL));
     media_test_publish(inst->topo_sqlite_db, GROUP, SERVER, r);
     REQUIRE(!media_download_start(inst, GROUP, r, path, directory, media_test_public(SERVER, (uint8_t[32]){0}), completed, NULL, NULL, NULL));
 }

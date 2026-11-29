@@ -278,6 +278,10 @@ struct UTUN_INSTANCE {
     struct radio_headless* radio_headless; // radio/radio_headless.c — audio stream socket
     struct stream_service* stream;        // живёт в чат-сервисе, независимо от UTUN
     struct chat_setting_state chat_settings;  // текущие настройки чата
+    uint64_t group_sleep_minute;              // Номер последней учтённой минуты CLOCK_BOOTTIME.
+    uint32_t group_sleep_buckets[10];         // Входящие broadcast/multicast в SLEEP по минутам.
+    uint8_t group_sleep_limited;             // Ведётся скользящее окно для режима Лимитировать.
+    uint8_t group_sleep_mode;                // Эффективный режим, объявляемый пирам.
     chat_event_handler_fn chat_event_handler;  // получатель событий чата
     void*                 headless;       // контекст TCP-управления headless-чатом
 

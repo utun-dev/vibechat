@@ -46,6 +46,7 @@ extern "C" {
 #define ETCP_ID_RADIO           0x06  // рация (PTT мультикаст голоса) между пирами
 #define ETCP_ID_STREAM          0x07  // прямой stream INFO/выдачи/DATA
 #define ETCP_ID_MULTICAST       0x08  // адресный мультикаст с разделением по маршрутам группы
+#define ETCP_ID_GROUP_SLEEP    0x09  // политика доставки групповых рассылок спящему пиру
 #define ETCP_ID_NCD_CONTROL     0x12  // node_conn_direct CLOSE/KEEP_ALIVE
 #define ETCP_ID_GROUP_INVITE    0x13  // зарезервирован: старый INVITE_INFO удалён; вступление только через CHAT_SYNC JOIN
 #define ETCP_ID_DB_SYNC         0x20  // db_sync

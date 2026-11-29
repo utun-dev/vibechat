@@ -343,6 +343,12 @@
     <string name="standby_sleep_seconds">"Sleep (sec)"</string>
     <string name="standby_min_sleep_seconds">"Min sleep (sec)"</string>
     <string name="standby_keepalive_ms">"Keepalive in sleep (ms)"</string>
+    <string name="standby_group_delivery">Group broadcasts and multicasts during sleep</string>
+    <string name="standby_group_skip">Skip</string>
+    <string name="standby_group_send">Send</string>
+    <string name="standby_group_delay">Delay until active</string>
+    <string name="standby_group_rate">Rate limit</string>
+    <string name="standby_group_limit">Packets per 10 minutes</string>
     <string name="chat">"Chat"</string>
     <string name="group_autoconnect">"Auto-connect to group nodes"</string>
     <string name="debug">"Debug"</string>

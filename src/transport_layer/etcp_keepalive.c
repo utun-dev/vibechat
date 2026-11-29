@@ -3,6 +3,8 @@
 #include "etcp_api.h"
 #include "stcp_link.h"
 #include "topo_node.h"
+#include "../broadcast.h"
+#include "../routing_layer/multicast.h"
 #include "../lib/mem.h"
 #include "../lib/u_async.h"
 #include "../lib/debug_config.h"
@@ -25,6 +27,110 @@ static void ka_announce_retry_cb(void* arg);
 static void ka_announce_burst(struct ETCP_LINK* link);
 static void ka_enter_sleep(struct ETCP_LINK* link);
 static void ka_wake(struct ETCP_LINK* link);
+
+enum etcp_group_sleep_mode etcp_group_sleep_action(const struct ETCP_CONN* conn) {
+    return conn && conn->peer_sleep_phase ? conn->peer_group_sleep : ETCP_GROUP_SLEEP_SEND;
+}
+
+static void ka_group_output_changed(struct ETCP_CONN* conn) {
+    broadcast_peer_sleep_changed(conn);
+    multicast_peer_sleep_changed(conn);
+}
+
+static void ka_group_policy_recv(struct ETCP_CONN* conn, struct ll_entry* entry) {
+    if (entry->len != 2 || entry->dgram[1] > ETCP_GROUP_SLEEP_DELAY) {
+        DEBUG_WARN(DEBUG_CATEGORY_KEEPALIVE, "[%s] invalid group sleep policy bytes=%u", conn->log_name, entry->len);
+    } else if (conn->peer_group_sleep != entry->dgram[1]) {
+        conn->peer_group_sleep = entry->dgram[1];
+        DEBUG_INFO(DEBUG_CATEGORY_KEEPALIVE, "[%s] peer group sleep policy=%u sleeping=%u",
+            conn->log_name, conn->peer_group_sleep, conn->peer_sleep_phase);
+        ka_group_output_changed(conn);
+    }
+    queue_dgram_free(entry); queue_entry_free(entry);
+}
+
+#ifdef UTUN_HAVE_STANDBY
+#define GROUP_SLEEP_MINUTE_TB UINT64_C(600000)
+#define GROUP_SLEEP_WINDOW_MINUTES 10
+#define GROUP_SLEEP_MAX_COUNT 65536u  /* Хватает для проверки любого поддерживаемого порога. */
+
+static void ka_group_policy_send(struct ETCP_CONN* conn) {
+    uint8_t mode = conn->instance->group_sleep_mode;
+    if (!conn->initialized || !conn->links_up || conn->state != 1 || conn->close_requested ||
+        conn->session_required || conn->reinit_pending || conn->group_sleep_sent == mode + 1) return;
+    struct ll_entry* entry = ll_alloc_lldgram(2);
+    if (!entry) {
+        DEBUG_ERROR(DEBUG_CATEGORY_KEEPALIVE, "[%s] group sleep policy allocation failed", conn->log_name); return;
+    }
+    entry->dgram[0] = ETCP_ID_GROUP_SLEEP; entry->dgram[1] = mode; entry->len = 2;
+    if (etcp_send(conn, entry)) {
+        DEBUG_WARN(DEBUG_CATEGORY_KEEPALIVE, "[%s] cannot publish group sleep policy=%u", conn->log_name, mode);
+        queue_dgram_free(entry); queue_entry_free(entry); return;
+    }
+    conn->group_sleep_sent = mode + 1;
+    DEBUG_DEBUG(DEBUG_CATEGORY_KEEPALIVE, "[%s] published group sleep policy=%u", conn->log_name, mode);
+}
+
+static void ka_group_policy_update(struct UTUN_INSTANCE* inst, int received, int allow_release) {
+    if (!inst || inst->client_type != CLIENT_TYPE_MOBILE) return;
+    int config = chat_setting_get_int(inst, "standby_group_delivery", ETCP_GROUP_SLEEP_LIMIT);
+    uint32_t total = 0, limit = (uint32_t)chat_setting_get_int(inst, "standby_group_limit", 10);
+    int mode = config;
+    if (config == ETCP_GROUP_SLEEP_LIMIT) {
+        uint64_t minute = get_time_tb() / GROUP_SLEEP_MINUTE_TB;
+        uint64_t elapsed = minute - inst->group_sleep_minute;
+        if (!inst->group_sleep_limited || elapsed >= GROUP_SLEEP_WINDOW_MINUTES)
+            memset(inst->group_sleep_buckets, 0, sizeof(inst->group_sleep_buckets));
+        else
+            for (uint64_t n = 1; n <= elapsed; n++) inst->group_sleep_buckets[(inst->group_sleep_minute + n) % GROUP_SLEEP_WINDOW_MINUTES] = 0;
+        inst->group_sleep_minute = minute;
+        uint32_t* bucket = &inst->group_sleep_buckets[minute % GROUP_SLEEP_WINDOW_MINUTES];
+        if (received && *bucket < GROUP_SLEEP_MAX_COUNT) (*bucket)++;
+        for (unsigned i = 0; i < GROUP_SLEEP_WINDOW_MINUTES; i++) total += inst->group_sleep_buckets[i];
+        /* Истечение окна снимает задержку на границе фазы или при изменении настройки. */
+        mode = total > limit || (!allow_release && inst->group_sleep_limited && inst->group_sleep_mode == ETCP_GROUP_SLEEP_DELAY)
+            ? ETCP_GROUP_SLEEP_DELAY : ETCP_GROUP_SLEEP_SEND;
+    }
+    inst->group_sleep_limited = config == ETCP_GROUP_SLEEP_LIMIT;
+    int changed = inst->group_sleep_mode != mode;
+    if (changed) {
+        inst->group_sleep_mode = (uint8_t)mode;
+        DEBUG_INFO(DEBUG_CATEGORY_KEEPALIVE, "local group sleep policy=%d config=%d packets=%u limit=%u", mode, config, total, limit);
+    }
+    if (received && !changed) return;
+    for (struct ll_entry* e = inst->connections ? inst->connections->head : NULL; e; e = e->next) {
+        struct ETCP_CONN* conn = ((struct conn_queue_entry*)e->data)->conn;
+        if (conn) ka_group_policy_send(conn);
+    }
+}
+
+static void ka_group_policy_status(struct ETCP_CONN* conn, int status, void* arg) {
+    (void)arg;
+    if (status == ETCP_CONN_STATUS_DOWN || status == ETCP_CONN_STATUS_REINIT) conn->group_sleep_sent = 0;
+    if (status == ETCP_CONN_STATUS_UP || status == ETCP_CONN_STATUS_REINIT) {
+        ka_group_policy_update(conn->instance, 0, 0);
+        ka_group_policy_send(conn);
+    }
+}
+#endif
+
+void etcp_group_sleep_received(struct UTUN_INSTANCE* inst) {
+#ifdef UTUN_HAVE_STANDBY
+    if (inst && inst->client_type == CLIENT_TYPE_MOBILE && standby_get_sleep_tb() > 0 &&
+        chat_setting_get_int(inst, "standby_group_delivery", ETCP_GROUP_SLEEP_LIMIT) == ETCP_GROUP_SLEEP_LIMIT)
+        ka_group_policy_update(inst, 1, 0);
+#else
+    (void)inst;
+#endif
+}
+
+void etcp_group_sleep_refresh(struct UTUN_INSTANCE* inst) {
+#ifdef UTUN_HAVE_STANDBY
+    ka_group_policy_update(inst, 0, 1);
+#else
+    (void)inst;
+#endif
+}
 
 // === перенесено из etcp_connections.c без изменений ===
 
@@ -454,6 +560,7 @@ static int ka_for_each_link(struct UTUN_INSTANCE* inst, ka_link_fn fn) {
 static void ka_standby_switch(int enabled, void* arg) {
     struct UTUN_INSTANCE* inst = (struct UTUN_INSTANCE*)arg;
     if (!inst || inst->client_type != CLIENT_TYPE_MOBILE) return;
+    etcp_group_sleep_refresh(inst);
     int links = ka_for_each_link(inst, enabled ? ka_enter_sleep : ka_wake);
     DEBUG_INFO(DEBUG_CATEGORY_KEEPALIVE, "standby mode=%s applied to %d links node=%016llx",
                enabled ? "sleep" : "normal", links, (unsigned long long)inst->node_id);
@@ -469,6 +576,7 @@ static void ka_active_announce(struct ETCP_LINK* link) {
 static void ka_phase_cb(int sleeping, void* arg) {
     struct UTUN_INSTANCE* inst = (struct UTUN_INSTANCE*)arg;
     if (!inst || inst->client_type != CLIENT_TYPE_MOBILE) return;
+    etcp_group_sleep_refresh(inst);
     if (sleeping) {
         /* SLEEP-фаза не анонсируется отдельно — её тайминг уже передан в ACTIVE-окне
            (active_remaining→0 + sleep_duration), пир выведет переход по своему фазовому
@@ -492,6 +600,7 @@ static void ka_peer_set_phase(struct ETCP_CONN* etcp, int sleeping) {
     if (!etcp) return;
     if (etcp->peer_sleep_phase == (uint8_t)(sleeping ? 1 : 0)) return;
     etcp->peer_sleep_phase = sleeping ? 1 : 0;
+    ka_group_output_changed(etcp);
     utun_fire_peer_sleep_cbk(etcp, sleeping);
 }
 
@@ -646,9 +755,12 @@ void etcp_keepalive_link_ready(struct ETCP_LINK* link) {
 
 void etcp_keepalive_register(struct UTUN_INSTANCE* inst) {
     if (!inst) return;
+    if (etcp_bind(inst, ETCP_ID_GROUP_SLEEP, ka_group_policy_recv))
+        DEBUG_ERROR(DEBUG_CATEGORY_KEEPALIVE, "cannot register group sleep control");
 #ifdef UTUN_HAVE_STANDBY
     standby_set_switch_callback(ka_standby_switch, inst);
     standby_set_phase_callback(ka_phase_cb, inst);
+    if (inst->client_type == CLIENT_TYPE_MOBILE) etcp_add_conn_status_cbk(inst, ka_group_policy_status, NULL);
 #else
     utun_add_activity_cbk(inst, etcp_keepalive_on_activity, NULL);
 #endif

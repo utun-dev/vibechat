@@ -39,6 +39,17 @@ data class VoiceSettings(
 
 data class RadioCompressorSettings(val enabled: Boolean = true, val maxGainDb: Int = 20, val riseRate: Int = 6)
 
+internal enum class StandbyGroupDelivery(val wireValue: Int) {
+    Send(0), Skip(1), Delay(2), Limit(3);
+
+    companion object {
+        const val DEFAULT_LIMIT = 10
+        val limits = 1..65535
+        fun fromValue(value: Int?) = entries.firstOrNull { it.wireValue == value } ?: Limit
+        fun limit(value: Int?) = value?.takeIf { it in limits } ?: DEFAULT_LIMIT
+    }
+}
+
 /**
  * Поставщик Application: getString/getInt остаются синхронным API для JNI.
  * Файловые операции возвращают Deferred общей очереди; await не блокирует UI и не передаёт ожидающему владение запросом.
@@ -127,6 +138,8 @@ class ConfigProvider(private val context: Context) {
     private val chatStandbySleepSec = intPreferencesKey("chat_standby_sleep_sec")
     private val chatStandbyMinSleepSec = intPreferencesKey("chat_standby_min_sleep_sec")
     private val chatStandbyKeepaliveMs = intPreferencesKey("chat_standby_keepalive_ms")
+    private val chatStandbyGroupDelivery = intPreferencesKey("chat_standby_group_delivery")
+    private val chatStandbyGroupLimit = intPreferencesKey("chat_standby_group_limit")
     private val chatGroupAutoconnect = intPreferencesKey("chat_group_autoconnect")
     private val chatBluetoothInvitesEnabled = intPreferencesKey("chat_bluetooth_invites_enabled")
     val bluetoothInvitesSettings: Flow<Boolean> = context.dataStore.data.map { (it[chatBluetoothInvitesEnabled] ?: 0) != 0 }.distinctUntilChanged()
@@ -458,6 +471,8 @@ class ConfigProvider(private val context: Context) {
             "chat.standby_sleep_sec" -> prefs[chatStandbySleepSec] ?: 60
             "chat.standby_min_sleep_sec" -> prefs[chatStandbyMinSleepSec] ?: 15
             "chat.standby_keepalive_ms" -> prefs[chatStandbyKeepaliveMs] ?: 30000
+            "chat.standby_group_delivery" -> StandbyGroupDelivery.fromValue(prefs[chatStandbyGroupDelivery]).wireValue
+            "chat.standby_group_limit" -> StandbyGroupDelivery.limit(prefs[chatStandbyGroupLimit])
             "chat.group_autoconnect" -> prefs[chatGroupAutoconnect] ?: 1
             "chat.bluetooth_invites_enabled" -> prefs[chatBluetoothInvitesEnabled] ?: 0
             "chat.local_invites_enabled" -> prefs[chatLocalInvitesEnabled] ?: 1
@@ -510,6 +525,8 @@ class ConfigProvider(private val context: Context) {
                 "chat.standby_sleep_sec" -> prefs[chatStandbySleepSec] = value.toIntOrNull() ?: 60
                 "chat.standby_min_sleep_sec" -> prefs[chatStandbyMinSleepSec] = value.toIntOrNull() ?: 15
                 "chat.standby_keepalive_ms" -> prefs[chatStandbyKeepaliveMs] = value.toIntOrNull() ?: 30000
+                "chat.standby_group_delivery" -> prefs[chatStandbyGroupDelivery] = StandbyGroupDelivery.fromValue(value.toIntOrNull()).wireValue
+                "chat.standby_group_limit" -> prefs[chatStandbyGroupLimit] = StandbyGroupDelivery.limit(value.toIntOrNull())
                 "chat.group_autoconnect" -> prefs[chatGroupAutoconnect] = value.toIntOrNull() ?: 1
                 "chat.bluetooth_invites_enabled" -> prefs[chatBluetoothInvitesEnabled] = value.toIntOrNull() ?: 0
                 "chat.local_invites_enabled" -> prefs[chatLocalInvitesEnabled] = value.toIntOrNull() ?: 1
@@ -1095,6 +1112,8 @@ class ConfigProvider(private val context: Context) {
             appendLine("standby_sleep_sec=${intValue("chat.standby_sleep_sec", prefs)}")
             appendLine("standby_min_sleep_sec=${intValue("chat.standby_min_sleep_sec", prefs)}")
             appendLine("standby_keepalive_ms=${intValue("chat.standby_keepalive_ms", prefs)}")
+            appendLine("standby_group_delivery=${intValue("chat.standby_group_delivery", prefs)}")
+            appendLine("standby_group_limit=${intValue("chat.standby_group_limit", prefs)}")
             appendLine("group_autoconnect=${intValue("chat.group_autoconnect", prefs)}")
             appendLine("bluetooth_invites_enabled=${intValue("chat.bluetooth_invites_enabled", prefs)}")
             appendLine("local_invites_enabled=${intValue("chat.local_invites_enabled", prefs)}")

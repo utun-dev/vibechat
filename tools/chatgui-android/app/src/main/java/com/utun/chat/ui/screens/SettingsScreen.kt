@@ -43,6 +43,7 @@ import com.utun.chat.data.RadioOverlayService
 import com.utun.chat.data.RadioAudioEngine
 import com.utun.chat.data.RadioAutoSettings
 import com.utun.chat.data.ConfigProvider
+import com.utun.chat.data.StandbyGroupDelivery
 import com.utun.chat.data.StreamFecParameters
 import com.utun.chat.data.UdpLogSettings
 import com.utun.chat.data.MonitoringSettings
@@ -378,6 +379,8 @@ private fun DeveloperSettingsTab(vm: ChatViewModel, onDirty: (Boolean) -> Unit, 
     var standbySleepSec by remember { mutableStateOf("60") }
     var standbyMinSleepSec by remember { mutableStateOf("15") }
     var standbyKeepaliveMs by remember { mutableStateOf("30000") }
+    var standbyDelivery by remember { mutableStateOf(StandbyGroupDelivery.Limit) }
+    var standbyLimit by remember { mutableStateOf(StandbyGroupDelivery.DEFAULT_LIMIT.toString()) }
     val pubKey by vm.pubKey.collectAsState()
     val generatingKeys by vm.generatingKeys.collectAsState()
 
@@ -460,6 +463,8 @@ private fun DeveloperSettingsTab(vm: ChatViewModel, onDirty: (Boolean) -> Unit, 
             standbySleepSec = provider.getInt("chat.standby_sleep_sec").toString()
             standbyMinSleepSec = provider.getInt("chat.standby_min_sleep_sec").toString()
             standbyKeepaliveMs = provider.getInt("chat.standby_keepalive_ms").toString()
+            standbyDelivery = StandbyGroupDelivery.fromValue(provider.getInt("chat.standby_group_delivery"))
+            standbyLimit = provider.getInt("chat.standby_group_limit").toString()
             val stored = provider.getString("debug.categories") ?: ""
             catLevels = parseDebugPreferences(stored)
             try { servers = provider.loadServersFromConfig().await()
@@ -844,6 +849,55 @@ private fun DeveloperSettingsTab(vm: ChatViewModel, onDirty: (Boolean) -> Unit, 
                         if (NativeLib.isReady()) NativeLib.setChatSetting("standby_keepalive_ms", v) } } },
                 label = { Text(stringResource(R.string.standby_keepalive_ms)) }, modifier = Modifier.heightIn(min = 40.dp),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+        }
+        item(key = "standby-group-delivery") {
+            var expanded by remember { mutableStateOf(false) }
+            val choices = listOf(
+                StandbyGroupDelivery.Skip to R.string.standby_group_skip,
+                StandbyGroupDelivery.Send to R.string.standby_group_send,
+                StandbyGroupDelivery.Delay to R.string.standby_group_delay,
+                StandbyGroupDelivery.Limit to R.string.standby_group_rate,
+            )
+            ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
+                OutlinedTextField(
+                    stringResource(choices.first { it.first == standbyDelivery }.second), {}, readOnly = true, singleLine = true,
+                    label = { Text(stringResource(R.string.standby_group_delivery)) },
+                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded) },
+                    modifier = Modifier.menuAnchor().fillMaxWidth(),
+                )
+                ExposedDropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                    choices.forEach { (mode, label) ->
+                        DropdownMenuItem(text = { Text(stringResource(label)) }, onClick = {
+                            expanded = false
+                            standbyDelivery = mode
+                            val value = mode.wireValue.toString()
+                            provider.changes.submit("standby group delivery") {
+                                provider.setValue("chat.standby_group_delivery", value)
+                                if (NativeLib.isReady()) NativeLib.setChatSetting("standby_group_delivery", value)
+                            }
+                        })
+                    }
+                }
+            }
+        }
+        if (standbyDelivery == StandbyGroupDelivery.Limit) item(key = "standby-group-limit") {
+            OutlinedTextField(
+                standbyLimit,
+                { value ->
+                    standbyLimit = value
+                    val limit = value.toIntOrNull()
+                    if (limit != null && limit in StandbyGroupDelivery.limits) {
+                        provider.changes.submit("standby group packet limit") {
+                            provider.setValue("chat.standby_group_limit", value)
+                            if (NativeLib.isReady()) NativeLib.setChatSetting("standby_group_limit", value)
+                        }
+                    }
+                },
+                label = { Text(stringResource(R.string.standby_group_limit)) },
+                isError = standbyLimit.toIntOrNull()?.let { it !in StandbyGroupDelivery.limits } ?: true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
 
         item(key = "chat-divider") { HorizontalDivider(Modifier.padding(vertical = 8.dp)) }

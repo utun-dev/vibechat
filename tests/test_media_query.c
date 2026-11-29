@@ -1,4 +1,8 @@
 #include "media_delivery_fixture.h"
+#include "../src/broadcast.h"
+#include "../src/routing_layer/topo_node.h"
+
+void broadcast_recv(struct TOPO_GROUP* group, struct ETCP_CONN* from, const uint8_t* payload, size_t length);
 
 static void test_bounds_and_identity(void) {
     reset(); struct UTUN_INSTANCE* s = instance(SERVER); struct UTUN_INSTANCE* c = instance(CLIENT);
@@ -236,6 +240,115 @@ static void test_failures_and_restart(void) {
     puts("SQL error after partial lookup, cancel/restart, stale response, RNG and send ownership: PASS");
 }
 
+static void discovery_request(struct TOPO_GROUP* holder, struct media_discovery_request* request) {
+    uint8_t wire[BROADCAST_UUID_SIZE + 2 + sizeof(*request)];
+    memcpy(wire, request->request_id, BROADCAST_UUID_SIZE);
+    wire[BROADCAST_UUID_SIZE] = sizeof(*request) & 255;
+    wire[BROADCAST_UUID_SIZE + 1] = sizeof(*request) >> 8;
+    memcpy(wire + BROADCAST_UUID_SIZE + 2, request, sizeof(*request));
+    broadcast_recv(holder, NULL, wire, sizeof(wire));
+}
+
+enum discovery_case { DISCOVERY_OFFLINE, DISCOVERY_STALL, DISCOVERY_ROUTE_LOSS };
+
+static void test_discovery(enum discovery_case scenario) {
+    reset();
+    struct UTUN_INSTANCE* client = instance(CLIENT);
+    struct UTUN_INSTANCE* holder = instance(media_fixture_id(1000));
+    struct TOPO_GROUP* group = topo_groups_find(client->topo_groups, GROUP);
+    struct TOPO_GROUP* holder_group = topo_groups_find(holder->topo_groups, GROUP);
+    REQUIRE(!broadcast_init(group) && !broadcast_init(holder_group) && !media_delivery_group_init(holder_group));
+    struct media_index_result file = result(2);
+    media_test_publish(client->topo_sqlite_db, GROUP, SERVER, &file);
+    media_test_publish(holder->topo_sqlite_db, GROUP, SERVER, &file);
+    char copy[512], dest[512]; snprintf(copy, sizeof(copy), "%s/copy.bin", directory);
+    snprintf(dest, sizeof(dest), "%s/result.bin", directory);
+    FILE* out = fopen(copy, "wb"); REQUIRE(out && fputc(0, out) == 0 && fputc(1, out) == 1 && !fclose(out));
+    REQUIRE(!media_index_set_base(holder->topo_sqlite_db, directory));
+    REQUIRE(!media_index_commit(holder->topo_sqlite_db, &file, holder->my_ed25519_pubkey, NULL, GROUP_KEY, copy, directory));
+
+    uint8_t author_ed[32]; media_test_public(SERVER, author_ed);
+    struct TOPO_GROUP_NODE author = {.node_id=SERVER};
+    struct ETCP_CONN author_conn = {.instance=client, .links_up=1};
+    int author_online = scenario != DISCOVERY_OFFLINE;
+    if (author_online) {
+        uint32_t short_address; struct topo_hop hop = {0};
+        REQUIRE(!topo_address_short(author_ed, &short_address));
+        topo_address_attach(group, &author, author_ed, short_address);
+        REQUIRE(!topo_group_add_path(&author, &author_conn, &hop, 1, 0));
+    }
+    REQUIRE(!media_download_start(client, GROUP, &file, dest, directory, author_ed, completed, NULL, NULL, NULL));
+    struct media_download* dl = download(client); REQUIRE(dl && !done_count && !query_count);
+    if (author_online) {
+        REQUIRE(dl->discovery == MD_DISCOVERY_AUTHOR && request_count == 2);
+        deliver_block(client, dl, 0);
+        if (scenario == DISCOVERY_STALL) {
+            dl->blocks[1].last_progress_tb -= MEDIA_DL_STALL_TIMEOUT_TB;
+            REQUIRE(!md_dl_check_stall(dl, get_time_tb()));
+        } else {
+            author_conn.links_up = 0;
+            media_download_route_changed(group, author_ed, TOPO_NODE_EVENT_REMOVE, NULL);
+            REQUIRE(dl->pump_timer);
+            uasync_poll(ua, 0);
+        }
+        REQUIRE(dl->blocks_validated == 1);
+    } else REQUIRE(!request_count);
+    REQUIRE(dl->discovery == MD_DISCOVERY_WAIT && dl->query_deadline_tb);
+
+    struct media_discovery_request request = {.tag={'M','D','F',1}};
+    memcpy(request.group_ed, group->wire_id, 32); memcpy(request.requester, client->my_ed25519_pubkey, 32);
+    memcpy(request.request_id, dl->query_id, 16); memcpy(request.media_id, dl->media_id, 16);
+    memcpy(request.content_hash, dl->content_hash, 32);
+    capture_blocks = 1;
+    struct media_discovery_request forged = request; forged.request_id[0] ^= 1;
+    discovery_request(holder_group, &forged); REQUIRE(!packet_count);
+    REQUIRE(sc_ed25519_sign(client->my_ed25519_privkey, (const uint8_t*)&request,
+        offsetof(struct media_discovery_request, signature), request.signature) == SC_OK);
+    discovery_request(holder_group, &request);
+    discovery_request(holder_group, &request);
+    REQUIRE(packet_count == 1);
+    struct packet reply = take_packet();
+    REQUIRE(reply.data[0] == MEDIA_SUBCMD_DISCOVERY_OFFER && reply.to == CLIENT);
+    struct packet wrong = reply;
+    ((struct media_pkt_discovery_offer*)wrong.data)->content_hash[0] ^= 1;
+    receive(client, &wrong); REQUIRE(!dl->discovery_count);
+    uint64_t deadline = dl->query_deadline_tb;
+    dl->query_deadline_tb = get_time_tb();
+    receive(client, &reply); REQUIRE(!dl->discovery_count);
+    dl->query_deadline_tb = deadline;
+    REQUIRE(!sqlite3_exec(client->topo_sqlite_db, "UPDATE peers_" GROUP_KEY " SET admitted=0 WHERE node_id=fixture_node(1000)", NULL, NULL, NULL));
+    receive(client, &reply); REQUIRE(!dl->discovery_count);
+    REQUIRE(!sqlite3_exec(client->topo_sqlite_db, "UPDATE peers_" GROUP_KEY " SET admitted=1 WHERE node_id=fixture_node(1000)", NULL, NULL, NULL));
+    if (!author_online) {
+        wrong = reply; wrong.from = media_fixture_id(1001); receive(client, &wrong);
+        REQUIRE(dl->discovery_count == 1 && dl->inflight == 2);
+    }
+    receive(client, &reply); receive(client, &reply);
+    REQUIRE(dl->discovery_count == (author_online ? 1 : 2) && dl->inflight == (author_online ? 1 : 2));
+    if (!author_online) {
+        /* Первый ответивший оказался без данных; отказ переключает только его активный блок. */
+        struct media_pkt_block_done refused = {.subcmd=MEDIA_SUBCMD_BLOCK_DONE,.status=MEDIA_BLOCK_UNAVAILABLE,.chunk=0};
+        memcpy(refused.media_id, dl->media_id, 16); memcpy(refused.block_id, dl->blocks[0].block_id, 16);
+        memcpy(refused.transfer_id, dl->blocks[0].transfer_id, 16);
+        wrong.len = sizeof(refused); memcpy(wrong.data, &refused, sizeof(refused)); receive(client, &wrong);
+        REQUIRE(dl->blocks[0].attempts == 1 && dl->blocks[0].holder_idx == 1);
+    }
+    if (!author_online) deliver_block(client, dl, 0);
+    deliver_block(client, dl, 1);
+    REQUIRE(done_count == 1 && !done_err && !download(client));
+    receive(client, &reply); REQUIRE(done_count == 1);
+
+    topo_address_detach(group, &author); topo_nodeq_clear_paths(&author);
+    topo_group_remove_node_cbk(holder_group, media_download_route_changed, NULL);
+    broadcast_destroy(group); broadcast_destroy(holder_group);
+    destroy(client); destroy(holder); media_index_result_free(&file);
+    REQUIRE(!remove(copy) && !remove(dest));
+    const char* outcomes[] = {"offline author discovery, signed request, deduplication and membership: PASS",
+        "author stall discovers a copy and keeps verified blocks: PASS",
+        "BGP route loss discovers a copy and keeps verified blocks: PASS"};
+    puts(outcomes[scenario]);
+}
+
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_ERROR);
     if (getenv("UTUN_TEST_DEBUG")) debug_set_category_level(DEBUG_CATEGORY_MEDIA, DEBUG_LEVEL_DEBUG);
@@ -243,6 +356,7 @@ int main(void) {
     snprintf(directory, sizeof(directory), "/tmp/utun-query-XXXXXX"); REQUIRE(!test_mkdtemp(directory));
     test_bounds_and_identity(); test_paging(); test_local_catalog(); test_holder_selection(); test_partial_and_timeout();
     test_peer_reuse_and_completion(); test_large_file_and_live_deadline(); test_failures_and_restart();
+    test_discovery(DISCOVERY_OFFLINE); test_discovery(DISCOVERY_STALL); test_discovery(DISCOVERY_ROUTE_LOSS);
     char path[512]; snprintf(path, sizeof(path), "%s/result.bin", directory); remove(path);
     for (int i = 0; i < 65; i++) { snprintf(path, sizeof(path), "%s/result.bin.chunk_%d", directory, i); remove(path); }
     REQUIRE(!rmdir(directory)); uasync_destroy(ua, 0);

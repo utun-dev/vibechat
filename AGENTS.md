@@ -817,7 +817,8 @@ cmake .. && make -j4
 На Linux `build_nix.sh` по умолчанию собирает Release в `tools/chatgui/build`. Для Debug и ASAN
 используйте `--debug` и `--asan` с отдельными каталогами. `package_deb.sh` (`build_nix.sh --deb`)
 использует тот же Release и кладёт пакет в `build/installer`. `publish_deb.sh` берёт готовый DEB,
-сохраняет части с SHA-256 в имени в `html/file-parts/` и загружает их через curl по FTP с TLS.
+заменяет части в `html/file-parts/vibechat_<архитектура>.deb/` и загружает их через curl по FTP с TLS.
+Версия хранится в имени файла в `manifest.json`.
 Учётные данные DEB-публикации берутся из локального `ftp.txt`, который игнорируется Git.
 Ссылка на главной обновляется после загрузки частей.
 

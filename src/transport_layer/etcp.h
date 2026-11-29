@@ -25,6 +25,7 @@ struct stcp_link;  // forward declaration
 struct UTUN_INSTANCE;
 struct ETCP_CONN;
 struct etcp_cbk_entry; // defined in etcp_api.h
+struct broadcast_output;
 struct UASYNC;
 
 /* Младшие 16 бит локального времени в единицах 0.1 ms (циклический timestamp). */
@@ -141,6 +142,9 @@ struct ETCP_CONN {
     uint64_t peer_node_id;         // Peer node ID
     uint8_t peer_ed25519_pubkey[SC_PUBKEY_SIZE];  // Ed25519 pubkey пира (из INIT)
     uint8_t peer_sleep_phase;      // 1 = пир в SLEEP-фазе (троттлить), 0 = ACTIVE-окно (обмен)
+    uint8_t peer_group_sleep;      // Последняя объявленная политика широковещательного трафика.
+    uint8_t group_sleep_sent;      // Последний режим, принятый ETCP к отправке, плюс один. 0 — ещё не посылали.
+    struct broadcast_output* broadcast_output; // Очередь отложенных broadcast, освобождается при закрытии.
     uint16_t peer_active_remaining; // до SLEEP-фазы (x0.1с), из keepalive
     uint16_t peer_sleep_duration;   // длительность SLEEP-фазы (x0.1с), из keepalive
     void* peer_phase_timer;        // таймер смены фазы троттлинга

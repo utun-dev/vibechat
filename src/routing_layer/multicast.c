@@ -5,6 +5,7 @@
 #include "../lib/mem.h"
 #include "../lib/u_async.h"
 #include "multicast.h"
+#include "../transport_layer/etcp_keepalive.h"
 #include "etcp.h"
 #include "etcp_api.h"
 #include "etcp_router.h"
@@ -652,10 +653,20 @@ static void mc_out_failed(struct mc_out* o, struct ll_entry* e) {
 static void mc_out_drain(struct ll_queue* q, void* arg) {
     struct mc_out* o = arg;
     struct multicast_ctx* ctx = o->ctx;
+    if (!q->head) return;
+    int same_route = mc_same_route(o, q->head);
+    enum etcp_group_sleep_mode action = etcp_group_sleep_action(o->conn);
+    if (same_route && action == ETCP_GROUP_SLEEP_DELAY) {
+        DEBUG_DEBUG(MC_CAT, "multicast deferred peer=%016llx queued=%d bytes=%zu",
+            (unsigned long long)o->conn->peer_node_id, q->count, q->total_bytes);
+        return;
+    }
     struct ll_entry* e = queue_data_get(q);
-    if (!e) { queue_resume_callback(q); return; }
-    if (!mc_same_route(o, e)) mc_forward(ctx, e, o);
-    else if (o->conn->send_input_q->count) {
+    if (!same_route) mc_forward(ctx, e, o);
+    else if (action == ETCP_GROUP_SLEEP_SKIP) {
+        DEBUG_DEBUG(MC_CAT, "multicast skipped for sleeping peer=%016llx bytes=%u", (unsigned long long)o->conn->peer_node_id, e->len);
+        mc_free(e);
+    } else if (o->conn->send_input_q->count) {
         queue_data_put_first(q, e);
         if (queue_waiter_wait(o->conn->send_input_q, &o->waiter, mc_out_ready, o) >= 0) return;
         DEBUG_ERROR(MC_CAT, "multicast send waiter allocation failed peer=%016llx", (unsigned long long)o->conn->peer_node_id);
@@ -695,6 +706,16 @@ void multicast_routes_changed(struct UTUN_INSTANCE* inst) {
     if (!ctx->route_wake) DEBUG_ERROR(MC_CAT, "multicast route wake allocation failed");
 }
 
+void multicast_peer_sleep_changed(struct ETCP_CONN* conn) {
+    struct multicast_ctx* ctx = conn && conn->instance ? conn->instance->multicast : NULL;
+    for (struct mc_out* o = ctx ? ctx->outputs : NULL; o; o = o->next) {
+        if (o->conn != conn) continue;
+        queue_waiter_cancel(conn->send_input_q, &o->waiter);
+        queue_resume_callback(o->q);
+        return;
+    }
+}
+
 /* DELETE приходит до уничтожения send_input_q: waiter отменяется, указатель conn забывается. */
 static void mc_conn_status(struct ETCP_CONN* conn, int status, void* arg) {
     struct multicast_ctx* ctx = arg;
@@ -731,6 +752,7 @@ static void mc_recv(struct ETCP_CONN* from, struct ll_entry* e) {
         DEBUG_WARN(MC_CAT, "multicast loop/path limit peer=%016llx hops=%u", (unsigned long long)from->peer_node_id, p.hops);
         mc_free(e); return;
     }
+    etcp_group_sleep_received(ctx->inst);
     p.visited[p.hops++] = mc_key(ctx->inst->my_ed25519_pubkey);
     mc_forward_packet(ctx, &p, NULL); mc_free(e); return;
 invalid:

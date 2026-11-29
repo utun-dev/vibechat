@@ -178,8 +178,8 @@ bash tools/chatgui-android/prepare_build.sh --sdk ~/Android/Sdk --jobs 4
 без настроек подписи release завершается ошибкой. Debug не требует релизного ключа.
 `./build.sh --release <SN>` собирает и устанавливает релиз на выбранное устройство.
 Для публикации готового релиза `publish_release.sh` берёт версию из `output-metadata.json`.
-Требуются Python 3, curl и локальный `ftp.txt` в корне репозитория. Части APK сохраняются
-в игнорируемом Git каталоге `html/file-parts/`; ссылка на главной обновляется после загрузки.
+Требуются Python 3, curl и локальный `ftp.txt` в корне репозитория. Публикация заменяет части
+в `html/file-parts/vibe.apk/`. Версия хранится в имени файла в `manifest.json`, ссылка на главной постоянная.
 
 ### APK (Android)
 

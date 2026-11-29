@@ -11,6 +11,7 @@
 #include "../call/call_video_rate.h"
 #include "../stream/stream.h"
 #include "../utun_instance.h"
+#include "../transport_layer/etcp_keepalive.h"
 #include "../../lib/debug_config.h"
 #include "../../lib/audio_compressor.h"
 
@@ -76,6 +77,8 @@ static const struct chat_setting_def g_setting_defs[] = {
     {"standby_sleep_sec",          CHAT_SETTING_INT,  60,  1, 86400},
     {"standby_min_sleep_sec",      CHAT_SETTING_INT,  15,  1, 86400},
     {"standby_keepalive_ms",       CHAT_SETTING_INT,  30000, 1000, 600000},
+    {"standby_group_delivery",     CHAT_SETTING_INT,  ETCP_GROUP_SLEEP_LIMIT, ETCP_GROUP_SLEEP_SEND, ETCP_GROUP_SLEEP_LIMIT},
+    {"standby_group_limit",        CHAT_SETTING_INT,  10, 1, 65535},
     {"join_policy",                CHAT_SETTING_INT,  1,   0, 2},  /* 0=autojoin, 1=ask, 2=deny */
     {"whisper_enabled",            CHAT_SETTING_BOOL, 0,   0, 1},
     {"whisper_model_path",         CHAT_SETTING_STRING, 0, 0, 0},
@@ -226,6 +229,8 @@ int chat_setting_set(struct UTUN_INSTANCE* inst, const char* name, const char* v
     struct chat_setting_state* s = cs_state(inst);
     if (!s) { DEBUG_ERROR(CS_ID, "chat_setting: instance is NULL"); return -2; }
     int result = chat_setting_set_state(s, name, value);
+    if (!result && (!strcmp(name, "standby_group_delivery") || !strcmp(name, "standby_group_limit")))
+        etcp_group_sleep_refresh(inst);
     if (!result && !strcmp(name, "radio_vad_compressor_max_gain_db") &&
         audio_compressor_set_vad_max_gain(chat_setting_get_int(inst, name, 10))) {
         DEBUG_ERROR(DEBUG_CATEGORY_VAD, "chat_setting: VAD max gain apply failed"); return -3;

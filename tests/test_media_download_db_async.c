@@ -16,14 +16,15 @@ static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
 static int paused, entered, released, fault, submit_oom, sql_calls, sql_status, calls, status;
 static const char* target;
-static uint8_t author_key[32], signature[64], hash[32], epoch[16];
+static uint8_t author_key[32], holder_key[32], signature[64], hash[32], epoch[16];
 static char directory[768];
 static const uint8_t payload[] = "file-payload";
 int __wrap_topo_group_chat_allowed(struct UTUN_INSTANCE* inst, uint64_t group, uint64_t peer) {
     (void)inst; (void)group; (void)peer; assert(pthread_equal(loop, pthread_self())); return 1;
 }
 int __wrap_topo_group_chat_key_allowed(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t peer[32]) {
-    (void)inst; (void)group; assert(pthread_equal(loop, pthread_self())); return !memcmp(peer, author_key, 32) || !memcmp(peer, inst->my_ed25519_pubkey, 32);
+    (void)group; assert(pthread_equal(loop, pthread_self()));
+    return !memcmp(peer, author_key, 32) || !memcmp(peer, holder_key, 32) || !memcmp(peer, inst->my_ed25519_pubkey, 32);
 }
 int __wrap_group_policy_member_verified(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t ed[32]) {
     (void)inst; (void)channel; assert(pthread_equal(loop, pthread_self())); return !memcmp(ed, author_key, 32);
@@ -34,6 +35,10 @@ int __wrap_group_policy_member_keys(struct UTUN_INSTANCE* inst, const char* chan
 }
 int __wrap_md_send_key(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t peer[32], const uint8_t* data, size_t bytes, int force) {
     (void)inst; (void)group; (void)peer; (void)data; (void)bytes; (void)force; return 0;
+}
+int __wrap_media_delivery_discover(struct TOPO_GROUP* group, const uint8_t request[16], const uint8_t media[16], const uint8_t hash[32]) {
+    assert(pthread_equal(loop, pthread_self()) && group && request && media && hash);
+    return 0;
 }
 void __wrap_media_delivery_send_have_block(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t peer[32],
     const uint8_t* media, const uint8_t* block, uint32_t chunk) { (void)inst; (void)group; (void)peer; (void)media; (void)block; (void)chunk; }
@@ -120,20 +125,18 @@ static struct media_download* ready_download(struct UTUN_INSTANCE* inst, int num
 }
 static void deliver(struct UTUN_INSTANCE* inst, int number) {
     struct media_download* dl = ready_download(inst, number);
-    uint8_t response[MEDIA_QUERY_RESP_HDR_SIZE + sizeof(struct media_pkt_query_resp_entry)] = {0};
-    struct media_pkt_query_resp* header = (void*)response; header->subcmd = MEDIA_SUBCMD_QUERY_RESP; header->num_blocks = 1;
-    memcpy(header->media_id, dl->media_id, 16); memcpy(header->request_id, dl->query_id, 16);
-    struct media_pkt_query_resp_entry* row = (void*)(response + MEDIA_QUERY_RESP_HDR_SIZE);
-    memcpy(row->block_id, dl->blocks[0].block_id, 16); row->num_holders = 1; memcpy(row->holders[0], author_key, 32);
-    media_download_handle_query_resp(inst, 123, author_key, response, sizeof(response)); assert(dl->blocks[0].state == MD_BLK_REQ);
+    struct media_pkt_discovery_offer offer = {.subcmd=MEDIA_SUBCMD_DISCOVERY_OFFER};
+    memcpy(offer.media_id, dl->media_id, 16); memcpy(offer.request_id, dl->query_id, 16); memcpy(offer.content_hash, dl->content_hash, 32);
+    media_download_handle_discovery_offer(inst, 123, holder_key, (const uint8_t*)&offer, sizeof(offer));
+    assert(dl->blocks[0].state == MD_BLK_REQ);
     uint8_t packet[MEDIA_BLOCK_CHUNK_HDR_SIZE + sizeof(payload)-1] = {0}; struct media_pkt_block_chunk* chunk = (void*)packet;
     chunk->subcmd = MEDIA_SUBCMD_BLOCK_CHUNK; chunk->data_len = sizeof(payload)-1;
     memcpy(chunk->media_id, dl->media_id, 16); memcpy(chunk->block_id, dl->blocks[0].block_id, 16);
     memcpy(chunk->transfer_id, dl->blocks[0].transfer_id, 16); memcpy(packet + sizeof(*chunk), payload, sizeof(payload)-1);
-    media_download_handle_chunk(inst, 123, author_key, packet, sizeof(packet));
+    media_download_handle_chunk(inst, 123, holder_key, packet, sizeof(packet));
     struct media_pkt_block_done done = {.subcmd=MEDIA_SUBCMD_BLOCK_DONE, .status=MEDIA_BLOCK_OK, .total_size=sizeof(payload)-1};
     memcpy(done.media_id, chunk->media_id, 16); memcpy(done.block_id, chunk->block_id, 16); memcpy(done.transfer_id, chunk->transfer_id, 16);
-    media_download_handle_done(inst, 123, author_key, (const uint8_t*)&done, sizeof(done));
+    media_download_handle_done(inst, 123, holder_key, (const uint8_t*)&done, sizeof(done));
 }
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN); loop = pthread_self();
@@ -141,6 +144,8 @@ int main(void) {
     assert(mkdtemp(directory)); char filename[1024]; snprintf(filename, sizeof(filename), "%s/db.sqlite", directory);
     const uint8_t seed[32] = {4}; uint8_t x[32], secret[32];
     assert(sc_identity_from_seed(seed, x, secret, author_key) == SC_OK);
+    uint8_t holder_seed[32];
+    assert(sc_identity_generate(x, secret, holder_key, holder_seed) == SC_OK);
     assert(!sc_ed25519_sign(seed, payload, sizeof(payload)-1, signature)); SHA256(payload, sizeof(payload)-1, hash);
     struct UASYNC* ua = uasync_create(); assert(ua); struct chat_core_ctx cc = {0};
     struct UTUN_INSTANCE inst = {.ua=ua, .node_id=42, .my_ed25519_pubkey={42}, .chat_core=&cc, .chat_content_started=1, .group_generation=1};

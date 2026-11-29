@@ -35,9 +35,4 @@ print(version)
 PY
 )
 
-# Даём готовому APK имя выпуска для раздачи через split_file.py.
-staging=$(mktemp -d "$release_dir/.publish.XXXXXXXX")
-trap 'rm -rf -- "$staging"' EXIT
-release_apk="$staging/vibe_${version}.apk"
-ln -- "$apk" "$release_apk"
-bash ../../html/publish_download.sh "$release_apk" 'Скачать APK' --keep-parts --ftp
+exec bash ../../html/publish_download.sh "$apk" 'Скачать APK' --key vibe.apk --name "vibe_${version}.apk" --keep-parts --ftp

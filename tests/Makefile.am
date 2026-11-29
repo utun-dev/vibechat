@@ -1274,7 +1274,7 @@ test_media_download_db_async_CFLAGS = $(test_core_db_async_CFLAGS)
 test_media_download_db_async_LDADD = $(test_core_db_async_LDADD)
 test_media_download_db_async_LDFLAGS = -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_exec -Wl,--wrap=u_calloc_impl \
     -Wl,--wrap=topo_group_chat_allowed -Wl,--wrap=topo_group_chat_key_allowed -Wl,--wrap=group_policy_member_keys -Wl,--wrap=group_policy_member_verified -Wl,--wrap=md_send_key \
-    -Wl,--wrap=media_delivery_send_have_block -Wl,--wrap=media_delivery_send_processing
+    -Wl,--wrap=media_delivery_send_have_block -Wl,--wrap=media_delivery_send_processing -Wl,--wrap=media_delivery_discover
 check_PROGRAMS += test_file_transfer_lookup_async
 test_file_transfer_lookup_async_SOURCES = test_file_transfer_lookup_async.c
 test_file_transfer_lookup_async_CFLAGS = $(test_core_db_async_CFLAGS)

@@ -58,6 +58,17 @@ extern "C" {
 #define KA_SLEEP_MIN_ATTEMPTS          5      // минимум попыток анонса в ACTIVE-окне
 #define KA_SLEEP_MAX_FAILS             10     // провалов анонса подряд → link down
 
+/* Значения SEND/SKIP/DELAY передаются как [ETCP_ID_GROUP_SLEEP][mode] по надёжному ETCP.
+ * LIMIT задаётся локально. Все операции выполняются в потоке ядра. */
+enum etcp_group_sleep_mode { ETCP_GROUP_SLEEP_SEND, ETCP_GROUP_SLEEP_SKIP, ETCP_GROUP_SLEEP_DELAY, ETCP_GROUP_SLEEP_LIMIT };
+
+/* Действие для следующего broadcast/multicast этого соединения. В ACTIVE всегда SEND. */
+enum etcp_group_sleep_mode etcp_group_sleep_action(const struct ETCP_CONN* conn);
+/* Считать один прошедший проверку входящий пакет. Локальная доставка сюда не попадает. */
+void etcp_group_sleep_received(struct UTUN_INSTANCE* inst);
+/* Пересчитать и опубликовать режим после настройки или перехода фазы. */
+void etcp_group_sleep_refresh(struct UTUN_INSTANCE* inst);
+
 // --- перенесены из etcp_connections.c (имена сохранены) ---
 uint16_t negotiate_keepalive(uint8_t my_type, uint16_t my_ka,
                              uint8_t peer_type, uint16_t peer_ka);

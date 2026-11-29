@@ -78,13 +78,21 @@ if '--head' in args:
         try:
             if command == 'MKD': path.mkdir()
             elif command == 'RNFR': original = path
-            elif command == 'RNTO': original.replace(path)
+            elif command == 'RNTO':
+                if os.environ.get('TEST_FAIL_REPLACE') == '1' and original.name == 'parts':
+                    done('550', 21)
+                original.replace(path)
             elif command == 'DELE': path.unlink()
             elif command == 'RMD': path.rmdir()
             else: raise AssertionError(command)
         except OSError:
             if not optional: done('550', 21)
     done('250')
+if '--list-only' in args:
+    if not paths[0].is_dir():
+        done('550', 9)
+    pathlib.Path(values('--output')[0]).write_text(''.join(p.name + '\\n' for p in paths[0].iterdir()))
+    done('226')
 if '--upload-file' in args:
     for local, path in zip(values('--upload-file'), paths):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -113,50 +121,57 @@ else:
         assert matches == 1
         return result
 
+    def assert_parts(document_root, key, filename, data):
+        directory = document_root / 'file-parts' / key
+        assert directory.is_dir() and not directory.is_symlink()
+        parts = sorted(directory.glob('*.part'))
+        assert json.loads((directory / 'manifest.json').read_text()) == {'size': len(data), 'parts': len(parts), 'filename': filename}
+        assert b''.join(part.read_bytes() for part in parts) == data
+
     deb = artifact.read_bytes()
-    release = f'{artifact.stem}-{hashlib.sha256(deb).hexdigest()}.deb'
-    parts = site / 'file-parts' / release
+    deb_key = f"vibechat_{run('dpkg', '--print-architecture').stdout.strip()}.deb"
+    legacy_release = f'{artifact.stem}-{hashlib.sha256(deb).hexdigest()}.deb'
+    legacy_alias = f'.current-{artifact.name}'
+    for document_root in (site, remote):
+        parts = document_root / 'file-parts'
+        for index, start in enumerate(range(0, len(deb), 8 * 1024 * 1024)):
+            path = parts / legacy_release / f'{index:06d}.part'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(deb[start:start + 8 * 1024 * 1024])
+        write(parts / legacy_release / 'manifest.json', json.dumps({'size': len(deb), 'parts': index + 1}))
+        write(parts / legacy_alias, legacy_release)
+        (parts / deb_key).symlink_to(legacy_release)
+
     failed = run('bash', str(gui / 'publish_deb.sh'), ok=False)
     assert 'FTP reply 426' in failed.stderr and 'fixture@password' not in failed.stderr + failed.stdout
     assert not list(remote.glob('.publish-download.*'))
     assert (site / 'index.html').read_text() == (remote / 'index.html').read_text() == previous_page
-    local_current = site / 'file-parts' / ('.current-' + artifact.name)
-    remote_current = remote / 'file-parts' / local_current.name
-    assert not local_current.exists() and not remote_current.exists()
-    assert b''.join(part.read_bytes() for part in sorted(parts.glob('*.part'))) == deb
-    manifest = parts / 'manifest.json'
-    assert json.loads(manifest.read_text()) == {'size': len(deb), 'parts': len(list(parts.glob('*.part')))}
-    ignored = run('git', '-C', str(source.parents[1]), 'check-ignore', 'html/file-parts/' + release + '/manifest.json').stdout
-    assert f'html/file-parts/{release}/manifest.json' in ignored
+    for document_root in (site, remote):
+        assert (document_root / 'file-parts' / deb_key).is_symlink()
+        assert (document_root / 'file-parts' / legacy_alias).read_text() == legacy_release
+    ignored = run('git', '-C', str(source.parents[1]), 'check-ignore', 'html/file-parts/' + deb_key + '/manifest.json').stdout
+    assert f'html/file-parts/{deb_key}/manifest.json' in ignored
     assert run('git', '-C', str(source.parents[1]), 'check-ignore', 'ftp.txt').stdout.strip() == 'ftp.txt'
-    inode = manifest.stat().st_ino
     del environment['TEST_FAIL_UPLOAD']
     published = run('bash', str(gui / 'publish_deb.sh'))
-    assert artifact.name in published.stderr and release not in published.stderr
+    assert artifact.name in published.stderr and legacy_release not in published.stderr
     assert 'Загрузка' in published.stderr and 'Файлы загружены' in published.stderr
-    expected_page = with_download_link(previous_page, 'Скачать DEB', artifact.name)
+    expected_page = with_download_link(previous_page, 'Скачать DEB', deb_key)
     assert (site / 'index.html').read_text() == (remote / 'index.html').read_text() == expected_page
-    assert local_current.read_text() == remote_current.read_text() == release
-    run('bash', str(gui / 'publish_deb.sh'))
-    assert manifest.stat().st_ino == inode and (remote / 'index.html').read_text() == expected_page
-    remote_manifest = remote / 'file-parts' / release / 'manifest.json'
-    assert remote_manifest.read_bytes() == manifest.read_bytes()
-    remote_manifest.write_text('{}\n')
-    failed = run('bash', str(gui / 'publish_deb.sh'), ok=False)
-    assert 'FTP release already exists with different bytes' in failed.stderr
-    assert remote_manifest.read_text() == '{}\n' and (remote / 'index.html').read_text() == expected_page
-    remote_manifest.write_bytes(manifest.read_bytes())
+    for document_root in (site, remote):
+        assert_parts(document_root, deb_key, artifact.name, deb)
+        assert {p.name for p in (document_root / 'file-parts').iterdir()} == {'.htaccess', deb_key}
 
     rebuilt_deb = root / 'rebuilt-deb'
     run('dpkg-deb', '-R', str(artifact), str(rebuilt_deb))
     write(rebuilt_deb / 'usr/share/doc/vibechat/replacement.txt', 'fixture package rebuilt with the same version\n')
     run('dpkg-deb', '--build', str(rebuilt_deb), str(artifact))
     rebuilt = artifact.read_bytes()
-    replacement = f'{artifact.stem}-{hashlib.sha256(rebuilt).hexdigest()}.deb'
-    assert replacement != release
+    assert rebuilt != deb
     environment['TEST_FAIL_UPLOAD'] = '1'
     assert 'FTP reply 426' in run('bash', str(gui / 'publish_deb.sh'), ok=False).stderr
-    assert local_current.read_text() == remote_current.read_text() == release
+    assert_parts(site, deb_key, artifact.name, deb)
+    assert_parts(remote, deb_key, artifact.name, deb)
     assert (remote / 'index.html').read_text() == expected_page
     del environment['TEST_FAIL_UPLOAD']
     environment['TEST_INTERRUPT_UPLOAD'] = '1'
@@ -164,29 +179,35 @@ else:
     del environment['TEST_INTERRUPT_UPLOAD']
     assert interrupted.returncode == 130, interrupted.stdout + interrupted.stderr
     assert 'Публикация прервана' in interrupted.stderr and 'Traceback' not in interrupted.stderr
-    assert local_current.read_text() == remote_current.read_text() == release
+    assert_parts(site, deb_key, artifact.name, deb)
+    assert_parts(remote, deb_key, artifact.name, deb)
     assert (site / 'index.html').read_text() == (remote / 'index.html').read_text() == expected_page
     assert not list(remote.glob('.publish-download.*'))
 
+    environment['TEST_FAIL_REPLACE'] = '1'
+    failed = run('bash', str(gui / 'publish_deb.sh'), ok=False)
+    del environment['TEST_FAIL_REPLACE']
+    assert 'FTP reply 550' in failed.stderr
+    assert_parts(site, deb_key, artifact.name, deb)
+    assert_parts(remote, deb_key, artifact.name, deb)
+    assert not list(remote.glob('.publish-download.*'))
     run('bash', str(gui / 'publish_deb.sh'))
-    assert local_current.read_text() == remote_current.read_text() == replacement
+    assert_parts(site, deb_key, artifact.name, rebuilt)
+    assert_parts(remote, deb_key, artifact.name, rebuilt)
     assert (site / 'index.html').read_text() == (remote / 'index.html').read_text() == expected_page
-    assert b''.join(p.read_bytes() for p in sorted(remote_manifest.parent.glob('*.part'))) == deb
-    assert b''.join(p.read_bytes() for p in sorted((remote_current.parent / replacement).glob('*.part'))) == rebuilt
     artifact.write_bytes(deb)
     print('PASS: an interrupted upload preserves the current DEB, a completed upload replaces it at the same URL', flush=True)
 
     exe_publish = site / 'upd_exe.sh'
-    exe_name = re.search(r"^EXE_NAME='([^']+)'", exe_publish.read_text(), re.MULTILINE)[1]
-    exe = write(site / 'app' / exe_name, 'fixture EXE\n')
-    expected_page = with_download_link(expected_page, 'Скачать для Windows', exe.name)
+    write(site / 'app' / 'VibeChat-1.2.3-win64-setup.exe', 'previous version\n')
+    exe = write(site / 'app' / 'Vibe-1.10.0-win64-setup.exe', 'fixture EXE\n')
+    exe_key = 'Vibe-win64-setup.exe'
+    expected_page = with_download_link(expected_page, 'Скачать для Windows', exe_key)
     for contents in ('fixture EXE\n', 'fixture EXE rebuilt with the same version\n'):
         exe.write_text(contents)
         run('sh', str(exe_publish))
-        exe_current = remote / 'file-parts' / ('.current-' + exe.name)
-        exe_release = f'{exe.stem}-{hashlib.sha256(exe.read_bytes()).hexdigest()}.exe'
-        assert exe_current.read_text() == exe_release
-        assert (exe_current.parent / exe_release / '000000.part').read_text() == contents
+        assert_parts(site, exe_key, exe.name, contents.encode())
+        assert_parts(remote, exe_key, exe.name, contents.encode())
         assert (site / 'index.html').read_text() == (remote / 'index.html').read_text() == expected_page
     print('PASS: Windows installer can be replaced at its original URL', flush=True)
 
@@ -201,17 +222,18 @@ else:
     metadata = {'variantName': 'release', 'elements': [{'outputFile': apk_file.name, 'versionName': '1.2.4'}]}
     apk_metadata = write(apk_file.parent / 'output-metadata.json', json.dumps(metadata))
     write(android / 'app/build.gradle.kts', 'versionName = "9.9.9"\n')
-    apk = apk_file.read_bytes()
-    apk_release = f'vibe_1.2.4-{hashlib.sha256(apk).hexdigest()}.apk'
-    run('bash', str(android_publish))
-    apk_name = 'vibe_1.2.4.apk'
-    apk_page = with_download_link(expected_page, 'Скачать APK', apk_name)
-    assert (site / 'index.html').read_text() == (remote / 'index.html').read_text() == apk_page
-    for document_root in (site, remote):
-        assert (document_root / 'file-parts' / ('.current-' + apk_name)).read_text() == apk_release
-    assert (site / 'file-parts' / apk_release / '000000.part').read_bytes() == apk
-    assert (remote / 'file-parts' / apk_release / '000000.part').read_bytes() == apk
-    assert not list(apk_file.parent.glob('.publish.*'))
+    apk_key = 'vibe.apk'
+    apk_page = with_download_link(expected_page, 'Скачать APK', apk_key)
+    for version in ('1.2.4', '1.2.5'):
+        metadata['elements'][0]['versionName'] = version
+        apk_metadata.write_text(json.dumps(metadata))
+        apk_file.write_text(f'fixture release APK {version}\n')
+        run('bash', str(android_publish))
+        assert (site / 'index.html').read_text() == (remote / 'index.html').read_text() == apk_page
+        for document_root in (site, remote):
+            assert_parts(document_root, apk_key, f'vibe_{version}.apk', apk_file.read_bytes())
+            assert {p.name for p in (document_root / 'file-parts').iterdir()} == {'.htaccess', deb_key, exe_key, apk_key}
+        assert apk_file.stat().st_nlink == 1
     metadata['variantName'] = 'debug'
     apk_metadata.write_text(json.dumps(metadata))
     assert 'invalid release APK metadata' in run('bash', str(android_publish), ok=False).stderr
@@ -219,7 +241,7 @@ else:
     print('PASS: Android publication uses the ready APK metadata and updates only the APK link', flush=True)
     (commands / 'cmake').unlink()
     (commands / 'cpack').unlink()
-    print('PASS: FTP credentials stay on stdin, published parts are verified on retry and the page changes only after upload', flush=True)
+    print('PASS: FTP credentials stay on stdin and the page changes only after upload', flush=True)
 
 
 try:

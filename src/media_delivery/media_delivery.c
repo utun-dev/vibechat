@@ -6,6 +6,7 @@
 #include "media_index.h"
 #include "../../lib/file_io.h"
 #include "../utun_instance.h"
+#include "../broadcast.h"
 #include "../routing_layer/etcp_router.h"
 #include "../routing_layer/route_crypto.h"
 #include "../routing_layer/topo_group.h"
@@ -62,6 +63,7 @@ static const char* md_subcmd_name(uint8_t sc) {
     case MEDIA_SUBCMD_SERVE_LEAVE:    return "SERVE_LEAVE";
     case MEDIA_SUBCMD_QUERY:          return "QUERY";
     case MEDIA_SUBCMD_QUERY_RESP:     return "QUERY_RESP";
+    case MEDIA_SUBCMD_DISCOVERY_OFFER: return "DISCOVERY_OFFER";
     case MEDIA_SUBCMD_HAVE_BLOCK:     return "HAVE_BLOCK";
     case MEDIA_SUBCMD_HAVE_BLOCK_ACK: return "HAVE_BLOCK_ACK";
     case MEDIA_SUBCMD_SYNC_REQ:       return "SYNC_REQ";
@@ -267,7 +269,7 @@ struct md_sql_job {
     void (*done)(struct md_sql_job*, const struct db_async_result*);
     int (*guard)(struct md_sql_job*);
     void (*cleanup)(void*);
-    int retry, peer_required, cancelled;
+    int retry, no_retry, peer_required, cancelled;
 };
 static void md_sql_dispatch(struct md_sql_job* job);
 static int md_sql_current(void* arg) {
@@ -322,7 +324,7 @@ static void md_sql_done(void* arg, const struct db_async_result* result) {
     struct md_sql_job* job = arg;
     if (result->status) DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: SQL name=%s group=%llx status=%d rc=%d current=%d: %s",
         MD_ID, job->name, (unsigned long long)job->group, result->status, result->sqlite_code, md_sql_current(job), result->message);
-    if (md_sql_current(job) && md_sql_transient(result)) { job->retry = 1; return; }
+    if (!job->no_retry && md_sql_current(job) && md_sql_transient(result)) { job->retry = 1; return; }
     int current = md_sql_current(job); md_sql_unlink(job);
     if (!current && !result->status) DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "%s: discard late SQL completion name=%s group=%llx", MD_ID,
         job->name, (unsigned long long)job->group);
@@ -1246,6 +1248,119 @@ int md_send_key(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t peer[3
 }
 
 /* ── subcommand handlers ── */
+
+static const uint8_t md_discovery_tag[4] = {'M', 'D', 'F', 1};
+
+int media_delivery_discover(struct TOPO_GROUP* group, const uint8_t request_id[16],
+    const uint8_t media_id[16], const uint8_t content_hash[32]) {
+    const uint8_t* key = topo_group_wire_id(group);
+    if (!group || group->group_type != TOPO_GROUP_TYPE_CHAT || !key || !request_id || !media_id || !content_hash) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: invalid discovery broadcast", MD_ID); return -1;
+    }
+    struct media_discovery_request request;
+    memcpy(request.tag, md_discovery_tag, sizeof(request.tag));
+    memcpy(request.group_ed, key, 32); memcpy(request.requester, group->instance->my_ed25519_pubkey, 32);
+    memcpy(request.request_id, request_id, 16); memcpy(request.media_id, media_id, 16);
+    memcpy(request.content_hash, content_hash, 32);
+    if (sc_ed25519_sign(group->instance->my_ed25519_privkey, (const uint8_t*)&request,
+        offsetof(struct media_discovery_request, signature), request.signature) != SC_OK) {
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "%s: discovery signature failed ch=%s", MD_ID, group->channel_id); return -1;
+    }
+    return broadcast_send_uuid(group, request_id, (const uint8_t*)&request, sizeof(request));
+}
+
+struct md_discovery_lookup {
+    struct media_discovery_request request;
+    char channel[65], path[MEDIA_PATH_MAX];
+    uint8_t self[32];
+    uint64_t generation, deadline;
+    int64_t size;
+};
+
+/* Регистрация файла атомарно добавляет все блоки. Нулевой блок указывает путь полной копии. */
+static int md_discovery_read(sqlite3* db, void* arg) {
+    struct md_discovery_lookup* data = arg;
+    const struct media_discovery_request* request = &data->request;
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT location,file_size FROM media_public_files"
+        " WHERE chat_id=?1 AND media_id=?2 AND content_hash=?3 AND holder=?4 AND chunk=0 AND offset=0 LIMIT 1", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_text(st, 1, data->channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 2, request->media_id, 16, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 3, request->content_hash, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 4, data->self, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        const char* location = (const char*)sqlite3_column_text(st, 0);
+        char base[MEDIA_BASE_MAX];
+        data->size = sqlite3_column_int64(st, 1);
+        if (!location || sqlite3_column_bytes(st, 0) != (int)strlen(location) || data->size <= 0) rc = SQLITE_CORRUPT;
+        else {
+            rc = media_index_base_read(db, base);
+            if (!rc) rc = media_index_path(base, location, data->path) ? SQLITE_MISMATCH : sqlite3_step(st);
+        }
+    }
+    return md_sql_result(db, st, rc, "discovery local copy");
+}
+
+static int md_discovery_current(struct UTUN_INSTANCE* inst, uint64_t group_id, const struct md_discovery_lookup* data) {
+    struct TOPO_GROUP* group = topo_groups_find(inst->topo_groups, group_id);
+    return group && group->generation == data->generation && get_time_tb() < data->deadline &&
+        topo_group_chat_key_allowed(inst, group_id, data->request.requester);
+}
+
+static int md_discovery_guard(struct md_sql_job* job) {
+    return md_discovery_current(job->inst, job->group, (const void*)(job + 1));
+}
+
+static void md_discovery_reply(struct UTUN_INSTANCE* inst, uint64_t group_id, const struct md_discovery_lookup* data) {
+    if (!data->path[0] || !md_discovery_current(inst, group_id, data)) return;
+    struct file_io_info info;
+    if (file_io_inspect(data->path, 1, &info) || info.type != FILE_IO_REGULAR || info.size != data->size) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "%s: discovery indexed copy unavailable ch=%s path=%s", MD_ID, data->channel, data->path);
+        return;
+    }
+    const struct media_discovery_request* request = &data->request;
+    struct media_pkt_discovery_offer offer = {.subcmd = MEDIA_SUBCMD_DISCOVERY_OFFER};
+    memcpy(offer.request_id, request->request_id, 16); memcpy(offer.media_id, request->media_id, 16);
+    memcpy(offer.content_hash, request->content_hash, 32);
+    if (!md_send_key(inst, group_id, request->requester, (const uint8_t*)&offer, sizeof(offer), 0))
+        DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "%s: discovery offered local copy ch=%s media=%02x%02x request=%02x%02x",
+            MD_ID, data->channel, offer.media_id[0], offer.media_id[1], offer.request_id[0], offer.request_id[1]);
+}
+
+static void md_discovery_done(struct md_sql_job* job, const struct db_async_result* result) {
+    if (!result->status) md_discovery_reply(job->inst, job->group, (const void*)(job + 1));
+}
+
+static void md_discovery_recv(const uint8_t* uuid, const uint8_t* bytes, uint16_t len, void* arg) {
+    struct TOPO_GROUP* group = arg;
+    struct UTUN_INSTANCE* inst = group->instance;
+    if (!inst->md.initialized || len < sizeof(md_discovery_tag) || memcmp(bytes, md_discovery_tag, sizeof(md_discovery_tag))) return;
+    const uint8_t* key = topo_group_wire_id(group);
+    const struct media_discovery_request* request = (const void*)bytes;
+    if (len != sizeof(*request) || !key || memcmp(request->group_ed, key, 32) || memcmp(request->request_id, uuid, 16) ||
+        !memcmp(request->requester, inst->my_ed25519_pubkey, 32) ||
+        !topo_group_chat_key_allowed(inst, group->group_id, request->requester) ||
+        sc_ed25519_verify(request->requester, bytes, offsetof(struct media_discovery_request, signature), request->signature) != SC_OK) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "%s: discovery rejected ch=%s bytes=%u", MD_ID, group->channel_id, len); return;
+    }
+    struct md_discovery_lookup lookup = {.request=*request,.generation=group->generation,.deadline=get_time_tb() + MEDIA_DISCOVERY_TIMEOUT_TB};
+    memcpy(lookup.self, inst->my_ed25519_pubkey, 32); strcpy(lookup.channel, group->channel_id);
+    if (db_async_can_write(inst->db_worker)) {
+        struct md_sql_job* job = md_sql_new(&inst->md, group->group_id, sizeof(lookup),
+            "media discovery", DB_ASYNC_READ, md_discovery_read, md_discovery_done);
+        if (!job) return;
+        memcpy(job + 1, &lookup, sizeof(lookup)); job->guard = md_discovery_guard; job->no_retry = 1;
+        md_sql_dispatch(job);
+    } else if (inst->md.db && !md_discovery_read(inst->md.db, &lookup))
+        md_discovery_reply(inst, group->group_id, &lookup);
+}
+
+int media_delivery_group_init(struct TOPO_GROUP* group) {
+    if (broadcast_add_cbk(group, md_discovery_recv, group)) return -1;
+    topo_group_add_node_cbk(group, media_download_route_changed, NULL);
+    return 0;
+}
 
 static void md_handle_serve_reg(struct media_delivery_ctx* md, uint64_t group_id, const uint8_t ed[32],
                                  const uint8_t* data, size_t len) {
@@ -2191,6 +2306,9 @@ static void md_etcp_recv(struct ETCP_CONN* conn, struct ll_entry* entry) {
     }
     case MEDIA_SUBCMD_QUERY_RESP:
         media_download_handle_query_resp(inst, group_id, from_ed, data, len);
+        break;
+    case MEDIA_SUBCMD_DISCOVERY_OFFER:
+        media_download_handle_discovery_offer(inst, group_id, from_ed, data, len);
         break;
     case MEDIA_SUBCMD_HAVE_BLOCK_ACK:
         /* handled by download module */

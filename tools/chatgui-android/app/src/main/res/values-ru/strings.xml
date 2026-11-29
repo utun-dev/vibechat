@@ -342,6 +342,12 @@
     <string name="standby_sleep_seconds">"Сон (с)"</string>
     <string name="standby_min_sleep_seconds">"Мин. сон (с)"</string>
     <string name="standby_keepalive_ms">"Keepalive во сне (мс)"</string>
+    <string name="standby_group_delivery">Групповые рассылки во сне</string>
+    <string name="standby_group_skip">Пропускать</string>
+    <string name="standby_group_send">Отправлять</string>
+    <string name="standby_group_delay">Задерживать до пробуждения</string>
+    <string name="standby_group_rate">Лимитировать</string>
+    <string name="standby_group_limit">Пакетов за 10 минут</string>
     <string name="chat">"Чат"</string>
     <string name="group_autoconnect">"Автоподключение к узлам группы"</string>
     <string name="debug">"Отладка"</string>

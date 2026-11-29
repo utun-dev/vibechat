@@ -37,6 +37,7 @@ enum {
     MEDIA_SUBCMD_BLOCK_OVERLOADED = 0x0F, // автор→req-узел: перегружен, попробуй позже
     MEDIA_SUBCMD_BLOCK_PROCESSING  = 0x10, // узел→суперузел: начал качать блок (status=processing)
     MEDIA_SUBCMD_BLOCK_RELAY_FULL  = 0x11, // relay-узел→req-узел: перегружен, вот список кому транслирую
+    MEDIA_SUBCMD_DISCOVERY_OFFER   = 0x12, // держатель→запрашивающий: доступна полная копия
 };
 
 /* ── ответные статусы ── */
@@ -96,6 +97,25 @@ struct media_pkt_query {
     uint8_t  request_id[16]; // Новый случайный UUID для каждой попытки; не средство аутентификации.
     uint16_t num_blocks;    // 1..MEDIA_QUERY_MAX_BLOCKS
     // далее: block_ids[num_blocks * 16]
+};
+
+/* Поиск файла в broadcast группы. Подписаны все поля до signature; UUID совпадает с UUID рассылки. */
+struct media_discovery_request {
+    uint8_t tag[4];
+    uint8_t group_ed[32];
+    uint8_t requester[32];
+    uint8_t request_id[16];
+    uint8_t media_id[16];
+    uint8_t content_hash[32];
+    uint8_t signature[64];
+};
+
+/* Ответ через подписанный router. Ключ держателя берётся из router, все поля запроса повторяются. */
+struct media_pkt_discovery_offer {
+    uint8_t subcmd;
+    uint8_t request_id[16];
+    uint8_t media_id[16];
+    uint8_t content_hash[32];
 };
 
 #define MEDIA_QUERY_HDR_SIZE  (sizeof(struct media_pkt_query))  // 35

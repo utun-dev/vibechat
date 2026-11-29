@@ -6,7 +6,9 @@
 #include "../lib/debug_config.h"
 #include "../lib/mem.h"
 #include "etcp.h"
+#include "etcp_keepalive.h"
 #include "etcp_router.h"
+#include "broadcast.h"
 #include "multicast.h"
 #include "topo_group.h"
 #include "utun_instance.h"
@@ -217,8 +219,15 @@ static struct multicast_stats stats(struct fixture* f, int node) {
 }
 
 static void teardown(struct fixture* f) {
-    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++)
-        if (f->wire[i][j].conn.send_input_q) queue_set_callback(f->wire[i][j].conn.send_input_q, NULL, NULL);
+    for (int i = 0; i < 4; i++) {
+        broadcast_destroy_instance(f->inst[i]);
+        for (int g = 0; g < GROUPS; g++) broadcast_destroy(f->group[i][g]);
+        for (int j = 0; j < 4; j++) {
+            struct ETCP_CONN* conn = &f->wire[i][j].conn;
+            broadcast_peer_close(conn);
+            if (conn->send_input_q) queue_set_callback(conn->send_input_q, NULL, NULL);
+        }
+    }
     for (int i = 0; i < 4; i++) multicast_destroy(f->inst[i]);
     for (int i = 0; i < 4; i++) etcp_router_destroy(f->inst[i]);
     for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) etcp_router_transit_queues_destroy(&f->wire[i][j].conn);
@@ -268,6 +277,74 @@ static void test_delivery(void) {
     pump(f); CHECK(rx[C].count == 2 && stats(f, C).unsubscribed == 1);
     for (int i = 0; i < 4; i++) multicast_unsubscribe(sub[i]);
     teardown(f);
+}
+
+static void receive_broadcast(const uint8_t* uuid, const uint8_t* data, uint16_t len, void* arg) {
+    (void)uuid; (void)data; (void)len;
+    (*(unsigned*)arg)++;
+}
+
+static void test_group_sleep(struct fixture* f, int sleeping, enum etcp_group_sleep_mode mode) {
+    for (int i = 0; i < 4; i++) {
+        struct ETCP_CONN* conn = &f->wire[i][B].conn;
+        if (!conn->send_input_q) continue;
+        conn->peer_sleep_phase = sleeping; conn->peer_group_sleep = mode;
+        broadcast_peer_sleep_changed(conn); multicast_peer_sleep_changed(conn);
+    }
+    pump(f);
+}
+
+static void test_sleep_delivery(void) {
+    struct fixture* f = setup();
+    unsigned broadcast_rx[4] = {0};
+    struct received rx[4] = {{0}};
+    struct multicast_subscription* sub[4];
+    struct losses losses = {0};
+    int fd = multicast_open(f->group[A][0], loss, &losses); CHECK(fd > 0);
+    for (int i = 0; i < 4; i++) {
+        CHECK(!broadcast_init_instance(f->inst[i]) && !broadcast_init(f->group[i][0]));
+        CHECK(!broadcast_add_cbk(f->group[i][0], receive_broadcast, &broadcast_rx[i]));
+        sub[i] = multicast_subscribe(f->group[i][0], key(1).ed, fd, receive, &rx[i]); CHECK(sub[i]);
+    }
+    route(f, A, 0, D + 1, D);
+    const struct multicast_key ids[] = {key(B + 1), key(C + 1), key(D + 1)};
+    test_group_sleep(f, 1, ETCP_GROUP_SLEEP_DELAY);
+    CHECK(!broadcast_send(f->group[A][0], (const uint8_t*)"a", 1));
+    CHECK(!multicast_send(f->inst[A], fd, ids, 3, "a", 1));
+    pump(f);
+    CHECK(!broadcast_rx[B] && broadcast_rx[C] == 1 && broadcast_rx[D] == 1);
+    CHECK(!rx[B].count && !rx[C].count && rx[D].count == 1);
+    test_group_sleep(f, 0, ETCP_GROUP_SLEEP_DELAY);
+    CHECK(broadcast_rx[B] == 1 && broadcast_rx[C] == 1 && broadcast_rx[D] == 1);
+    CHECK(rx[B].count == 1 && rx[C].count == 1 && rx[D].count == 1);
+
+    test_group_sleep(f, 1, ETCP_GROUP_SLEEP_SKIP);
+    CHECK(!broadcast_send(f->group[A][0], (const uint8_t*)"b", 1));
+    CHECK(!multicast_send(f->inst[A], fd, ids, 3, "b", 1));
+    pump(f);
+    CHECK(broadcast_rx[B] == 1 && broadcast_rx[D] == 2 && rx[B].count == 1 && rx[D].count == 2);
+    test_group_sleep(f, 0, ETCP_GROUP_SLEEP_SKIP);
+    CHECK(broadcast_rx[B] == 1 && rx[B].count == 1);
+    CHECK(!broadcast_send(f->group[A][0], (const uint8_t*)"c", 1));
+    CHECK(!multicast_send(f->inst[A], fd, ids, 3, "c", 1));
+    pump(f);
+    CHECK(broadcast_rx[B] == 2 && rx[B].count == 2 && rx[C].count == 2 && rx[D].count == 3);
+
+    test_group_sleep(f, 1, ETCP_GROUP_SLEEP_SEND);
+    CHECK(!broadcast_send(f->group[A][0], (const uint8_t*)"d", 1));
+    CHECK(!multicast_send(f->inst[A], fd, ids, 3, "d", 1));
+    pump(f);
+    CHECK(broadcast_rx[B] == 3 && rx[B].count == 3 && rx[C].count == 3 && rx[D].count == 4);
+    CHECK(!losses.count);
+
+    test_group_sleep(f, 1, ETCP_GROUP_SLEEP_DELAY);
+    CHECK(!broadcast_send(f->group[A][0], (const uint8_t*)"e", 1));
+    CHECK(!multicast_send(f->inst[A], fd, ids, 3, "e", 1));
+    pump(f);
+    CHECK(broadcast_rx[B] == 3 && rx[B].count == 3 && f->wire[A][B].conn.broadcast_output);
+    for (int i = 0; i < 4; i++) multicast_unsubscribe(sub[i]);
+    teardown(f);
+    puts("PASS broadcast and multicast: sleeping branch delay, skip, send and unaffected neighbours");
 }
 
 static void test_lifetime(void) {
@@ -598,7 +675,7 @@ int main(void) {
         debug_set_category_level(DEBUG_CATEGORY_ETCPROUTE, DEBUG_LEVEL_TRACE);
         debug_set_category_level(DEBUG_CATEGORY_TIMERS, DEBUG_LEVEL_DEBUG);
     }
-    test_delivery(); test_lifetime(); test_overload(); test_report_budget();
+    test_delivery(); test_sleep_delivery(); test_lifetime(); test_overload(); test_report_budget();
     test_reroute(); test_validation(); test_queued_path(); test_full_size_wire(); test_long_report(); test_report_backpressure();
     debug_set_category_level(DEBUG_CATEGORY_ETCPROUTE, DEBUG_LEVEL_WARN);
     test_descriptor_wrap();

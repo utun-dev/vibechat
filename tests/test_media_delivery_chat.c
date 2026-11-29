@@ -1,6 +1,6 @@
 // test_media_delivery_chat.c — сквозной тест распространения медиа через db_sync
 //
-// 6 узлов в цепочку:
+// 6 узлов. В режиме UTUN_TEST_NO_SUPERNODES=1 они соединены только в цепочку:
 //   n1(0) — n2(1) — s1(2) — s2(3) — st1(4) — st2(5)
 //   автор     клиент   супер    супер    storage  storage
 //
@@ -85,6 +85,7 @@ static char g_tdir[512] = "/tmp/utun_mdc_XXXXXX";
 static char g_cfg[N_NODES][640];
 static char g_db_dir[N_NODES][640];
 static int  g_connected = 0, g_result = 0;
+static int  g_no_super;
 
 /* опубликованное медиа (автор) — глобально для n2-загрузки и проверок */
 static uint8_t g_media_id[16];
@@ -127,12 +128,14 @@ static void mon(void* arg) {
     if (g_result) return;
     int ok = 0;
     for (int i = 0; i < N_NODES; i++) {
+        if (!g_inst[i]) continue;
         struct ll_entry* e = g_inst[i]->connections->head;
         while (e) { struct conn_queue_entry* ce = (struct conn_queue_entry*)e->data;
             if (ce->conn && ce->conn->links) { struct ETCP_LINK* l; for (l = ce->conn->links; l; l = l->next)
               if (l->initialized && ce->conn->crypto_ctx.initialized) ok++; } e = e->next; }
     }
-    if (ok >= N_NODES * (N_NODES - 1)) g_connected = 1;   /* полный mesh: N*(N-1) линков */
+    int required = g_no_super ? 2 * (N_NODES - 1) : N_NODES * (N_NODES - 1);
+    if (ok >= required) g_connected = 1;
     if (!g_result) uasync_set_timeout(g_ua, 10, NULL, mon, "mdc_mon");
 }
 
@@ -205,6 +208,7 @@ static int file_exists(const char* p) { return access(p, F_OK) == 0; }
  * если узел не имеет DIRECT-адреса. Перед каждой загрузкой принудительно выставляем
  * node_type=4 для s1/s2 (md_dl_collect_supernodes читает именно это поле). */
 static void ensure_supernode_type(int idx) {
+    if (g_no_super) return;
     char sql[256];
     snprintf(sql, sizeof(sql), "UPDATE \"peers_%s\" SET node_type=4 WHERE node_id IN (%llu,%llu)",
              CH_ID, (unsigned long long)g_nid[I_S1], (unsigned long long)g_nid[I_S2]);
@@ -414,6 +418,7 @@ static void setup_chat_group(void) {
     TEST("add 6 members (s1/s2 supernode, st1/st2 storage)"); {
         const char* adm[N_NODES] = { NULL, NULL, "{\"ver\":\"1\",\"supernode\":\"yes\"}", "{\"ver\":\"1\",\"supernode\":\"yes\"}",
             "{\"ver\":\"1\",\"storage\":\"yes\"}", "{\"ver\":\"1\",\"storage\":\"yes\"}" };
+        if (g_no_super) memset(adm, 0, sizeof(adm));
         for (i = 0; i < N_NODES; i++) {
             for (int m = 0; m < N_NODES; m++) {
                 uint8_t sig[64], msg[MS_OWNER_MSG_MAX];
@@ -450,6 +455,7 @@ static void setup_chat_group(void) {
         if (ok) OK(); else FAIL();
     }
 
+    if (g_no_super) return;
     TEST("supernodes node_type=4 in peers table"); {
         char sql[256];
         for (i = 0; i < N_NODES; i++) {
@@ -550,6 +556,7 @@ int main(void) {
         debug_set_category_level_by_name("bgp", "trace");
     }
     utun_instance_set_tun_init_enabled(0);
+    g_no_super = getenv("UTUN_TEST_NO_SUPERNODES") != NULL;
     srand((unsigned)time(NULL));
     printf("=== test_media_delivery_chat ===\n");
     if (getenv("TMPDIR") && snprintf(g_tdir, sizeof(g_tdir), "%s/utun_mdc_XXXXXX", getenv("TMPDIR")) >= (int)sizeof(g_tdir)) {
@@ -583,7 +590,7 @@ int main(void) {
     for (int i = 0; i < N_NODES; i++) {
         char *pr = gv(g_cfg[i], "priv"), *pu = gv(g_cfg[i], "pub");
         char clients[4096] = "";
-        for (int j = 0; j < i; j++) {
+        for (int j = g_no_super && i ? i - 1 : 0; j < i; j++) {
             char *pj_pu = gv(g_cfg[j], "pub");
             char link[256]; snprintf(link, sizeof(link),
                 "[client: to_n%d]\nkeepalive=1\npeer_public_key=%s\nlink=s1:127.0.0.1:0\n", j, pj_pu);
@@ -591,16 +598,16 @@ int main(void) {
             u_free(pj_pu);
         }
         wf(g_cfg[i], "[global]\nmy_private_key=%s\nmy_public_key=%s\ntun_ip=10.98.%d.1/24\ntun_ifname=tun%d0\n"
-            "db_path=%s\ndb_sync_enabled=1\n[chatserver]\nstorage_autoload=0\n"
+            "db_path=%s\ndb_sync_enabled=1\n[chatserver]\nstorage_autoload=0\ngroup_autoconnect=%d\n"
             "[server: s1]\naddr=127.0.0.1:0\ntype=public\n%s[allowed_keys]\nallow_all=1\n",
-            pr, pu, i, i, g_db_dir[i], clients);
+            pr, pu, i, i, g_db_dir[i], !g_no_super, clients);
         u_free(pr); u_free(pu);
     }
 
     for (int i = 0; i < N_NODES; i++) {
         g_inst[i] = utun_instance_create(g_ua, g_cfg[i]);
         if (!g_inst[i]) { printf("FAIL: create n%d\n", i); goto done; }
-        for (int j = 0; j < i; j++) {
+        for (int j = g_no_super && i ? i - 1 : 0; j < i; j++) {
             char peer[64]; snprintf(peer, sizeof(peer), "to_n%d", j);
             test_etcp_set_peer(g_inst[i], peer, g_inst[j], "s1");
         }
@@ -680,6 +687,30 @@ int main(void) {
         if (ok) OK(); else FAIL();
     }
 
+    if (g_no_super) {
+        TEST("offline author → relay broadcast → a cached copy"); {
+            struct UTUN_INSTANCE* client = g_inst[I_N2];
+            struct TOPO_GROUP* group = topo_groups_find(client->topo_groups, g_group_id);
+            const struct TOPO_NODEPATH* path = topo_node_best_path(topo_node_find_by_ed(group, g_inst[I_ST1]->my_ed25519_pubkey));
+            int multiple_hops = path && path->hop_count > 1;
+            uint8_t author_ed[32], author_x[32], actual[32];
+            memcpy(author_ed, g_inst[I_N1]->my_ed25519_pubkey, 32);
+            memcpy(author_x, g_inst[I_N1]->my_keys.public_key, 32);
+            utun_instance_destroy(g_inst[I_N1]); g_inst[I_N1] = NULL;
+            struct ETCP_CONN* conn = instance_find_conn_by_key(client, author_x);
+            if (conn) etcp_connection_close(conn);
+            uint64_t until = get_time_tb() + 30000;
+            while (topo_node_best_path(topo_node_find_by_ed(group, author_ed)) && get_time_tb() < until) uasync_poll(g_ua, POLL_MS);
+            int author_offline = !topo_node_best_path(topo_node_find_by_ed(group, author_ed));
+            char location[MEDIA_PATH_MAX], base[MEDIA_BASE_MAX], full[MEDIA_PATH_MAX];
+            node_media_base(I_N2, base, sizeof(base));
+            if (multiple_hops && author_offline && !manual_download(I_N2, 1, location) &&
+                !media_index_path(base, location, full) && !file_sha256(full, actual) && !memcmp(actual, g_content_hash, 32)) OK();
+            else FAIL("multiple_hops=%d author_offline=%d", multiple_hops, author_offline);
+        }
+        goto summary;
+    }
+
     /* Фаза 3: суперузлы узнали о блоках + репликация между собой */
     TEST("supernodes have block_availability (from storage HAVE_BLOCK)"); {
         int ok = 0;
@@ -729,6 +760,7 @@ int main(void) {
         if (ok) OK(); else FAIL("same-name attachments require two unique paths with their original SHA-256");
     }
 
+summary:
     fflush(stdout); fflush(stderr);
     printf("\n%d/%d passed, %d failed\n", G_PASSED, G_TOTAL, G_FAILED); fflush(stdout);
 

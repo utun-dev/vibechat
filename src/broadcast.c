@@ -9,6 +9,7 @@
 #endif
 #include "etcp_api.h"
 #include "etcp_connections.h"
+#include "etcp_keepalive.h"
 #include "etcp.h"
 #include "topo_node.h"
 #include "topo_group.h"
@@ -22,6 +23,13 @@ struct broadcast_msg {
 } __attribute__((packed));
 
 #define BMSG_UUID_OFFSET  8
+#define BROADCAST_OUTPUT_BYTES (256u * 1024u)
+
+struct broadcast_output {
+    struct ll_queue* queue;
+    struct queue_waiter_handle waiter;
+    struct ETCP_CONN* conn;
+};
 
 struct broadcast_ctx {
     struct TOPO_GROUP*     group;
@@ -79,12 +87,94 @@ void broadcast_destroy(struct TOPO_GROUP* group) {
     u_free(ctx); group->broadcast = NULL;
 }
 
+static void broadcast_send_frame(struct ETCP_CONN* conn, struct ll_entry* entry) {
+    if (!etcp_send(conn, entry)) return;
+    DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: send rejected peer=%s bytes=%u", conn->log_name, entry->len);
+    queue_dgram_free(entry); queue_entry_free(entry);
+}
+
+static void broadcast_output_ready(struct ll_queue* q, void* arg) {
+    (void)q;
+    struct broadcast_output* output = arg;
+    queue_resume_callback(output->queue);
+}
+
+static void broadcast_output_drain(struct ll_queue* q, void* arg) {
+    struct broadcast_output* output = arg;
+    struct ETCP_CONN* conn = output->conn;
+    if (!q->head || conn->state == 2 || conn->close_requested) return;
+    enum etcp_group_sleep_mode action = etcp_group_sleep_action(conn);
+    if (action == ETCP_GROUP_SLEEP_DELAY) return;
+    if (action == ETCP_GROUP_SLEEP_SEND && (!conn->links_up || conn->reinit_pending || conn->session_required)) return;
+
+    struct ll_entry* entry = q->head;
+    uint64_t generation; memcpy(&generation, entry->data, sizeof(generation));
+    struct TOPO_GROUP* group = topo_groups_find_wire(conn->instance->topo_groups, entry->dgram + BROADCAST_GROUP_OFF);
+    int allowed = action == ETCP_GROUP_SLEEP_SEND && group && !group->stopping &&
+        group->generation == generation && topo_group_data_allowed(group, conn);
+    if (allowed && conn->send_input_q && conn->send_input_q->count) {
+        if (queue_waiter_wait(conn->send_input_q, &output->waiter, broadcast_output_ready, output) >= 0) return;
+        DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: no send waiter peer=%s", conn->log_name);
+        allowed = 0;
+    }
+    entry = queue_data_get(q);
+    if (allowed) broadcast_send_frame(conn, entry);
+    else {
+        DEBUG_DEBUG(DEBUG_CATEGORY_BGP, "broadcast: deferred frame discarded peer=%s policy=%d", conn->log_name, action);
+        queue_dgram_free(entry); queue_entry_free(entry);
+    }
+    queue_resume_callback(q);
+}
+
+void broadcast_peer_sleep_changed(struct ETCP_CONN* conn) {
+    if (!conn || !conn->broadcast_output || conn->state == 2 || conn->close_requested) return;
+    struct broadcast_output* output = conn->broadcast_output;
+    queue_waiter_cancel(conn->send_input_q, &output->waiter);
+    queue_resume_callback(output->queue);
+}
+
+void broadcast_peer_close(struct ETCP_CONN* conn) {
+    if (!conn || !conn->broadcast_output) return;
+    struct broadcast_output* output = conn->broadcast_output;
+    conn->broadcast_output = NULL;
+    queue_waiter_cancel(conn->send_input_q, &output->waiter);
+    queue_set_callback(output->queue, NULL, NULL);
+    queue_clear(output->queue);
+    queue_free(output->queue); u_free(output);
+}
+
+static struct broadcast_output* broadcast_output_get(struct ETCP_CONN* conn) {
+    if (conn->broadcast_output) return conn->broadcast_output;
+    struct broadcast_output* output = u_calloc(1, sizeof(*output));
+    if (!output) { DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast: deferred output allocation failed"); return NULL; }
+    output->queue = queue_new(conn->instance->ua, 0, 0, 0, "broadcast_out");
+    if (!output->queue) { DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast: deferred FIFO allocation failed"); u_free(output); return NULL; }
+    output->conn = conn; conn->broadcast_output = output;
+    queue_set_callback_defer(output->queue, 1); queue_set_callback(output->queue, broadcast_output_drain, output);
+    return output;
+}
+
 /* Одна и та же кодограмма для первичной отправки и ретрансляции. */
-static void broadcast_send_peer(struct ETCP_CONN* conn, const uint8_t key[32], const uint8_t* uuid,
+static void broadcast_send_peer(struct TOPO_GROUP* group, struct ETCP_CONN* conn, const uint8_t key[32], const uint8_t* uuid,
         const uint8_t* data, uint16_t data_len) {
+    enum etcp_group_sleep_mode action = etcp_group_sleep_action(conn);
+    if (action == ETCP_GROUP_SLEEP_SKIP) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_BGP, "broadcast: skipped for sleeping peer=%s", conn->log_name); return;
+    }
     uint16_t total = BROADCAST_HEADER_SIZE + data_len;
-    struct ll_entry* entry = ll_alloc_lldgram(total);
+    struct broadcast_output* output = conn->broadcast_output;
+    int defer = action == ETCP_GROUP_SLEEP_DELAY || (output && output->queue->count);
+    if (defer && !(output = broadcast_output_get(conn))) return;
+    if (defer && output->queue->total_bytes + total > BROADCAST_OUTPUT_BYTES) {
+        DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: deferred FIFO full peer=%s bytes=%zu", conn->log_name, output->queue->total_bytes); return;
+    }
+    struct ll_entry* entry = defer ? queue_entry_new(sizeof(group->generation)) : ll_alloc_lldgram(total);
     if (!entry) { DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast: send allocation bytes=%u", total); return; }
+    if (defer) {
+        memcpy(entry->data, &group->generation, sizeof(group->generation));
+        entry->dgram = u_malloc(total); entry->memlen = total;
+        if (!entry->dgram) { DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast: deferred frame allocation bytes=%u", total); queue_entry_free(entry); return; }
+    }
     uint8_t* packet = entry->dgram;
     packet[0] = ETCP_ID_BROADCAST;
     memcpy(packet + BROADCAST_GROUP_OFF, key, 32);
@@ -93,26 +183,22 @@ static void broadcast_send_peer(struct ETCP_CONN* conn, const uint8_t key[32], c
     packet[BROADCAST_HEADER_SIZE - 1] = (uint8_t)(data_len >> 8);
     memcpy(packet + BROADCAST_HEADER_SIZE, data, data_len);
     entry->len = total;
-    if (etcp_send(conn, entry)) {
-        DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: send rejected peer=%s bytes=%u", conn->log_name, total);
-        queue_dgram_free(entry); queue_entry_free(entry);
-    }
+    if (!defer) broadcast_send_frame(conn, entry);
+    else if (queue_data_put(output->queue, entry)) DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: deferred enqueue failed peer=%s", conn->log_name);
+    else DEBUG_DEBUG(DEBUG_CATEGORY_BGP, "broadcast: deferred peer=%s queued=%d", conn->log_name, output->queue->count);
 }
 
-int broadcast_send(struct TOPO_GROUP* group, const uint8_t* data, uint16_t data_len) {
-    if (!group || !group->broadcast || !data || data_len > BROADCAST_MAX_DATA) return -1;
+int broadcast_send_uuid(struct TOPO_GROUP* group, const uint8_t uuid[BROADCAST_UUID_SIZE], const uint8_t* data, uint16_t data_len) {
+    if (!group || !group->broadcast || !uuid || !data || data_len > BROADCAST_MAX_DATA) {
+        DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: invalid send bytes=%u", data_len); return -1;
+    }
     if (!topo_group_data_allowed(group, NULL)) return -1;
     const uint8_t* key = topo_group_wire_id(group);
     if (!key) { DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: group key unavailable ch=%s", group->channel_id); return -1; }
     struct broadcast_ctx* ctx = group->broadcast;
 
-    uint8_t uuid[BROADCAST_UUID_SIZE];
-    {
-        uint64_t tb = get_time_tb();
-        uint32_t seq = ctx->send_seq++;
-        uint64_t ptr = (uint64_t)(uintptr_t)ctx;
-        memset(uuid, 0, BROADCAST_UUID_SIZE);
-        memcpy(uuid, &tb, 8); memcpy(uuid + 8, &seq, 4); memcpy(uuid + 12, &ptr, 4);
+    if (queue_find_data_by_index(ctx->messages, uuid)) {
+        DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: duplicate outgoing UUID group=%016llx", (unsigned long long)group->group_id); return -1;
     }
 
     {
@@ -124,7 +210,9 @@ int broadcast_send(struct TOPO_GROUP* group, const uint8_t* data, uint16_t data_
         memcpy(msg->uuid, uuid, BROADCAST_UUID_SIZE);
         msg->data_len = data_len;
         memcpy(msg->data, data, data_len);
-        queue_data_put_with_index(ctx->messages, e);
+        if (queue_data_put_with_index(ctx->messages, e)) {
+            DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast: cannot cache outgoing UUID"); return -1;
+        }
     }
 
     if (group->senders_list) {
@@ -132,7 +220,7 @@ int broadcast_send(struct TOPO_GROUP* group, const uint8_t* data, uint16_t data_
         while (se) {
             struct TOPO_GROUP_CONN_ITEM* item = (struct TOPO_GROUP_CONN_ITEM*)se->data;
             if (item && item->conn && topo_group_data_allowed(group, item->conn)) {
-                broadcast_send_peer(item->conn, key, uuid, data, data_len);
+                broadcast_send_peer(group, item->conn, key, uuid, data, data_len);
             }
             se = se->next;
         }
@@ -140,14 +228,29 @@ int broadcast_send(struct TOPO_GROUP* group, const uint8_t* data, uint16_t data_
     return 0;
 }
 
-void broadcast_add_cbk(struct TOPO_GROUP* group, broadcast_recv_fn fn, void* arg) {
-    if (!group || !group->broadcast || !fn) return;
+int broadcast_send(struct TOPO_GROUP* group, const uint8_t* data, uint16_t data_len) {
+    if (!group || !group->broadcast) {
+        DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: send without group context"); return -1;
+    }
+    struct broadcast_ctx* ctx = group->broadcast;
+    uint8_t uuid[BROADCAST_UUID_SIZE];
+    uint64_t tb = get_time_tb(), ptr = (uint64_t)(uintptr_t)ctx;
+    uint32_t seq = ctx->send_seq++;
+    memcpy(uuid, &tb, 8); memcpy(uuid + 8, &seq, 4); memcpy(uuid + 12, &ptr, 4);
+    return broadcast_send_uuid(group, uuid, data, data_len);
+}
+
+int broadcast_add_cbk(struct TOPO_GROUP* group, broadcast_recv_fn fn, void* arg) {
+    if (!group || !group->broadcast || !fn) {
+        DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: invalid subscription"); return -1;
+    }
     struct broadcast_ctx* ctx = group->broadcast;
     struct broadcast_cbk_entry* e = u_malloc(sizeof(*e));
-    if (!e) return;
+    if (!e) { DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast: subscription allocation failed"); return -1; }
     e->fn = fn; e->arg = arg;
     e->next = ctx->cbks;
     ctx->cbks = e;
+    return 0;
 }
 
 void broadcast_remove_cbk(struct TOPO_GROUP* group, broadcast_recv_fn fn, void* arg) {
@@ -228,15 +331,18 @@ void broadcast_recv(struct TOPO_GROUP* group, struct ETCP_CONN* from_conn, const
         memcpy(msg->uuid, uuid, BROADCAST_UUID_SIZE);
         msg->data_len = data_len;
         memcpy(msg->data, data, data_len);
-        queue_data_put_with_index(ctx->messages, e);
+        if (queue_data_put_with_index(ctx->messages, e)) {
+            DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast: cannot cache received UUID"); return;
+        }
     }
+    if (from_conn) etcp_group_sleep_received(group->instance);
 
     if (group->senders_list) {
         struct ll_entry* se = group->senders_list->head;
         while (se) {
             struct TOPO_GROUP_CONN_ITEM* item = (struct TOPO_GROUP_CONN_ITEM*)se->data;
             if (item && item->conn && item->conn != from_conn && topo_group_data_allowed(group, item->conn)) {
-                broadcast_send_peer(item->conn, key, uuid, data, data_len);
+                broadcast_send_peer(group, item->conn, key, uuid, data, data_len);
             }
             se = se->next;
         }
