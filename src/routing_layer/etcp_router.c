@@ -339,8 +339,8 @@ static struct TRANSIT_QUEUE* transit_queue_get_or_create(struct ETCP_CONN* conn,
     if (!tq->q) { queue_entry_free(&tq->ll); return NULL; }
     memcpy(tq->src_ed, h->src_ed, 32); memcpy(tq->dst_ed, h->dst_ed, 32);
     queue_data_put_with_index(conn->transit_queues, &tq->ll);
-    DEBUG_INFO(DEBUG_CATEGORY_ETCPROUTE, "transit_q: new group=%016llx src=%016llx dst=%016llx",
-               (unsigned long long)h->group_id, (unsigned long long)h->src_node_id, (unsigned long long)h->dst_node_id);
+    DEBUG_TRACE(DEBUG_CATEGORY_ETCPROUTE, "transit_q: new group=%016llx src=%016llx dst=%016llx",
+                (unsigned long long)h->group_id, (unsigned long long)h->src_node_id, (unsigned long long)h->dst_node_id);
     return tq;
 }
 
@@ -427,8 +427,10 @@ void etcp_router_transit_queues_destroy(struct ETCP_CONN* conn) {
     }
     queue_free(conn->transit_queues);
     conn->transit_queues = NULL;
-    if (pairs) DEBUG_DEBUG(DEBUG_CATEGORY_ETCPROUTE, "transit queues released: peer=%016llx pairs=%d discarded=%d",
-                           (unsigned long long)conn->peer_node_id, pairs, dropped);
+    if (dropped) DEBUG_WARN(DEBUG_CATEGORY_ETCPROUTE, "transit queues discarded packets: peer=%016llx pairs=%d discarded=%d",
+                            (unsigned long long)conn->peer_node_id, pairs, dropped);
+    else if (pairs) DEBUG_DEBUG(DEBUG_CATEGORY_ETCPROUTE, "transit queues released: peer=%016llx pairs=%d",
+                                (unsigned long long)conn->peer_node_id, pairs);
 }
 
 // Сбросить recv_conn у всех ROUTER_CONN, ссылающихся на уничтожаемый ETCP_CONN.

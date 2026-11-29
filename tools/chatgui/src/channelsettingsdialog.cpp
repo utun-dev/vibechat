@@ -92,7 +92,7 @@ ChannelSettingsDialog::ChannelSettingsDialog(const QString& channelId, DbManager
 
     layout->addSpacing(8);
 
-    auto* invitationPolicy = new QPushButton(QCoreApplication::translate("ChatGui", "Who may invite members"), this);
+    auto* invitationPolicy = new QPushButton(QCoreApplication::translate("ChatGui", "Group permissions"), this);
     invitationPolicy->setEnabled(m_validChannel && m_db && m_db->isOpen());
     connect(invitationPolicy, &QPushButton::clicked, this, [this] { openGroupPolicyDialog(m_channelId, this); });
     layout->addWidget(invitationPolicy);

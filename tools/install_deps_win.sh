@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
-# Подготовка зависимостей GUI в MSYS2 UCRT64: проверяет пакеты и устанавливает отсутствующие через pacman.
+# Подготовка зависимостей ядра в MSYS2 UCRT64; --gui добавляет пакеты для VibeChat.
 # Если все пакеты уже есть, завершает работу без обращения к сети.
 set -euo pipefail
-GUI_DIR=$(cd "$(dirname "$0")" && pwd)
-if [ -f "$GUI_DIR/../../proxy.sh" ]; then
-    . "$GUI_DIR/../../proxy.sh" || { echo 'ERROR: cannot load proxy.sh' >&2; exit 1; }
+TOOLS_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -f "$TOOLS_DIR/../proxy.sh" ]; then
+    . "$TOOLS_DIR/../proxy.sh" || { echo 'ERROR: cannot load proxy.sh' >&2; exit 1; }
 fi
 
-[[ ${MSYSTEM:-} = UCRT64 ]] || { echo 'ERROR: GUI dependencies require MSYS2 UCRT64' >&2; exit 1; }
+[[ ${MSYSTEM:-} = UCRT64 ]] || { echo 'ERROR: build dependencies require MSYS2 UCRT64' >&2; exit 1; }
 command -v pacman >/dev/null || { echo 'ERROR: pacman not found; run the build from MSYS2 UCRT64' >&2; exit 1; }
 
 CHECK_ONLY=0
-if [[ $# = 1 && $1 = --check ]]; then
-    CHECK_ONLY=1
-elif [[ $# != 0 ]]; then
-    echo 'ERROR: usage: install_deps_win.sh [--check]' >&2
-    exit 1
-fi
+GUI=0
+for argument in "$@"; do
+    case "$argument" in
+        --check) CHECK_ONLY=1 ;;
+        --gui) GUI=1 ;;
+        *) echo "ERROR: unknown argument: $argument; usage: install_deps_win.sh [--gui] [--check]" >&2; exit 1 ;;
+    esac
+done
 
 echo 'INFO: Проверка установленных инструментов и библиотек MSYS2 UCRT64...'
 required=(make git curl patch tar xz autoconf-wrapper automake-wrapper)
@@ -25,7 +27,11 @@ if python_info=$(python3 -c 'import sys; print(sys.executable, sys.version.split
 else
     required+=(python)
 fi
-for name in gcc cmake ninja pkgconf openssl zlib ffmpeg qt6-base qt6-tools qt6-translations qt6-imageformats qt6-multimedia syntax-highlighting; do
+ucrt_packages=(gcc pkgconf openssl ffmpeg)
+if [[ "$GUI" = 1 ]]; then
+    ucrt_packages+=(cmake ninja zlib qt6-base qt6-tools qt6-translations qt6-imageformats qt6-multimedia syntax-highlighting)
+fi
+for name in "${ucrt_packages[@]}"; do
     required+=("mingw-w64-ucrt-x86_64-$name")
 done
 installed=$(pacman -Qq) || { echo 'ERROR: cannot query installed MSYS2 packages' >&2; exit 1; }
@@ -74,5 +80,5 @@ pacman -S --needed --noconfirm "${missing[@]}" || {
     exit 1
 }
 echo 'INFO: Установка завершена; проверка наличия всех необходимых пакетов...'
-pacman -Q "${required[@]}" >/dev/null || { echo 'ERROR: GUI dependencies still missing after installation' >&2; exit 1; }
+pacman -Q "${required[@]}" >/dev/null || { echo 'ERROR: build dependencies still missing after installation' >&2; exit 1; }
 echo "INFO: Все ${#required[@]} необходимых пакетов установлены и проверены."

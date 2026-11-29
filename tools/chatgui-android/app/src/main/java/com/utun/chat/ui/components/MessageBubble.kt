@@ -597,13 +597,16 @@ private val LOCK_SWIPE_THRESHOLD_DP = 80f
 private const val HOLD_THRESHOLD_MS = 250L
 
 /** Общий ввод: короткий тап меняет voice/video, удержание 250 мс начинает захват, swipe вверх 80 dp фиксирует voice.
- * Отпускание отправляет, отменённый незакреплённый жест отменяет запись. Разрешение не запускает запись без нового удержания. */
+ * Отпускание отправляет, отменённый незакреплённый жест отменяет запись. Разрешение не запускает запись без нового удержания.
+ * textFieldEnabled сохраняет сессию IME, когда кнопки ввода временно отключены. */
 @Composable
 fun InputBar(
     text: TextFieldValue,
     onTextChange: (TextFieldValue) -> Unit,
     onSend: () -> Unit,
     enabled: Boolean = true,
+    textFieldEnabled: Boolean = enabled,
+    disabledReason: String? = null,
     isRecording: Boolean = false,
     isRecordingLocked: Boolean = false,
     recordingDurationMs: Int = 0,
@@ -639,8 +642,10 @@ fun InputBar(
         LogManager.addLog("DEBUG", "Composer", "emoji panel closed: $reason")
     }
     BackHandler(enabled = emojiPanel) { closeEmojiPanel("back") }
-    LaunchedEffect(isRecording, enabled) {
+    LaunchedEffect(isRecording, enabled, textFieldEnabled) {
         if (isRecording || !enabled) closeEmojiPanel(if (isRecording) "recording" else "disabled")
+        if (!isRecording && !enabled && textFieldEnabled)
+            LogManager.addLog("DEBUG", "Composer", "Submission pending; text field stays enabled for IME")
     }
     DisposableEffect(Unit) {
         onDispose { if (emojiPanel) LogManager.addLog("DEBUG", "Composer", "emoji panel closed: conversation left") }
@@ -711,7 +716,7 @@ fun InputBar(
             }
 
             /* Recording overlay or text input */
-            if (isRecording) {
+            if (isRecording && disabledReason == null) {
                 Surface(
                     modifier = Modifier.weight(1f).height(48.dp),
                     shape = RoundedCornerShape(8.dp),
@@ -739,13 +744,13 @@ fun InputBar(
                 }
             } else {
                 OutlinedTextField(
-                    value = text,
+                    value = if (disabledReason == null) text else TextFieldValue(),
                     onValueChange = onTextChange,
-                    enabled = enabled,
+                    enabled = textFieldEnabled,
                     modifier = Modifier.weight(1f).focusRequester(inputFocus).onFocusChanged {
                         if (it.isFocused) closeEmojiPanel("text input focused")
                     },
-                    placeholder = { Text(stringResource(R.string.message_placeholder)) },
+                    placeholder = { Text(disabledReason ?: stringResource(R.string.message_placeholder)) },
                     leadingIcon = {
                         IconButton(enabled = enabled, onClick = {
                             if (emojiPanel) {

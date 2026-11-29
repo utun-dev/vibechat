@@ -52,16 +52,19 @@ int chat_reactions_decode(const uint8_t* data, size_t len, uint8_t ids[CHAT_REAC
 const char* chat_reaction_emoji(unsigned id);
 /* Структурная проверка data, независимая от наличия исходного сообщения. 0/-1. */
 int chat_feedback_validate_data(uint8_t kind, const uint8_t* data, size_t len);
+/* SQLite-проекция. target возвращает 0 для известного сообщения, 1 для отсутствующего, <0 при ошибке. */
+int chat_poll_target(struct sqlite3* db, const char* channel, const uint8_t message_id[32], struct chat_poll* poll, int* is_poll);
+int chat_poll_answer_allowed(const struct chat_poll* poll, const struct chat_poll_answer* answer);
+/* Восстановить варианты ответа из битовой маски кеша. 0/-1. */
+int chat_poll_answer_from_cache(uint32_t choices, const char* custom, struct chat_poll_answer* out);
 
 /* Публикация подписанного poll: 0/-1, out_id — общий ID сохранённого сообщения. */
 int chat_poll_create(struct UTUN_INSTANCE* inst, const char* channel, const struct chat_poll* poll, uint8_t out_id[32]);
-/* Снимок сообщения и результатов:pending(нет исходного сообщения),poll,reactions,mine и ответы.
+/* Снимок сообщения и итогов: pending (нет исходного сообщения), poll, reactions, mine.
  * SQL/worker: db — соединение владельца, self — ID локального узла для mine (0 отключает выделение своих ответов).
  * 0 либо отрицательный SQLite-код; json обязателен,при успехе получает u_malloc-строку,при отказе NULL.
  * Не меняет данные/версии; runtime/регистрация истории не нужны, отсутствие истории даёт pending. */
-/* previous_admission=1 только внутри транзакции MEMBERS до записи нового admitted: зафиксировать прежний локальный результат. */
-int chat_feedback_snapshot(struct sqlite3* db, const uint8_t self[32], const char* channel, const uint8_t message_id[32],
-    int previous_admission, char** json);
+int chat_feedback_snapshot(struct sqlite3* db, const uint8_t self[32], const char* channel, const uint8_t message_id[32], char** json);
 /* JSON-команды poll_create, vote, react, feedback, reaction_catalog. 0/-1.
  * Command — NUL JSON<=16384байт,channel — публичный Ed25519 группы в строчном HEX.
  * Ошибка возвращает JSON с error,при OOM/неверных аргументах возможен NULL;result обязателен.
@@ -82,8 +85,6 @@ typedef void (*chat_feedback_command_done_fn)(void* arg, const struct chat_feedb
  * Повторять изменяющую команду после committed=1 нельзя; недоступный снимок перечитать через feedback.
  * RAM может завершить callback синхронно; прежний sync command используется только RAM/READONLY. */
 void chat_feedback_command_submit(struct UTUN_INSTANCE* inst, const char* command, chat_feedback_command_done_fn done, void* arg);
-/* Проверка отложенных ответов и диагностика при получении сообщения/нового состояния. */
-void chat_feedback_check_message(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t message_id[32]);
 /* Команда из UI: req и следующая за ней NUL-строка выделены одним блоком через u_malloc.
  * Результат возвращается событием CHAT_EVT_FEEDBACK_RESULT и включает request_id. */
 struct chat_feedback_request { struct UTUN_INSTANCE* inst; uint64_t request_id; }; /* Заимствованный instance,ID результата UI. */

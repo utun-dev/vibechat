@@ -109,7 +109,7 @@ static int base_error_work(sqlite3* db, void* data) {
         code = ak_forget_work(db, &snapshot); u_free(snapshot.paths); }
     else {
         char sql[160], json[DB_SYNC_MESSAGE_MAX + 1]; uint8_t message[32], ed[32]; sqlite3_stmt* st = NULL;
-        snprintf(sql, sizeof(sql), "SELECT data,message_id,accepted_key FROM history_msg_%s LIMIT 1", query->channel);
+        snprintf(sql, sizeof(sql), "SELECT data,message_id,accepted_key FROM chat_history WHERE group_id=x'%s' LIMIT 1", query->channel);
         assert(!sqlite3_prepare_v2(db, sql, -1, &st, NULL) && sqlite3_step(st) == SQLITE_ROW && sqlite3_column_bytes(st, 1) == 32);
         snprintf(json, sizeof(json), "%s", sqlite3_column_text(st, 0)); memcpy(message, sqlite3_column_blob(st, 1), 32);
         assert(sqlite3_column_bytes(st, 2) == 32); memcpy(ed, sqlite3_column_blob(st, 2), 32); assert(!sqlite3_finalize(st));

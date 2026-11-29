@@ -14,6 +14,7 @@ import com.utun.chat.data.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -67,7 +68,8 @@ class ChatViewModel : ViewModel() {
 
     fun selectEdit(message: Message) {
         val channel = _currentChannel.value?.id ?: return
-        if (!message.isOutgoing || message.isEncrypted || message.contentType !in setOf("text", "text/plain") ||
+        if ((!message.isOutgoing && (!validMessageId(message.authorAddress) || !validMessageId(message.revision))) ||
+            message.isEncrypted || message.contentType !in setOf("text", "text/plain") ||
             !validMessageId(message.messageId) || channel in _submittingChannels.value || _isRecording.value) {
             LogManager.addLog("WARN", "Edit", "cannot open editor ch=$channel id=${message.messageId}"); return
         }
@@ -78,9 +80,23 @@ class ChatViewModel : ViewModel() {
     fun cancelEdit(edit: ChannelEdit) { if (_editing.value == edit) _editing.value = null }
 
     fun saveEdit(edit: ChannelEdit, text: String): Deferred<Boolean> = viewModelScope.async {
+        if (_editing.value != edit) return@async false
+        val message = edit.message
         submitMessage(edit.channelId, null, reportError = false) {
-            NativeLib.editMessage(edit.channelId, edit.message.messageId, edit.message.version, text, it)
+            if (message.isOutgoing) NativeLib.editMessage(edit.channelId, message.messageId, message.version, text, it)
+            else NativeLib.moderateMessage(edit.channelId, message.messageId, message.authorAddress, message.revision, text, it)
         }.also { if (it) cancelEdit(edit) }
+    }
+
+    fun deleteModeratedMessage(channel: String, message: Message): Deferred<Boolean> = viewModelScope.async {
+        if (_currentChannel.value?.id != channel || message.isOutgoing || !validMessageId(message.authorAddress) ||
+            !validMessageId(message.messageId) || !validMessageId(message.revision)) {
+            LogManager.addLog("WARN", "Moderation", "invalid delete target ch=$channel message=${message.messageId}")
+            return@async false
+        }
+        submitMessage(channel, null, reportError = false) {
+            NativeLib.moderateMessage(channel, message.messageId, message.authorAddress, message.revision, null, it)
+        }
     }
 
     private val _replies = MutableStateFlow<Map<String, ChannelReply>>(emptyMap())
@@ -161,6 +177,9 @@ class ChatViewModel : ViewModel() {
     }
     private var messageRefreshRevision = 0L
     private var channelRefreshRevision = 0L
+    private val _postAccess = MutableStateFlow<ChannelPostAccess?>(null)
+    val postAccess = _postAccess.asStateFlow()
+    private var postAccessJob: Job? = null
     private var jumpRevision = 0L
     private var pendingLatestJump: MessageJump? = null
     private val _originalMissing = MutableStateFlow(false)
@@ -321,6 +340,7 @@ class ChatViewModel : ViewModel() {
     private val _messages = MutableStateFlow<List<Message>>(emptyList())
     val messages: StateFlow<List<Message>> = _messages
     private val feedbackCache = mutableMapOf<String, FeedbackState>()
+    private var observedPollId = ""
     private val _reactionCatalog = MutableStateFlow<List<ReactionState>>(emptyList())
     val reactionCatalog: StateFlow<List<ReactionState>> = _reactionCatalog
     private val _interactionFailed = MutableStateFlow(false)
@@ -401,13 +421,12 @@ class ChatViewModel : ViewModel() {
     private val _inviteCandidates = MutableStateFlow<List<InviteCandidate>>(emptyList())
     val inviteCandidates: StateFlow<List<InviteCandidate>> = _inviteCandidates
 
-    private val _inviteLink = MutableStateFlow<String?>(null)
-    val inviteLink: StateFlow<String?> = _inviteLink
+    data class InviteLinkState(val link: String? = null, val pending: Boolean = false, val errorRes: Int = R.string.invite_build_failed)
+    private val _inviteLink = MutableStateFlow(InviteLinkState())
+    val inviteLink: StateFlow<InviteLinkState> = _inviteLink
 
     private var inviteRequestId = 0L
     private var inviteChannelId: String? = null
-    private val _inviteLinkPending = MutableStateFlow(false)
-    val inviteLinkPending: StateFlow<Boolean> = _inviteLinkPending
 
     private val _dmConversations = MutableStateFlow<List<DmConversation>>(emptyList())
     val dmConversations: StateFlow<List<DmConversation>> = _dmConversations
@@ -596,6 +615,8 @@ class ChatViewModel : ViewModel() {
 
     private fun handleEvent(type: Int, data: ByteArray?) {
         if (type == 13) {
+            postAccessJob?.cancel()
+            _postAccess.value = _currentChannel.value?.let { ChannelPostAccess(it.id, ChatPostAccess.Unavailable) }
             cancelObjectNavigation()
             if (pendingDmOpen.pending) { _dmStartFailed.value = true; LogManager.addLog("WARN", "PM", "Conversation start interrupted by core stop") }
             cancelDmStart()
@@ -605,6 +626,28 @@ class ChatViewModel : ViewModel() {
             _dmConversations.value = _dmConversations.value.map { it.copy(online = false) }
         } else if (type in listOf(4, 5, 12, 16, 17, 24, 25, 31, 33)) refreshDmCallRoute()
         when (type) {
+            83 -> { /* POST_ACCESS_CHANGED: 64 ASCII hex-байта канала. */
+                if (data?.size != 64) {
+                    LogManager.addLog("WARN", "Composer", "Invalid post access event bytes=${data?.size}")
+                    return
+                }
+                refreshPostAccess(data.toString(Charsets.US_ASCII))
+            }
+            81 -> { /* GROUP_LEAVE: group Ed25519:32, status:1. */
+                if (data == null || data.size != 33 || data[32].toInt() !in 1..3) {
+                    LogManager.addLog("WARN", "Group", "Invalid leave result bytes=${data?.size}")
+                    return
+                }
+                val status = data[32].toInt()
+                val channel = data.copyOfRange(0, 32).toHexString()
+                if (status == 2 && radioChannelId == channel) turnRadioOff()
+                val message = when (status) {
+                    1 -> R.string.group_leave_pending
+                    2 -> R.string.group_left
+                    else -> R.string.group_leave_failed
+                }
+                android.widget.Toast.makeText(ChatApplication.instance, message, android.widget.Toast.LENGTH_SHORT).show()
+            }
             57 -> { /* CPU_LOAD: valid:1, average_percent:1. */
                 cpuLoadPending = false
                 if (data == null || data.size != 2 || data[0].toInt() !in 0..1 || data[1].toInt() !in 0..100) {
@@ -632,7 +675,8 @@ class ChatViewModel : ViewModel() {
                 try {
                     val event = parseFeedbackChangedEvent(data)
                     if (_currentChannel.value?.id != event.channelId) return
-                    sendInteraction(JSONObject().put("cmd", "feedback").put("ch", event.channelId).put("message_id", event.messageId), false)
+                    val command = if (event.kind == 2 && observedPollId == event.messageId) "poll_answers" else "feedback"
+                    sendInteraction(JSONObject().put("cmd", command).put("ch", event.channelId).put("message_id", event.messageId), false)
                 } catch (e: Exception) { LogManager.addLog("ERROR", "POLL", "invalid change event bytes=${data?.size}: ${e.message}") }
             }
             54 -> { /* FEEDBACK_RESULT: request_id:8LE, success, UTF-8 JSON. */
@@ -654,7 +698,14 @@ class ChatViewModel : ViewModel() {
                             sendInteraction(JSONObject().put("cmd", "feedback").put("ch", result.getString("ch"))
                                 .put("message_id", message), false)
                         } else {
-                            val state = parseFeedback(result)
+                            val incoming = parseFeedback(result)
+                            val previous = feedbackCache[incoming.messageId]?.poll
+                            val poll = incoming.poll
+                            val state = if (previous != null && poll != null && !result.optBoolean("details")) {
+                                incoming.copy(poll = poll.copy(answers = previous.answers, nextAnswer = previous.nextAnswer))
+                            } else if (previous != null && poll != null && result.optBoolean("append_answers")) {
+                                incoming.copy(poll = poll.copy(answers = (previous.answers + poll.answers).distinctBy { it.authorId }))
+                            } else incoming
                             feedbackCache[state.messageId] = state
                             _messages.update { rows -> rows.map { if (it.messageId == state.messageId) it.copy(feedback = state) else it } }
                         }
@@ -733,7 +784,7 @@ class ChatViewModel : ViewModel() {
                 val joining = _linkJoin.value
                 if (joining != null && joining.pending && joining.request == request && joining.peer == peer) {
                     _linkJoin.value = joining.copy(pending = false, result = result)
-                    if (result == 0) viewModelScope.launch {
+                    if (result == 0 && !joining.serverAddition) viewModelScope.launch {
                         val r = repo ?: return@launch
                         val channels = withContext(Dispatchers.IO) { r.getChannels() } ?: return@launch
                         if (repo !== r) return@launch
@@ -751,7 +802,7 @@ class ChatViewModel : ViewModel() {
                 if (result == 0) refreshChannels()
             }
             4 -> { if (repo != null) { LogManager.addLog("INFO", "VM", "CHANNEL_UPDATED — refreshChannels"); refreshChannels() } else { LogManager.addLog("WARN", "VM", "CHANNEL_UPDATED skipped — repo is NULL") } }
-            12 -> { LogManager.addLog("INFO", "VM", "service started"); watchStreams() }
+            12 -> { LogManager.addLog("INFO", "VM", "service started"); watchStreams(); refreshPostAccess() }
             13 -> {
                 repo = null; dbReady = false
                 ++channelRefreshRevision; ++messageRefreshRevision
@@ -910,7 +961,7 @@ class ChatViewModel : ViewModel() {
                 val autoId = snapshot.automatic
                 val ids = snapshot.addresses
                 LogManager.addLog("INFO", "VM", "INVITE_CANDIDATES ch=$chId auto=$autoId count=${ids.size}")
-                if (autoId.isEmpty()) { _inviteLinkPending.value = false; return }
+                if (autoId.isEmpty()) { _inviteLink.value = InviteLinkState(); return }
                 viewModelScope.launch {
                     try {
                         val myId = NativeLib.getMySigningAddress()
@@ -933,12 +984,14 @@ class ChatViewModel : ViewModel() {
                     }
                 }
             }
-            29 -> { /* [ch_id_len:1][ch_id][request_id:8][link_len:2][link] */
+            29 -> { /* INVITE_LINK_READY, формат в chat_event.h */
                 val result = ChannelEventFrames.invite(data)
                 if (result.channel != inviteChannelId || result.request != inviteRequestId) return
-                LogManager.addLog(if (result.link != null) "INFO" else "ERROR", "VM", "INVITE_LINK_READY ch=${result.channel} bytes=${data?.size}")
-                _inviteLink.value = result.link
-                _inviteLinkPending.value = false
+                LogManager.addLog(if (result.link != null) "INFO" else "ERROR", "VM",
+                    "INVITE_LINK_READY ch=${result.channel} result=${result.result} bytes=${data?.size}")
+                val errorRes = if (result.result == ChannelEventFrames.INVITE_LOCAL_SOCKETS_HIDDEN)
+                    R.string.invite_local_sockets_hidden else R.string.invite_build_failed
+                _inviteLink.value = InviteLinkState(link = result.link, errorRes = errorRes)
             }
             31 -> { /* CHANNEL_DELETED: [ch_id_len:1][ch_id:var] */
                 if (repo == null || data == null || data.size < 2) return
@@ -1235,9 +1288,9 @@ class ChatViewModel : ViewModel() {
         clearInvite()
         inviteChannelId = channelId
         inviteRequestId = inviteRequestIds.getAndIncrement()
-        _inviteLinkPending.value = true
+        _inviteLink.value = InviteLinkState(pending = true)
         if (!NativeLib.requestInviteCandidates(channelId)) {
-            _inviteLinkPending.value = false
+            _inviteLink.value = InviteLinkState()
             LogManager.addLog("ERROR", "INVITE", "Candidate request rejected ch=$channelId")
         }
         LogManager.addLog("INFO", "VM", "requestInvite ch=$channelId")
@@ -1247,27 +1300,30 @@ class ChatViewModel : ViewModel() {
         if (inviteChannelId != channelId) return
         val request = inviteRequestIds.getAndIncrement()
         if (!NativeLib.requestInviteLink(channelId, target, request)) {
-            _inviteLinkPending.value = false
+            revokeInviteRequest()
+            _inviteLink.value = InviteLinkState()
             LogManager.addLog("ERROR", "INVITE", "Link request rejected ch=$channelId target=$target")
             return
         }
         inviteRequestId = request
-        _inviteLink.value = null
-        _inviteLinkPending.value = true
+        _inviteLink.value = InviteLinkState(pending = true)
         LogManager.addLog("INFO", "VM", "requestInviteLink ch=$channelId target=$target")
     }
 
     fun clearInvite(channelId: String? = null) {
         if (channelId != null && inviteChannelId != channelId) return
-        val request = inviteRequestId
         inviteChannelId = null
+        revokeInviteRequest()
+        _inviteCandidates.value = emptyList()
+        _inviteLink.value = InviteLinkState()
+    }
+
+    private fun revokeInviteRequest() {
+        val request = inviteRequestId
         inviteRequestId = 0
         if (request != 0L && NativeLib.isReady() && !NativeLib.cancelInviteLink(request)) {
             LogManager.addLog("ERROR", "INVITE", "Link revocation rejected request=$request")
         }
-        _inviteCandidates.value = emptyList()
-        _inviteLink.value = null
-        _inviteLinkPending.value = false
     }
 
     fun refreshChannels() {
@@ -1278,7 +1334,10 @@ class ChatViewModel : ViewModel() {
             if (repo !== r || revision != channelRefreshRevision) return@launch
             _channels.value = channels
             _currentChannel.value?.let { current ->
-                channels.firstOrNull { it.id == current.id }?.let { updated -> _currentChannel.value = updated }
+                channels.firstOrNull { it.id == current.id }?.let { updated ->
+                    _currentChannel.value = updated
+                    if (current.groupType != "chat" && updated.groupType == "chat") refreshPostAccess(updated.id)
+                }
             }
             refreshDmConversations()
         }
@@ -1300,12 +1359,10 @@ class ChatViewModel : ViewModel() {
                 rows to loaded
             } ?: return@launch
             if (repo !== r || _currentChannel.value?.id != chId || revision != messageRefreshRevision) return@launch
-            _messages.value = rows.map { it.copy(feedback = feedbackCache[it.messageId]) }
+            _messages.value = rows.map(::withFeedback)
             _replyOriginals.value = originals
             if (anchor.isEmpty()) pendingLatestJump?.let { _messageJump.value = it; pendingLatestJump = null }
             if (_reactionCatalog.value.isEmpty()) sendInteraction(JSONObject().put("cmd", "reaction_catalog"), false)
-            for (row in rows) if (row.messageId.length == 64)
-                sendInteraction(JSONObject().put("cmd", "feedback").put("ch", chId).put("message_id", row.messageId), false)
         }
     }
 
@@ -1329,7 +1386,7 @@ class ChatViewModel : ViewModel() {
             }
             ++messageRefreshRevision
             _historyAnchor.value = id
-            _messages.value = rows.map { it.copy(feedback = feedbackCache[it.messageId]) }
+            _messages.value = rows.map(::withFeedback)
             _messageJump.value = MessageJump(id, revision)
             if (objectRevision != 0L) completeObjectLink(objectRevision, true)
             refreshMessages(channel)
@@ -1343,12 +1400,23 @@ class ChatViewModel : ViewModel() {
         _currentChannel.value?.id?.let(::refreshMessages)
     }
 
+    private fun withFeedback(row: Message): Message {
+        val previous = feedbackCache[row.messageId]?.poll
+        val current = row.feedback ?: return row
+        val poll = current.poll
+        val merged = if (previous != null && poll != null) current.copy(
+            poll = poll.copy(answers = previous.answers, nextAnswer = previous.nextAnswer)
+        ) else current
+        feedbackCache[row.messageId] = merged
+        return row.copy(feedback = merged)
+    }
+
     /** Main: поставить JSON-команду feedback в native; userAction даёт ненулевой ID для показа отказа пользователю.
      * Успех enqueue не меняет результаты оптимистично: FEEDBACK_RESULT применяет снимок текущего канала.
      * После committed/snapshot_pending повторяется только feedback-чтение, а не изменяющая команда. */
     private fun sendInteraction(command: JSONObject, userAction: Boolean = true) {
-        if (!command.has("ch")) command.put("ch", _currentChannel.value?.id ?: return)
-        if (!NativeLib.feedbackCommand(command.toString(), if (userAction) ++nextInteractionId else 0)) {
+        val channel = if (command.has("ch")) command.getString("ch") else _currentChannel.value?.id ?: return
+        if (!NativeLib.feedbackCommand(feedbackRequestJson(channel, command), if (userAction) ++nextInteractionId else 0)) {
             LogManager.addLog("ERROR", "POLL", "cannot queue command ${command.optString("cmd")}")
             if (userAction) _interactionFailed.value = true
         }
@@ -1364,6 +1432,17 @@ class ChatViewModel : ViewModel() {
             .put("choices", JSONArray(choices)).put("custom", custom))
     }
 
+    fun loadPollAnswers(message: Message, after: String) {
+        sendInteraction(JSONObject().put("cmd", "poll_answers").put("message_id", message.messageId).put("after", after), false)
+    }
+
+    fun observePollAnswers(messageId: String, visible: Boolean) {
+        if (visible) {
+            observedPollId = messageId
+            sendInteraction(JSONObject().put("cmd", "poll_answers").put("message_id", messageId), false)
+        } else if (observedPollId == messageId) observedPollId = ""
+    }
+
     fun react(message: Message, emoji: Int?) {
         val command = JSONObject().put("cmd", "react").put("message_id", message.messageId)
         if (emoji == null) command.put("clear", true) else command.put("emoji", emoji)
@@ -1372,10 +1451,22 @@ class ChatViewModel : ViewModel() {
 
     fun dismissInteractionError() { _interactionFailed.value = false }
 
+    private fun refreshPostAccess(id: String? = _currentChannel.value?.id) {
+        val current = _currentChannel.value
+        if (id == null || current?.id != id || current.groupType != "chat") return
+        postAccessJob?.cancel()
+        postAccessJob = viewModelScope.launch {
+            val access = withContext(Dispatchers.IO) { NativeLib.postAccess(id) }
+            if (_currentChannel.value?.id == id) _postAccess.value = ChannelPostAccess(id, access)
+        }
+    }
+
     fun selectChannel(channel: Channel, preserveObjectLink: Boolean = false) {
         if (!preserveObjectLink) cancelObjectNavigation()
         val r = repo ?: return
         if (_currentChannel.value?.id != channel.id) {
+            postAccessJob?.cancel()
+            _postAccess.value = null
             _editing.value = null
             _streamSources.value = emptyList(); _streamSourcesFailed.value = false; selectStream(null)
             _historyAnchor.value = ""
@@ -1383,12 +1474,13 @@ class ChatViewModel : ViewModel() {
             pendingLatestJump = null
             _replyOriginals.value = emptyMap()
             ++jumpRevision
-            feedbackCache.clear()
+            feedbackCache.clear(); observedPollId = ""
             memberDetailJob?.cancel(); memberDetailTarget = null; _selectedMember.value = null
             _channelOwner.value = false
         }
         LogManager.addLog("DEBUG", "radio", "navigation from=${_currentChannel.value?.id} to=${channel.id} active=$radioChannelId")
         _currentChannel.value = channel
+        refreshPostAccess()
         watchStreams()
         _radioActive.value = (radioChannelId == channel.id)
         _radioTalking.value = if (_radioActive.value) _radioTalkState.value.speakers.firstOrNull() else null
@@ -1542,30 +1634,43 @@ class ChatViewModel : ViewModel() {
         LogManager.addLog("INFO", "INVITE", "PM group picker closed request=${state.requestId} pending=${state.pending}")
     }
 
-    fun openInviteLink(link: String, serverChannel: String = "") {
-        if (_linkJoin.value?.pending == true) return
+    /** При заданной группе принимает только ссылку сервера. Ошибки ввода возвращаются в диалог свойств. */
+    fun openInviteLink(link: String, serverChannel: String = ""): Int? {
+        if (_linkJoin.value?.pending == true) {
+            LogManager.addLog("WARN", "JOIN", "invitation rejected while another request is pending ch=$serverChannel")
+            return R.string.invite_join_busy
+        }
         val invite = InviteLink.decode(link)
+        if (serverChannel.isNotEmpty() && invite?.kind != com.utun.chat.data.INVITE_KIND_SERVER) {
+            LogManager.addLog("WARN", "JOIN", "server addition rejected invalid link kind=${invite?.kind} ch=$serverChannel")
+            return R.string.server_add_link_required
+        }
         if (invite == null) {
             LogManager.addLog("ERROR", "JOIN", "invalid message invite link")
-            _linkJoin.value = LinkJoinState(link, "", "", pending = false, result = -1); return
+            _linkJoin.value = LinkJoinState(link, "", "", pending = false, result = -1); return null
         }
         val serverAddition = invite.kind == com.utun.chat.data.INVITE_KIND_SERVER
-        if (serverAddition && serverChannel.isEmpty()) { _serverLink.value = link; return }
+        if (serverAddition && serverChannel.isEmpty()) { _serverLink.value = link; return null }
         val channelId = if (serverAddition) serverChannel else ""
         val peer = MemberFilesProtocol.addressHex(invite.pubkey)
+        _serverLink.value = null
         if (serverAddition && !NativeLib.isLocalChannelMember(channelId)) {
             LogManager.addLog("WARN", "JOIN", "server addition requires own channel ch=$channelId")
-            _linkJoin.value = LinkJoinState(link, channelId, peer, pending = false, result = -7, serverAddition = true); return
+            _linkJoin.value = LinkJoinState(link, channelId, peer, pending = false, result = -7, serverAddition = true); return null
         }
         if (repo == null || !NativeLib.isReady()) {
             LogManager.addLog("ERROR", "JOIN", "core unavailable for message invite")
-            _linkJoin.value = LinkJoinState(link, channelId, peer, pending = false, result = -7, serverAddition = serverAddition); return
+            _linkJoin.value = LinkJoinState(link, channelId, peer, pending = false, result = -7, serverAddition = serverAddition); return null
         }
         val request = NativeLib.nextJoinRequest()
-        _serverLink.value = null
+        LogManager.addLog("INFO", "JOIN", "invitation requested request=$request ch=$channelId peer=$peer server=$serverAddition")
         _linkJoin.value = LinkJoinState(link, channelId, peer, request = request, serverAddition = serverAddition)
         val result = if (serverAddition) NativeLib.addServer(channelId, link, request) else repo?.joinChannel(link, request) ?: -7
-        if (result != 0) _linkJoin.value = _linkJoin.value?.copy(pending = false, result = result)
+        if (result != 0) {
+            LogManager.addLog("WARN", "JOIN", "invitation start rejected request=$request ch=$channelId result=$result")
+            _linkJoin.value = _linkJoin.value?.copy(pending = false, result = result)
+        }
+        return null
     }
 
     fun dismissLinkJoin() { _linkJoin.value = null }
@@ -1676,10 +1781,16 @@ class ChatViewModel : ViewModel() {
         }
     }
 
-    fun createChannel(name: String, channelId: String, groupType: String = "chat") {
+    fun createChannel(name: String, channelId: String, groupType: String, policy: ChannelInitialPolicy) {
         val r = repo ?: return
-        r.createChannel(name, channelId, groupType)
+        r.createChannel(name, channelId, groupType, policy)
         refreshChannels()
+    }
+
+    fun leaveGroup(channelId: String) {
+        if (NativeLib.leaveGroup(channelId)) return
+        LogManager.addLog("WARN", "Group", "Leave request could not be queued ch=$channelId")
+        android.widget.Toast.makeText(ChatApplication.instance, R.string.group_leave_failed, android.widget.Toast.LENGTH_SHORT).show()
     }
 
     fun deleteChannel(channelId: String) {
@@ -2092,7 +2203,7 @@ class ChatViewModel : ViewModel() {
         for (id in submissions.keys.toList()) submissionResult(id, false)
         _editing.value = null; _replies.value = emptyMap(); _replyOriginals.value = emptyMap(); cameraReply = null
         _historyAnchor.value = ""; _messageJump.value = null; pendingLatestJump = null; _originalMissing.value = false
-        feedbackCache.clear(); _reactionCatalog.value = emptyList()
+        feedbackCache.clear(); observedPollId = ""; _reactionCatalog.value = emptyList()
         memberOwnerJob?.cancel(); _members.value = emptyList(); _memberLinks.value = MemberLinks()
         memberDetailJob?.cancel(); memberDetailTarget = null; _selectedMember.value = null
         dismissPmInvite(); _linkJoin.value = null; _joinedChannel.value = null; _serverLink.value = null

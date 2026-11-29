@@ -73,6 +73,8 @@ signals:
     void dmDeleteRequested(const QString& convId, quint64 generation, const QString& name);
     /* Открыть файлы захваченной меню группы, если она по-прежнему присутствует в списке. */
     void filesRequested(const QString& channelId);
+    void leaveGroupRequested(const QString& channelId);
+    void groupBlockchainRequested(const QString& channelId);
     /* Приняты локальные пути с CopyAction для выбранной группы при готовом ядре/своём node ID.
      * Сигнал отложен до следующей итерации Qt, paths копируются; проверка файлов/загрузка — у получателя. */
     void ownFilesDropped(const QString& channelId, const QStringList& paths);

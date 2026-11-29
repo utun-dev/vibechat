@@ -1,5 +1,5 @@
 #!/bin/sh
-# Полная сборка FreeBSD: зависимости и общий инкрементальный скрипт.
+# Полная сборка ядра FreeBSD: проверка инструментов и запуск build.sh --full.
 set -e
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 if [ -f "$SCRIPT_DIR/proxy.sh" ]; then
@@ -8,7 +8,7 @@ fi
 case " ${*} " in
     *" --help "*|*" -h "*)
         echo "Usage: ./build_bsd_full.sh [--asan|--hardened] [-jN] [build.sh arguments]"
-        echo "Installs missing build tools and runs build.sh --full"
+        echo "Installs missing build tools and runs build.sh --full for the uTun core"
         exit 0 ;;
 esac
 

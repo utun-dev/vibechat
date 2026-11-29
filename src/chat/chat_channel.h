@@ -29,8 +29,11 @@ int chat_channel_activate(struct UTUN_INSTANCE* inst, const char* channel, const
  * done=NULL допустим для fire-and-forget trampoline: ошибки остаются в журнале. */
 void chat_channel_create_submit(struct UTUN_INSTANCE* inst, const struct chat_channel_create* request,
     chat_channel_done_fn done, void* arg);
+/* Генерация ключа и создание с политикой по умолчанию либо с переданным выбором. */
 void chat_channel_create_auto_submit(struct UTUN_INSTANCE* inst, const char* name, const char* type,
     chat_channel_done_fn done, void* arg);
+void chat_channel_create_auto_with_policy_submit(struct UTUN_INSTANCE* inst, const char* name, const char* type,
+    struct chat_initial_policy policy, chat_channel_done_fn done, void* arg);
 void chat_channel_prepare_submit(struct UTUN_INSTANCE* inst, const char* channel, chat_channel_done_fn done, void* arg);
 #ifdef __cplusplus
 }

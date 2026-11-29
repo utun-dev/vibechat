@@ -480,15 +480,10 @@ int topo_node_sqlite_channel_delete_write(sqlite3* db, const char* channel_id) {
     int rc;
     sqlite3_stmt* st = NULL;
     char san[65], sql[1024]; sanitize_ch_id(channel_id, san, sizeof(san));
-    static const char* tables[] = {"peers", "msg", "archive_msg", "feedback"};
-    for (size_t i = 0; i < sizeof(tables)/sizeof(*tables); ++i) {
-        char name[96]; snprintf(name, sizeof(name), "%s_%s", tables[i], san);
-        db_changes_before_drop(db, name);
-    }
-    snprintf(sql, sizeof(sql), "DROP VIEW IF EXISTS \"history_msg_%s\";"
-             "DROP TABLE IF EXISTS \"peers_%s\"; DROP TABLE IF EXISTS \"msg_%s\";"
-             "DROP TABLE IF EXISTS \"archive_msg_%s\"; DROP TABLE IF EXISTS \"archive_feedback_%s\";"
-             "DROP TABLE IF EXISTS \"feedback_%s\"", san, san, san, san, san, san);
+    char name[96];
+    snprintf(name, sizeof(name), "peers_%s", san);
+    db_changes_before_drop(db, name);
+    snprintf(sql, sizeof(sql), "DROP TABLE IF EXISTS \"%s\"", name);
     if ((rc = sqlite3_exec(db, sql, NULL, NULL, NULL)) != SQLITE_OK) goto fail;
     rc = sqlite3_prepare_v2(db, "DELETE FROM group_policy WHERE channel_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?)", -1, &st, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 1, channel_id, -1, SQLITE_STATIC);

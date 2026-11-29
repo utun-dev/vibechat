@@ -236,7 +236,7 @@ static void transfer_done(void* arg, int error) {
     if (!status && !transfer_allowed(t)) {
         status = MF_ACCESS_DENIED; t->peer_down = 1;
         DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: disk result revoked group=%llx peer=%s id=%llu work=%d",
-            (unsigned long long)t->request.group, (unsigned long long)t->request.server,
+            (unsigned long long)t->request.group, sc_public_key_hex(t->request.server, (char[65]){0}),
             (unsigned long long)t->request.id, t->work);
     }
     if (t->work == TRANSFER_PUBLISH) {
@@ -290,7 +290,7 @@ static void transfer_stop(struct mf_transfer* t, int status) {
     if (status && !t->status) {
         t->status = status;
         DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: stream stopped id=%llu peer=%s reason=%s",
-            (unsigned long long)t->request.id, (unsigned long long)t->request.server, mf_status_text(status));
+            (unsigned long long)t->request.id, sc_public_key_hex(t->request.server, (char[65]){0}), mf_status_text(status));
     }
     if (t->stopping) {
         if (t->busy && t->work != TRANSFER_FINISH) mf_worker_cancel(t->files->disk, t);
@@ -582,7 +582,7 @@ void mf_transfers_revalidate(struct member_files* f, uint64_t group) {
             if (!t->peer_down && t->request.group == group && !transfer_allowed(t)) { denied = t; break; }
         if (!denied) break;
         DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "member_files: revoke stream group=%llx peer=%s id=%llu io=%d",
-            (unsigned long long)group, (unsigned long long)denied->request.server,
+            (unsigned long long)group, sc_public_key_hex(denied->request.server, (char[65]){0}),
             (unsigned long long)denied->request.id, denied->busy);
         denied->peer_down = 1; transfer_stop(denied, MF_ACCESS_DENIED);
     }

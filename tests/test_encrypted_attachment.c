@@ -78,8 +78,8 @@ static void observation_event(struct UTUN_INSTANCE* inst, int type, const uint8_
     if (memcmp(data + 1 + data[0], t->nodes[A]->my_ed25519_pubkey, 32)) return;
     sqlite3* reader = NULL; sqlite3_stmt* st = NULL;
     int rc = sqlite3_open_v2(sqlite3_db_filename(inst->topo_sqlite_db, "main"), &reader, SQLITE_OPEN_READONLY, NULL);
-    if (rc == SQLITE_OK) rc = sqlite3_prepare_v2(reader, "SELECT (SELECT count(*) FROM msg_" CHANNEL
-        " WHERE json_extract(data,'$.ct')='" ENCRYPTED_ATTACHMENT_TYPE "'),(SELECT count(*) FROM attachment_keys)", -1, &st, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_prepare_v2(reader, "SELECT (SELECT count(*) FROM chat_history WHERE group_id=x'" CHANNEL "'"
+        " AND json_extract(data,'$.ct')='" ENCRYPTED_ATTACHMENT_TYPE "'),(SELECT count(*) FROM attachment_keys)", -1, &st, NULL);
     int saved = rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 1 && sqlite3_column_int(st, 1) == 0;
     if (sqlite3_finalize(st) != SQLITE_OK) saved = 0;
     if (sqlite3_close(reader) != SQLITE_OK) saved = 0;
@@ -408,8 +408,6 @@ static void members_ready(const uint8_t peer[32], const char* channel, int resul
     struct UTUN_INSTANCE* inst = arg;
     DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "encrypted fixture: members verified local=%llu peer=%s channel=%s result=%d",
                (unsigned long long)inst->node_id, sc_public_key_hex(peer, (char[65]){0}), channel, result);
-    struct DB_SYNC_INSTANCE* sync = db_sync_instance_find(inst, topo_groups_channel_slot(inst->topo_groups, CHANNEL));
-    if (result == MT_OK && sync) db_sync_instance_set_gated(sync, 0);
 }
 
 static int setup(struct media_test* t) {
@@ -440,6 +438,8 @@ static int setup(struct media_test* t) {
             if (member_sync_put(inst, CHANNEL, t->keys[j].public_key, t->ed[j], join, ts,
                                 update, ts, info, tags, adm_sig, j == S, 0, certificate) < 0) return -1;
         }
+        if (test_group_admin_chain(inst->topo_sqlite_db, "encrypted-attachment-test", t->ch_x, t->ch_ed,
+                t->ch_priv, t->nodes, NODES, ts)) return -1;
     }
     DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "encrypted attachment fixture: signed snapshot verified nodes=%d members=%d version=%llu",
         NODES, NODES, (unsigned long long)ts);
@@ -474,7 +474,7 @@ static int readable(struct media_test* t, int index) {
     fclose(f); return ok;
 }
 static void download(struct media_test* t, int index) {
-    int id = value(t->nodes[index], "SELECT id FROM msg_" CHANNEL " ORDER BY id LIMIT 1");
+    int id = value(t->nodes[index], "SELECT id FROM chat_history WHERE group_id=x'" CHANNEL "' ORDER BY id LIMIT 1");
     if (id <= 0) { failure(t, "history not available before download"); return; }
     chat_core_attachment_download(t->nodes[index], CHANNEL, id);
 }
@@ -509,8 +509,8 @@ static void tick(void* arg) {
     struct UTUN_INSTANCE* c = t->nodes[M];
     if (t->ticks % 200 == 0) DEBUG_INFO(DEBUG_CATEGORY_MEDIA,
         "encrypted attachment test waiting phase=%u ticks=%u messages=A:%d B:%d S:%d C:%d", t->phase, t->ticks,
-        value(a, "SELECT count(*) FROM msg_" CHANNEL), value(b, "SELECT count(*) FROM msg_" CHANNEL),
-        value(s, "SELECT count(*) FROM msg_" CHANNEL), value(c, "SELECT count(*) FROM msg_" CHANNEL));
+        value(a, "SELECT count(*) FROM chat_history WHERE group_id=x'" CHANNEL "'"), value(b, "SELECT count(*) FROM chat_history WHERE group_id=x'" CHANNEL "'"),
+        value(s, "SELECT count(*) FROM chat_history WHERE group_id=x'" CHANNEL "'"), value(c, "SELECT count(*) FROM chat_history WHERE group_id=x'" CHANNEL "'"));
     switch (t->phase) {
     case 0:
         if (live(a, t->ids[S]) && live(b, t->ids[S]) && live(c, t->ids[S])) {
@@ -537,9 +537,9 @@ static void tick(void* arg) {
         }
         break;
     case 2:
-        if (value(s, "SELECT count(*) FROM msg_" CHANNEL) == 1 && value(b, "SELECT count(*) FROM msg_" CHANNEL) == 1 &&
-            value(c, "SELECT count(*) FROM msg_" CHANNEL) == 1 && !snapshot(t)) {
-            if (value(b, "SELECT count(*) FROM msg_" CHANNEL " WHERE instr(CAST(data AS TEXT),'private-name.bin')>0") != 0) {
+        if (value(s, "SELECT count(*) FROM chat_history WHERE group_id=x'" CHANNEL "'") == 1 && value(b, "SELECT count(*) FROM chat_history WHERE group_id=x'" CHANNEL "'") == 1 &&
+            value(c, "SELECT count(*) FROM chat_history WHERE group_id=x'" CHANNEL "'") == 1 && !snapshot(t)) {
+            if (value(b, "SELECT count(*) FROM chat_history WHERE group_id=x'" CHANNEL "' AND instr(CAST(data AS TEXT),'private-name.bin')>0") != 0) {
                 failure(t, "plaintext filename leaked into group history"); return;
             }
             t->phase++;

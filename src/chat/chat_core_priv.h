@@ -139,9 +139,10 @@ struct chat_core_ctx {
 
 /* Внутренние имена таблиц:не валидатор ID. Ненулевые строки/буферы,out_sz>0;
  * sanitize сохраняет ASCII alnum/_,остальное заменяет '_',обрезает до out_sz-1 и ставит NUL.
- * Имена ограничивают очищенный ID 63 байтами; msg_table_name даёт локальное представление history_msg_, peers — peers_. */
+ * Имена ограничивают очищенный ID 63 байтами; chat_history_select возвращает SQL-подзапрос видимой истории. */
 void sanitize_ch_id(const char* ch_id, char* out, size_t out_sz);
-void msg_table_name(const char* ch_id, char* buf, size_t sz);
+#define CHAT_HISTORY_SELECT_MAX 160
+void chat_history_select(const char* channel, char* out, size_t capacity);
 void peers_table_name(const char* ch_id, char* buf, size_t sz);
 
 /* SQL-снимок JSON: fields — собственные свойства объекта без скобок/online/connected.
@@ -165,6 +166,8 @@ struct chat_json_rows {
 int chat_json_channels_read(sqlite3* db, size_t capacity, struct chat_json_rows* out);
 int chat_json_members_read(sqlite3* db, const char* channel, size_t capacity, struct chat_json_rows* out);
 int chat_json_messages_read(sqlite3* db, const char* channel, int count, int offset, char* buf, size_t capacity, size_t* length);
+/* Читает сообщения перед указанным message_id или последние при before=NULL. */
+int chat_json_messages_page(sqlite3* db, const char* channel, int count, const uint8_t* before, char* buf, size_t capacity, size_t* length);
 /* Только uasync: дополнить снимок текущими RAM-статусами; 0/-1, при ошибке buf/length пусты.
  * channel=NULL для списка каналов, канонический ID — для участников; снимок заимствован. */
 int chat_json_rows_render(struct UTUN_INSTANCE* inst, const char* channel, const struct chat_json_rows* rows,

@@ -25,24 +25,21 @@ static int poll_channel(sqlite3* db, const char* channel) {
 
 static int poll_db_error(sqlite3* db, const char* operation, int rc) {
     DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "poll: %s rc=%d: %s", operation, rc,
-        (sqlite3_errcode(db) & 255) == (rc & 255) ? sqlite3_errmsg(db) : sqlite3_errstr(rc)); return -rc;
+        db && (sqlite3_errcode(db) & 255) == (rc & 255) ? sqlite3_errmsg(db) : sqlite3_errstr(rc)); return -rc;
 }
 
 /* Возвращает 1 для отсутствующего сообщения, 0 для найденного, -1 для ошибки.
  * is_poll отдельно отличает обычное сообщение от опроса. БД содержит проверенную подпись. */
-static int poll_target(sqlite3* db, const char* channel, const uint8_t message_id[32],
+int chat_poll_target(sqlite3* db, const char* channel, const uint8_t message_id[32],
         struct chat_poll* poll, int* is_poll) {
     if (poll_channel(db, channel) < 0 || !message_id) return -SQLITE_MISUSE;
     *is_poll = 0;
-    char sql[512], history[96]; snprintf(history, sizeof(history), "history_msg_%s", channel);
-    int exists = db_schema_exists(db, history); if (exists <= 0) return exists < 0 ? exists : 1;
-    snprintf(sql, sizeof(sql), "SELECT CASE WHEN json_valid(CAST(data AS TEXT)) THEN json_extract(CAST(data AS TEXT),'$.ct') END,"
-        "CASE WHEN json_valid(CAST(data AS TEXT)) THEN json_extract(CAST(data AS TEXT),'$.d') END"
-        " FROM history_msg_%s WHERE message_id=?", channel);
     sqlite3_stmt* st = NULL;
-    int step = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
-    if (step == SQLITE_OK) step = sqlite3_bind_blob(st, 1, message_id, 32, SQLITE_STATIC);
-    if (step == SQLITE_OK) step = sqlite3_step(st);
+    int rc = sqlite3_prepare_v2(db, "SELECT json_extract(data,'$.ct'),json_extract(data,'$.d') FROM chat_messages"
+        " WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND message_id=?2 AND hidden=0", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 2, message_id, 32, SQLITE_STATIC);
+    int step = rc ? rc : sqlite3_step(st);
     int result = 0;
     if (step == SQLITE_DONE) result = 1;
     else if (step != SQLITE_ROW) result = -1;
@@ -73,12 +70,21 @@ static int poll_target(sqlite3* db, const char* channel, const uint8_t message_i
 }
 
 /* Семантика ответа не влияет на сохранение подписанных байтов и Merkle-корень. */
-static int poll_answer_allowed(const struct chat_poll* poll, const struct chat_poll_answer* answer) {
+int chat_poll_answer_allowed(const struct chat_poll* poll, const struct chat_poll_answer* answer) {
     if (!answer->count && !answer->custom[0]) return 1;
     if (answer->custom[0] && !poll->allow_custom_answer) return 0;
     if (poll->mode == CHAT_POLL_SINGLE && answer->count + (answer->custom[0] != 0) != 1) return 0;
     for (unsigned i = 0; i < answer->count; i++) if (answer->choices[i] >= poll->option_count) return 0;
     return 1;
+}
+
+int chat_poll_answer_from_cache(uint32_t choices, const char* custom, struct chat_poll_answer* out) {
+    if (!custom || strlen(custom) > CHAT_POLL_CUSTOM_MAX) return -1;
+    memset(out, 0, sizeof(*out));
+    for (unsigned i = 0; i < CHAT_POLL_OPTIONS_MAX; i++)
+        if (choices & (UINT32_C(1) << i)) out->choices[out->count++] = i;
+    strcpy(out->custom, custom);
+    return 0;
 }
 
 int chat_poll_create(struct UTUN_INSTANCE* inst, const char* channel, const struct chat_poll* poll, uint8_t out_id[32]) {
@@ -107,86 +113,85 @@ static int poll_json_answer(struct strbuf* out, const struct chat_poll_answer* a
 
 /* Результаты производны от последних допустимых состояний каждого автора.
  * Чужие неверные ответы сохраняются для сходимости, но не участвуют в подсчёте. */
-int chat_feedback_snapshot(sqlite3* db, const uint8_t self[32], const char* channel, const uint8_t message_id[32],
-        int previous_admission, char** json) {
+static int feedback_snapshot(sqlite3* db, const uint8_t self[32], const char* channel, const uint8_t message_id[32],
+        const uint8_t* after, int details, char** json) {
     if (json) *json = NULL;
-    if (!json || !message_id || poll_channel(db, channel) < 0 || (previous_admission != 0 && previous_admission != 1)
-        || (previous_admission && sqlite3_get_autocommit(db))) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "poll: invalid snapshot arguments"); return -SQLITE_MISUSE;
-    }
-    int archived = db_sync_message_archived(db, channel, message_id);
-    if (archived < 0) return archived;
-    if (archived) {
-        char sql[160]; sqlite3_stmt* st = NULL;
-        snprintf(sql, sizeof(sql), "SELECT feedback_snapshot FROM archive_msg_%s WHERE message_id=?", channel);
-        int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
-        if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, message_id, 32, SQLITE_STATIC);
-        if (rc == SQLITE_OK) rc = sqlite3_step(st);
-        int type = rc == SQLITE_ROW ? sqlite3_column_type(st, 0) : SQLITE_NULL;
-        const char* saved = type == SQLITE_TEXT ? (const char*)sqlite3_column_text(st, 0) : NULL;
-        int code = rc != SQLITE_ROW ? (rc == SQLITE_DONE ? SQLITE_CORRUPT : rc) : type != SQLITE_TEXT ? SQLITE_CORRUPT
-            : !saved ? SQLITE_NOMEM : strlen(saved) != (size_t)sqlite3_column_bytes(st, 0) ? SQLITE_CORRUPT : SQLITE_OK;
-        char* copy = !code ? u_strdup(saved) : NULL;
-        if (!code && !copy) code = SQLITE_NOMEM;
-        int final = sqlite3_finalize(st);
-        if (!copy || rc != SQLITE_ROW || final != SQLITE_OK) {
-            u_free(copy); return poll_db_error(db, "archived snapshot read", code ? code : final);
-        }
-        *json = copy; return 0;
-    }
-    struct chat_poll poll; int is_poll, target = poll_target(db, channel, message_id, &poll, &is_poll);
+    if (!json || poll_channel(db, channel) < 0 || !message_id)
+        return poll_db_error(db, "snapshot arguments", SQLITE_MISUSE);
+    struct chat_poll poll; int is_poll, target = chat_poll_target(db, channel, message_id, &poll, &is_poll);
     if (target < 0) return target;
-    unsigned counts[CHAT_REACTION_COUNT] = {0}, votes[CHAT_POLL_OPTIONS_MAX] = {0}, voters = 0, custom_count = 0;
-    uint8_t mine[CHAT_REACTION_COUNT] = {0}; uint64_t reaction_ver = 0, answer_ver = 0;
+    uint64_t counts[CHAT_REACTION_COUNT] = {0}, votes[CHAT_POLL_OPTIONS_MAX] = {0}, voters = 0, custom_count = 0;
+    int mine = -1;
+    uint64_t reaction_ver = 0, answer_ver = 0;
     struct chat_poll_answer own_answer = {0};
     struct strbuf replies = strbuf_new(), out = strbuf_new();
-    sqlite3_stmt* st = NULL; int result = -1, failure = SQLITE_NOMEM, step;
+    sqlite3_stmt* st = NULL;
+    int result = -1, failure = SQLITE_NOMEM, step;
     if (strbuf_addf(&replies, "[") < 0) goto done;
-    char sql[512];
-    snprintf(sql, sizeof(sql), "SELECT author_ed,kind,ver,data FROM feedback_%s WHERE message_id=? ORDER BY author_ed,kind", channel);
-    int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, message_id, 32, SQLITE_STATIC);
-    if (rc != SQLITE_OK) {
-        failure = rc; goto done;
-    }
-    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
-        int types[4]; for (int col = 0; col < 4; col++) types[col] = sqlite3_column_type(st, col);
-        const uint8_t* author_ed = sqlite3_column_blob(st, 0);
-        uint64_t ver = (uint64_t)sqlite3_column_int64(st, 2);
-        const uint8_t* data = sqlite3_column_blob(st, 3); size_t len = sqlite3_column_bytes(st, 3);
-        int kind = sqlite3_column_int(st, 1);
-        if (types[0] != SQLITE_BLOB || sqlite3_column_bytes(st, 0) != 32 ||
-            types[1] != SQLITE_INTEGER || (kind != CHAT_FEEDBACK_REACTION && kind != CHAT_FEEDBACK_ANSWER) ||
-            types[2] != SQLITE_INTEGER || !ver || ver > INT64_MAX || types[3] != SQLITE_BLOB || len > CHAT_FEEDBACK_DATA_MAX) {
-            DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "poll: corrupt feedback fields ch=%s author=%s kind=%d ver=%llu bytes=%zu",
-                channel, sc_public_key_hex(author_ed, (char[65]){0}), kind, (unsigned long long)ver, len); failure = SQLITE_CORRUPT; goto done;
+    if (!target && self) {
+        struct chat_feedback_record own;
+        int found = chat_feedback_get(db, channel, message_id, self, CHAT_FEEDBACK_REACTION, &own);
+        if (found < 0) { failure = -found; goto done; }
+        if (found) {
+            reaction_ver = own.ver;
+            uint8_t selected[CHAT_REACTION_SELECTED_MAX]; size_t count;
+            if (chat_reactions_decode(own.data, own.data_len, selected, &count)) { failure = SQLITE_CORRUPT; goto done; }
+            if (count) mine = selected[0];
         }
-        if (!author_ed || (len && !data)) { failure = SQLITE_NOMEM; goto done; }
-        const int own = self && !memcmp(author_ed, self, 32);
-        if (kind == CHAT_FEEDBACK_REACTION) {
-            uint8_t ids[CHAT_REACTION_SELECTED_MAX]; size_t count;
-            if (chat_reactions_decode(data, len, ids, &count) < 0) { failure = SQLITE_CORRUPT; goto done; }
-            if (own) reaction_ver = ver;
-            if (!target) for (size_t i = 0; i < count; i++) { counts[ids[i]]++; if (own) mine[ids[i]] = 1; }
-        } else if (kind == CHAT_FEEDBACK_ANSWER) {
+        if (is_poll) {
+            found = chat_feedback_get(db, channel, message_id, self, CHAT_FEEDBACK_ANSWER, &own);
+            if (found < 0) { failure = -found; goto done; }
+            if (found) {
+                answer_ver = own.ver;
+                if (chat_answer_decode(own.data, own.data_len, &own_answer)) { failure = SQLITE_CORRUPT; goto done; }
+            }
+        }
+    }
+    if (!target) {
+        int rc = sqlite3_prepare_v2(db, "SELECT kind,option,count FROM chat_totals"
+            " WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND message_id=?2", -1, &st, NULL);
+        if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
+        if (!rc) rc = sqlite3_bind_blob(st, 2, message_id, 32, SQLITE_STATIC);
+        if (rc) { failure = rc; goto done; }
+        while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+            unsigned option = sqlite3_column_int(st, 1);
+            uint64_t count = (uint64_t)sqlite3_column_int64(st, 2);
+            switch (sqlite3_column_int(st, 0)) {
+            case CHAT_FEEDBACK_REACTION: if (option < CHAT_REACTION_COUNT) counts[option] = count; break;
+            case CHAT_FEEDBACK_ANSWER: if (option < CHAT_POLL_OPTIONS_MAX) votes[option] = count; break;
+            case CHAT_TOTAL_VOTERS: voters = count; break;
+            case CHAT_TOTAL_CUSTOM: custom_count = count; break;
+            }
+        }
+        int final = sqlite3_finalize(st); st = NULL;
+        if (step != SQLITE_DONE || final) { failure = step == SQLITE_DONE ? final : step; goto done; }
+    }
+    char next_author[65] = "";
+    if (is_poll && details) {
+        int rc = sqlite3_prepare_v2(db, "SELECT author_ed,seq,choices,custom FROM chat_poll_answers INDEXED BY chat_poll_answers_active"
+            " WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND message_id=?2"
+            " AND (choices<>0 OR custom<>'') AND author_ed>?3 ORDER BY author_ed LIMIT 65", -1, &st, NULL);
+        if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
+        if (!rc) rc = sqlite3_bind_blob(st, 2, message_id, 32, SQLITE_STATIC);
+        if (!rc) rc = sqlite3_bind_blob(st, 3, after ? after : (const uint8_t*)"", after ? 32 : 0, SQLITE_STATIC);
+        if (rc) { failure = rc; goto done; }
+        unsigned shown = 0;
+        uint8_t last[32];
+        while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+            if (shown == 64) { sc_public_key_hex(last, next_author); step = SQLITE_DONE; break; }
+            const uint8_t* author = sqlite3_column_blob(st, 0);
             struct chat_poll_answer answer;
-            if (chat_answer_decode(data, len, &answer) < 0) { failure = SQLITE_CORRUPT; goto done; }
-            if (own) answer_ver = ver;
-            if (target || !is_poll || !poll_answer_allowed(&poll, &answer)) continue;
-            if (own) own_answer = answer;
-            if (!answer.count && !answer.custom[0]) continue;
-            for (unsigned i = 0; i < answer.count; i++) votes[answer.choices[i]]++;
-            if (answer.custom[0]) custom_count++;
+            if (!author || sqlite3_column_bytes(st, 0) != 32 ||
+                chat_poll_answer_from_cache((uint32_t)sqlite3_column_int64(st, 2), (const char*)sqlite3_column_text(st, 3), &answer)) {
+                failure = SQLITE_CORRUPT; goto done;
+            }
+            memcpy(last, author, 32);
             if (strbuf_addf(&replies, "%s{\"author_id\":\"%s\",\"ver\":%llu,\"answer\":",
-                voters ? "," : "", sc_public_key_hex(author_ed, (char[65]){0}), (unsigned long long)ver) < 0
-                || poll_json_answer(&replies, &answer) < 0 || strbuf_addf(&replies, "}") < 0) goto done;
-            voters++;
+                shown++ ? "," : "", sc_public_key_hex(author, (char[65]){0}), (unsigned long long)sqlite3_column_int64(st, 1)) < 0 ||
+                poll_json_answer(&replies, &answer) < 0 || strbuf_addf(&replies, "}") < 0) goto done;
         }
-    }
-    if (step != SQLITE_DONE) { failure = step; goto done; }
-    rc = sqlite3_finalize(st); st = NULL;
-    if (rc != SQLITE_OK) {
-        failure = rc; goto done;
+        int final = sqlite3_finalize(st); st = NULL;
+        if (step != SQLITE_DONE || final) { failure = step == SQLITE_DONE ? final : step; goto done; }
     }
     char hex[65]; for (unsigned i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", message_id[i]);
     if (strbuf_addf(&replies, "]") < 0 || strbuf_addf(&out,
@@ -196,7 +201,7 @@ int chat_feedback_snapshot(sqlite3* db, const uint8_t self[32], const char* chan
     for (unsigned i = 0; i < CHAT_REACTION_COUNT; i++) if (counts[i]) {
         if (strbuf_addf(&out, "%s{\"id\":%u,\"emoji\":", shown++ ? "," : "", i) < 0
             || strbuf_add_json_string(&out, chat_reaction_emoji(i)) < 0
-            || strbuf_addf(&out, ",\"count\":%u,\"mine\":%s}", counts[i], mine[i] ? "true" : "false") < 0) goto done;
+            || strbuf_addf(&out, ",\"count\":%llu,\"mine\":%s}", (unsigned long long)counts[i], mine == (int)i ? "true" : "false") < 0) goto done;
     }
     if (strbuf_addf(&out, "],\"poll\":") < 0) goto done;
     if (is_poll) {
@@ -207,13 +212,14 @@ int chat_feedback_snapshot(sqlite3* db, const uint8_t self[32], const char* chan
             unsigned percent = voters ? (unsigned)((10000ULL * votes[i] + voters / 2) / voters) : 0;
             if (strbuf_addf(&out, "%s{\"id\":%u,\"text\":", i ? "," : "", i) < 0
                 || strbuf_add_json_string(&out, poll.options[i]) < 0
-                || strbuf_addf(&out, ",\"count\":%u,\"percent\":%u.%02u}", votes[i], percent / 100, percent % 100) < 0) goto done;
+                || strbuf_addf(&out, ",\"count\":%llu,\"percent\":%u.%02u}", (unsigned long long)votes[i], percent / 100, percent % 100) < 0) goto done;
         }
-        if (strbuf_addf(&out, "],\"voters\":%u,\"custom_count\":%u,\"ver\":%llu,\"mine\":",
-            voters, custom_count, (unsigned long long)answer_ver) < 0
+        if (strbuf_addf(&out, "],\"voters\":%llu,\"custom_count\":%llu,\"ver\":%llu,\"mine\":",
+            (unsigned long long)voters, (unsigned long long)custom_count, (unsigned long long)answer_ver) < 0
             || poll_json_answer(&out, &own_answer) < 0
-            || strbuf_addf(&out, ",\"answers\":%s}", strbuf_str(&replies)) < 0) goto done;
+            || strbuf_addf(&out, ",\"answers\":%s,\"answers_next\":\"%s\"}", strbuf_str(&replies), next_author) < 0) goto done;
     } else if (strbuf_addf(&out, "null") < 0) goto done;
+    if (details && strbuf_addf(&out, ",\"details\":true,\"append_answers\":%s", after ? "true" : "false") < 0) goto done;
     if (strbuf_addf(&out, "}") < 0) goto done;
     *json = strbuf_detach(&out); result = 0;
 done:
@@ -223,92 +229,20 @@ done:
     }
     strbuf_free(&replies); strbuf_free(&out);
     if (result < 0) return poll_db_error(db, "snapshot", failure);
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "poll: snapshot read ch=%s self=%s pending=%d voters=%u bytes=%zu",
-        channel, sc_public_key_hex(self, (char[65]){0}), target, voters, strlen(*json));
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "poll: snapshot read ch=%s self=%s pending=%d voters=%llu bytes=%zu",
+        channel, sc_public_key_hex(self, (char[65]){0}), target, (unsigned long long)voters, strlen(*json));
     return 0;
 }
 
-/* Сохраняем диагностику семантики при новом состоянии/получении исходного сообщения. */
-static int poll_check_read(sqlite3* db, const char* channel, const uint8_t message_id[32]) {
-    int archived = db_sync_message_archived(db, channel, message_id);
-    if (archived) return archived < 0 ? -archived : SQLITE_OK;
-    struct chat_poll poll; int is_poll, target = poll_target(db, channel, message_id, &poll, &is_poll);
-    if (target < 0) return SQLITE_ERROR;
-    if (target) {
-        DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "poll: evaluation deferred ch=%s; source message missing", channel); return SQLITE_OK;
-    }
-    char sql[256]; snprintf(sql, sizeof(sql),
-        "SELECT author_ed,ver,data FROM feedback_%s WHERE message_id=? AND kind=2 AND length(data)>0", channel);
-    sqlite3_stmt* st = NULL;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, message_id, 32, SQLITE_STATIC);
-    if (rc != SQLITE_OK) {
-        int final = sqlite3_finalize(st);
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "poll: evaluation query failed ch=%s rc=%d finalize=%d", channel, rc, final); return SQLITE_ERROR;
-    }
-    int step; unsigned accepted = 0, rejected = 0;
-    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
-        struct chat_poll_answer answer;
-        if (chat_answer_decode(sqlite3_column_blob(st, 2), sqlite3_column_bytes(st, 2), &answer) < 0
-            || !is_poll || !poll_answer_allowed(&poll, &answer)) {
-            DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "poll: answer excluded ch=%s author=%s ver=%llu poll=%d mode=%u options=%u custom=%u",
-                channel, sqlite3_column_bytes(st, 0) == 32 ? sc_public_key_hex(sqlite3_column_blob(st, 0), (char[65]){0}) : "-",
-                (unsigned long long)sqlite3_column_int64(st, 1),
-                is_poll, is_poll ? poll.mode : 0, is_poll ? poll.option_count : 0, is_poll ? poll.allow_custom_answer : 0);
-            rejected++;
-        } else accepted++;
-    }
-    int final = sqlite3_finalize(st);
-    if (step != SQLITE_DONE || final != SQLITE_OK) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "poll: evaluation read failed ch=%s step=%d finalize=%d", channel, step, final); return SQLITE_ERROR;
-    }
-    if (accepted || rejected) DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "poll: evaluated ch=%s valid=%u invalid=%u", channel, accepted, rejected);
-    return SQLITE_OK;
-}
-
-struct poll_check_job {
-    struct UTUN_INSTANCE* inst; /* Только guard, work получает лишь channel/message. */
-    uint64_t generation, history;
-    char channel[65];
-    uint8_t message[32];
-};
-static int poll_check_guard(void* data) {
-    struct poll_check_job* job = data;
-    if (!job->generation || job->inst->destroying || !job->inst->chat_content_started || chat_core_generation(job->inst) != job->generation) return 0;
-    struct DB_SYNC_INSTANCE* si = si_find(job->inst, job->channel); struct db_sync_scope scope;
-    return si && !db_sync_scope_snapshot(si, &scope) && scope.instance_id == job->history;
-}
-static int poll_check_work(sqlite3* db, void* data) {
-    struct poll_check_job* job = data; return poll_check_read(db, job->channel, job->message);
-}
-static void poll_check_done(void* data, const struct db_async_result* result) {
-    struct poll_check_job* job = data;
-    if (result->status) DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "poll diagnostic failed ch=%s status=%d rc=%d: %s",
-        job->channel, result->status, result->sqlite_code, result->message);
-}
-static void poll_check_cleanup(void* data) { u_free(data); }
-void chat_feedback_check_message(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t message_id[32]) {
-    if (!inst || !chat_channel_valid(channel) || !message_id) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "poll diagnostic requires channel/message"); return;
-    }
-    if (!db_async_can_write(inst->db_worker)) { poll_check_read(inst->topo_sqlite_db, channel, message_id); return; }
-    struct DB_SYNC_INSTANCE* si = si_find(inst, channel); struct db_sync_scope scope;
-    if (!si || db_sync_scope_snapshot(si, &scope) || !chat_core_generation(inst) || !inst->chat_content_started || inst->destroying) return;
-    struct poll_check_job* job = u_calloc(1, sizeof(*job));
-    if (!job) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "poll diagnostic allocation failed ch=%s", channel); return; }
-    job->inst = inst; job->generation = chat_core_generation(inst);
-    job->history = scope.instance_id;
-    snprintf(job->channel, sizeof(job->channel), "%s", channel); memcpy(job->message, message_id, 32);
-    struct db_async_task task = {.name="poll-check", .mode=DB_ASYNC_READ, .data=job, .guard=poll_check_guard,
-        .work=poll_check_work, .done=poll_check_done, .cleanup=poll_check_cleanup};
-    db_async_run(inst->db_worker, &task);
+int chat_feedback_snapshot(sqlite3* db, const uint8_t self[32], const char* channel, const uint8_t message_id[32], char** json) {
+    return feedback_snapshot(db, self, channel, message_id, NULL, 0, json);
 }
 
 /* Читает поле JSON с его типом. Отсутствующее поле имеет type=NULL. */
 struct poll_execution {
     sqlite3* db; /* Только на время work, обнуляется до done; runtime в SQL не передаётся. */
     const struct member_sync_write_context* identity;
-    int error, status, create, mutating, changed, history_changed, scoped;
+    int error, status, create, mutating, changed, history_changed, scoped, own_syncing;
     struct chat_poll poll;
     struct chat_feedback_record record;
     char channel[65];
@@ -400,7 +334,7 @@ static int poll_command_error(const char* reason, char** result) {
 
 /* Ack резервируется до изменения: отказ последующего чтения не превращает commit в отказ команды. */
 static int poll_committed_snapshot(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t message[32], char* ack, char** result) {
-    if (!chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message, 0, result)) { u_free(ack); return 0; }
+    if (!chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message, result)) { u_free(ack); return 0; }
     char hex[65]; for (unsigned i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", message[i]);
     snprintf(ack, POLL_COMMITTED_ACK_SIZE, "{\"ch\":\"%s\",\"message_id\":\"%s\",\"committed\":true,\"snapshot_pending\":true}", channel, hex);
     DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "poll: command committed ch=%s message=%s; snapshot unavailable, read may be retried", channel, hex);
@@ -487,10 +421,23 @@ static int poll_command_run(struct poll_execution* inst, const char* command, ch
     if (poll_field_text(inst, command, "$.message_id", hex, sizeof(hex), 0) < 0 || strlen(hex) != 64
         || sc_hex_to_binary(hex, message_id, 32) != 0) return poll_command_error("Invalid message ID", result);
     memcpy(inst->message, message_id, 32);
-    if (!strcmp(cmd, "feedback")) {
-        int rc = chat_feedback_snapshot(inst->db, inst->identity->public_key, channel, message_id, 0, result); if (rc < 0) inst->error = -rc; return rc;
+    if (!strcmp(cmd, "feedback") || !strcmp(cmd, "poll_answers")) {
+        int details = !strcmp(cmd, "poll_answers");
+        uint8_t after[32];
+        char cursor[65] = "";
+        if (details && (poll_field_text(inst, command, "$.after", cursor, sizeof(cursor), 1) < 0 ||
+            (*cursor && (strlen(cursor) != 64 || sc_hex_to_binary(cursor, after, 32)))))
+            return poll_command_error("Invalid answer cursor", result);
+        int rc = feedback_snapshot(inst->db, inst->identity->public_key, channel, message_id, *cursor ? after : NULL, details, result);
+        if (rc < 0) inst->error = -rc;
+        return rc;
     }
-    struct chat_poll poll; int is_poll, target = poll_target(inst->db, channel, message_id, &poll, &is_poll);
+    if (inst->own_syncing) {
+        inst->error = SQLITE_BUSY;
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "feedback deferred by own journal check ch=%s", channel);
+        return poll_command_error("Checking own journal", result);
+    }
+    struct chat_poll poll; int is_poll, target = chat_poll_target(inst->db, channel, message_id, &poll, &is_poll);
     if (target < 0) inst->error = -target;
     if (target != 0) return poll_command_error("Message is not available", result);
     uint8_t data[CHAT_FEEDBACK_DATA_MAX]; int bytes, kind;
@@ -501,7 +448,7 @@ static int poll_command_run(struct poll_execution* inst, const char* command, ch
         if (n < 0 || poll_field_text(inst, command, "$.custom", answer.custom, sizeof(answer.custom), 1) < 0)
             return poll_command_error("Invalid answer", result);
         answer.count = n; bytes = chat_answer_encode(&answer, data, sizeof(data)); kind = CHAT_FEEDBACK_ANSWER;
-        if (!poll_answer_allowed(&poll, &answer)) return poll_command_error("Answer violates poll rules", result);
+        if (!chat_poll_answer_allowed(&poll, &answer)) return poll_command_error("Answer violates poll rules", result);
     } else if (!strcmp(cmd, "react")) {
         uint8_t ids[CHAT_REACTION_SELECTED_MAX]; size_t count = 0;
         int clear = poll_field_bool(inst, command, "$.clear", 0); if (clear < 0) return poll_command_error("Invalid clear flag", result);
@@ -555,7 +502,9 @@ int chat_feedback_command(struct UTUN_INSTANCE* inst, const char* command, char*
     if (!sqlite3_get_autocommit(db)) return poll_command_error("External transaction", result);
     char* ack = u_malloc(POLL_COMMITTED_ACK_SIZE); if (!ack) return poll_command_error("Out of memory before command", result);
     struct member_sync_write_context identity = {0}; poll_context_identity(inst, &identity);
-    struct poll_execution execution = {.db=db,.identity=&identity};
+    char channel[65] = {0};
+    json_flat_get(command, "ch", channel, sizeof(channel));
+    struct poll_execution execution = {.db=db,.identity=&identity,.own_syncing=db_sync_own_syncing(inst, channel)};
     int rc = sqlite3_exec(db, "BEGIN IMMEDIATE /* feedback command */", NULL, NULL, NULL), owned = !rc;
     if (!rc) rc = poll_command_run(&execution, command, result);
     if (!rc && !execution.error) rc = sqlite3_exec(db, "COMMIT /* feedback command */", NULL, NULL, NULL);
@@ -603,6 +552,12 @@ static void poll_job_free(void* data) {
     struct poll_job* job = data; if (--job->refs) return;
     OPENSSL_cleanse(&job->identity, sizeof(job->identity)); u_free(job->json); u_free(job);
 }
+static int poll_command_guard(void* data) {
+    struct poll_job* job = data;
+    if (!poll_job_current(job)) return 0;
+    job->sql.own_syncing = db_sync_own_syncing(job->inst, job->sql.channel);
+    return 1;
+}
 static void poll_job_finish(struct poll_job* job, int status, int code) {
     if (job->finished++) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback completion repeated"); return; }
     if (status) DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "feedback command failed ch=%s status=%d rc=%d committed=%d",
@@ -617,7 +572,7 @@ static void poll_job_finish(struct poll_job* job, int status, int code) {
 }
 static int poll_job_work(sqlite3* db, void* data) {
     struct poll_job* job = data;
-    if (job->snapshot) { int rc = chat_feedback_snapshot(db, job->identity.public_key, job->sql.channel, job->sql.message, 0, &job->json); return rc < 0 ? -rc : rc; }
+    if (job->snapshot) { int rc = chat_feedback_snapshot(db, job->identity.public_key, job->sql.channel, job->sql.message, &job->json); return rc < 0 ? -rc : rc; }
     job->sql.db = db; job->sql.status = poll_command_run(&job->sql, job->command, &job->json); job->sql.db = NULL; return job->sql.error;
 }
 static void poll_job_done(void* data, const struct db_async_result* result);
@@ -660,6 +615,16 @@ static void poll_job_done(void* data, const struct db_async_result* result) {
     if (job->sql.changed) chat_feedback_publish(job->inst, job->sql.channel, &job->sql.record, job->sql.history_changed);
     poll_job_snapshot(job);
 }
+static void poll_command_start(void* data, int resume) {
+    struct poll_job* job = data;
+    if (!resume) {
+        poll_job_finish(job, -1, SQLITE_ABORT);
+        poll_job_free(job);
+        return;
+    }
+    db_async_run(job->inst->db_worker, &(struct db_async_task){.name="feedback-command",.mode=DB_ASYNC_WRITE,.data=job,
+        .guard=poll_command_guard,.work=poll_job_work,.done=poll_job_done,.cleanup=poll_job_free});
+}
 void chat_feedback_command_submit(struct UTUN_INSTANCE* inst, const char* command, chat_feedback_command_done_fn done, void* arg) {
     struct chat_feedback_command_result failure = {.status=-1,.sqlite_code=SQLITE_MISUSE,.json="{\"error\":\"Interaction unavailable\"}"};
     if (!done) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback submit requires completion"); return; }
@@ -675,8 +640,10 @@ void chat_feedback_command_submit(struct UTUN_INSTANCE* inst, const char* comman
     strcpy(job->command, command); json_flat_get(command, "ch", job->sql.channel, sizeof(job->sql.channel));
     struct DB_SYNC_INSTANCE* si = si_find(inst, job->sql.channel); struct db_sync_scope scope;
     if (si && !db_sync_scope_snapshot(si, &scope)) job->history = scope.instance_id;
-    db_async_run(inst->db_worker, &(struct db_async_task){.name="feedback-command",.mode=DB_ASYNC_WRITE,.data=job,
-        .guard=poll_job_current,.work=poll_job_work,.done=poll_job_done,.cleanup=poll_job_free});
+    char cmd[24] = {0}; json_flat_get(command, "cmd", cmd, sizeof(cmd));
+    int deferred = !strcmp(cmd, "react") || !strcmp(cmd, "vote")
+        ? db_sync_own_defer(inst, job->sql.channel, poll_command_start, job) : 0;
+    if (deferred <= 0) poll_command_start(job, deferred == 0);
 }
 
 /* Ответ UI асинхронен: успех/ошибка и исходный request_id всегда идут вместе. */

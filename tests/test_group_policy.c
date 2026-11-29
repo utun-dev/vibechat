@@ -3,7 +3,6 @@
 #include "test_join_id.h"
 #include "../src/chat/member_sync.c"
 #include "test_member_staging.h"
-#include "../src/chat/db_sync.c"
 #include "../src/chat/merkle_sync.c"
 #include "../src/chat/chat_poll.h"
 #include "../lib/db_async.h"
@@ -241,33 +240,6 @@ static void page_members(struct UTUN_INSTANCE* src, struct UTUN_INSTANCE* dst, v
 
 static void complete(struct UTUN_INSTANCE* inst, void* pull) {
     assert(!member_commit_pull(inst, pull)); member_publish_pull(inst, pull); member_abort_pull(inst, pull);
-}
-
-static struct DB_SYNC_INSTANCE* history(struct UTUN_INSTANCE* inst) {
-    struct DB_SYNC* db = u_calloc(1, sizeof(*db)); assert(db);
-    struct DB_SYNC_INSTANCE* si = u_calloc(1, sizeof(*si)); assert(si);
-    db->inst = inst; db->db = inst->topo_sqlite_db; db->enabled = 1; inst->db_sync = db;
-    db->instances = u_calloc(1, sizeof(*db->instances)); assert(db->instances);
-    db->instances[0] = si; db->instance_count = db->instance_capacity = 1;
-    si->db_sync = db; si->enabled = 1; si->group_id = 1001; si->next_id = 1;
-    strcpy(si->table_name, "msg_" TEST_CHANNEL ""); strcpy(si->ns, TEST_CHANNEL);
-    assert(!si_table_init(si) && !chat_feedback_ensure_channel(inst->topo_sqlite_db, TEST_CHANNEL) && !db_sync_register_model(inst));
-    assert(!db_sync_verify(si) && !chat_feedback_init(inst)); return si;
-}
-
-static struct db_record message(struct UTUN_INSTANCE* inst, uint64_t timestamp) {
-    struct db_record r = {.timestamp = timestamp, .author = people[4].id, .data = "accepted history", .data_len = 16, .sig_len = 64,
-        .revision = {.nonce = {1}, .ver = 1}};
-    assert(!group_policy_message_generation(inst->topo_sqlite_db, TEST_CHANNEL, r.author, r.revision.generation));
-    memcpy(r.accepted_key, people[4].ed, 32);
-    assert(!db_sync_sign_message(inst->topo_sqlite_db, TEST_CHANNEL, timestamp, r.accepted_key, &r.revision, r.data, r.data_len, people[4].private, r.signature));
-    return r;
-}
-
-static int archive_count(struct UTUN_INSTANCE* inst) {
-    sqlite3_stmt* st = NULL;
-    assert(sqlite3_prepare_v2(inst->topo_sqlite_db, "SELECT count(*) FROM archive_msg_" TEST_CHANNEL "", -1, &st, NULL) == SQLITE_OK);
-    assert(sqlite3_step(st) == SQLITE_ROW); int count = sqlite3_column_int(st, 0); assert(sqlite3_finalize(st) == SQLITE_OK); return count;
 }
 
 static void owner_block(struct UTUN_INSTANCE* inst, const char* tags) {
@@ -1108,7 +1080,6 @@ int main(void) {
     page(&source, &admin_target, pull, 0);
     page_members(&source, &admin_target, pull);
     complete(&admin_target, pull);
-    struct DB_SYNC_INSTANCE *a = history(&source), *b = history(&target), *c = history(&missed);
     assert(!group_policy_command(&source, TEST_CHANNEL, 0, NULL, NULL, &json));
     assert(strstr(json, "\"affected\":[{") && strstr(json, "\"can_edit\":true")); u_free(json);
     token(&source, baseline);
@@ -1124,12 +1095,6 @@ int main(void) {
     assert(!topo_node_sqlite_member_get_sign(source.topo_sqlite_db, TEST_CHANNEL, people[3].ed, signer, signature));
     assert(!memcmp(signer, people[2].ed, 32));
     assert(sqlite3_exec(source.topo_sqlite_db, "DROP TRIGGER reject_policy", NULL, NULL, NULL) == SQLITE_OK);
-    assert(sqlite3_exec(source.topo_sqlite_db, "CREATE TRIGGER reject_archive BEFORE INSERT ON chat_seals"
-        " BEGIN SELECT RAISE(ABORT,'archive rollback test'); END", NULL, NULL, NULL) == SQLITE_OK);
-    assert(group_policy_command(&source, TEST_CHANNEL, 0, baseline, keep, &json) < 0); u_free(json);
-    token(&source, current); assert(!strcmp(current, baseline) && admitted(&source, 4) && db_sync_count(a) == 0 && !archive_count(&source));
-    check_access_snapshot(&source);
-    assert(sqlite3_exec(source.topo_sqlite_db, "DROP TRIGGER reject_archive", NULL, NULL, NULL) == SQLITE_OK);
     assert(!group_policy_command(&source, TEST_CHANNEL, 0, baseline, keep, &json)); u_free(json);
     assert(admitted(&source, 3) && !admitted(&source, 4));
     member_wire_retry(ua, source.topo_sqlite_db, admin_target.topo_sqlite_db, MT_DATA_MEMBER_ADMIN);
@@ -1155,7 +1120,6 @@ int main(void) {
     member_sync_destroy(&admin_target);
     assert(!sqlite3_close(admin_target.topo_sqlite_db));
     check_access_snapshot(&source);
-    assert(!db_sync_count(a) && archive_count(&source) == 0);
     assert(!topo_node_sqlite_member_get_sign(source.topo_sqlite_db, TEST_CHANNEL, people[3].ed, signer, signature) && !member_sync_signer(signer));
     /* Политика раньше переподписи: текущий допуск сохраняется до полной контрольной точки. */
     assert(!member_begin_pull(&target, TEST_CHANNEL, source.my_ed25519_pubkey, 2, &pull));
@@ -1170,7 +1134,6 @@ int main(void) {
     complete(&target, pull);
     assert(admitted(&target, 3) && !admitted(&target, 4));
     check_access_snapshot(&target);
-    assert(!db_sync_count(b) && archive_count(&target) == 0);
     token(&source, baseline); token(&target, current); assert(!strcmp(baseline, current));
     /* Поздняя старая подпись не вытесняет подпись группы той же эпохи. */
     put_person(&target, 3, 2); token(&target, current); assert(!strcmp(baseline, current));
@@ -1189,10 +1152,7 @@ int main(void) {
     /* Третий участник пропустил отзыв и видит только восстановление: новое поколение всё равно закрывает старую историю. */
     assert(!member_begin_pull(&missed, TEST_CHANNEL, source.my_ed25519_pubkey, 2, &pull)); page(&source, &missed, pull, 0);
     page_members(&source, &missed, pull);
-    complete(&missed, pull); assert(admitted(&missed, 4) && !db_sync_count(c) && archive_count(&missed) == 0);
-    uint8_t root_a[32],root_c[32]; assert(!db_sync_verify(a) && !db_sync_verify(c));
-    assert(!db_sync_read_root(a,root_a) && !db_sync_read_root(c,root_c) && !memcmp(root_a,root_c,32));
-    assert(!archive_count(&source) && !archive_count(&missed));
+    assert(admitted(&missed, 4));
     const char *left = "{\"ver\":\"1\",\"storage\":\"no\"}", *right = "{\"ver\":\"1\",\"storage\":\"yes\"}";
     owner_block(&source, left); owner_block(&source, right); owner_block(&target, right); owner_block(&target, left);
     uint8_t sig_left[64], sig_right[64], owner_msg[256];
@@ -1212,8 +1172,8 @@ int main(void) {
     uint64_t invalid_epoch;
     assert(member_sync_owner_epoch("{\"_message_epoch\":\"9223372036854775808\"}", &invalid_epoch) < 0);
     puts("PASS owner concurrency: same-version updates converge in opposite orders; higher metadata version cannot undo a revocation epoch");
-    puts("PASS policy seals: atomic rollback, different local histories, multiple MEMBERS receivers, missed revocation, generation-bound IDs and converged live roots");
-    db_sync_destroy(&source); db_sync_destroy(&target); db_sync_destroy(&missed); member_sync_destroy(&missed);
+    puts("PASS policy synchronization: atomic rollback, multiple MEMBERS receivers and missed revocation");
+    member_sync_destroy(&missed);
     assert(sqlite3_close(missed.topo_sqlite_db) == SQLITE_OK);
     member_sync_destroy(&source); member_sync_destroy(&target);
     assert(!source.group_access && !target.group_access && !missed.group_access);

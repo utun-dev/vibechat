@@ -24,6 +24,8 @@ import com.utun.chat.headless.HeadlessService
 import com.utun.chat.data.AppLanguage
 import com.utun.chat.data.StartupIssue
 import com.utun.chat.data.StartupFailure
+import com.utun.chat.data.OwnJournalReview
+import org.json.JSONObject
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,6 +46,32 @@ object AppEventHandler : ChatEventCallback {
     val events: SharedFlow<Pair<Int, ByteArray?>> = _events
     private val _startupFailure = MutableStateFlow<StartupFailure?>(null)
     val startupFailure = _startupFailure.asStateFlow() // Сохраняется и при запуске без Activity.
+    private val _ownReview = MutableStateFlow<OwnJournalReview?>(null)
+    val ownReview = _ownReview.asStateFlow()
+
+    fun decideOwnReview(confirmed: Boolean) {
+        val shown = _ownReview.value ?: return
+        if (shown.waiting) return
+        val accepted = NativeLib.ownJournalReview(if (confirmed) 1 else 2, shown.channel, shown.first, shown.through)
+        _ownReview.value = shown.copy(waiting = accepted, failed = !accepted)
+    }
+
+    private fun onOwnReview(data: ByteArray?) {
+        val json = JSONObject(requireNotNull(data).decodeToString())
+        when (json.getString("state")) {
+            "review" -> {
+                val page = OwnJournalReview.decode(json)
+                if (_ownReview.value?.waiting != true || _ownReview.value?.copy(waiting = false, failed = false) != page)
+                    _ownReview.value = page
+            }
+            "idle" -> _ownReview.value = null
+            "error" -> _ownReview.value = _ownReview.value?.copy(waiting = false, failed = true)
+            "blocked" -> {
+                _ownReview.value = null
+                _startupFailure.value = StartupFailure(AppLanguage.text(R.string.own_review_key_blocked), "", StartupIssue.COMPROMISED_KEY)
+            }
+        }
+    }
 
     /** Вызывается только явной кнопкой диалога. Принятая операция переживает закрытие Activity. */
     fun recreateStartupDatabase(afterStop: () -> Unit) {
@@ -96,7 +124,7 @@ object AppEventHandler : ChatEventCallback {
                 HeadlessService.stopAndJoin()
                 val directory = withContext(Dispatchers.IO) { provider.getString("db.path") ?: app.filesDir.absolutePath }
                 check(pending.directory.isEmpty() || pending.directory == directory) { "Active profile directory changed" }
-                if (pending.issue == StartupIssue.INVALID_KEY) {
+                if (pending.canReplaceKey) {
                     val result = NativeLib.replaceStoppedKeys(directory)
                     check(result >= 0) { AppLanguage.text(R.string.startup_key_write_failed) }
                     pending = pending.copy(directory = directory, issue = StartupIssue.KEY_SAVED)
@@ -134,7 +162,10 @@ object AppEventHandler : ChatEventCallback {
                 deliver("BLE") { com.utun.chat.data.BleRadio.applySettings() }
                 deliver("phone") { com.utun.chat.data.PhoneStateMonitor.refresh() }
                 deliver("service") { com.utun.chat.headless.HeadlessService.onCoreStarted() }
+                deliver("own journal review") { NativeLib.ownJournalReview(0) }
             }
+            if (type == 82) deliver("own journal review") { onOwnReview(data) }
+            if (type == 13) _ownReview.value = null
             if (type == 75) deliver("startup failure") {
                 val failure = StartupFailure.decode(data)
                 if (failure == null) LogManager.addLog("ERROR", "Startup", "Invalid failure payload bytes=${data?.size}; recreation disabled")

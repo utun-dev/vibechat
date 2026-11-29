@@ -37,6 +37,22 @@ class MemberRepositoryTest {
         assertNull(parseMemberWire(bytes.copyOf(MEMBER_WIRE_SIZE - 1)))
     }
 
+    @Test fun deviceTypeIsDecodedIndependentlyOfConnectionAndReplacedByUpdates() {
+        val repo = repository()
+        val channel = key(0x12)
+        val offline = row(1, online = false, up = 0).also { it[281] = 2 }
+        repo.onEvent(23, event(channel, offline))
+        assertFalse(repo.member(channel, key(1))!!.online)
+        assertEquals(MemberDeviceType.PHONE, repo.member(channel, key(1))!!.deviceType)
+
+        val online = row(1).also { it[281] = 1 }
+        repo.onEvent(24, event(channel, online, full = false))
+        assertEquals(MemberDeviceType.DESKTOP, repo.member(channel, key(1))!!.deviceType)
+        online[281] = 0xff.toByte()
+        repo.onEvent(24, event(channel, online, full = false))
+        assertNull(repo.member(channel, key(1))!!.deviceType)
+    }
+
     @Test fun linkingOnlyAcceptsLiveBgpPeersOutsideDeviceGroups() {
         val peer = ChatMember(name = "Peer", online = true, bgpUp = true, ed25519 = "07".repeat(32))
         assertTrue(peer.canLinkAsMyDevice)

@@ -81,6 +81,8 @@ private slots:
             {CHAT_CONNECT_INVITE_DENIED, "You do not have permission to invite members to this group. Ask the owner or an administrator.",
                 "У вас нет права приглашать участников в эту группу. Обратитесь к владельцу или администратору."},
             {CHAT_CONNECT_SERVER_KEY, "The server access key is invalid or has changed.", "Ключ доступа к серверу неверен или был изменён."},
+            {CHAT_CONNECT_LOCAL_SOCKETS_HIDDEN, "Could not create a link through this node. “Hide my sockets” is enabled in Network settings.",
+                "Не удалось создать ссылку через этот узел. В настройках сети включено «Скрывать мои сокеты»."},
             {12345, "Could not complete the request.", "Не удалось выполнить запрос."}
         };
         for (bool offer : {false, true}) for (bool immediate : {false, true})

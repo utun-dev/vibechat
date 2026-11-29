@@ -237,7 +237,7 @@ static int hc_parse_request(sqlite3* db, const char* json, struct hc_request* re
         }
         if (!strcmp(key, "offset") && field->integer < 0) { rc = SQLITE_RANGE; break; }
         const struct { const char* key; size_t size; } limits[] = {
-            {"cmd",32},{"ch",65},{"name",128},{"data",4096},{"content_type",32},{"path",1024},
+            {"cmd",32},{"ch",65},{"before",65},{"name",128},{"data",4096},{"content_type",32},{"path",1024},
             {"link",INVITE_LINK_MAX},{"node_id",32},{"call_id",32},{"conv_id",64},{"pubkey",65},{"ed25519",65},{"addr",128}
         };
         for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) if (!strcmp(key, limits[i].key) &&
@@ -612,6 +612,8 @@ struct hc_query_sql {
     enum hc_query_kind kind;          /* Тип зафиксирован до READ. */
     char channel[65];                 /* Собственный канонический ID, пуст для channels. */
     int count, offset;
+    uint8_t before[32];
+    int has_before;
     struct chat_json_rows rows;       /* SQL-свойства; живые статусы добавляет done. */
     char json[RECV_BUF_SIZE];
     size_t length;
@@ -626,7 +628,8 @@ static int hc_query_work(sqlite3* db, void* arg) {
     struct hc_query_sql* sql = arg;
     if (sql->kind == HC_CHANNELS) return chat_json_channels_read(db, sizeof(sql->json), &sql->rows);
     if (sql->kind == HC_MEMBERS) return chat_json_members_read(db, sql->channel, sizeof(sql->json), &sql->rows);
-    return chat_json_messages_read(db, sql->channel, sql->count, sql->offset, sql->json, sizeof(sql->json), &sql->length);
+    return chat_json_messages_page(db, sql->channel, sql->count, sql->has_before ? sql->before : NULL,
+        sql->json, sizeof(sql->json), &sql->length);
 }
 static int hc_query_guard(void* arg) {
     struct hc_query_job* job = arg; return !job->client->closing && job->client->hc->running && job->client->query == job;
@@ -734,9 +737,7 @@ static void hc_group_done(void* data, const struct db_async_result* result) {
         if (job->info.access) { group_policy_snapshot_publish(inst, job->info.access); job->info.access = NULL; }
         if (job->info.changed && hc_group_guard(job)) group_info_publish(inst, job->reply.sql.channel);
     } else if (job->writing && !job->policy.status) {
-        struct group_policy_update* admission = job->policy.admission; job->policy.admission = NULL;
-        group_policy_publish(inst, admission);
-        if (hc_group_guard(job)) merkle_sync_changed(inst, MT_DATA_MEMBERS, job->reply.sql.channel);
+        group_policy_command_committed(inst, &job->policy);
     }
     hc_query_publish(&job->reply, failed, job->result, job->result ? strlen(job->result) : 0);
 }
@@ -788,6 +789,13 @@ static void hc_handle_query(struct headless_client* cli, int id, enum hc_query_k
     }
     job->client = cli; job->id = id; job->sql.kind = kind; memcpy(job->sql.channel, channel, sizeof(channel));
     job->sql.count = json_get_int(cli, "count", 20); job->sql.offset = json_get_int(cli, "offset", 0);
+    char before[65];
+    if (kind == HC_MESSAGES && !json_get_str(cli, "before", before, sizeof(before))) {
+        if (strlen(before) != 64 || sc_hex_to_binary(before, job->sql.before, sizeof(job->sql.before))) {
+            u_free(job); send_response(cli, id, NULL, "invalid 'before' message ID"); return;
+        }
+        job->sql.has_before = 1;
+    }
     cli->refs++; cli->query = job; struct UTUN_INSTANCE* inst = cli->hc->inst;
     if (kind == HC_CONVERSATIONS || kind == HC_DM_MESSAGES) {
         dm_json_read(inst, &(struct dm_json_query){.conv=kind == HC_DM_MESSAGES ? job->sql.channel : NULL,
@@ -1443,7 +1451,7 @@ static void hc_handle_command(struct headless_client* cli, const char* json) {
         send_response(cli, id, result, result ? NULL : "group policy unavailable"); u_free(result); goto done;
     }
     if (!strcmp(cmd, "poll_create") || !strcmp(cmd, "vote") || !strcmp(cmd, "react")
-        || !strcmp(cmd, "feedback") || !strcmp(cmd, "reaction_catalog")) {
+        || !strcmp(cmd, "feedback") || !strcmp(cmd, "poll_answers") || !strcmp(cmd, "reaction_catalog")) {
         hc_handle_feedback(cli, id, json); goto done;
     }
     if (!strncmp(cmd, "devgroup_", 9)) { hc_handle_devgroup(cli, id, cmd); goto done; }

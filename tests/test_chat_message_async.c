@@ -52,18 +52,18 @@ int __wrap_sqlite3_prepare_v2(sqlite3* db, const char* sql, int bytes, sqlite3_s
     if (forbid_owner_sql && pthread_equal(owner, pthread_self()))
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "unexpected owner SQL db=%p: %.220s", (void*)db, sql);
     assert(!forbid_owner_sql || !pthread_equal(owner, pthread_self()));
-    if (strstr(sql, "INSERT INTO \"msg_") && take(1)) return SQLITE_BUSY;
-    if (strstr(sql, "INSERT INTO \"msg_") && take(3)) return SQLITE_IOERR;
+    if (strstr(sql, "INSERT INTO chat_messages") && take(1)) return SQLITE_BUSY;
+    if (strstr(sql, "INSERT INTO chat_messages") && take(3)) return SQLITE_IOERR;
     if (strstr(sql, "INSERT OR REPLACE INTO local_identity") && take(6)) return SQLITE_BUSY;
     if (strstr(sql, "SELECT adm_tags,adm_tags_sig") && take(7)) return SQLITE_BUSY;
     if (strstr(sql, "SELECT adm_tags,adm_tags_sig") && take(8)) return SQLITE_IOERR;
     if (strstr(sql, "SELECT x25519_pubkey,ed25519_pubkey,node_id FROM peers_") && take(4)) return SQLITE_IOERR;
     if (strstr(sql, "SELECT x25519_pubkey,ed25519_pubkey,node_id FROM peers_") && take(5)) return SQLITE_CORRUPT;
-    if (strstr(sql, "SELECT archived FROM history_msg_") && take(9)) return SQLITE_BUSY;
-    if (strstr(sql, "SELECT message_id,author_ed,kind,ver,data,signature FROM feedback_") && take(10)) return SQLITE_BUSY;
+    if (strstr(sql, "UPDATE chat_message_local") && take(9)) return SQLITE_BUSY;
+    if (strstr(sql, "SELECT seq,emoji FROM chat_reactions") && take(10)) return SQLITE_BUSY;
     if (strstr(sql, "SELECT json_valid(?1)") && take(11)) return SQLITE_IOERR;
     if (strstr(sql, "SELECT json_valid(?1)") && take(12)) return SQLITE_BUSY;
-    if (strstr(sql, "SELECT author_ed,kind,ver,data FROM feedback_") && take(13)) return SQLITE_BUSY;
+    if (strstr(sql, "SELECT kind,option,count FROM chat_totals") && take(13)) return SQLITE_BUSY;
     if (strstr(sql, "SELECT channel_id FROM channels WHERE EXISTS") && take(14)) return SQLITE_BUSY;
     if (strstr(sql, "SELECT channel_id FROM channels WHERE EXISTS") && take(15)) return SQLITE_IOERR;
     if (strstr(sql, "SELECT channel_id FROM channels WHERE EXISTS") && __atomic_load_n(&hold_scan, __ATOMIC_SEQ_CST)) {
@@ -126,7 +126,7 @@ struct member_probe { char channel[65]; uint64_t node; int version; };
 struct attrs_probe { char channel[65], json[1024]; uint8_t message[32], signature[64]; uint64_t timestamp; int64_t id; };
 static int attrs_probe_work(sqlite3* db, void* data) {
     struct attrs_probe* probe = data; sqlite3_stmt* st = NULL; char sql[192];
-    snprintf(sql, sizeof(sql), "SELECT timestamp,author_signature,local_attrs,id FROM history_msg_%s WHERE message_id=?", probe->channel);
+    snprintf(sql, sizeof(sql), "SELECT timestamp,author_signature,local_attrs,id FROM chat_history WHERE group_id=x'%s' AND message_id=?", probe->channel);
     assert(!sqlite3_prepare_v2(db, sql, -1, &st, NULL) && !sqlite3_bind_blob(st, 1, probe->message, 32, SQLITE_STATIC));
     assert(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_bytes(st, 1) == 64);
     probe->timestamp = (uint64_t)sqlite3_column_int64(st, 0);
@@ -234,7 +234,7 @@ static void ignore(void* data, const struct db_async_result* result) { (void)dat
 struct replacement { struct UTUN_INSTANCE* inst; struct db_sync_bootstrap prepared; char channel[65]; };
 static int prepare_history(sqlite3* db, void* data) {
     struct replacement* replacement = data;
-    return db_sync_instance_prepare(db, replacement->prepared.table, replacement->prepared.channel, &replacement->prepared);
+    return db_sync_instance_prepare(db, replacement->prepared.channel, &replacement->prepared);
 }
 static void replace_history(void* data, const struct db_async_result* result) {
     struct replacement* replacement = data; assert(!result->status);
@@ -266,7 +266,7 @@ static void bootstrap_done(void* data, const struct db_async_result* result) {
 static void media_saved(void* data, int success) { assert(*(int*)data == -1); *(int*)data = success; }
 static int manual_probe(sqlite3* db, void* data) {
     struct attrs_probe* probe = data; sqlite3_stmt* st = NULL; char sql[256];
-    snprintf(sql, sizeof(sql), "SELECT message_id FROM msg_%s WHERE json_extract(CAST(data AS TEXT),'$.ct')='application/octet-stream'", probe->channel);
+    snprintf(sql, sizeof(sql), "SELECT message_id FROM chat_history WHERE group_id=x'%s' AND json_extract(CAST(data AS TEXT),'$.ct')='application/octet-stream'", probe->channel);
     assert(!sqlite3_prepare_v2(db, sql, -1, &st, NULL) && sqlite3_step(st) == SQLITE_ROW && sqlite3_column_bytes(st, 0) == 32);
     memcpy(probe->message, sqlite3_column_blob(st, 0), 32); int rc = sqlite3_finalize(st); return rc ? rc : attrs_probe_work(db, probe);
 }
@@ -279,7 +279,7 @@ struct media_recovery_fixture {
 static int unindex_media(sqlite3* db, void* data) {
     struct media_recovery_fixture* fixture = data;
     char sql[256];
-    snprintf(sql, sizeof(sql), "SELECT json_extract(CAST(data AS TEXT),'$.d') FROM msg_%s WHERE json_extract(CAST(data AS TEXT),'$.ct')='application/octet-stream'",
+    snprintf(sql, sizeof(sql), "SELECT json_extract(CAST(data AS TEXT),'$.d') FROM chat_history WHERE group_id=x'%s' AND json_extract(CAST(data AS TEXT),'$.ct')='application/octet-stream'",
         fixture->channel);
     sqlite3_stmt* st = NULL;
     assert(!sqlite3_prepare_v2(db, sql, -1, &st, NULL) && sqlite3_step(st) == SQLITE_ROW);
@@ -306,12 +306,12 @@ static int recovered_media(sqlite3* db, void* data) {
 
 static int media_probe(sqlite3* db, void* data) {
     const char* channel = data; char sql[512]; sqlite3_stmt* st = NULL;
-    snprintf(sql, sizeof(sql), "SELECT json_extract(local_attrs,'$.st'),json_extract(local_attrs,'$.fp') FROM msg_%s"
-        " WHERE json_extract(CAST(data AS TEXT),'$.ct')='application/octet-stream'", channel);
+    snprintf(sql, sizeof(sql), "SELECT json_extract(local_attrs,'$.st'),json_extract(local_attrs,'$.fp') FROM chat_history WHERE group_id=x'%s'"
+        " AND json_extract(CAST(data AS TEXT),'$.ct')='application/octet-stream'", channel);
     assert(!sqlite3_prepare_v2(db, sql, -1, &st, NULL) && sqlite3_step(st) == SQLITE_ROW);
     assert(!strcmp((const char*)sqlite3_column_text(st, 0), "fl") && strlen((const char*)sqlite3_column_text(st, 1)) == 36 && !strcmp((const char*)sqlite3_column_text(st, 1) + 32, ".bin"));
     assert(sqlite3_step(st) == SQLITE_DONE && !sqlite3_finalize(st));
-    snprintf(sql, sizeof(sql), "DELETE FROM msg_%s WHERE json_extract(CAST(data AS TEXT),'$.ct')='application/octet-stream'", channel);
+    snprintf(sql, sizeof(sql), "DELETE FROM chat_messages WHERE group_id=x'%s' AND json_extract(data,'$.ct')='application/octet-stream'", channel);
     return sqlite3_exec(db, sql, NULL, NULL, NULL);
 }
 static void media_case(struct UTUN_INSTANCE* inst, const char* channel, const char* directory) {
@@ -413,15 +413,15 @@ int main(void) {
     legacy_reply=(struct reply){0}; chat_core_submit_message_async(inst,&legacy_req,saved,&legacy_reply);
     assert(legacy_reply.calls==1 && legacy_reply.result.committed && legacy_reply.result.ver==4);
     char deleted_sql[256]; snprintf(deleted_sql,sizeof(deleted_sql),
-        "SELECT json_extract(CAST(data AS TEXT),'$.deleted'),length(json_extract(CAST(data AS TEXT),'$.d')) FROM msg_%s",channel);
+        "SELECT json_extract(CAST(data AS TEXT),'$.deleted'),length(json_extract(CAST(data AS TEXT),'$.d')) FROM chat_history WHERE group_id=x'%s'",channel);
     assert(!sqlite3_prepare_v2(legacy,deleted_sql,-1,&st,NULL) && sqlite3_step(st)==SQLITE_ROW);
     assert(sqlite3_column_int(st,0)==1 && sqlite3_column_int(st,1)==0); assert(!sqlite3_finalize(st)); st=NULL;
-    char sql[512], table[80]; snprintf(table, sizeof(table), "msg_%s", channel);
-    snprintf(sql, sizeof(sql), "DELETE FROM %s;DELETE FROM chat_heads;DELETE FROM chat_seals;DELETE FROM chat_effects;DELETE FROM member_faults;DELETE FROM member_log;DELETE FROM member_chains;"
-        "DELETE FROM merkle_tree_hash WHERE namespace GLOB '4:*'", table); assert(!sqlite3_exec(legacy, sql, NULL, NULL, NULL));
-    assert(!db_sync_verify(si_find(inst, channel))); chat_event_set_handler(inst, event);
+    char sql[512];
+    strcpy(sql, "DELETE FROM chat_messages;DELETE FROM chat_message_local;DELETE FROM chat_heads;DELETE FROM chat_effects;"
+        "DELETE FROM member_faults;DELETE FROM member_log;DELETE FROM member_chains;DELETE FROM merkle_tree_hash WHERE namespace GLOB '6:*'"); assert(!sqlite3_exec(legacy, sql, NULL, NULL, NULL));
+    chat_event_set_handler(inst, event);
     struct replacement replacement = {.inst=inst}; snprintf(replacement.channel, sizeof(replacement.channel), "%s", channel);
-    assert(!db_sync_instance_prepare(legacy, table, channel, &replacement.prepared));
+    assert(!db_sync_instance_prepare(legacy, channel, &replacement.prepared));
     struct db_async* reader = inst->db_worker; inst->db_worker = NULL; assert(!db_async_destroy(reader));
     snprintf(path, sizeof(path), "%s", sqlite3_db_filename(legacy, "main")); inst->topo_sqlite_db = CC(inst)->db = NULL;
     forbid_owner_sql = 1; int opened = 0; inst->db_worker = db_async_create(ua, path, 16, ready, &opened); assert(inst->db_worker);
@@ -504,21 +504,11 @@ int main(void) {
     db_async_run(inst->db_worker, &barrier); reply = (struct reply){.expected=-1, .expected_code=SQLITE_ABORT};
     chat_core_submit_message_async(inst, &req, saved, &reply); drain(inst); assert(reply.calls == 1 && !reply.result.committed);
     barrier.done = replace_history; barrier.data = &replacement; barrier.work = prepare_history; barrier.guard = NULL; barrier.mode = DB_ASYNC_WRITE;
-    __atomic_store_n(&hold_preflight, 1, __ATOMIC_SEQ_CST);
-    db_async_run(inst->db_worker, &barrier); reply = (struct reply){.expected=-1, .expected_code=SQLITE_ABORT};
+    db_async_run(inst->db_worker, &barrier);
+    reply = (struct reply){.expected=-1, .expected_code=SQLITE_ABORT};
     chat_core_submit_message_async(inst, &req, saved, &reply);
-    uint64_t until = get_time_us() + 5000000;
-    while ((!reply.calls || !__atomic_load_n(&preflight_entered, __ATOMIC_SEQ_CST)) && get_time_us() < until) uasync_poll(ua, 1);
-    assert(reply.calls == 1 && !reply.result.committed && __atomic_load_n(&preflight_entered, __ATOMIC_SEQ_CST));
-    int resets = __atomic_load_n(&preflight_resets, __ATOMIC_SEQ_CST); assert(resets == 1);
-    for (int i = 0; i < 3; i++) {
-        assert(retry_timer && retry_callback); uasync_cancel_timeout(ua, retry_timer); retry_callback(retry_arg);
-    }
-    pthread_mutex_lock(&preflight_mutex); __atomic_store_n(&hold_preflight, 0, __ATOMIC_SEQ_CST);
-    pthread_cond_signal(&preflight_condition); pthread_mutex_unlock(&preflight_mutex);
-    while (!db_sync_index_ready(si_find(inst, channel)) && get_time_us() < until) uasync_poll(ua, 1);
-    assert(db_sync_index_ready(si_find(inst, channel))); drain(inst);
-    assert(__atomic_load_n(&preflight_resets, __ATOMIC_SEQ_CST) == resets);
+    drain(inst);
+    assert(reply.calls == 1 && !reply.result.committed);
     assert(!db_async_destroy(inst->db_worker)); inst->db_worker = NULL;
     opened = 0; inst->db_worker = db_async_create(ua, path, 1, ready, &opened); assert(inst->db_worker); drain(inst); assert(opened);
     barrier.done = ignore; barrier.guard = cancel; barrier.work = never;
@@ -574,7 +564,7 @@ int main(void) {
     chat_core_destroy(inst); assert(!inst->chat_core);
     assert(!db_async_destroy(inst->db_worker)); inst->db_worker = NULL; forbid_owner_sql = 0;
     inst->topo_sqlite_db = legacy;
-    snprintf(sql, sizeof(sql), "SELECT count(*),json_extract(CAST(data AS TEXT),'$.d'),ver FROM msg_%s", channel);
+    snprintf(sql, sizeof(sql), "SELECT count(*),json_extract(CAST(data AS TEXT),'$.d'),ver FROM chat_history WHERE group_id=x'%s'", channel);
     assert(!sqlite3_prepare_v2(legacy, sql, -1, &st, NULL) && sqlite3_step(st) == SQLITE_ROW);
     assert(sqlite3_column_int(st, 0) == 1 && !strcmp((const char*)sqlite3_column_text(st, 1), "edited") && sqlite3_column_int(st, 2) == 2);
     assert(!sqlite3_finalize(st)); utun_instance_destroy(inst); uasync_destroy(ua, 0); assert(!db_storage_clear(directory));

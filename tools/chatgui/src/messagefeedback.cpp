@@ -131,6 +131,7 @@ void MessageList::showMessageMenu(const QModelIndex& index, const QPoint& global
         GUI_DEBUG("message menu: copied ch=%s message=%s", qPrintable(channel), qPrintable(id));
     });
     connect(commands->addAction(feedbackText("Reply")), &QAction::triggered, this, [this, channel, id] { replyToMessage(channel, id); });
+    if (!index.data(MsgIsOutgoingRole).toBool()) addMessageEditActions(commands, index);
     commands->setFixedWidth(qMin(reactions->width() - 24, qMax(180, commands->sizeHint().width())));
     commands->setFixedHeight(commands->sizeHint().height());
     GUI_DEBUG("message menu: opened ch=%s message=%s reactions_width=%d commands_width=%d",
@@ -166,7 +167,14 @@ bool MessageList::sendFeedback(QJsonObject command, bool userAction) {
     if (command.value("ch").toString().isEmpty() || (userAction && command.value("ch").toString() != m_currentChannelId)) {
         GUI_WARN("feedback: stale/empty channel rejected"); return false;
     }
-    QByteArray json = QJsonDocument(command).toJson(QJsonDocument::Compact);
+    // Ядро читает ch/cmd перед SQL-проверкой полей с числами, массивами и флагами.
+    const QJsonObject scope{{"ch", command.take("ch")}, {"cmd", command.take("cmd")}};
+    QByteArray json = QJsonDocument(scope).toJson(QJsonDocument::Compact);
+    if (!command.isEmpty()) {
+        json.chop(1);
+        json += ',';
+        json += QJsonDocument(command).toJson(QJsonDocument::Compact).mid(1);
+    }
     auto* req = static_cast<chat_feedback_request*>(u_malloc(sizeof(chat_feedback_request) + json.size() + 1));
     if (!req) { GUI_ERROR("feedback: command allocation failed bytes=%d", json.size()); return false; }
     req->request_id = userAction ? ++m_feedbackSequence : 0;
@@ -179,6 +187,7 @@ void MessageList::setupFeedback(QStandardItem* item, const MessageRow& message, 
     item->setData(QString::fromLatin1(message.messageId.toHex()), MsgMessageKeyRole);
     item->setData(message.timestamp, MsgRawTimestampRole); item->setData(channel, MsgChannelIdRole);
     item->setData(QVariant::fromValue(message.version), MsgVersionRole);
+    item->setData(message.revision, MsgRevisionRole);
     item->setData(message.editedAt > 0, MsgEditedRole);
     QString time = QDateTime::fromMSecsSinceEpoch(message.timestamp).toString("HH:mm");
     if (message.editedAt > 0) {
@@ -194,7 +203,16 @@ void MessageList::setupFeedback(QStandardItem* item, const MessageRow& message, 
             item->setData(QString::fromUtf8(poll.question), MsgTextRole);
         else item->setData(feedbackText("Invalid poll"), MsgTextRole);
     }
-    if (message.messageId.size() == 32) sendFeedback({{"cmd", "feedback"}, {"ch", channel},
+    if (!message.feedback.isEmpty()) {
+        const auto state = QJsonDocument::fromJson(message.feedback).object();
+        const auto id = state.value("message_id").toString();
+        if (!(m_pollDialog && m_pollDialogMessage == id)) m_feedback[id] = state;
+        QVariantList reactions;
+        for (const auto& value : state.value("reactions").toArray()) reactions.append(value.toObject().toVariantMap());
+        item->setData(reactions, MsgReactionsRole);
+        const auto poll = state.value("poll").toObject();
+        if (!poll.isEmpty()) item->setData(pollSummary(poll), MsgTextRole);
+    } else if (message.messageId.size() == 32) sendFeedback({{"cmd", "feedback"}, {"ch", channel},
         {"message_id", QString::fromLatin1(message.messageId.toHex())}}, false);
 }
 
@@ -203,7 +221,7 @@ void MessageList::onFeedbackChanged(const uint8_t* data, int len) {
     QString channel = QString::fromUtf8(reinterpret_cast<const char*>(data + 1), data[0]);
     if (channel != m_currentChannelId) return;
     QString id = QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(data + 1 + data[0]), 32).toHex());
-    sendFeedback({{"cmd", "feedback"}, {"message_id", id}}, false);
+    sendFeedback({{"cmd", m_pollDialog && m_pollDialogMessage == id ? "poll_answers" : "feedback"}, {"message_id", id}}, false);
 }
 
 void MessageList::onFeedbackResult(const uint8_t* data, int len) {
@@ -231,10 +249,24 @@ void MessageList::onFeedbackResult(const uint8_t* data, int len) {
 }
 
 void MessageList::applyFeedback(const QJsonObject& state) {
-    QString id = state.value("message_id").toString(); m_feedback[id] = state;
+    const QString id = state.value("message_id").toString();
+    auto poll = state.value("poll").toObject();
+    QJsonObject snapshot = state;
+    if (!poll.isEmpty() && m_pollDialog && m_pollDialogMessage == id) {
+        const auto previous = m_feedback.value(id).value("poll").toObject();
+        if (!state.value("details").toBool()) {
+            poll.insert("answers", previous.value("answers").toArray());
+            poll.insert("answers_next", previous.value("answers_next").toString());
+        } else if (state.value("append_answers").toBool()) {
+            auto answers = previous.value("answers").toArray();
+            for (const auto& value : poll.value("answers").toArray()) answers.append(value);
+            poll.insert("answers", answers);
+        }
+        snapshot.insert("poll", poll);
+    }
+    m_feedback[id] = snapshot;
     QVariantList reactions;
     for (const auto& value : state.value("reactions").toArray()) reactions.append(value.toObject().toVariantMap());
-    auto poll = state.value("poll").toObject();
     for (int row = 0; row < m_model->rowCount(); row++) {
         auto* item = m_model->item(row);
         if (item->data(MsgMessageKeyRole).toString() != id) continue;
@@ -258,6 +290,8 @@ void MessageList::applyFeedback(const QJsonObject& state) {
             }
             results->setPlainText(text);
         }
+        if (auto* more = m_pollDialog->findChild<QPushButton*>("pollMore"))
+            more->setVisible(!poll.value("answers_next").toString().isEmpty());
     }
     if (m_pendingPoll == id && !poll.isEmpty()) { m_pendingPoll.clear(); showPoll(id); }
 }
@@ -335,6 +369,15 @@ void MessageList::showPoll(const QString& messageId) {
     } else own->hide();
     auto* results = new QPlainTextEdit(&dialog); results->setObjectName("pollResults"); results->setReadOnly(true);
     layout->addWidget(results);
+    auto* more = new QPushButton(feedbackText("More answers"), &dialog);
+    more->setObjectName("pollMore");
+    more->hide();
+    layout->addWidget(more);
+    connect(more, &QPushButton::clicked, &dialog, [this, channel, messageId, more]() {
+        const auto cursor = m_feedback.value(messageId).value("poll").toObject().value("answers_next").toString();
+        if (!cursor.isEmpty() && sendFeedback({{"cmd", "poll_answers"}, {"ch", channel}, {"message_id", messageId}, {"after", cursor}}, false))
+            more->hide();
+    });
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
     auto* withdraw = buttons->addButton(feedbackText("Withdraw vote"), QDialogButtonBox::ActionRole);
     layout->addWidget(buttons);
@@ -352,7 +395,9 @@ void MessageList::showPoll(const QString& messageId) {
         if (sendFeedback({{"cmd", "vote"}, {"ch", channel}, {"message_id", messageId}, {"choices", ids}, {"custom", text}})) dialog.accept();
     });
     GUI_INFO("poll: opening dialog ch=%s message=%s options=%d", qPrintable(m_currentChannelId), qPrintable(messageId), int(values.size()));
-    applyFeedback(state); dialog.resize(450, 560); dialog.exec();
+    applyFeedback(state);
+    sendFeedback({{"cmd", "poll_answers"}, {"ch", channel}, {"message_id", messageId}}, false);
+    dialog.resize(450, 560); dialog.exec();
     if (!self) return;
     m_pollDialog = nullptr; m_pollDialogMessage.clear();
     GUI_DEBUG("poll: dialog closed message=%s", qPrintable(messageId));

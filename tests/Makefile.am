@@ -162,7 +162,6 @@ check_PROGRAMS += \
     test_attachment_results \
     test_attachment_decisions \
     test_attachment_requests \
-    test_db_sync_integrity \
     test_reality_fallback \
     test_etcp_padding \
     test_broadcast_cache \
@@ -216,7 +215,6 @@ check_PROGRAMS += \
     test_lwip_tcp \
     test_speex_aec \
     test_speex_ns \
-    test_db_sync \
     test_media_delivery_integration \
     test_bgp_paths \
     test_dm_invite \
@@ -233,7 +231,6 @@ check_PROGRAMS += \
     test_chat_join \
     test_radio \
     test_bgp_route_exchange \
-    test_chat_sync_stress \
     test_node_conn_direct
 
 if OS_LINUX
@@ -376,7 +373,11 @@ test_socket_monitor_LDFLAGS += -Wl,--wrap=recvfrom -Wl,--wrap=__recvfrom_chk
 check_PROGRAMS += test_config_parser
 check_PROGRAMS += test_chat_setting
 check_PROGRAMS += test_chat_channel
-check_PROGRAMS += test_chat_log test_member_log test_kanban test_kanban_merge test_group_info
+check_PROGRAMS += test_chat_log test_member_log test_admin_log test_admin_log_receive test_kanban test_kanban_merge test_group_info
+test_admin_log_SOURCES = test_admin_log.c
+test_admin_log_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
+test_admin_log_receive_SOURCES = test_admin_log_receive.c
+test_admin_log_receive_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 check_PROGRAMS += test_db_async test_db_sql test_db_transaction test_chat_state_async test_member_hash_async test_member_log_async test_chat_message_async
 test_member_log_async_SOURCES = test_member_log_async.c
 test_member_log_async_LDADD = $(LIBUTUN) $(COMMON_LIBS)
@@ -868,6 +869,9 @@ test_etcp_ping_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 test_stcp_ping_SOURCES = test_stcp_ping.c
 test_stcp_ping_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
 test_stcp_ping_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
+if !OS_WINDOWS
+test_stcp_ping_LDFLAGS = -Wl,--wrap=poll
+endif
 
 test_route_ping_SOURCES = test_route_ping.c
 test_route_ping_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
@@ -1356,13 +1360,7 @@ test_ncd_config_SOURCES = test_ncd_config.c
 test_ncd_config_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
 test_ncd_config_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 
-test_db_sync_SOURCES = test_db_sync.c
-test_db_sync_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
-test_db_sync_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 
-test_db_sync_schema_SOURCES = test_db_sync_schema.c
-test_db_sync_schema_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
-test_db_sync_schema_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 
 if OS_LINUX
 test_chat_admin_SOURCES = test_chat_admin.c
@@ -1371,12 +1369,11 @@ test_chat_admin_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 test_chat_admin_LDFLAGS = -Wl,--wrap=sqlite3_exec -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_bind_blob \
     -Wl,--wrap=sqlite3_bind_text -Wl,--wrap=sqlite3_step -Wl,--wrap=sqlite3_finalize -Wl,--wrap=EVP_PKEY_new_raw_private_key
 
-test_db_sync_integrity_SOURCES = test_db_sync_integrity.c
-test_db_sync_integrity_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
-test_db_sync_integrity_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
-test_db_sync_integrity_LDFLAGS = -Wl,--wrap=EVP_DigestVerifyInit -Wl,--wrap=sqlite3_exec -Wl,--wrap=uasync_set_timeout \
-    -Wl,--wrap=sqlite3_column_blob -Wl,--wrap=sqlite3_errcode -Wl,--wrap=db_sync_message_id
 endif
+
+test_db_sync_schema_SOURCES = test_db_sync_schema.c
+test_db_sync_schema_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
+test_db_sync_schema_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 
 test_merkle_sync_SOURCES = test_merkle_sync.c $(test_clock_sources)
 test_chat_feedback_SOURCES = test_chat_feedback.c
@@ -1416,9 +1413,6 @@ test_merkle_sync_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/src/chat -I$(top_s
 test_merkle_sync_LDFLAGS = $(test_clock_ldflags)
 test_merkle_sync_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 
-test_chat_sync_stress_SOURCES = test_chat_sync_stress.c
-test_chat_sync_stress_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
-test_chat_sync_stress_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 
 test_chat_join_SOURCES = test_chat_join.c $(test_clock_sources)
 test_chat_join_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/src/chat -I$(top_srcdir)/src/routing_layer -I$(top_srcdir)/src/transport_layer -I$(top_srcdir)/lib
@@ -1974,7 +1968,8 @@ test_service_worker_e2e_SOURCES = test_service_worker_e2e.c
 test_service_worker_e2e_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
 test_service_worker_e2e_LDADD = $(LIBUTUN) $(COMMON_LIBS)
 if OS_LINUX
-test_service_worker_e2e_LDFLAGS = -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_exec -Wl,--wrap=sqlite3_get_table -Wl,--wrap=db_async_run
+test_service_worker_e2e_LDFLAGS = -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_exec -Wl,--wrap=sqlite3_get_table \
+    -Wl,--wrap=db_async_run -Wl,--wrap=etcp_send
 endif
 
 test_chat_log_SOURCES = test_chat_log.c

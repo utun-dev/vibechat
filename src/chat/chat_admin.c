@@ -7,8 +7,11 @@
  */
 
 #include "chat_admin.h"
+#include "chat_admin_sync.h"
 #include "chat_core_priv.h"
 #include "chat_event.h"
+#include "chat_recovery.h"
+#include "chat_log.h"
 #include "group_policy.h"
 #include "member_sync.h"
 #include "merkle_sync.h"
@@ -22,29 +25,287 @@
 #include "../transport_layer/etcp.h"
 #include "../transport_layer/secure_channel.h"
 #include "../ntp_time.h"
+#include "../group/admin_state.h"
+#include "../group/member_log.h"
 #include "../../lib/mem.h"
 #include "../../lib/ll_queue.h"
 #include "../../lib/debug_config.h"
+#include "../../lib/json_flat.h"
 
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <openssl/evp.h>
 #include <openssl/crypto.h>
 
 #define CA_ID "chat_admin"
 static void admin_key_recv_cb(struct ETCP_CONN* conn, struct ll_entry* entry);
 
-/* ─── ed25519 pubkey из ed25519 privkey (проверка переданной пары) ─── */
+static int editor_identity(sqlite3* db, const char* channel, uint8_t group[32], uint8_t self[32], int* root, int* joining) {
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT c.ed25519_pubkey,i.ed25519_pubkey,length(c.ed25519_privkey)=32,"
+        " EXISTS(SELECT 1 FROM chat_join_recovery j WHERE j.channel=c.channel_id AND j.admin_confirmed=0)"
+        " FROM channels c JOIN local_identity i ON i.id=1 WHERE c.channel_id=? AND c.group_type='chat'", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        if (sqlite3_column_bytes(st, 0) != 32 || sqlite3_column_bytes(st, 1) != 32) rc = SQLITE_CORRUPT;
+        else {
+            memcpy(group, sqlite3_column_blob(st, 0), 32);
+            memcpy(self, sqlite3_column_blob(st, 1), 32);
+            *root = sqlite3_column_int(st, 2);
+            *joining = sqlite3_column_int(st, 3);
+            rc = SQLITE_OK;
+        }
+    } else if (rc == SQLITE_DONE) rc = SQLITE_NOTFOUND;
+    int end = sqlite3_finalize(st);
+    return rc ? rc : end;
+}
 
-static int ed25519_pub_from_priv(const uint8_t priv[32], uint8_t pub[32]) {
-    EVP_PKEY* pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, priv, 32);
-    if (!pkey) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "%s: Ed25519 private key initialization failed", CA_ID); return -1; }
-    size_t plen = 32;
-    int ok = EVP_PKEY_get_raw_public_key(pkey, pub, &plen) == 1 && plen == 32;
-    EVP_PKEY_free(pkey);
-    if (!ok) DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "%s: Ed25519 public key derivation failed bytes=%zu", CA_ID, plen);
-    return ok ? 0 : -1;
+static int moderation_access(sqlite3* db, const char* channel, uint8_t group[32], uint8_t self[32], int* root, unsigned* rights) {
+    int joining;
+    *rights = 0;
+    int rc = editor_identity(db, channel, group, self, root, &joining);
+    if (rc || joining) return rc;
+    struct admin_member_state member;
+    rc = admin_state_member(db, group, self, &member);
+    if (!rc && member.active && !member.banned)
+        *rights = (*root ? ADMIN_RIGHT_ALL : admin_state_member_rights(&member)) & (ADMIN_RIGHT_EDIT_MESSAGE | ADMIN_RIGHT_DELETE_MESSAGE);
+    return rc;
+}
+
+int chat_admin_moderation_read(sqlite3* db, const char* channel, unsigned* rights) {
+    uint8_t group[32], self[32];
+    int root;
+    int rc = !db || !chat_channel_valid(channel) || !rights ? SQLITE_MISUSE : moderation_access(db, channel, group, self, &root, rights);
+    if (rc && rc != SQLITE_NOTFOUND) DEBUG_WARN(DEBUG_CATEGORY_GROUP, "CHAT moderation permissions unavailable ch=%s rc=%d", channel ? channel : "-", rc);
+    return rc;
+}
+
+int chat_admin_post_access_read(sqlite3* db, const char* channel, enum chat_post_access* access) {
+    if (!db || !chat_channel_valid(channel) || !access) {
+        DEBUG_WARN(DEBUG_CATEGORY_GROUP, "CHAT post permission requires a database and channel"); return SQLITE_MISUSE;
+    }
+    *access = CHAT_POST_UNAVAILABLE;
+    uint8_t group[32], self[32], grant[32];
+    int root, joining, code = SQLITE_OK;
+    int rc = editor_identity(db, channel, group, self, &root, &joining);
+    if (rc == SQLITE_NOTFOUND) { *access = CHAT_POST_NOT_MEMBER; return SQLITE_OK; }
+    if (rc) goto failed;
+    if (joining) { *access = CHAT_POST_JOINING; return SQLITE_OK; }
+    uint64_t local_id;
+    int found = topo_node_sqlite_member_local_id(db, channel, self, 1, &local_id, &code);
+    if (found == TOPO_SQLITE_LOOKUP_MISSING) { *access = CHAT_POST_NOT_MEMBER; return SQLITE_OK; }
+    if (found) { rc = code ? code : SQLITE_ERROR; goto failed; }
+    struct admin_member_state member;
+    rc = admin_state_member(db, group, self, &member);
+    if (rc) goto failed;
+    if (!member.active || member.banned) { *access = CHAT_POST_NOT_MEMBER; return SQLITE_OK; }
+    rc = admin_state_chat_grant(db, channel, self, ADMIN_CHAT_WRITE, grant);
+    if (rc == SQLITE_AUTH) {
+        unsigned flags = 0;
+        rc = admin_state_policy(db, group, &flags);
+        if (rc) goto failed;
+        *access = !member.verified && (flags & ADMIN_POLICY_VERIFIED_WRITE) ? CHAT_POST_VERIFIED_ONLY : CHAT_POST_DENIED;
+        return SQLITE_OK;
+    }
+    if (rc) goto failed;
+    rc = chat_recovery_write_allowed(db, channel, self);
+    if (rc == SQLITE_BUSY) { *access = CHAT_POST_REVIEW; return SQLITE_OK; }
+    if (rc == SQLITE_AUTH) return SQLITE_OK;
+    if (rc) goto failed;
+    *access = CHAT_POST_ALLOWED;
+    return SQLITE_OK;
+failed:
+    DEBUG_WARN(DEBUG_CATEGORY_GROUP, "CHAT post permission read failed ch=%s rc=%d", channel, rc);
+    return rc;
+}
+
+static int moderation_target(sqlite3* db, const struct chat_msg_submit* request, const uint8_t group[32], const char* replacement, int* unchanged) {
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT revision,json_extract(data,'$.ct'),json_extract(data,'$.d'),"
+        " CASE WHEN ?4 IS NOT NULL THEN length(CAST(json_set(data,'$.d',?4) AS BLOB)) END"
+        " FROM chat_messages WHERE group_id=?1 AND message_id=?2 AND author_ed=?3 AND hidden=0", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_blob(st, 1, group, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 2, request->message_id, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 3, request->moderation_author, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_text(st, 4, replacement, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        const void* revision = sqlite3_column_blob(st, 0);
+        if (!revision || sqlite3_column_bytes(st, 0) != 32) rc = SQLITE_CORRUPT;
+        else if (memcmp(revision, request->expected_revision, 32)) {
+            DEBUG_WARN(DEBUG_CATEGORY_GROUP, "CHAT moderation outdated revision ch=%s id=%s", request->channel_id,
+                sc_public_key_hex(request->message_id, (char[65]){0}));
+            rc = SQLITE_BUSY;
+        }
+        else if (!replacement) rc = SQLITE_OK;
+        else {
+            const char* type = (const char*)sqlite3_column_text(st, 1);
+            const char* text = (const char*)sqlite3_column_text(st, 2);
+            if (!type || (strcmp(type, "text") && strcmp(type, "text/plain"))) rc = SQLITE_MISMATCH;
+            else if (sqlite3_column_int(st, 3) > DB_SYNC_MESSAGE_MAX) rc = SQLITE_TOOBIG;
+            else { *unchanged = text && !strcmp(text, replacement); rc = SQLITE_OK; }
+        }
+    } else if (rc == SQLITE_DONE) rc = SQLITE_NOTFOUND;
+    int final = sqlite3_finalize(st);
+    return rc ? rc : final;
+}
+
+int chat_admin_message_write(sqlite3* db, const struct chat_msg_submit* request, const uint8_t actor[32],
+    const uint8_t actor_seed[32], uint64_t timestamp, int* journal_changed, int* history_changed) {
+    uint8_t group[32], self[32], seed[32] = {0};
+    int root = 0, unchanged = 0;
+    unsigned rights;
+    const char* channel = request->channel_id;
+    const char* text = request->delete_message ? NULL : (const char*)request->data;
+    int rc = moderation_access(db, channel, group, self, &root, &rights);
+    unsigned needed = request->delete_message ? ADMIN_RIGHT_DELETE_MESSAGE : ADMIN_RIGHT_EDIT_MESSAGE;
+    if (!rc && (!(rights & needed) || memcmp(self, actor, 32) || !memcmp(self, request->moderation_author, 32))) rc = SQLITE_AUTH;
+    if (!rc && text && !chat_utf8_valid(text)) rc = SQLITE_MISMATCH;
+    if (!rc) rc = moderation_target(db, request, group, text, &unchanged);
+    if (!rc && !unchanged && root && topo_node_sqlite_channel_get_priv(db, channel, seed)) rc = SQLITE_AUTH;
+    if (!rc && !unchanged) rc = admin_state_moderation_write(db, group, root ? group : actor, root ? seed : actor_seed,
+        timestamp, request->moderation_author, request->message_id, text, journal_changed);
+    if (!rc && *journal_changed) rc = -chat_log_apply_admin(db, channel, history_changed);
+    OPENSSL_cleanse(seed, sizeof(seed));
+    if (rc) DEBUG_WARN(DEBUG_CATEGORY_GROUP, "CHAT moderation refused ch=%s id=%s action=%s rc=%d (%s)",
+        channel, sc_public_key_hex(request->message_id, (char[65]){0}), text ? "edit" : "delete", rc, sqlite3_errstr(rc));
+    else DEBUG_DEBUG(DEBUG_CATEGORY_GROUP, "CHAT moderation staged ch=%s id=%s action=%s root=%d journal=%d history=%d",
+        channel, sc_public_key_hex(request->message_id, (char[65]){0}), text ? "edit" : "delete", root, *journal_changed, *history_changed);
+    return rc;
+}
+
+static int editor_snapshot(sqlite3* db, const char* channel, const uint8_t member[32], struct chat_admin_member_view* view,
+    uint8_t group[32], uint8_t self[32], int* root) {
+    memset(view, 0, sizeof(*view));
+    int joining;
+    int rc = editor_identity(db, channel, group, self, root, &joining);
+    unsigned policy;
+    if (!rc) rc = admin_state_policy(db, group, &policy);
+    struct admin_member_state author, target;
+    if (!rc) rc = admin_state_member(db, group, self, &author);
+    if (!rc) rc = admin_state_member(db, group, member, &target);
+    if (rc) return rc;
+    view->active = target.active && !target.banned;
+    view->rights = admin_state_member_rights(&target);
+    view->flags = (target.verified ? CHAT_ADMIN_VERIFIED : 0) | (target.supernode ? CHAT_ADMIN_SUPERNODE : 0) |
+        (target.storage ? CHAT_ADMIN_STORAGE : 0);
+    memcpy(view->join, target.join, sizeof(view->join));
+    if (joining || !author.active || author.banned || !view->active) return SQLITE_OK;
+    unsigned rights = *root ? ADMIN_RIGHT_ALL : admin_state_member_rights(&author);
+    if (rights & ADMIN_RIGHT_ADD_ADMIN) view->grant = *root ? rights : rights & ~target.denied;
+    if (rights & ADMIN_RIGHT_REMOVE_ADMIN) view->revoke = *root ? rights : rights & ~target.owner_rights;
+    if (rights & ADMIN_RIGHT_VERIFY) view->editable_flags |= CHAT_ADMIN_VERIFIED;
+    if (rights & ADMIN_RIGHT_INFRASTRUCTURE) view->editable_flags |= CHAT_ADMIN_SUPERNODE | CHAT_ADMIN_STORAGE;
+    view->can_exclude = (rights & ADMIN_RIGHT_EXCLUDE) && memcmp(self, member, 32);
+    return SQLITE_OK;
+}
+
+int chat_admin_member_read(sqlite3* db, const char* channel, const uint8_t member[32], struct chat_admin_member_view* view) {
+    uint8_t group[32], self[32];
+    int root;
+    int rc = !db || !chat_channel_valid(channel) || !member || !view ? SQLITE_MISUSE : editor_snapshot(db, channel, member, view, group, self, &root);
+    if (rc && rc != SQLITE_NOTFOUND) DEBUG_ERROR(DEBUG_CATEGORY_GROUP, "CHAT member editor read channel=%s rc=%d", channel ? channel : "", rc);
+    return rc;
+}
+
+static int editor_mask(const char* json, const char* key, unsigned limit, unsigned* mask) {
+    char value[16], *end;
+    if (json_flat_get(json, key, value, sizeof(value)) || value[0] < '0' || value[0] > '9') return SQLITE_MISMATCH;
+    unsigned long parsed = strtoul(value, &end, 10);
+    if (*end || parsed > limit || strlen(value) >= 4) return SQLITE_MISMATCH;
+    *mask = (unsigned)parsed;
+    return SQLITE_OK;
+}
+
+static int editor_apply(sqlite3* db, struct member_sync_write_context* context, const char* channel, const uint8_t member[32],
+    const char* nickname, const char* json, const char* action, struct group_policy_update** admission) {
+    char join_hex[130];
+    uint8_t join[64], group[32], self[32], seed[32] = {0};
+    int exclude = !strcmp(action, "exclude"), root = 0, changed = 0;
+    if ((!exclude && strcmp(action, "edit")) || json_flat_get(json, "join", join_hex, sizeof(join_hex)) || strlen(join_hex) != 128 ||
+        sc_hex_to_binary(join_hex, join, sizeof(join))) return SQLITE_MISMATCH;
+    struct chat_admin_member_view view;
+    int rc = editor_snapshot(db, channel, member, &view, group, self, &root);
+    if (rc) return rc;
+    if (memcmp(self, context->public_key, sizeof(self))) return SQLITE_AUTH;
+    if (!view.active || memcmp(view.join, join, sizeof(join))) {
+        DEBUG_WARN(DEBUG_CATEGORY_GROUP, "CHAT member editor outdated JOIN channel=%s member=%s active=%d expected=%.16s current=%.16s",
+            channel, sc_public_key_hex(member, (char[65]){0}), view.active, join_hex, sc_public_key_hex(view.join, (char[65]){0}));
+        return SQLITE_BUSY;
+    }
+    unsigned grant = 0, revoke = 0, flags = view.flags;
+    if (exclude) {
+        if (!view.can_exclude) return SQLITE_AUTH;
+    } else {
+        unsigned old_rights, old_flags, rights;
+        rc = editor_mask(json, "rights_from", ADMIN_RIGHT_ALL, &old_rights);
+        if (!rc) rc = editor_mask(json, "rights_to", ADMIN_RIGHT_ALL, &rights);
+        if (!rc) rc = editor_mask(json, "flags_from", 7, &old_flags);
+        if (!rc) rc = editor_mask(json, "flags_to", 7, &flags);
+        if (rc) return rc;
+        if (view.rights != old_rights || view.flags != old_flags) {
+            DEBUG_WARN(DEBUG_CATEGORY_GROUP, "CHAT member editor outdated values channel=%s member=%s rights=%u/%u flags=%u/%u",
+                channel, sc_public_key_hex(member, (char[65]){0}), old_rights, view.rights, old_flags, view.flags);
+            return SQLITE_BUSY;
+        }
+        grant = rights & ~old_rights;
+        revoke = old_rights & ~rights;
+        if ((grant & ~view.grant) || (revoke & ~view.revoke) || ((flags ^ old_flags) & ~view.editable_flags)) return SQLITE_AUTH;
+    }
+    if (exclude || grant || revoke || flags != view.flags) {
+        if (root && topo_node_sqlite_channel_get_priv(db, channel, seed)) {
+            OPENSSL_cleanse(seed, sizeof(seed));
+            return SQLITE_AUTH;
+        }
+        const uint8_t* signer = root ? group : self;
+        const uint8_t* key = root ? seed : context->private_key;
+        if (exclude) {
+            struct member_log_head cutoff;
+            rc = -member_log_valid_head(db, channel, member, &cutoff, NULL);
+            if (!rc) rc = admin_state_exclude_write(db, group, signer, key, member, context->now, join, &cutoff, &changed);
+            DEBUG_DEBUG(DEBUG_CATEGORY_GROUP, "CHAT exclude staged channel=%s member=%s cutoff=%llu changed=%d rc=%d",
+                channel, sc_public_key_hex(member, (char[65]){0}), rc ? 0 : (unsigned long long)cutoff.seq, changed, rc);
+        } else {
+            if (flags != view.flags) {
+                rc = admin_state_chat_member_flags_write(db, group, signer, key, member, context->now,
+                    !!(flags & CHAT_ADMIN_VERIFIED), !!(flags & CHAT_ADMIN_SUPERNODE), !!(flags & CHAT_ADMIN_STORAGE), &changed);
+            }
+            if (!rc && (grant || revoke)) {
+                int rights_changed = 0;
+                rc = admin_state_rights_write(db, group, signer, key, member, context->now, grant, revoke, &rights_changed);
+                changed |= rights_changed;
+            }
+            DEBUG_DEBUG(DEBUG_CATEGORY_GROUP, "CHAT member edit staged channel=%s member=%s grant=%u revoke=%u flags=%u changed=%d rc=%d",
+                channel, sc_public_key_hex(member, (char[65]){0}), grant, revoke, flags, changed, rc);
+        }
+        OPENSSL_cleanse(seed, sizeof(seed));
+    }
+    if (!rc && !exclude && nickname) rc = chat_member_write_nickname(db, channel, member, nickname);
+    if (!rc && changed) {
+        if (exclude || flags != view.flags) rc = -chat_log_apply_admin(db, channel, &context->chat_history_changed);
+        if (!rc && group_policy_project(db, context->self, channel, admission)) rc = SQLITE_ERROR;
+        if (!rc) context->journal_changed = 1;
+    }
+    return rc;
+}
+
+int chat_admin_member_write(sqlite3* db, struct member_sync_write_context* context, const char* channel,
+    const uint8_t member[32], const char* nickname, const char* json, const char* action, struct group_policy_update** admission) {
+    int rc = editor_apply(db, context, channel, member, nickname, json, action, admission);
+    if (rc) DEBUG_WARN(DEBUG_CATEGORY_GROUP, "CHAT member action refused channel=%s member=%s action=%s rc=%d (%s)",
+        channel, sc_public_key_hex(member, (char[65]){0}), action, rc, sqlite3_errstr(rc));
+    return rc;
+}
+
+/* Восстановить единую идентичность из seed и сверить её с ключом существующей группы. */
+static int admin_identity_matches(const uint8_t seed[32], const uint8_t x_private[32], const uint8_t x[32], const uint8_t ed[32]) {
+    uint8_t derived_x[32], derived_secret[32], derived_ed[32];
+    int rc = sc_identity_from_seed(seed, derived_x, derived_secret, derived_ed);
+    int matches = rc == SC_OK && !memcmp(derived_ed, ed, 32) && !memcmp(derived_x, x, 32) &&
+        !CRYPTO_memcmp(derived_secret, x_private, 32);
+    OPENSSL_cleanse(derived_secret, sizeof(derived_secret));
+    return matches;
 }
 
 struct admin_job {
@@ -96,15 +357,14 @@ static int admin_channel_read(sqlite3* db, struct admin_job* job, uint8_t x[32],
 }
 
 static int admin_work(sqlite3* db, void* data) {
-    struct admin_job* job = data; uint8_t x[32], ed[32], check[32]; int rc = SQLITE_OK;
+    struct admin_job* job = data; uint8_t x[32], ed[32]; int rc = SQLITE_OK;
     const uint8_t* participants[] = {job->context.public_key, job->peer};
     for (unsigned i = 0; i < 2; i++) {
         enum ms_author_status status = member_sync_verify_author(db, job->channel, participants[i], &rc);
         if (status != MS_AUTHOR_ACTIVE) return status == MS_AUTHOR_ERROR ? rc : SQLITE_AUTH;
     }
     rc = admin_channel_read(db, job, x, ed); if (rc) return rc;
-    if (ed25519_pub_from_priv(job->ed_private, check) || memcmp(check, ed, 32) ||
-        sc_compute_public_key_from_private(job->x_private, check) != SC_OK || memcmp(check, x, 32)) {
+    if (!admin_identity_matches(job->ed_private, job->x_private, x, ed)) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "%s: channel key mismatch ch=%s importing=%d", CA_ID, job->channel, job->importing);
         return SQLITE_AUTH;
     }
@@ -133,6 +393,7 @@ static void admin_done(void* data, const struct db_async_result* result) {
         if (job->admission) { struct group_policy_update* update = job->admission; job->admission = NULL; group_policy_publish(job->inst, update); }
         if (admin_current(job) && job->changes)
             member_sync_record_committed(job->inst, job->channel, job->context.public_key, (unsigned)job->changes);
+        if (admin_current(job) && job->context.journal_changed) chat_admin_sync_changed(job->inst, job->group);
         if (!admin_current(job)) return;
         uint8_t event[1 + sizeof(job->channel) + 32]; size_t length = strlen(job->channel); event[0] = (uint8_t)length;
         memcpy(event + 1, job->channel, length); memcpy(event + 1 + length, job->peer, 32);
@@ -230,11 +491,7 @@ static void admin_key_recv_cb(struct ETCP_CONN* conn, struct ll_entry* entry) {
         queue_dgram_free(entry); queue_entry_free(entry); return;
     }
 
-    uint8_t ed_pub_check[32], x_pub_check[32];
-    if (ed25519_pub_from_priv(ed_priv, ed_pub_check) != 0
-        || memcmp(ed_pub_check, ch_ed_pub, 32) != 0
-        || sc_compute_public_key_from_private(x_priv, x_pub_check) != SC_OK
-        || memcmp(x_pub_check, ch_x_pub, 32) != 0) {
+    if (!admin_identity_matches(ed_priv, x_priv, ch_x_pub, ch_ed_pub)) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "%s: recv — key mismatch for ch=%s from %s, drop",
                     CA_ID, ch_id, sc_public_key_hex(from_ed, (char[65]){0}));
         queue_dgram_free(entry); queue_entry_free(entry); return;

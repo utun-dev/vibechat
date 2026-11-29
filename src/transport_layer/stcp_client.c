@@ -44,7 +44,6 @@ struct stcp_client {
     int   hs_timeout_tb;        // таймаут хендшейка (0.1ms), для установки после dial
 };
 
-static void client_connect_write_cb(socket_t sock, void *arg);
 static void client_conn_read_cb(socket_t sock, void *arg);
 static void client_hs_cb(struct stcp_conn *c, uint8_t *data, size_t len);
 static void client_hs_padding_cb(struct stcp_conn *c, uint8_t *data, size_t len);
@@ -206,16 +205,21 @@ static void client_conn_read_cb(socket_t sock, void *arg) {
     stcp_transport_attach(c);
 }
 
-static void client_connect_write_cb(socket_t sock, void *arg) {
-    struct stcp_client *cli = (struct stcp_client *)arg;
+/* POLLOUT и исключение завершают одну попытку. Исключение без SO_ERROR тоже закрывает сокет. */
+static void client_connect_complete(socket_t sock, struct stcp_client *cli, int exceptional) {
     struct stcp_conn *c = &cli->conn;
-    int err = 0;
-    socklen_t len = sizeof(err);
-    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&err, &len) < 0) err = socket_get_error();
-    if (err != 0) {
-        DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "STCP TCP connection failed: error=%d (%s) expected_peer=%016llx %s",
-                    err, socket_strerror(err), (unsigned long long)sc_derive_node_id_from_pubkey(cli->peer_pubkey),
-                    stcp_conn_describe(c).text);
+    int so_error = 0;
+    socklen_t len = sizeof(so_error);
+    int rc = getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&so_error, &len);
+    int err = rc < 0 ? socket_get_error() : so_error;
+    if (err || exceptional) {
+        if (!err) err = ERR_CONNABORTED;
+        debug_level_t level = rc == 0 && stcp_expected_probe_failure(c, err) ? DEBUG_LEVEL_DEBUG : DEBUG_LEVEL_ERROR;
+        if (debug_should_output(level, DEBUG_CATEGORY_ETCP))
+            debug_output(level, DEBUG_CATEGORY_ETCP, __func__, __FILE__, __LINE__,
+                         "STCP TCP connection failed: error=%d (%s) event=%s so_error=%d getsockopt_rc=%d expected_peer=%016llx %s",
+                         err, socket_strerror(err), exceptional ? "exception" : "write", so_error, rc,
+                         (unsigned long long)sc_derive_node_id_from_pubkey(cli->peer_pubkey), stcp_conn_describe(c).text);
         stcp_conn_do_close(c, err); return;
     }
     DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "STCP TCP connected; starting %s handshake: %s",
@@ -225,6 +229,9 @@ static void client_connect_write_cb(socket_t sock, void *arg) {
     if (!c->socket_id) { stcp_conn_do_close(c, ENOMEM); return; }
     client_after_connect(c);
 }
+
+static void client_connect_write_cb(socket_t sock, void *arg) { client_connect_complete(sock, arg, 0); }
+static void client_connect_except_cb(socket_t sock, void *arg) { client_connect_complete(sock, arg, 1); }
 
 // SOCKS5 CONNECT завершён (или не удался): продолжаем STCP-хендшейк на готовом сокете.
 static void client_socks_ready_cb(socket_t sock, int err, void *arg) {
@@ -321,14 +328,19 @@ struct stcp_client *stcp_client_connect(struct UASYNC *ua, const char *addr, uin
                        sockaddr_storage_to_str(local_addr).str, socket_get_error(), socket_strerror(socket_get_error()), addr, port);
     }
     int conn_ret = connect(c->sock, res->ai_addr, res->ai_addrlen);
+    int sock_err = conn_ret < 0 ? socket_get_error() : 0;
     freeaddrinfo(res);
     if (conn_ret < 0) {
-        int sock_err = socket_get_error();
         if (sock_err != EINPROGRESS && sock_err != ERR_WOULDBLOCK) {
-            DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "stcp_client connect to %s:%u failed err=%d(%s)", addr, port, sock_err, socket_strerror(sock_err));
+            debug_level_t level = stcp_expected_probe_failure(c, sock_err) ? DEBUG_LEVEL_DEBUG : DEBUG_LEVEL_ERROR;
+            if (debug_should_output(level, DEBUG_CATEGORY_ETCP))
+                debug_output(level, DEBUG_CATEGORY_ETCP, __func__, __FILE__, __LINE__,
+                             "STCP TCP connection failed: error=%d (%s) event=connect expected_peer=%016llx %s",
+                             sock_err, socket_strerror(sock_err), (unsigned long long)sc_derive_node_id_from_pubkey(cli->peer_pubkey),
+                             stcp_conn_describe(c).text);
             socket_close_wrapper(c->sock); u_free(cli); return NULL;
         }
-        c->socket_id = uasync_add_socket_t(ua, c->sock, NULL, client_connect_write_cb, NULL, "stcp_client_connect", cli);
+        c->socket_id = uasync_add_socket_t(ua, c->sock, NULL, client_connect_write_cb, client_connect_except_cb, "stcp_client_connect", cli);
         if (!c->socket_id) { socket_close_wrapper(c->sock); u_free(cli); return NULL; }
         c->hs_timer = uasync_set_timeout(ua, cli->hs_timeout_tb, c, hs_timeout_cb, "stcp_hs");
     } else {
@@ -370,7 +382,7 @@ static void ping_close_cb(struct stcp_conn *c, int err, void *arg) {
     struct stcp_client *cli = (struct stcp_client *)c;
     if (cli->ping_cb && !cli->ping_done) {
         cli->ping_done = 1;
-        DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "stcp_client: ping failed err=%d sock=%d", err, (int)c->sock);
+        DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "stcp_client: ping failed err=%d", err);
         cli->ping_cb(0, 0, cli->ping_arg);
     }
 }

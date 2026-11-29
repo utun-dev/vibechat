@@ -505,12 +505,25 @@ static void stcp_free_on_close_cb(void *arg) {
     u_free(arg);
 }
 
+int stcp_expected_probe_failure(const struct stcp_conn *c, int error) {
+    if (c->is_server || c->finish_requested || !(c->hs_flags & STCP_HANDSHAKE_FLAG_PING)) return 0;
+    if (error == ETIMEDOUT) return 1; // Таймер STCP использует errno на всех платформах.
+#ifdef _WIN32
+    return error == WSAECONNREFUSED || error == WSAECONNRESET || error == WSAECONNABORTED || error == WSAETIMEDOUT ||
+           error == WSAENETUNREACH || error == WSAEHOSTUNREACH;
+#else
+    return error == ECONNREFUSED || error == ECONNRESET || error == ECONNABORTED || error == ENETUNREACH || error == EHOSTUNREACH;
+#endif
+}
+
 void hs_timeout_cb(void *arg) {
     struct stcp_conn *c = (struct stcp_conn *)arg;
     c->hs_timer = NULL;
     if (c->state == STCP_STATE_CLOSED || c->state == STCP_STATE_ERROR) return;
-    DEBUG_WARN(DEBUG_CATEGORY_ETCP, "STCP %s timed out; closing connection: %s",
-               c->finish_requested ? "graceful shutdown" : "connection establishment", stcp_conn_describe(c).text);
+    debug_level_t level = stcp_expected_probe_failure(c, ETIMEDOUT) ? DEBUG_LEVEL_DEBUG : DEBUG_LEVEL_WARN;
+    if (debug_should_output(level, DEBUG_CATEGORY_ETCP))
+        debug_output(level, DEBUG_CATEGORY_ETCP, __func__, __FILE__, __LINE__, "STCP %s timed out; closing connection: %s",
+                     c->finish_requested ? "graceful shutdown" : "connection establishment", stcp_conn_describe(c).text);
     stcp_conn_do_close(c, ETIMEDOUT);
 }
 
@@ -541,6 +554,7 @@ void stcp_conn_do_close(struct stcp_conn *c, int err) {
     if (c->state == STCP_STATE_CLOSED || c->state == STCP_STATE_ERROR) return;
     callring_put(CR_CONN_DOCLOSE_IN, (uintptr_t)c, 0);
     int level = err ? DEBUG_LEVEL_WARN : c->state == STCP_STATE_DATA ? DEBUG_LEVEL_INFO : DEBUG_LEVEL_TRACE;
+    if (stcp_expected_probe_failure(c, err)) level = DEBUG_LEVEL_TRACE;
     if (debug_should_output(level, DEBUG_CATEGORY_ETCP))
         debug_output(level, DEBUG_CATEGORY_ETCP, __func__, __FILE__, __LINE__,
                      "STCP connection closed: close_code=%d %s", err, stcp_conn_describe(c).text);

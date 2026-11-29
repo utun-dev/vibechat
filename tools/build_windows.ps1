@@ -1,9 +1,8 @@
 ﻿#requires -Version 5.1
-# Подготавливает MSYS2 UCRT64 и Inno Setup на чистой Windows, затем запускает существующие сборочные скрипты.
+# Подготавливает MSYS2 UCRT64 и запускает сборку ядра. Сборка VibeChat использует тот же bootstrap из tools/chatgui.
 [CmdletBinding()]
 param(
     [switch]$Full,
-    [switch]$GuiOnly,
     [switch]$PrepareOnly,
     [switch]$UpdateTools,
     [ValidateRange(1, 256)][int]$Jobs = 4
@@ -189,7 +188,7 @@ function Initialize-InnoSetup {
         Write-Warning "Inno Setup 6.3+ is required; incompatible compiler: $candidate (version=$version)"
         if ($env:ISCC -and $candidate -eq $env:ISCC) { throw 'Remove or correct ISCC before retrying' }
     }
-    if ($CheckOnly) { throw 'Inno Setup 6.3+ is missing. Run build.bat -PrepareOnly to install build tools explicitly.' }
+    if ($CheckOnly) { throw 'Inno Setup 6.3+ is missing. Run tools\chatgui\build.bat -PrepareOnly to install it.' }
     $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
     $sha256 = '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0'
     Write-Host "[INFO] Подходящий Inno Setup не найден. Будет установлена версия 7.1.1 в $installDir."
@@ -250,12 +249,21 @@ function Invoke-WindowsBuild {
         $env:PYTHONIOENCODING = 'utf-8:backslashreplace'
         Start-Transcript -Path (Join-Path $Repository 'build_windows_setup.log') -Force | Out-Null
         $transcript = $true
-        $mode = 'инкрементальная сборка ядра, GUI и установщика'
-        if ($Full) { $mode = 'полная пересборка ядра, GUI и установщика' }
-        if ($GuiOnly) { $mode = 'сборка GUI и установщика' }
-        $stages = 7
-        if ($PrepareOnly) { $mode = 'только подготовка инструментов, без сборки'; $stages = 6 }
-        Write-Host "[INFO] uTun / VibeChat: $mode. Потоков сборки: $Jobs."
+        $component = 'uTun'
+        $mode = 'инкрементальная сборка ядра'
+        $depsCommand = 'bash tools/install_deps_win.sh'
+        $launcher = 'build.bat'
+        $stages = 5
+        if ($Full) { $mode = 'полная пересборка ядра' }
+        if ($GuiOnly) {
+            $component = 'VibeChat'
+            $mode = 'сборка приложения и установщика'
+            $depsCommand += ' --gui'
+            $launcher = 'tools\chatgui\build.bat'
+            $stages += 1
+        }
+        if ($PrepareOnly) { $mode = 'только подготовка инструментов' } else { $stages += 1 }
+        Write-Host "[INFO] ${component}: $mode. Потоков сборки: $Jobs."
         Write-Host "[INFO] Исходники: $Repository"
         Write-Host "[INFO] Кеш установщиков: $cache"
         Write-Host "[INFO] Все этапы подготовки записываются в $Repository/build_windows_setup.log"
@@ -276,11 +284,11 @@ function Invoke-WindowsBuild {
         }
         Write-Host "[3/$stages] Локальная проверка установленных пакетов; интернет не используется."
         $result = Invoke-MsysBuildStep -Bash $bash -Name 'Checking UCRT64 build dependencies' `
-            -Command 'bash tools/chatgui/install_deps_win.sh --check' -AllowFailure
+            -Command "$depsCommand --check" -AllowFailure
         if ($result -ne 0 -and $result -ne 3) { throw "Local dependency check failed (exit=$result)" }
         $missingPackages = $result -eq 3
         if ($missingPackages -and !$newMsys -and !$UpdateTools -and !$PrepareOnly) {
-            throw 'Missing build dependencies are listed above. Run build.bat -PrepareOnly to install them; automatic package updates are disabled.'
+            throw "Missing build dependencies are listed above. Run $launcher -PrepareOnly to install them; automatic package updates are disabled."
         }
         $preparePackages = $newMsys -or $UpdateTools -or ($PrepareOnly -and $missingPackages)
         if ($preparePackages) {
@@ -295,23 +303,29 @@ function Invoke-WindowsBuild {
             Invoke-MsysBuildStep -Bash $bash -Name 'Completing MSYS2 system update' -Command 'exec pacman --noconfirm -Syu' | Out-Null
             Write-Host "[5/$stages] Установка недостающих компиляторов, инструментов и библиотек."
             Invoke-MsysBuildStep -Bash $bash -Name 'Installing UCRT64 build dependencies' `
-                -Command 'bash tools/chatgui/install_deps_win.sh' | Out-Null
+                -Command $depsCommand | Out-Null
         } else {
             Write-Host "[4/$stages] Обновление пакетов пропущено: окружение готово, -UpdateTools не задан."
             Write-Host "[5/$stages] Установка пакетов пропущена; готовое окружение проверено локально."
         }
-        Write-Host "[6/$stages] Проверка и при необходимости установка Inno Setup для упаковки приложения."
-        $env:ISCC = Initialize-InnoSetup -Cache $cache -CheckOnly:(!$newMsys -and !$PrepareOnly -and !$UpdateTools)
+        if ($GuiOnly) {
+            Write-Host "[6/$stages] Проверка и при необходимости установка Inno Setup для упаковки приложения."
+            $env:ISCC = Initialize-InnoSetup -Cache $cache -CheckOnly:(!$newMsys -and !$PrepareOnly -and !$UpdateTools)
+        }
         if ($PrepareOnly) { Write-Host '[INFO] Окружение готово. Сборка пропущена по параметру -PrepareOnly.'; return }
-        $command = "bash build.sh --installer -j$Jobs"
+        $command = "bash build.sh -j$Jobs"
         $log = 'build_win.log'
-        if ($Full) { $command = "bash build.sh --full --installer -j$Jobs"; $log = 'build_full.log' }
-        if ($GuiOnly) { $command = "cd tools/chatgui && bash build.sh --installer -j$Jobs"; $log = 'build_chatgui.log' }
-        Write-Host "[7/$stages] Запуск: $mode. Журнал сборки: $Repository/$log"
-        Write-Host '[INFO] Сборочные скрипты подготовят исходные зависимости, скомпилируют приложение и создадут установщик.'
-        Invoke-MsysBuildStep -Bash $bash -Name 'Building uTun and VibeChat installer' `
+        $output = 'src/utun.exe'
+        if ($Full) { $command = "bash build.sh --full -j$Jobs"; $log = 'build_full.log' }
+        if ($GuiOnly) {
+            $command = "(cd tools/chatgui && bash build.sh --installer -j$Jobs)"
+            $log = 'build_chatgui.log'
+            $output = 'tools/chatgui/build/installer/VibeChat-*-win64-setup.exe'
+        }
+        Write-Host "[$stages/$stages] Запуск: $mode. Журнал сборки: $Repository/$log"
+        Invoke-MsysBuildStep -Bash $bash -Name "Building $component" `
             -Command "$command 2>&1 | tee $log" | Out-Null
-        Write-Host '[INFO] Сборка завершена. Установщик: tools/chatgui/build/installer/VibeChat-*-win64-setup.exe'
+        Write-Host "[INFO] Сборка завершена. Результат: $output"
     } catch {
         Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
         throw
@@ -324,7 +338,7 @@ function Invoke-WindowsBuild {
 
 if ($MyInvocation.InvocationName -ne '.') {
     try {
-        Invoke-WindowsBuild -Repository (Split-Path -Parent $PSScriptRoot) -Full:$Full -GuiOnly:$GuiOnly `
+        Invoke-WindowsBuild -Repository (Split-Path -Parent $PSScriptRoot) -Full:$Full `
             -PrepareOnly:$PrepareOnly -UpdateTools:$UpdateTools -Jobs $Jobs
     } catch {
         Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red

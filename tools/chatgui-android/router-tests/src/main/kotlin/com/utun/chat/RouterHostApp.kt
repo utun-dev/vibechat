@@ -38,5 +38,6 @@ object R {
         const val stream_title = 304; const val stream_live = 305; const val stream_stop = 306
         const val radio_call_stop_view = 307; const val radio_call_keep_stream = 308
         const val stream_capacity_exceeded = 309
+        const val radio_call_unknown_member = 310; const val radio_call_unknown_group = 311
     }
 }

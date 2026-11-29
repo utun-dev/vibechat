@@ -1,7 +1,7 @@
 /* Плоская Qt-модель участников одного канала, только GUI-поток с QApplication.
  * Хранит полные снимки CHAT_EVT_MEMBER_*, без чтения живых структур ядра/БД.
  * Последовательный массив совпадает с порядком строк; member(ed) возвращает независимую копию.
- * Полный снимок проверяется/готовится до reset, обновление одной записи заменяет её целиком.
+ * Полный снимок проверяется до применения; reset нужен при изменении последовательности ключей.
  * Без isOwner удалённые записи скрыты, смена канала очищает снимки и эфемерную речь.
  * Запросы идут через owned bridge API: остановка ядра отменяет их и освобождает аргументы. */
 #ifndef MEMBERLISTMODEL_H
@@ -21,6 +21,7 @@ struct MemberListItem {
     chat_member_display snapshot{}; // полная запись выбранного канала; источник всех live-полей
     QPixmap avatar;                 // производное изображение строки
     QString name;                   // UTF-8 имя из snapshot для Qt
+    bool hasAvatar = false;         // в строке показано загруженное превью участника
 };
 
 class MemberListModel : public QAbstractListModel {
@@ -36,6 +37,8 @@ public:
     static constexpr int DevgroupRole = Qt::UserRole + 12; // ключ devgroup в hex, пусто без группы
     static constexpr int AvatarEdRole = Qt::UserRole + 13; // владелец показываемого аватара
     static constexpr int ActiveDevgroupRole = Qt::UserRole + 14; // ключ devgroup только неудалённых устройств для фильтра деталей
+    static constexpr int DeviceTypeRole = Qt::UserRole + 19; // CLIENT_TYPE_* устройства, которому принадлежит статус подключения
+    static constexpr int HasAvatarRole = Qt::UserRole + 20; // показывается превью аватара участника
 
     explicit MemberListModel(QObject* parent = nullptr); // parent владеет; собственный timer опрашивает RTT каждые 2 с
 
@@ -83,6 +86,14 @@ private:
     QTimer* m_rttTimer; // QObject-child, останавливается при уничтожении модели
 };
 
+/* Идентификатор видимой строки или выбранной цели в пределах канала. Для участника и группы key — бинарный Ed25519. */
+struct MemberRowId {
+    enum class Kind { None, Member, DeviceGroup, Deleted };
+    Kind kind = Kind::None;
+    QByteArray key;
+    bool operator==(const MemberRowId& other) const { return kind == other.kind && key == other.key; }
+};
+
 /* Представление поверх снимков: заголовки не являются устройствами; аватар берётся у первого
  * участника с опубликованной аватаркой, иначе у первого участника группы, кнопки действуют на первое online-устройство. RADIO/PHONE-флаги заголовка
  * объединяют состояния всех неудалённых участников; mute/self относятся к цели кнопок.
@@ -101,14 +112,20 @@ public:
     explicit GroupedMemberModel(MemberListModel* source, QObject* parent = nullptr);
     int rowCount(const QModelIndex& parent = {}) const override;
     QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
+    MemberRowId rowId(int row) const; // Идентификатор действующего представления, включая modelAboutToBeReset.
+    QModelIndex indexForId(const MemberRowId& id) const; // Невидимая или отсутствующая строка даёт пустой индекс.
     int sourceRow(int row) const; // -1 для заголовка/неверной строки
     int actionSourceRow(int row) const; // заголовок devgroup: первое online-устройство; «Удалённые»/нет цели — -1
     int avatarSourceRow(int row) const; // devgroup: первое устройство с аватаркой независимо от online, иначе первое; «Удалённые»/неверная строка — -1
     bool toggle(int row); // true — обработан заголовок
 private:
-    void rebuild(bool forceReset = false);
+    struct Row {
+        MemberRowId id;
+        int sourceRow; // Участник либо первое устройство заголовка.
+    };
+    void rebuild();
     MemberListModel* m_source;
-    QVector<int> m_rows; // >=0 — строка источника, <0 — заголовок группы строки -value-1
+    QVector<Row> m_rows;
     QSet<QByteArray> m_expanded;
 };
 #endif

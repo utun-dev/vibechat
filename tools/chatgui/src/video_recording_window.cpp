@@ -152,7 +152,8 @@ VideoRecordingWindow::~VideoRecordingWindow() {
 }
 StreamPublishConfig VideoRecordingWindow::selection() const {
     StreamPublishConfig c;
-    int index = value(m_source).toInt(); if (index >= 0 && index < m_sources.size()) c.source = m_sources[index];
+    int index = selected(m_source) ? value(m_source).toInt() : -1;
+    if (index >= 0 && index < m_sources.size()) c.source = m_sources[index];
     auto size = value(m_resolution).toSize(); if (size.isValid()) { c.video.width = size.width(); c.video.height = size.height(); }
     c.video.fps = value(m_fps).toInt(); c.video.codec = value(m_codec).toInt(); c.video.rotation = value(m_rotation).toInt();
     c.video.bitrate = value(m_bitrate).toInt(); c.automaticBitrate = !c.video.bitrate;
@@ -164,13 +165,19 @@ StreamPublishConfig VideoRecordingWindow::selection() const {
 void VideoRecordingWindow::refreshSources() {
     auto before = selection().source;
     m_sources = m_engine->sources(); clearOptions(m_source, "Video source");
-    int chosen = -1;
+    const auto savedId = QByteArray::fromBase64(m_saved.value("source").toString().toLatin1());
+    const int savedKind = m_saved.value("kind").toInt();
+    const bool displayFallback = !m_restored && savedKind != StreamVideoSource::Camera && savedKind != StreamVideoSource::Screen;
+    int chosen = -1, display = -1;
     for (int i = 0; i < m_sources.size(); ++i) {
-        auto& s = m_sources[i]; addOption(m_source, s.name, i);
+        const auto& s = m_sources[i]; addOption(m_source, s.name, i, !displayFallback);
         if (s.sameSource(before)) chosen = i;
-        bool saved = s.kind == StreamVideoSource::Window ? s.name == m_saved.value("source_name").toString()
-            : s.id == QByteArray::fromBase64(m_saved.value("source").toString().toLatin1());
-        if (!m_restored && saved && int(s.kind) == m_saved.value("kind").toInt()) chosen = i;
+        if (!m_restored && s.kind == savedKind && s.id == savedId) chosen = i;
+        if (display < 0 && s.kind == StreamVideoSource::Screen) display = i;
+    }
+    if (chosen < 0 && displayFallback && !m_sources.isEmpty()) {
+        chosen = display;
+        DEBUG_INFO(DEBUG_CATEGORY_VIDEO, "recording saved capture source retired kind=%d display_selected=%d", savedKind, chosen >= 0);
     }
     if (chosen < 0 && !before.id.isEmpty() && m_engine->state() != VideoRecordingEngine::Idle) {
         chosen = m_sources.size(); m_sources.append(before);
@@ -236,8 +243,7 @@ void VideoRecordingWindow::synchronize() {
 }
 void VideoRecordingWindow::saveSettings() {
     auto c = selection(); if (c.source.id.isEmpty()) return;
-    m_saved = {{"source",c.source.kind == StreamVideoSource::Window ? QString() : QString::fromLatin1(c.source.id.toBase64())},
-        {"source_name", c.source.kind == StreamVideoSource::Window ? c.source.name : QString()}, {"kind",int(c.source.kind)},
+    m_saved = {{"source",QString::fromLatin1(c.source.id.toBase64())}, {"kind",int(c.source.kind)},
         {"width",c.video.width},{"height",c.video.height},{"fps",c.video.fps},{"codec",c.video.codec},
         {"bitrate",value(m_bitrate).toInt()},{"qp",value(m_qp).toInt()},{"rotation",c.video.rotation},
         {"audio",c.audio},{"cursor",c.showCursor},{"adaptive",c.adaptiveQp},{"muted",c.startMuted}};

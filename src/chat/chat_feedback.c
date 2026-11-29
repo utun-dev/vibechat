@@ -25,22 +25,6 @@ static void fb_write64(uint8_t* p, uint64_t n) {
     n = htobe64(n);
     memcpy(p, &n, 8);
 }
-static uint64_t fb_read64(const uint8_t* p) {
-    uint64_t n;
-    memcpy(&n, p, 8);
-    return be64toh(n);
-}
-
-/* SQL-имя строится из канонического ключа группы. */
-static int fb_table(sqlite3* db, const char* channel, char table[96]) {
-    if (!db || !chat_channel_valid(channel)) goto invalid;
-    snprintf(table, 96, "feedback_%s", channel);
-    return 0;
-invalid:
-    DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback: invalid database/channel=%s", channel ? channel : "-");
-    return -SQLITE_MISUSE;
-}
-
 /* Общая диагностика ошибок SQLite. */
 static int fb_sql_error(sqlite3* db, const char* channel, const char* op, int rc) {
     DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback: %s ch=%s rc=%d: %s", op, channel, rc,
@@ -74,149 +58,175 @@ int db_sync_message_id(uint64_t timestamp, const uint8_t author[32], const struc
     return 0;
 }
 
-static int fb_key(const struct chat_feedback_record* r, merkle_key_t* key) {
-    uint8_t identity[65];
-    memcpy(identity, r->message_id, 32);
-    memcpy(identity + 32, r->author_ed, 32);
-    identity[64] = r->kind;
-    if (EVP_Digest(identity, sizeof(identity), key->bytes, NULL, EVP_sha256(), NULL) != 1) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback: record key digest failed");
-        return -1;
-    }
-    return 0;
-}
-
-/* Создаёт одну таблицу подписанных состояний и индекс обхода листьев. */
-int chat_feedback_ensure_channel(sqlite3* db, const char* channel) {
-    char table[96];
-    if (fb_table(db, channel, table) < 0) return -SQLITE_MISUSE;
-    int rc = db_schema_table_ex(db, table, "feedback");
-    if (rc) return -rc;
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "feedback: table ready ch=%s table=%s", channel, table);
-    return 0;
-}
-
-/* Преобразует проверенные столбцы SQLite в самостоятельную запись. */
-static int fb_read_row(sqlite3_stmt* st, struct chat_feedback_record* r) {
-    const void* blobs[4];
-    const int columns[] = {0, 4, 5, 1}, sizes[] = {32, -1, 64, 32};
-    for (unsigned i = 0; i < 4; i++) {
-        int col = columns[i], type = sqlite3_column_type(st, col), bytes = sqlite3_column_bytes(st, col);
-        if (type != SQLITE_BLOB || bytes < 0 || (sizes[i] >= 0 ? bytes != sizes[i] : bytes > CHAT_FEEDBACK_DATA_MAX)) {
-            DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback: corrupt BLOB column=%d type=%d bytes=%d expected=%d", col, type, bytes, sizes[i]);
-            return -SQLITE_CORRUPT;
-        }
-        blobs[i] = sqlite3_column_blob(st, col);
-        if (bytes && !blobs[i]) {
-            DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback: BLOB allocation failed column=%d bytes=%d", col, bytes);
-            return -SQLITE_NOMEM;
-        }
-    }
-    for (int col = 2; col <= 3; col++) {
-        if (sqlite3_column_type(st, col) != SQLITE_INTEGER || sqlite3_column_int64(st, col) <= 0 ||
-            (col == 2 && sqlite3_column_int64(st, col) != CHAT_FEEDBACK_REACTION && sqlite3_column_int64(st, col) != CHAT_FEEDBACK_ANSWER)) {
-            DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback: corrupt INTEGER column=%d type=%d value=%lld", col, sqlite3_column_type(st, col),
-                        (long long)sqlite3_column_int64(st, col));
-            return -SQLITE_CORRUPT;
-        }
-    }
-    int bytes = sqlite3_column_bytes(st, 4);
-    memset(r, 0, sizeof(*r));
-    memcpy(r->message_id, blobs[0], 32);
-    r->kind = sqlite3_column_int(st, 2);
-    r->ver = (uint64_t)sqlite3_column_int64(st, 3);
-    r->data_len = bytes;
-    if (bytes) memcpy(r->data, blobs[1], bytes);
-    memcpy(r->signature, blobs[2], 64);
-    memcpy(r->author_ed, blobs[3], 32);
-    return 0;
+static int feedback_bind(sqlite3_stmt* st, const char* channel, const uint8_t message[32]) {
+    int rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 2, message, 32, SQLITE_STATIC);
+    return rc;
 }
 
 int chat_feedback_get(sqlite3* db, const char* channel, const uint8_t message_id[32], const uint8_t author_ed[32], uint8_t kind,
                       struct chat_feedback_record* out) {
-    char table[96], sql[256];
-    if (fb_table(db, channel, table) < 0 || !message_id || !out || !author_ed ||
-        (kind != CHAT_FEEDBACK_REACTION && kind != CHAT_FEEDBACK_ANSWER)) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback: invalid lookup arguments");
-        return -SQLITE_MISUSE;
-    }
-    snprintf(sql, sizeof(sql),
-             "SELECT message_id,author_ed,kind,ver,data,signature FROM %s"
-             " WHERE message_id=? AND author_ed=? AND kind=?",
-             table);
+    if (!db || !chat_channel_valid(channel) || !message_id || !author_ed || !out ||
+        (kind != CHAT_FEEDBACK_REACTION && kind != CHAT_FEEDBACK_ANSWER))
+        return fb_sql_error(db, channel, "lookup arguments", SQLITE_MISUSE);
+    const char* sql = kind == CHAT_FEEDBACK_REACTION
+        ? "SELECT seq,emoji FROM chat_reactions"
+          " WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND message_id=?2 AND author_ed=?3"
+        : "SELECT seq,choices,custom FROM chat_poll_answers"
+          " WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND message_id=?2 AND author_ed=?3";
     sqlite3_stmt* st = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, message_id, 32, SQLITE_STATIC);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 2, author_ed, 32, SQLITE_STATIC);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, 3, kind);
-    if (rc == SQLITE_OK) rc = sqlite3_step(st);
-    struct chat_feedback_record record;
-    int result = rc == SQLITE_ROW ? fb_read_row(st, &record) : 0;
+    if (!rc) rc = feedback_bind(st, channel, message_id);
+    if (!rc) rc = sqlite3_bind_blob(st, 3, author_ed, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(st);
+    struct chat_feedback_record record = {.kind=kind};
+    if (rc == SQLITE_ROW) {
+        int len;
+        record.ver = (uint64_t)sqlite3_column_int64(st, 0);
+        if (kind == CHAT_FEEDBACK_REACTION) {
+            uint8_t emoji = sqlite3_column_int(st, 1);
+            len = chat_reactions_encode(&emoji, sqlite3_column_type(st, 1) != SQLITE_NULL, record.data, sizeof(record.data));
+        } else {
+            struct chat_poll_answer answer;
+            len = chat_poll_answer_from_cache((uint32_t)sqlite3_column_int64(st, 1), (const char*)sqlite3_column_text(st, 2), &answer)
+                ? -1 : chat_answer_encode(&answer, record.data, sizeof(record.data));
+        }
+        if (len < 0 || !record.ver) rc = SQLITE_CORRUPT;
+        else record.data_len = len;
+    }
     int final = sqlite3_finalize(st);
-    if ((rc != SQLITE_ROW && rc != SQLITE_DONE) || final != SQLITE_OK) {
-        return fb_sql_error(db, channel, "lookup", rc != SQLITE_ROW && rc != SQLITE_DONE ? rc : final);
-    }
-    if (rc == SQLITE_ROW && !result) {
-        *out = record;
-        return 1;
-    }
-    return result;
+    if ((rc != SQLITE_ROW && rc != SQLITE_DONE) || final)
+        return fb_sql_error(db, channel, "lookup", rc == SQLITE_ROW || rc == SQLITE_DONE ? final : rc);
+    if (rc == SQLITE_DONE) return 0;
+    memcpy(record.message_id, message_id, 32);
+    memcpy(record.author_ed, author_ed, 32);
+    *out = record;
+    return 1;
 }
 
-/* Применяет внутри транзакции; уведомления строго после commit вызывающего. */
-int chat_feedback_project_write(sqlite3* db, const char* channel, const struct chat_feedback_record* r) {
-    char table[96], sql[512];
-    if (fb_table(db, channel, table) < 0 || !r || sqlite3_get_autocommit(db) || chat_log_feedback_check(db, channel, r) != 1) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback projection reference invalid ch=%s", channel);
-        return -SQLITE_AUTH;
+static void answer_counts(const struct chat_poll_answer* answer, int delta, int counts[CHAT_POLL_OPTIONS_MAX + 2]) {
+    for (unsigned i = 0; i < answer->count; i++) counts[answer->choices[i]] += delta;
+    if (answer->count || answer->custom[0]) counts[CHAT_POLL_OPTIONS_MAX] += delta;
+    if (answer->custom[0]) counts[CHAT_POLL_OPTIONS_MAX + 1] += delta;
+}
+
+static int update_totals(sqlite3* db, const char* channel, const struct chat_feedback_record* r, const int* counts, unsigned count) {
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db, "INSERT INTO chat_totals VALUES((SELECT ed25519_pubkey FROM channels WHERE channel_id=?1),"
+        "?2,?3,?4,max(?5,0)) ON CONFLICT(group_id,message_id,kind,option) DO UPDATE SET count=count+?5", -1, &st, NULL);
+    if (!rc) rc = feedback_bind(st, channel, r->message_id);
+    for (unsigned i = 0; !rc && i < count; i++) {
+        if (!counts[i]) continue;
+        int kind = r->kind;
+        unsigned option = i;
+        if (kind == CHAT_FEEDBACK_ANSWER && i >= CHAT_POLL_OPTIONS_MAX) {
+            kind = CHAT_TOTAL_VOTERS + i - CHAT_POLL_OPTIONS_MAX;
+            option = 0;
+        }
+        rc = sqlite3_bind_int(st, 3, kind);
+        if (!rc) rc = sqlite3_bind_int(st, 4, option);
+        if (!rc) rc = sqlite3_bind_int(st, 5, counts[i]);
+        if (!rc) rc = sqlite3_step(st);
+        if (rc == SQLITE_DONE) rc = sqlite3_reset(st);
     }
-    char message_hex[65];
-    for (unsigned i = 0; i < 32; i++)
-        snprintf(message_hex + 2 * i, 3, "%02x", r->message_id[i]);
+    int final = sqlite3_finalize(st);
+    if (rc || final) return fb_sql_error(db, channel, "update totals", rc ? rc : final);
+    rc = sqlite3_prepare_v2(db, "DELETE FROM chat_totals WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1)"
+        " AND message_id=?2 AND count=0", -1, &st, NULL);
+    if (!rc) rc = feedback_bind(st, channel, r->message_id);
+    if (!rc) rc = sqlite3_step(st);
+    final = sqlite3_finalize(st);
+    return rc != SQLITE_DONE || final ? fb_sql_error(db, channel, "clear zero totals", rc == SQLITE_DONE ? final : rc) : 0;
+}
+
+/* Сюда попадает только проверенный блок личного журнала в транзакции вызывающего. */
+static int project_write(sqlite3* db, const char* channel, const struct chat_feedback_record* r, int restoring) {
+    if (!db || !r || !chat_channel_valid(channel) || sqlite3_get_autocommit(db) ||
+        chat_feedback_validate_data(r->kind, r->data, r->data_len))
+        return fb_sql_error(db, channel, "projection arguments", SQLITE_MISUSE);
+    struct chat_poll poll;
+    int is_poll, target = chat_poll_target(db, channel, r->message_id, &poll, &is_poll);
+    if (target) return target < 0 ? target : 0;
     struct chat_feedback_record old;
     int found = chat_feedback_get(db, channel, r->message_id, r->author_ed, r->kind, &old);
     if (found < 0) return found;
-    if (found) {
-        int cmp = memcmp(r->data, old.data, r->data_len < old.data_len ? r->data_len : old.data_len);
-        if (!cmp) cmp = (int)r->data_len - old.data_len;
-        if (r->ver == old.ver && cmp)
-            DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "feedback: same-version conflict ch=%s author=%s kind=%u ver=%llu incoming_wins=%d", channel,
-                       sc_public_key_hex(r->author_ed, (char[65]){0}), r->kind, (unsigned long long)r->ver, cmp > 0);
-        if (r->ver < old.ver || (r->ver == old.ver && cmp <= 0)) {
-            DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "feedback: unchanged ch=%s author=%s kind=%u ver=%llu current=%llu", channel,
-                        sc_public_key_hex(r->author_ed, (char[65]){0}), r->kind, (unsigned long long)r->ver, (unsigned long long)old.ver);
+    if (!restoring && found && old.ver >= r->ver) return 0;
+    if (restoring && found && old.ver == r->ver && old.data_len == r->data_len && !memcmp(old.data, r->data, r->data_len)) return 1;
+    if (!r->ver && !found) return 1;
+
+    int counts[CHAT_POLL_OPTIONS_MAX + 2] = {0};
+    int emoji = -1;
+    struct chat_poll_answer answer = {0};
+    uint32_t choices = 0;
+    const char* sql;
+    if (r->kind == CHAT_FEEDBACK_REACTION) {
+        uint8_t selection[CHAT_REACTION_SELECTED_MAX];
+        size_t count;
+        if (chat_reactions_decode(r->data, r->data_len, selection, &count)) return -SQLITE_MISMATCH;
+        if (count) counts[emoji = selection[0]]++;
+        if (found) {
+            if (chat_reactions_decode(old.data, old.data_len, selection, &count)) return -SQLITE_CORRUPT;
+            if (count) counts[selection[0]]--;
+        }
+        sql = "INSERT INTO chat_reactions VALUES((SELECT ed25519_pubkey FROM channels WHERE channel_id=?1),?2,?3,?5,?4)"
+            " ON CONFLICT(group_id,message_id,author_ed) DO UPDATE SET emoji=excluded.emoji,seq=excluded.seq";
+    } else {
+        if (chat_answer_decode(r->data, r->data_len, &answer)) return -SQLITE_MISMATCH;
+        if (!is_poll || !chat_poll_answer_allowed(&poll, &answer)) {
+            DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "poll: inapplicable answer ch=%s author=%s seq=%llu",
+                channel, sc_public_key_hex(r->author_ed, (char[65]){0}), (unsigned long long)r->ver);
             return 0;
         }
+        for (unsigned i = 0; i < answer.count; i++) choices |= UINT32_C(1) << answer.choices[i];
+        answer_counts(&answer, 1, counts);
+        if (found) {
+            struct chat_poll_answer previous;
+            if (chat_answer_decode(old.data, old.data_len, &previous)) return -SQLITE_CORRUPT;
+            answer_counts(&previous, -1, counts);
+        }
+        sql = "INSERT INTO chat_poll_answers VALUES((SELECT ed25519_pubkey FROM channels WHERE channel_id=?1),?2,?3,?5,?6,?4)"
+            " ON CONFLICT(group_id,message_id,author_ed) DO UPDATE SET choices=excluded.choices,custom=excluded.custom,seq=excluded.seq";
     }
-    merkle_key_t record_key;
-    if (fb_key(r, &record_key) < 0) return -1;
-    snprintf(sql, sizeof(sql),
-             "INSERT INTO %s(record_key,bucket,message_id,author_ed,kind,ver,data,signature)"
-             " VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(record_key) DO UPDATE SET ver=excluded.ver,data=excluded.data,signature=excluded.signature",
-             table);
+    if (!r->ver) sql = r->kind == CHAT_FEEDBACK_REACTION
+        ? "DELETE FROM chat_reactions WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND message_id=?2 AND author_ed=?3"
+        : "DELETE FROM chat_poll_answers WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND message_id=?2 AND author_ed=?3";
     sqlite3_stmt* st = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, record_key.bytes, 32, SQLITE_STATIC);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 2, (sqlite3_int64)(fb_read64(record_key.bytes) >> 39));
-    if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 3, r->message_id, 32, SQLITE_STATIC);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 4, r->author_ed, 32, SQLITE_STATIC);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, 5, r->kind);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 6, (sqlite3_int64)r->ver);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 7, r->data, r->data_len, SQLITE_STATIC);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 8, r->signature, 64, SQLITE_STATIC);
-    if (rc == SQLITE_OK) rc = sqlite3_step(st);
-    int changed = rc == SQLITE_DONE ? sqlite3_changes(db) : 0;
+    if (!rc) rc = feedback_bind(st, channel, r->message_id);
+    if (!rc) rc = sqlite3_bind_blob(st, 3, r->author_ed, 32, SQLITE_STATIC);
+    if (!rc && r->ver) rc = sqlite3_bind_int64(st, 4, (sqlite3_int64)r->ver);
+    if (!rc && r->ver && r->kind == CHAT_FEEDBACK_REACTION) rc = emoji < 0 ? sqlite3_bind_null(st, 5) : sqlite3_bind_int(st, 5, emoji);
+    if (!rc && r->ver && r->kind == CHAT_FEEDBACK_ANSWER) rc = sqlite3_bind_int64(st, 5, choices);
+    if (!rc && r->ver && r->kind == CHAT_FEEDBACK_ANSWER) rc = sqlite3_bind_text(st, 6, answer.custom, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(st);
     int final = sqlite3_finalize(st);
-    if (rc != SQLITE_DONE || changed != 1 || final != SQLITE_OK) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback: write failed ch=%s author=%s kind=%u step=%d changes=%d finalize=%d", channel,
-                    sc_public_key_hex(r->author_ed, (char[65]){0}), r->kind, rc, changed, final);
-        return fb_sql_error(db, channel, "write", rc != SQLITE_DONE ? rc : final != SQLITE_OK ? final : SQLITE_CONSTRAINT);
-    }
+    if (rc != SQLITE_DONE || final) return fb_sql_error(db, channel, "write projection", rc == SQLITE_DONE ? final : rc);
+    rc = update_totals(db, channel, r, counts, r->kind == CHAT_FEEDBACK_REACTION ? CHAT_REACTION_COUNT : CHAT_POLL_OPTIONS_MAX + 2);
+    return rc ? rc : 1;
+}
 
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "feedback: applied ch=%s message=%s author=%s kind=%u ver=%llu previous=%llu bytes=%u", channel,
-                message_hex, sc_public_key_hex(r->author_ed, (char[65]){0}), r->kind, (unsigned long long)r->ver, (unsigned long long)(found ? old.ver : 0),
-                r->data_len);
-    return 1;
+int chat_feedback_project_write(sqlite3* db, const char* channel, const struct chat_feedback_record* r) {
+    return project_write(db, channel, r, 0);
+}
+
+int chat_feedback_restore_write(sqlite3* db, const char* channel, const struct chat_feedback_record* r) {
+    return project_write(db, channel, r, 1);
+}
+
+int chat_feedback_clear_scope(sqlite3* db, const char* channel, const uint8_t message_id[32]) {
+    static const char* const tables[] = {"chat_reactions", "chat_poll_answers", "chat_totals"};
+    for (unsigned i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        char sql[192];
+        snprintf(sql, sizeof(sql), "DELETE FROM %s WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1)"
+            " AND message_id=?2", tables[i]);
+        sqlite3_stmt* st = NULL;
+        int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
+        if (!rc) rc = feedback_bind(st, channel, message_id);
+        if (!rc) rc = sqlite3_step(st);
+        int final = sqlite3_finalize(st);
+        if (rc != SQLITE_DONE || final) return fb_sql_error(db, channel, "clear projection", rc == SQLITE_DONE ? final : rc);
+    }
+    return 0;
 }
 
 /* Событие указывает конкретное сообщение; данные SQLite уже опубликованы. */
@@ -227,7 +237,6 @@ void chat_feedback_received(struct UTUN_INSTANCE* inst, const char* channel, con
     memcpy(event + 1, channel, len);
     memcpy(event + 1 + len, r->message_id, 32);
     event[33 + len] = r->kind;
-    chat_feedback_check_message(inst, channel, r->message_id);
     chat_event_post(inst, CHAT_EVT_FEEDBACK_CHANGED, event, (int)len + 34);
 }
 
@@ -256,8 +265,7 @@ static int fb_finish_transaction(struct UTUN_INSTANCE* inst, const char* channel
 int chat_feedback_set_write(sqlite3* db, const struct member_sync_write_context* context, const char* channel, const uint8_t message_id[32],
                             uint8_t kind, const uint8_t* data, size_t len, struct chat_feedback_record* out, int* changed, int* history_changed) {
     if (history_changed) *history_changed = 0;
-    char table[96];
-    if (fb_table(db, channel, table) < 0 || !context || !context->self || !message_id || !out || !changed || sqlite3_get_autocommit(db) ||
+    if (!db || !chat_channel_valid(channel) || !context || !context->self || !message_id || !out || !changed || sqlite3_get_autocommit(db) ||
         len > CHAT_FEEDBACK_DATA_MAX || (len && !data) || chat_feedback_validate_data(kind, data, len)) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "feedback local WRITE invalid frozen input/caller transaction");
         return SQLITE_MISUSE;
@@ -272,9 +280,7 @@ int chat_feedback_set_write(sqlite3* db, const struct member_sync_write_context*
     if (status) return status == TOPO_SQLITE_LOOKUP_ERROR ? error : SQLITE_AUTH;
     int found = chat_feedback_get(db, channel, message_id, record.author_ed, kind, &old);
     if (found < 0) return -found;
-    int archived = db_sync_message_archived(db, channel, message_id);
-    if (archived < 0) return -archived;
-    if (archived || (found && old.data_len == len && !memcmp(old.data, record.data, len))) {
+    if (found && old.data_len == len && !memcmp(old.data, record.data, len)) {
         if (found) record.ver = old.ver;
         *out = record;
         *changed = 0;

@@ -32,7 +32,8 @@ import java.io.File
 internal fun MessageActionsPopup(message: Message, catalog: List<ReactionState>, onDismiss: () -> Unit,
                                  onReact: (Int?) -> Unit, onCopy: () -> Unit, onReply: () -> Unit,
                                  onEdit: () -> Unit, onVote: () -> Unit, onSave: () -> Unit, onDownload: () -> Unit,
-                                 onCopyLink: () -> Unit, onSelectText: () -> Unit) {
+                                 onCopyLink: () -> Unit, onSelectText: () -> Unit,
+                                 canModerateEdit: Boolean = false, onModerateDelete: (() -> Unit)? = null) {
     val configuration = LocalConfiguration.current
     val width = minOf(360.dp, (configuration.screenWidthDp - 32).coerceAtLeast(120).dp)
     val maxHeight = (configuration.screenHeightDp - 48).coerceAtLeast(120).dp
@@ -89,8 +90,11 @@ internal fun MessageActionsPopup(message: Message, catalog: List<ReactionState>,
                     if (message.contentType in setOf("text", "text/plain") && message.text.isNotBlank())
                         DropdownMenuItem(text = { Text(stringResource(R.string.select_text)) },
                             onClick = { choose("select_text", onSelectText) })
-                    if (message.isOutgoing && !message.isEncrypted && message.contentType in setOf("text", "text/plain"))
-                        DropdownMenuItem(text = { Text(stringResource(R.string.edit_message)) }, onClick = { choose("edit", onEdit) })
+                    if ((message.isOutgoing || canModerateEdit) && !message.isEncrypted && message.contentType in setOf("text", "text/plain"))
+                        DropdownMenuItem(text = { Text(stringResource(if (message.isOutgoing) R.string.edit_message else R.string.moderation_edit)) },
+                            onClick = { choose("edit", onEdit) })
+                    if (onModerateDelete != null) DropdownMenuItem(text = { Text(stringResource(R.string.moderation_delete)) },
+                        onClick = { choose("moderation_delete", onModerateDelete) })
                     if (message.contentType == "poll") DropdownMenuItem(text = { Text(stringResource(R.string.poll_vote_results)) },
                         enabled = message.feedback?.poll != null, onClick = { choose("vote", onVote) })
                     DropdownMenuItem(text = { Text(stringResource(R.string.poll_clear_reactions)) },

@@ -7,6 +7,7 @@
 #include "../src/chat/group_policy.h"
 #include "../src/chat/chat_event.h"
 #include "../src/chat/chat_core_priv.h"
+#include "../src/group/admin_state.h"
 #include "../src/routing_layer/topo_node_sqlite.h"
 #include "../src/routing_layer/topo_group.h"
 #include "../lib/debug_config.h"
@@ -547,16 +548,20 @@ static void tags_long_history(struct UTUN_INSTANCE* inst) {
     assert(bytes > 0 && sc_ed25519_sign(key, body, (size_t)bytes, signature) == SC_OK); OPENSSL_cleanse(key, sizeof(key));
     int changes = member_sync_put(inst, channel, inst->my_keys.public_key, inst->my_ed25519_pubkey,
         NULL, 0, NULL, 0, NULL, json, signature, 0, 0, NULL); assert(changes >= 0 && (changes & MS_APPLY_CHANGED));
-    assert(!chat_core_get_single_member(inst, channel, inst->my_ed25519_pubkey, display) && !(display[CHAT_MEMBER_FLAGS_OFF] & CHAT_MEMBER_FLAG_ADMIN));
+    uint8_t group[32];
+    assert(!sc_hex_to_binary(channel, group, sizeof(group)));
+    assert(admin_state_invite_read(inst->topo_sqlite_db, group, inst->my_ed25519_pubkey) == SQLITE_AUTH);
+    assert(!chat_core_get_single_member(inst, channel, inst->my_ed25519_pubkey, display) && (display[CHAT_MEMBER_FLAGS_OFF] & CHAT_MEMBER_FLAG_ADMIN));
     edit = chat_member_tags_load(inst, channel, inst->my_ed25519_pubkey); assert(edit && !strcmp(chat_member_tags_get(edit, "admin"), "no"));
     assert(!chat_member_tags_set(edit, "admin", "yes") && !chat_member_tags_commit(inst, edit)); chat_member_tags_free(edit);
+    assert(!admin_state_invite_read(inst->topo_sqlite_db, group, inst->my_ed25519_pubkey));
     assert(!chat_core_get_single_member(inst, channel, inst->my_ed25519_pubkey, display) && (display[CHAT_MEMBER_FLAGS_OFF] & CHAT_MEMBER_FLAG_ADMIN));
     char sql[160]; snprintf(sql, sizeof(sql), "SELECT json_extract(adm_tags,'$.admin') FROM peers_%s WHERE node_id=?", channel);
     sqlite3_stmt* st = NULL; assert(sqlite3_prepare_v2(inst->topo_sqlite_db, sql, -1, &st, NULL) == SQLITE_OK);
     assert(sqlite3_bind_int64(st, 1, (sqlite3_int64)inst->node_id) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
     const char* saved = (const char*)sqlite3_column_text(st, 0); assert(!strncmp(saved, history, strlen(history)) && saved[strlen(history)] == 'e');
     assert(sqlite3_finalize(st) == SQLITE_OK);
-    puts("PASS tags:role history beyond256 bytes preserves the final action in editor/display and appends without dropping history");
+    puts("PASS tags:long owner history remains editable, while CHAT displays and applies rights from the main journal");
 }
 
 static void tags_callback_deletion(struct UTUN_INSTANCE* inst) {

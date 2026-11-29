@@ -175,9 +175,9 @@ class IncomingCallLifecycleTest {
         assertTrue(RingtoneManager.uris.single().toString().endsWith("/${R.raw.radio_incoming}"))
     }
 
-    @Test fun radioWithoutControllerSnapshotUsesChannelFallback() {
+    @Test fun radioWithoutControllerSnapshotShowsUnknownNames() {
         show(radio = true)
-        assertEquals("123", current.text)
+        assertEquals("${AppLanguage.text(R.string.radio_call_unknown_member)} · ${AppLanguage.text(R.string.radio_call_unknown_group)}", current.text)
     }
 
     @Test fun p2pMediaWarningSurvivesNotificationBuild() {

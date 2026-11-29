@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { log "ERROR: invalid job count: $JOBS"; exit 1; }
 CMAKE_ARGS=()
-bash "$SRC_DIR/install_deps_win.sh" 2>&1 | tee -a "$LOG_FILE"
+bash "$SRC_DIR/../install_deps_win.sh" --gui 2>&1 | tee -a "$LOG_FILE"
 for component in common wintun; do
     python3 "$SRC_DIR/../prepare_dependencies.py" --only "$component" --if-needed 2>&1 | tee -a "$LOG_FILE" || {
         log "ERROR: $component dependency preparation failed"; exit 1;

@@ -1,5 +1,6 @@
 #include "chat_sync.h"
 #include "../db_changes.h"
+#include "../group/admin_state.h"
 #include "../group/group_protocol.h"
 #include "chat_core.h"
 #include "chat_core_priv.h"
@@ -8,7 +9,9 @@
 #include "chat_state.h"
 #include "chat_event.h"
 #include "chat_admin.h"
+#include "chat_admin_sync.h"
 #include "chat_join.h"
+#include "chat_leave.h"
 #include "group_policy.h"
 #include "group_info.h"
 #include "chat_join_port.h"
@@ -64,6 +67,8 @@ struct join_recovery {
     struct InviteData hints; /* Только адреса, REALITY и публичный ключ C. */
     char channel[65];
     struct chat_join_path path; /* Текущий раунд с A через закреплённый exit. */
+    uint64_t admin_attempt; /* Исходная попытка user_join; новый маршрут получает отдельный nonce. */
+    int admin_confirmed;     /* Первая сверка завершилась, теперь можно получить профили MEMBERS. */
     uint64_t carrier_handle, carrier_deadline;
     int carrier_ready;
     struct NODE_CONN_DIRECT* transport;
@@ -119,6 +124,7 @@ struct chat_sync {
     uint8_t direct_bound, admin_bound, join_bound; /* Только успешно установленные service bindings снимаются в destroy. */
     struct {
         uint64_t channel, peer, key, request, attempt;
+        uint64_t guest_attempt; /* Подписанная попытка гостя, ожидающая ACK после push-приглашения. */
         uint8_t expected_group[32]; /* Ed25519 клиента SERVER_JOIN или подписанного push-приглашения. */
         uint8_t inviter_ed[32]; /* Полный Ed25519 A из ссылки или прямого транспорта. */
         uint8_t inviter_pubkey[32]; /* X25519 A из ссылки/приглашения; адресат E2E JOIN. */
@@ -267,6 +273,13 @@ static void cs_join_end(struct chat_sync* cs, int result, int notify) {
 }
 
 static void cs_join_finish(struct chat_sync* cs, int result) { cs_join_end(cs, result, 1); }
+
+int chat_sync_join_source_confirmed(struct UTUN_INSTANCE* inst, uint64_t group, uint64_t attempt) {
+    struct chat_sync* cs = cs_of(inst);
+    if (!cs || !cs->initialized || !attempt || cs->join.channel != group || cs->join.guest_attempt != attempt) return 0;
+    cs_join_finish(cs, CHAT_JOIN_OK);
+    return 1;
+}
 
 static int cs_join_reserve(struct chat_sync* cs, uint64_t channel, const uint8_t peer_x[32], uint64_t request, int inviter) {
     if (!cs || !cs->initialized || !chat_core_generation(cs->inst) || (inviter && !channel) || channel > INT64_MAX || !peer_x ||
@@ -519,6 +532,13 @@ static void cs_receive(struct chat_sync* cs, const struct chat_join_route* route
 /* ETCP передаёт владение entry; обработчик JOIN заимствует только подтверждённые key и bytes. */
 static void chat_sync_recv_cb(struct ETCP_CONN* conn, struct ll_entry* entry) {
     if (conn && entry && entry->dgram) {
+        if (entry->len >= CHAT_SYNC_GROUP_SIZE && entry->dgram[0] == ETCP_ID_CHAT_SYNC &&
+            (entry->dgram[CHAT_SYNC_TYPE_OFF] == CS_MSG_SELF_LEAVE || entry->dgram[CHAT_SYNC_TYPE_OFF] == CS_MSG_SELF_LEAVE_ACK)) {
+            chat_leave_receive(conn, entry->dgram + CHAT_SYNC_SCOPE_OFF, entry->dgram[CHAT_SYNC_TYPE_OFF],
+                entry->dgram + CHAT_SYNC_GROUP_SIZE, entry->len - CHAT_SYNC_GROUP_SIZE);
+            queue_dgram_free(entry); queue_entry_free(entry);
+            return;
+        }
         struct chat_join_route route = {.peer = conn->peer_node_id};
         memcpy(route.public_key, conn->crypto_ctx.peer_public_key, 32);
         memcpy(route.peer_ed, conn->peer_ed25519_pubkey, 32);
@@ -991,7 +1011,10 @@ static void cs_server_invite_ready(void* arg, int result, const char* link) {
     cs->join.offer_build = NULL;
     if (result != CHAT_JOIN_OK) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "server invitation build failed result=%d", result);
-        cs_join_finish(cs, result == CHAT_JOIN_TIMEOUT ? CHAT_CONNECT_TIMEOUT : CHAT_CONNECT_ERROR); return;
+        int status = CHAT_CONNECT_ERROR;
+        if (result == CHAT_INVITE_LOCAL_SOCKETS_HIDDEN) status = CHAT_CONNECT_LOCAL_SOCKETS_HIDDEN;
+        else if (result == CHAT_JOIN_TIMEOUT) status = CHAT_CONNECT_TIMEOUT;
+        cs_join_finish(cs, status); return;
     }
     struct InviteData invitation;
     if (!link || invite_link_decode(link, strlen(link), &invitation, NULL, 0) ||
@@ -1066,7 +1089,8 @@ static int cs_group_read_send(struct chat_sync* cs, struct cs_group_read_job* jo
         memcpy(buf + off, record->x, 32); off += 32;
         memcpy(buf + off, record->ed, 32); off += 32;
     } else buf[off++] = CS_MSG_CHANNEL_INVITE;
-    buf[off++] = job->kind == CS_GROUP_INFO ? 1 : 2; buf[off++] = (uint8_t)(description >> 8); buf[off++] = (uint8_t)description;
+    buf[off++] = job->kind == CS_GROUP_INFO && !record->admin_journal ? 1 : 2;
+    buf[off++] = (uint8_t)(description >> 8); buf[off++] = (uint8_t)description;
     memcpy(buf + off, record->description.json, description); off += description;
     memcpy(buf + off, record->owner, 32); off += 32;
     if (job->kind == CS_GROUP_OFFER) { memcpy(buf + off, record->x, 32); off += 32; }
@@ -1387,14 +1411,16 @@ int chat_sync_catalog_read(sqlite3* db, struct chat_sync_catalog** out) {
     catalog->channels = channels; catalog->count = count; catalog->notifications = notifications;
     struct join_recovery** tail = &catalog->recovery;
     st = NULL;
-    rc = sqlite3_prepare_v2(db, "SELECT channel,peer,inviter,hints FROM chat_join_recovery ORDER BY channel", -1, &st, NULL);
+    rc = sqlite3_prepare_v2(db, "SELECT channel,peer,inviter,hints,admin_attempt,admin_confirmed FROM chat_join_recovery ORDER BY channel", -1, &st, NULL);
     if (!rc) while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
         const char* channel = (const char*)sqlite3_column_text(st, 0);
         const uint8_t* peer = sqlite3_column_blob(st, 1);
         const uint8_t* inviter = sqlite3_column_blob(st, 2);
+        const void* attempt = sqlite3_column_blob(st, 4);
         uint8_t inviter_x[32];
         if (!chat_channel_valid(channel) || !peer || sqlite3_column_bytes(st, 1) != 32 || !inviter ||
-            sqlite3_column_bytes(st, 2) != 32 || sc_identity_public_x("JOIN recovery inviter", inviter, inviter_x) != SC_OK) { rc = SQLITE_CORRUPT; break; }
+            sqlite3_column_bytes(st, 2) != 32 || !attempt || sqlite3_column_bytes(st, 4) != 8 ||
+            sc_identity_public_x("JOIN recovery inviter", inviter, inviter_x) != SC_OK) { rc = SQLITE_CORRUPT; break; }
         struct join_recovery* item = u_calloc(1, sizeof(*item));
         if (!item) { rc = SQLITE_NOMEM; break; }
         if (invite_deserialize_addrs(sqlite3_column_blob(st, 3), (size_t)sqlite3_column_bytes(st, 3), &item->hints)) {
@@ -1402,6 +1428,8 @@ int chat_sync_catalog_read(sqlite3* db, struct chat_sync_catalog** out) {
         }
         strcpy(item->channel, channel); memcpy(item->hints.pubkey, peer, 32);
         memcpy(item->hints.inviter_pubkey, inviter, 32);
+        uint64_t wire_attempt; memcpy(&wire_attempt, attempt, 8); item->admin_attempt = be64toh(wire_attempt);
+        item->admin_confirmed = sqlite3_column_int(st, 5);
         *tail = item; tail = &item->next;
     }
     final = sqlite3_finalize(st);
@@ -1545,8 +1573,10 @@ int chat_sync_activate(struct UTUN_INSTANCE* inst, struct chat_sync_catalog* cat
     if (!sleep) { DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "chat_sync sleep subscription failed"); goto fail; }
     if (chat_admin_init(inst)) goto fail;
     cs->admin_bound = 1;
+    if (chat_admin_sync_init(inst)) goto fail;
     if (chat_join_init(inst)) goto fail;
     cs->join_bound = 1;
+    if (chat_leave_init(inst)) goto fail;
 
     /* После restart транспорт может уже быть UP: нового conn_up не будет. */
     for (struct ll_entry* e = inst->connections ? inst->connections->head : NULL; e; e = e->next) {
@@ -1584,7 +1614,7 @@ int chat_sync_is_initialized(struct UTUN_INSTANCE* inst) {
 void chat_sync_quiesce(struct UTUN_INSTANCE* inst) {
     struct chat_sync* cs = cs_of(inst);
     if (!cs) return;
-    cs->initialized = 0; chat_join_port_close(cs->port); cs_join_finish(cs, CHAT_CONNECT_CANCELLED);
+    cs->initialized = 0; chat_leave_destroy(inst); chat_join_port_close(cs->port); cs_join_finish(cs, CHAT_CONNECT_CANCELLED);
 }
 void chat_sync_cancel_join(struct UTUN_INSTANCE* inst, uint64_t request) {
     struct chat_sync* cs = cs_of(inst);
@@ -1612,6 +1642,7 @@ void chat_sync_destroy(struct UTUN_INSTANCE* inst) {
     if (!cs || !inst) return;
     DEBUG_TRACE(DEBUG_CATEGORY_MEMBER_SYNC, "%s: destroy", CS_ID);
     cs->initialized = 0;
+    chat_leave_destroy(inst);
     chat_join_port_close(cs->port);
     cs_join_finish(cs, CHAT_CONNECT_CANCELLED);
     if (cs->recovery_timer) uasync_cancel_timeout(inst->ua, cs->recovery_timer);
@@ -1625,6 +1656,7 @@ void chat_sync_destroy(struct UTUN_INSTANCE* inst) {
     cs->time_wait_count = 0;
     if (cs->invite_send_timer) { uasync_cancel_timeout(inst->ua, cs->invite_send_timer); cs->invite_send_timer = NULL; }
     utun_remove_peer_sleep_cbk(inst, cs_on_peer_sleep, cs);
+    chat_admin_sync_destroy(inst);
     group_avatar_destroy(inst);
     member_sync_destroy(inst);
     if (cs->admin_bound) chat_admin_destroy(inst);
@@ -1876,6 +1908,7 @@ struct cs_accept_job {
     struct chat_sync_join_input input;
     struct chat_sync_join_prepared prepared;
     struct join_recovery* recovery;
+    struct admin_join_consent consent;
     struct UTUN_INSTANCE* inst; /* Только uasync guard/done; worker использует собственные данные. */
     uint64_t core_generation, generation, group_generation, attempt, expires;
     void* retry_timer;
@@ -1902,7 +1935,27 @@ static int cs_accept_guard(void* data) { return cs_accept_active(data) && cs_acc
 
 static int cs_accept_work(sqlite3* db, void* data) {
     struct cs_accept_job* job = data;
-    int rc = chat_sync_join_accept_write(db, &job->input, &job->prepared);
+    const uint8_t* group = job->input.group_keys + 32;
+    const uint8_t* guest = job->input.identity.public_key;
+    struct admin_member_state self;
+    int rc = admin_state_member(db, group, guest, &self);
+    if (rc) return rc;
+    if (self.banned) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN local key barred by verified proof ch=%s guest=%s invalid_from=%llu",
+            job->channel, sc_public_key_hex(guest, (char[65]){0}), (unsigned long long)self.invalid_from);
+        return SQLITE_AUTH;
+    }
+    struct admin_log_head head;
+    rc = admin_log_head(db, group, &head);
+    if (rc) return rc;
+    if (head.seq && !job->recovery->admin_attempt) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN source has no administrative journal for existing ch=%s", job->channel);
+        return SQLITE_AUTH;
+    }
+    job->input.preserve_archive = head.seq != 0;
+    rc = chat_sync_join_accept_write(db, &job->input, &job->prepared);
+    job->consent.attempt = job->attempt;
+    if (!rc) rc = admin_join_consent_sign(group, job->input.peer_ed, guest, job->input.identity.private_key, &job->consent);
     if (!rc) rc = cs_recovery_store(db, job->recovery);
     return rc;
 }
@@ -1912,15 +1965,16 @@ static int cs_accept_send(struct chat_sync* cs, const struct cs_accept_job* job)
     struct join_member_data member = {.x25519=job->input.x,.ed25519=job->input.identity.public_key,
         .join_sig=prepared->join_signature,.join_ts=prepared->join_ts,.update_sig=prepared->update_signature,.update_ts=prepared->update_ts};
     snprintf(member.userinfo, sizeof(member.userinfo), "%s", prepared->userinfo);
-    uint8_t request[JOIN_REQUEST_MAX_SIZE + 40]; size_t size = 0;
+    uint8_t request[JOIN_REQUEST_MAX_SIZE + JOIN_REQUEST_PREFIX_SIZE]; size_t size = 0;
     memcpy(request, job->input.group_keys + 32, 32);
     uint64_t wire_key = htobe64(cs->join.key); memcpy(request + 32, &wire_key, 8);
-    if (chat_join_serialize_member(&member, request + 40, sizeof(request) - 40, &size)) return -1;
+    memcpy(request + 40, job->consent.signature, sizeof(job->consent.signature));
+    if (chat_join_serialize_member(&member, request + JOIN_REQUEST_PREFIX_SIZE, JOIN_REQUEST_MAX_SIZE, &size)) return -1;
     unsigned timeout = cs->join.route.handle ? CS_CARRIER_TIMEOUT_MS : CS_JOIN_TIMEOUT_MS;
     cs->join_timer = uasync_set_timeout(job->inst->ua, timeout * 10, cs, cs_join_timeout_cb, "cs_join");
     if (!cs->join_timer) { DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "JOIN request deadline allocation failed ch=%s", job->channel); return -1; }
     cs->join.phase = CS_JOIN_WAIT_READY;
-    int rc = cs_guest_send(cs, CS_MSG_JOIN_REQUEST, request, size + 40);
+    int rc = cs_guest_send(cs, CS_MSG_JOIN_REQUEST, request, size + JOIN_REQUEST_PREFIX_SIZE);
     DEBUG_INFO(DEBUG_CATEGORY_MEMBER_SYNC, "JOIN recovery committed; request send ch=%s attempt=%016llx peer=%016llx rc=%d",
         job->channel, (unsigned long long)job->attempt, (unsigned long long)job->input.peer, rc);
     return rc;
@@ -2005,21 +2059,28 @@ static void cs_accept_done(void* data, const struct db_async_result* result) {
         if (status) cs_join_finish(cs, status);
         return;
     }
-    if (chat_channel_activate(job->inst, job->channel, &job->prepared.protocol)) goto fail;
+    if (!job->input.preserve_archive && chat_channel_activate(job->inst, job->channel, &job->prepared.protocol)) goto fail;
     struct TOPO_GROUP* group = topo_groups_find_channel(job->inst->topo_groups, job->channel);
     if (!group) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "JOIN accept activation removed group ch=%s", job->channel); goto fail; }
     cs->join.channel = group->group_id;
     job->group_generation = group->generation;
-    struct group_policy_update* admission = job->prepared.admission; job->prepared.admission = NULL;
-    group_policy_publish(job->inst, admission);
-    if (!(cs = cs_accept_active(job))) return;
-    member_sync_record_committed(job->inst, job->channel, job->prepared.inviter_ed, job->prepared.changes);
-    if (!(cs = cs_accept_active(job))) return;
     cs_recovery_remove(cs, job->channel);
     if (!(cs = cs_accept_active(job))) return;
     job->recovery->next = cs->recovery;
     cs->recovery = job->recovery;
     job->recovery = NULL;
+    if (job->input.preserve_archive) {
+        topo_group_revalidate_members(group);
+        merkle_sync_revalidate_peers(job->inst, MT_DATA_MEMBERS, job->channel);
+        merkle_sync_revalidate_peers(job->inst, MT_DATA_MEMBER_ADMIN, job->channel);
+        if (!(cs = cs_accept_active(job))) return;
+    } else {
+        struct group_policy_update* admission = job->prepared.admission; job->prepared.admission = NULL;
+        group_policy_publish(job->inst, admission);
+        if (!(cs = cs_accept_active(job))) return;
+        member_sync_record_committed(job->inst, job->channel, job->prepared.inviter_ed, job->prepared.changes);
+        if (!(cs = cs_accept_active(job))) return;
+    }
     if (!cs_accept_send(cs, job)) return;
     if (cs->join.attempt != job->attempt) return;
 fail:
@@ -2058,6 +2119,7 @@ static void cs_accept_submit(struct chat_sync* cs, uint64_t peer, const uint8_t*
     }
     job->inst = cs->inst; job->core_generation = chat_core_generation(cs->inst); job->generation = cs->generation;
     job->attempt = cs->join.attempt; job->expires = get_time_tb() + CS_ACCEPT_WRITE_TIMEOUT_MS * 10;
+    if (size && bytes[0] == 2) job->recovery->admin_attempt = job->attempt;
     struct TOPO_GROUP* group = cs_join_target_group(cs->inst->topo_groups, keys + 32);
     job->group_generation = group ? group->generation : 0; snprintf(job->name, sizeof(job->name), "%s", cs->inst->name);
     memcpy(job->input.group_keys, keys, 64);
@@ -2084,7 +2146,7 @@ static void cs_accept_submit(struct chat_sync* cs, uint64_t peer, const uint8_t*
 }
 
 static void cs_handle_join_info_resp(struct chat_sync* cs, uint64_t peer, const uint8_t* pl, size_t len) {
-    if (len < 67 || len > CHAT_JOIN_BODY_MAX || pl[64] != 1 || sc_identity_check("JOIN INFO group", pl, pl + 32) != SC_OK) {
+    if (len < 67 || len > CHAT_JOIN_BODY_MAX || (pl[64] != 1 && pl[64] != 2) || sc_identity_check("JOIN INFO group", pl, pl + 32) != SC_OK) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN INFO invalid response bytes=%zu", len); cs_join_finish(cs, CHAT_CONNECT_AUTH); return;
     }
     const uint8_t* keys = pl;
@@ -2110,21 +2172,40 @@ static struct join_recovery* cs_recovery_find(struct chat_sync* cs, const char* 
     return NULL;
 }
 
+int chat_sync_join_admin_pending(struct UTUN_INSTANCE* inst, const char* channel) {
+    struct chat_sync* cs = cs_of(inst);
+    struct join_recovery* item = cs && cs->initialized ? cs_recovery_find(cs, channel) : NULL;
+    return item && item->admin_attempt && !item->admin_confirmed;
+}
+
+static int cs_join_source_path(struct UTUN_INSTANCE* inst, const struct chat_join_path* path) {
+    if (!path->group) return path->handle ? inst->join_carrier != NULL : cs_find_conn_for_key(inst, path->hop_x) != NULL;
+    struct TOPO_GROUP* route = topo_groups_find(inst->topo_groups, path->group);
+    return route && !route->stopping && route->generation == path->generation && topo_group_chat_key_allowed(inst, path->group, path->hop_ed);
+}
+
+int chat_sync_join_admin_allowed(struct UTUN_INSTANCE* inst, const struct chat_join_path* path, const char* channel, uint64_t attempt) {
+    struct chat_sync* cs = cs_of(inst);
+    if (!cs || !cs->initialized || !path->attempt || !attempt) return 0;
+    if (!memcmp(inst->my_ed25519_pubkey, path->inviter, 32)) {
+        struct TOPO_GROUP* group = topo_groups_find_channel(inst->topo_groups, channel);
+        return group && topo_group_chat_key_allowed(inst, group->group_id, path->inviter) && cs_join_source_path(inst, path);
+    }
+    struct join_recovery* item = cs_recovery_find(cs, channel);
+    return item && item->running && item->admin_attempt == attempt && !item->admin_confirmed && !memcmp(path, &item->path, sizeof(*path));
+}
+
 /* A проверяет свой допуск и допуск J; J сверяет выбранный источник с INFO и маршрутом recovery. */
 int chat_sync_join_members_allowed(struct UTUN_INSTANCE* inst, const struct chat_join_path* path, const char* channel) {
     struct chat_sync* cs = cs_of(inst);
     struct TOPO_GROUP* group = topo_groups_find_channel(inst->topo_groups, channel);
     if (!cs || !cs->initialized || !group || group->stopping || !path->attempt) return 0;
     if (!memcmp(inst->my_ed25519_pubkey, path->inviter, 32)) {
-        if (path->group) {
-            struct TOPO_GROUP* route = topo_groups_find(inst->topo_groups, path->group);
-            if (!route || route->stopping || route->generation != path->generation ||
-                !topo_group_chat_key_allowed(inst, path->group, path->hop_ed)) return 0;
-        } else if (path->handle ? !inst->join_carrier : !cs_find_conn_for_key(inst, path->hop_x)) return 0;
-        return topo_group_chat_key_allowed(inst, group->group_id, path->guest);
+        return cs_join_source_path(inst, path) && topo_group_chat_key_allowed(inst, group->group_id, path->guest);
     }
     struct join_recovery* item = cs_recovery_find(cs, channel);
-    if (!item || !item->running || memcmp(path, &item->path, sizeof(*path))) return 0;
+    if (!item || !item->running || (item->admin_attempt && !item->admin_confirmed) || memcmp(path, &item->path, sizeof(*path))) return 0;
+    if (item->admin_attempt) return 1;
     uint8_t x[32];
     if (sc_identity_public_x("JOIN MEMBERS source", path->inviter, x) != SC_OK) return 0;
     if (db_async_can_write(inst->db_worker)) return group_policy_recovery_source(inst, channel, path->inviter, x);
@@ -2133,6 +2214,7 @@ int chat_sync_join_members_allowed(struct UTUN_INSTANCE* inst, const struct chat
 }
 
 static void cs_recovery_stop_round(struct chat_sync* cs, struct join_recovery* item) {
+    chat_admin_sync_join_cancel(cs->inst, &item->path);
     if (item->path.attempt) merkle_sync_join_cancel(cs->inst, &item->path, item->channel);
     item->path.attempt = 0;
     item->running = 0;
@@ -2178,7 +2260,7 @@ static int cs_recovery_complete(struct chat_sync* cs, const char* channel) {
     struct join_recovery* item = cs_recovery_find(cs, channel);
     struct UTUN_INSTANCE* inst = cs->inst;
     uint64_t group = topo_groups_channel_slot(inst->topo_groups, channel);
-    if (!item || !topo_group_chat_key_allowed(inst, group, inst->my_ed25519_pubkey)) return 0;
+    if (!item || (item->admin_attempt && !item->admin_confirmed) || !topo_group_chat_key_allowed(inst, group, inst->my_ed25519_pubkey)) return 0;
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN local admission published ch=%s", channel);
     cs_recovery_remove(cs, channel);
     if (cs->join.channel == group && (cs->join.phase == CS_JOIN_WAIT_READY || cs->join.phase == CS_JOIN_WAIT_MEMBERS))
@@ -2201,6 +2283,41 @@ static void cs_recovery_done(const uint8_t peer[32], const char* channel, int re
         channel, sc_public_key_hex(peer, (char[65]){0}), result);
     cs_recovery_backoff(item);
     cs_recovery_arm(cs);
+}
+
+static void cs_recovery_admin_done(void* arg, const char* channel, int sqlite_code) {
+    struct chat_sync* cs = arg;
+    struct join_recovery* item = cs_recovery_find(cs, channel);
+    if (!cs->initialized || !item || !item->running || !item->admin_attempt || item->admin_confirmed) return;
+    cs_recovery_stop_round(cs, item);
+    if (!sqlite_code) {
+        item->admin_confirmed = 1;
+        DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN confirmed in administrative journal ch=%s attempt=%016llx",
+            channel, (unsigned long long)item->admin_attempt);
+        cs_recovery_wake(cs, item);
+        struct TOPO_GROUP* group = topo_groups_find_channel(cs->inst->topo_groups, channel);
+        uint8_t inviter_x[32];
+        struct ETCP_CONN* conn = sc_identity_public_x("JOIN group peer", item->hints.inviter_pubkey, inviter_x) == SC_OK ?
+            cs_find_conn_for_key(cs->inst, inviter_x) : NULL;
+        int allowed = conn && topo_group_chat_connection_allowed(group, conn);
+        DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "JOIN group exchange checkpoint ch=%s direct=%d admitted=%d",
+            channel, !!conn, allowed);
+        if (allowed) {
+            topo_group_connect_admitted(group, conn);
+            if (topo_group_new_conn(group, conn) < 0)
+                DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN group exchange restart failed ch=%s peer=%016llx",
+                    channel, (unsigned long long)conn->peer_node_id);
+        }
+    } else if (sqlite_code == SQLITE_AUTH) {
+        uint64_t active = strcmp(cs->join.recovery_channel, channel) ? 0 : cs->join.attempt;
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN no current administrative receipt ch=%s attempt=%016llx",
+            channel, (unsigned long long)item->admin_attempt);
+        if (cs_recovery_finish(cs, channel, active, CHAT_CONNECT_AUTH) && active) cs_join_finish(cs, CHAT_CONNECT_ERROR);
+    } else {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN administrative sync retry ch=%s rc=%d", channel, sqlite_code);
+        cs_recovery_backoff(item);
+        cs_recovery_arm(cs);
+    }
 }
 
 static void cs_recovery_transport(struct NODE_CONN_DIRECT* handle, enum ncd_event event, void* arg) {
@@ -2238,11 +2355,14 @@ static void cs_recovery_run(void* arg) {
                 item->path = cs_guest_path(cs, attempt, item->hints.inviter_pubkey, item->hints.pubkey,
                     item->carrier_ready ? item->carrier_handle : 0);
                 item->running = 1;
-                if (!merkle_sync_join_pull(inst, &item->path, item->channel, cs_recovery_done, cs)) {
-                    DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN recovery pull ch=%s inviter=%s exit=%s attempt=%016llx carrier=%llu",
+                int admin = item->admin_attempt && !item->admin_confirmed;
+                int rc = admin ? chat_admin_sync_join_start(inst, group->group_id, &item->path, item->admin_attempt, cs_recovery_admin_done, cs) :
+                    merkle_sync_join_pull(inst, &item->path, item->channel, cs_recovery_done, cs);
+                if (!rc) {
+                    DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN recovery pull ch=%s inviter=%s exit=%s attempt=%016llx carrier=%llu admin=%d",
                         item->channel, sc_public_key_hex(item->path.inviter, (char[65]){0}),
                         sc_public_key_hex(item->path.exit_x, (char[65]){0}), (unsigned long long)attempt,
-                        (unsigned long long)item->path.handle);
+                        (unsigned long long)item->path.handle, admin);
                     continue;
                 }
                 item->running = 0;
@@ -2300,12 +2420,15 @@ static int cs_recovery_store(sqlite3* db, const struct join_recovery* item) {
     int bytes = invite_serialize_addrs(&item->hints, hints, sizeof(hints));
     sqlite3_stmt* st = NULL;
     int rc = bytes < 0 ? SQLITE_MISMATCH : sqlite3_prepare_v2(db,
-        "INSERT INTO chat_join_recovery(channel,peer,inviter,hints) VALUES(?,?,?,?)"
-        " ON CONFLICT(channel) DO UPDATE SET peer=excluded.peer,inviter=excluded.inviter,hints=excluded.hints", -1, &st, NULL);
+        "INSERT INTO chat_join_recovery(channel,peer,inviter,hints,admin_attempt) VALUES(?,?,?,?,?)"
+        " ON CONFLICT(channel) DO UPDATE SET peer=excluded.peer,inviter=excluded.inviter,hints=excluded.hints,"
+        "admin_attempt=excluded.admin_attempt,admin_confirmed=0", -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_text(st, 1, item->channel, -1, SQLITE_STATIC);
     if (!rc) rc = sqlite3_bind_blob(st, 2, item->hints.pubkey, 32, SQLITE_STATIC);
     if (!rc) rc = sqlite3_bind_blob(st, 3, item->hints.inviter_pubkey, 32, SQLITE_STATIC);
     if (!rc) rc = sqlite3_bind_blob(st, 4, hints, bytes, SQLITE_TRANSIENT);
+    uint64_t wire_attempt = htobe64(item->admin_attempt);
+    if (!rc) rc = sqlite3_bind_blob(st, 5, &wire_attempt, 8, SQLITE_TRANSIENT);
     if (!rc) rc = sqlite3_step(st);
     int final = sqlite3_finalize(st);
     return rc == SQLITE_DONE ? final : rc;
@@ -2392,7 +2515,7 @@ static void cs_join_begin_members(struct chat_sync* cs, const char* reason, int 
         cs_join_finish(cs, CHAT_CONNECT_ERROR);
         return;
     }
-    if (ready && topo_group_chat_key_allowed(cs->inst, cs->join.channel, cs->inst->my_ed25519_pubkey)) {
+    if (ready && !item->admin_attempt && topo_group_chat_key_allowed(cs->inst, cs->join.channel, cs->inst->my_ed25519_pubkey)) {
         if (cs_recovery_finish(cs, channel, cs->join.attempt, CHAT_JOIN_OK)) cs_join_finish(cs, CHAT_CONNECT_ERROR);
         return;
     }
@@ -2415,13 +2538,14 @@ static void cs_join_begin_members(struct chat_sync* cs, const char* reason, int 
     }
 }
 
-/* Ответить только после публикации допуска на пригласившем узле. */
+/* READY после COMMIT. Для журнала допуск гостя будет опубликован по его ACK. */
 struct cs_join_write {
     struct cs_join_write* next;
     struct UTUN_INSTANCE* inst;
     void* timer;
     uint64_t deadline;
     unsigned delay;
+    int journal;
     struct chat_join_path path;
     uint64_t group, key, group_generation, generation, carrier_generation;
 };
@@ -2436,17 +2560,21 @@ static struct TOPO_GROUP* cs_join_current_group(const struct cs_join_write* job,
 static void cs_join_ready_retry(void* arg);
 
 static void cs_join_reply_ready(struct chat_sync* cs, struct cs_join_write* job, struct TOPO_GROUP* group) {
-    if (!topo_group_chat_key_allowed(job->inst, job->group, job->path.guest)) {
+    if (!topo_group_chat_key_allowed(job->inst, job->group, job->journal ? job->path.inviter : job->path.guest)) {
         cs_join_reply_error(job->inst, &job->path, CHAT_CONNECT_AUTH);
     } else if (!chat_join_send(job->inst, &job->path, CS_MSG_JOIN_READY, topo_group_wire_id(group), 32)) {
-        DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN inviter admitted guest ch=%s attempt=%016llx",
-            group->channel_id, (unsigned long long)job->path.attempt);
+        DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN inviter ready ch=%s attempt=%016llx journal=%d",
+            group->channel_id, (unsigned long long)job->path.attempt, job->journal);
         if (cs->join.inviter && !cs->join.server_offer && cs->join.phase == 4 && cs->join.channel == job->group &&
             cs->join.key == job->key && !job->path.group && !job->path.handle &&
             !memcmp(cs->join.route.public_key, job->path.hop_x, 32)) {
-            u_free(job);
-            cs_join_finish(cs, CHAT_JOIN_OK);
-            return;
+            if (job->journal) {
+                cs->join.guest_attempt = job->path.attempt;
+            } else {
+                u_free(job);
+                cs_join_finish(cs, CHAT_JOIN_OK);
+                return;
+            }
         }
     } else if (get_time_tb() + job->delay < job->deadline) {
         job->timer = uasync_set_timeout(job->inst->ua, job->delay, job, cs_join_ready_retry, "join_ready_retry");
@@ -2488,6 +2616,7 @@ static void cs_join_write_done(void* arg, const struct chat_join_request_result*
     struct chat_sync* cs = cs_of(job->inst);
     struct TOPO_GROUP* group = cs_join_current_group(job, cs);
     if (group && !result->status && result->committed) {
+        job->journal = result->journal;
         cs_join_reply_ready(cs, job, group);
         return;
     }
@@ -2499,7 +2628,7 @@ static void cs_join_inviter_receive(struct chat_sync* cs, const struct chat_join
     const uint8_t* data, size_t size) {
     struct UTUN_INSTANCE* inst = cs->inst;
     size_t key_off = type == CS_MSG_JOIN_REQUEST ? 32 : 0;
-    if ((type == CS_MSG_JOIN_INFO_REQ && size != 8) || (type == CS_MSG_JOIN_REQUEST && size < 40 + JOIN_MEMBER_FIXED_SIZE) ||
+    if ((type == CS_MSG_JOIN_INFO_REQ && size != 8) || (type == CS_MSG_JOIN_REQUEST && size < JOIN_REQUEST_PREFIX_SIZE + JOIN_MEMBER_FIXED_SIZE) ||
         (type != CS_MSG_JOIN_INFO_REQ && type != CS_MSG_JOIN_REQUEST)) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN inviter invalid message type=%u bytes=%zu", type, size);
         cs_join_reply_error(inst, path, CHAT_CONNECT_ERROR);
@@ -2530,13 +2659,17 @@ static void cs_join_inviter_receive(struct chat_sync* cs, const struct chat_join
     *job = (struct cs_join_write){.inst = inst, .path = *path, .group = id, .key = key, .group_generation = group->generation,
         .generation = cs->generation, .carrier_generation = cs->carrier_generation,
         .deadline = get_time_tb() + (path->handle ? CS_CARRIER_TIMEOUT_MS : CS_JOIN_TIMEOUT_MS) * 10, .delay = 1000};
-    chat_join_process_submit(inst, id, path->guest, key, path->attempt, data + 40, size - 40, cs_join_write_done, job);
+    struct admin_join_consent consent = {.attempt=path->attempt};
+    memcpy(consent.signature, data + 40, sizeof(consent.signature));
+    chat_join_process_submit(inst, id, path->guest, key, &consent,
+        data + JOIN_REQUEST_PREFIX_SIZE, size - JOIN_REQUEST_PREFIX_SIZE, cs_join_write_done, job);
 }
 
 void chat_sync_join_receive(struct UTUN_INSTANCE* inst, const struct chat_join_path* path, uint8_t type,
     const uint8_t* data, size_t size) {
     struct chat_sync* cs = cs_of(inst);
     if (!cs || !cs->initialized) return;
+    if (type == CS_MSG_JOIN_ADMIN) { chat_admin_sync_join_receive(inst, path, data, size); return; }
     if (type == CS_MSG_JOIN_MEMBERS) {
         merkle_sync_join_receive(inst, path, data, size);
         return;

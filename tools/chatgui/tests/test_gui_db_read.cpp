@@ -235,7 +235,7 @@ private slots:
         core.manager.setDbPath("changed");
         QVERIFY(core.wait([&] { return calls == 1; }));
         QVERIFY(core.manager.readAsync(&context, [](DbReadView& view, QVariant* value) {
-            view.getMessages("nonexistent"); view.getUiState("absent"); *value = QStringLiteral("partial"); return SQLITE_OK;
+            view.getLocalNicknames("nonexistent"); view.getUiState("absent"); *value = QStringLiteral("partial"); return SQLITE_OK;
         }, [&](const db_async_result& status, const QVariant& value) {
             QCOMPARE(status.status, DB_ASYNC_SQL); QCOMPARE(status.sqlite_code, SQLITE_ERROR); QVERIFY(!value.isValid()); calls++;
         }));

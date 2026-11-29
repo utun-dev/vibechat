@@ -4,12 +4,14 @@
 #include "../db/db_manager.h"
 #include "../../../src/chat/chat_local.h"
 #include "../../../src/chat/invite_build.h"
+#include "../../../src/chat/chat_join.h"
 #include "../../../lib/debug_config.h"
 #include "../../../lib/mem.h"
 #include <QtTest>
 #include <QComboBox>
 #include <QPushButton>
 #include <QLabel>
+#include <QLineEdit>
 #include <QDataStream>
 #include <QtEndian>
 
@@ -57,6 +59,34 @@ class LocalInviteUiTest : public QObject {
 private slots:
     void initTestCase() { debug_config_init(); }
 
+    void hiddenLocalSockets() {
+        ShareInviteDialog dialog("42", nullptr);
+        auto* nodes = dialog.findChild<QComboBox*>("inviteConnectionNode");
+        auto* status = dialog.findChild<QLabel*>("inviteLinkError");
+        auto* link = dialog.findChild<QLineEdit*>();
+        auto* copy = dialog.findChild<QPushButton*>("copyInviteLink");
+        auto* send = dialog.findChild<QPushButton*>("sendLocalInvite");
+        QVERIFY(nodes && status && link && copy && send);
+        const auto list = devices({7}); devices_cb(reinterpret_cast<const uint8_t*>(list.constData()), list.size());
+        uint8_t candidates[66] = {1}; candidates[32] = 1; candidates[34] = 2;
+        candidates_cb("42", 2, candidates, sizeof(candidates));
+        QCOMPARE(nodes->count(), 2);
+        const auto first = link_request;
+        QVERIFY(first && status->isHidden() && !copy->isEnabled() && !send->isEnabled());
+        link_cb("43", 2, first, CHAT_INVITE_LOCAL_SOCKETS_HIDDEN, nullptr);
+        QVERIFY(status->isHidden());
+        link_cb("42", 2, first, CHAT_INVITE_LOCAL_SOCKETS_HIDDEN, nullptr);
+        QVERIFY(!status->isHidden() && nodes->isEnabled());
+        QCOMPARE(status->text(), QStringLiteral("Could not create a link through this node. “Hide my sockets” is enabled in Network settings."));
+        QVERIFY(link->text().isEmpty() && !copy->isEnabled() && !send->isEnabled());
+        nodes->setCurrentIndex(1);
+        QVERIFY(link_request != first && status->isHidden());
+        link_cb("42", 2, link_request, CHAT_JOIN_OK, "utun://remote-link");
+        link_cb("42", 2, first, CHAT_INVITE_LOCAL_SOCKETS_HIDDEN, nullptr);
+        QVERIFY(status->isHidden() && copy->isEnabled() && send->isEnabled());
+        QCOMPARE(link->text(), QStringLiteral("utun://remote-link"));
+    }
+
     void deliveryAndDeviceChanges() {
         {
             ShareInviteDialog dialog("42", nullptr);
@@ -69,7 +99,7 @@ private slots:
             uint8_t candidates[34] = {1};
             candidates_cb("42", 2, candidates, sizeof(candidates));
             QVERIFY(link_request);
-            link_cb("42", 2, link_request, "utun://registered-link");
+            link_cb("42", 2, link_request, CHAT_JOIN_OK, "utun://registered-link");
             QVERIFY(send->isEnabled()); combo->setCurrentIndex(1);
             list = devices({8, 9, 7}); devices_cb((const uint8_t*)list.constData(), list.size());
             QCOMPARE(combo->currentData().toByteArray().at(31), char(8));
@@ -92,7 +122,7 @@ private slots:
             for (auto* label : dialog.findChildren<QLabel*>())
                 if (label->text() == "Receiving invitations is forbidden. Enable it in the recipient device's settings.") forbiddenMessage = true;
             QVERIFY(forbiddenMessage);
-            link_cb("42", 2, link_request, ""); QVERIFY(!send->isEnabled());
+            link_cb("42", 2, link_request, CHAT_JOIN_ERROR, nullptr); QVERIFY(!send->isEnabled());
             list = devices({}); devices_cb((const uint8_t*)list.constData(), list.size());
             QCOMPARE(combo->count(), 0); QVERIFY(!send->isEnabled());
             dialog.reject();

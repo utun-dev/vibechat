@@ -18,7 +18,7 @@ public:
 
     bool exists() const; // существует ли путь; доступность проверяется чтением
     bool create(const QString& nodeName); // новый файл: X25519/id, TCP+UDP, control 127.0.0.1:9999; Linux-пути абсолютные
-    bool prepare(bool replaceInvalid = false); // подготовить ключи с инициализированным WinSock, затем load; причина отказа в errors()
+    bool prepare(bool replaceInvalid = false, bool replaceCompromised = false); // Подготовить ключи, затем load. Причина отказа в errors().
     config_profile_status startupStatus() const { return m_startupStatus; }
     QString startupMessage() const; // Локализованная причина, путь и место ошибки для диалога запуска.
     bool load(); // false при I/O/повреждённом тексте, прежняя модель сохраняется; true => проверить hasErrors()

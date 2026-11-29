@@ -29,14 +29,21 @@ import com.utun.chat.R
 import com.utun.chat.data.ConversationTarget
 import com.utun.chat.data.LogManager
 import com.utun.chat.data.Message
+import com.utun.chat.data.NativeLib
 import com.utun.chat.viewmodel.ChatViewModel
 import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+// Права личного ключа из главного журнала CHAT.
+private const val MODERATE_EDIT = 1 shl 6
+private const val MODERATE_DELETE = 1 shl 7
 
 /**
  * Общий список канала/PM: messages идут от старых к новым, reverseLayout размещает последний элемент внизу.
  * Ключ строки содержит target.nativeId и глобальный messageId; без него — пару isOutgoing/id, поскольку PM имеет два seq-потока.
  * Каналы получают меню по тапу/удержанию, реакции/голосование и цитаты из originals; PM использует обычные MessageBubble.
- * Меню читает актуальное сообщение по ID и сбрасывается при смене target. Редактирование доступно своему незашифрованному тексту.
+ * Меню читает актуальное сообщение по ID и полномочия из главного журнала, сбрасывается при смене target.
  * utun:// передаётся onInviteLink, внешние ссылки допускаются только через MessageLinks.isWebUrl;
  * отсутствие обработчика/отказ разрешений логируются и показываются диалогом, загрузки и отправку выполняет владелец callbacks.
  */
@@ -49,14 +56,24 @@ fun ConversationMessages(target: ConversationTarget, messages: List<Message>, st
                          onDownloadFile: (Message) -> Unit = {}, onOpenImage: (Message) -> Unit = {},
                          onInviteLink: (String) -> Unit = {}, reactionCatalog: List<com.utun.chat.data.ReactionState> = emptyList(),
                          onVote: (Message, List<Int>, String) -> Unit = { _, _, _ -> },
+                         onLoadPollAnswers: (Message, String) -> Unit = { _, _ -> },
+                         onObservePollAnswers: (String, Boolean) -> Unit = { _, _ -> },
                          onReact: (Message, Int?) -> Unit = { _, _ -> },
                          authorName: (String) -> String = { it },
                          onReply: (Message) -> Unit = {}, onOriginal: (String) -> Unit = {},
                          originals: Map<String, Message> = emptyMap(), highlightedId: String = "",
-                         onEdit: (Message) -> Unit = {}, groupName: String = "", groupEd: String = "", onQuote: (Message, String) -> Unit = { _, _ -> }) {
+                         onEdit: (Message) -> Unit = {}, groupName: String = "", groupEd: String = "", onQuote: (Message, String) -> Unit = { _, _ -> },
+                         onDeleteModerated: ((Message) -> Unit)? = null) {
     val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
     var selectedMessageId by remember(target) { mutableStateOf("") }
+    var moderationRights by remember(target, selectedMessageId) { mutableIntStateOf(0) }
+    LaunchedEffect(target, selectedMessageId) {
+        if (target is ConversationTarget.Channel && selectedMessageId.isNotEmpty() &&
+            messages.any { it.messageId == selectedMessageId && !it.isOutgoing }) {
+            moderationRights = withContext(Dispatchers.IO) { NativeLib.moderationRights(target.id) }
+        }
+    }
     var voteMessageId by remember(target) { mutableStateOf("") }
     LaunchedEffect(selectedMessageId, messages) {
         if (selectedMessageId.isNotEmpty() && messages.none { it.messageId == selectedMessageId }) {
@@ -65,7 +82,9 @@ fun ConversationMessages(target: ConversationTarget, messages: List<Message>, st
         }
     }
     messages.firstOrNull { it.messageId == voteMessageId && voteMessageId.isNotEmpty() }?.let { message ->
-        message.feedback?.poll?.let { poll -> PollVoteDialog(message, poll, { voteMessageId = "" }, onVote, authorName) }
+        message.feedback?.poll?.let { poll ->
+            PollVoteDialog(message, poll, { voteMessageId = "" }, onVote, authorName, onLoadPollAnswers, onObservePollAnswers)
+        }
     }
     var selectingId by rememberSaveable(target.nativeId) { mutableStateOf("") }
     var selectingText by rememberSaveable(target.nativeId) { mutableStateOf("") }
@@ -115,7 +134,7 @@ fun ConversationMessages(target: ConversationTarget, messages: List<Message>, st
                             LogManager.addLog("DEBUG", "UI", "message menu tap target=${target.nativeId} message=${message.messageId}")
                         }) else null
                         if (target is ConversationTarget.Channel && message.contentType == "poll")
-                            PollMessageBubble(message, onVote, authorName, footer, header, openMenu)
+                            PollMessageBubble(message, onVote, authorName, footer, header, openMenu, onLoadPollAnswers, onObservePollAnswers)
                         else MessageBubble(message, playbackState, onPlayVoice, onSeekVoice, onDownloadFile,
                             onOpenFile, onOpenImage, onPlayVideo, onLink, footer, header, openMenu)
                     }
@@ -123,6 +142,10 @@ fun ConversationMessages(target: ConversationTarget, messages: List<Message>, st
                         MessageActionsPopup(message, reactionCatalog, onDismiss = { selectedMessageId = "" },
                             onReact = { onReact(message, it) }, onCopy = { clipboard.setText(AnnotatedString(message.text)) },
                             onReply = { onReply(message) }, onEdit = { onEdit(message) },
+                            canModerateEdit = moderationRights and MODERATE_EDIT != 0 && message.revision.length == 64,
+                            onModerateDelete = onDeleteModerated?.takeIf {
+                                moderationRights and MODERATE_DELETE != 0 && !message.isOutgoing && message.revision.length == 64
+                            }?.let { remove -> { remove(message) } },
                             onVote = { voteMessageId = message.messageId }, onSave = { onOpenFile(message) },
                             onDownload = { onDownloadFile(message) },
                             onCopyLink = {

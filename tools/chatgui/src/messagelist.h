@@ -44,12 +44,14 @@ public:
 
     // Сохранить канал, сменить target; для dm:<id> зафиксировать generation и запросить снимок.
     void loadChannel(const QString& channelId);
+    void refreshPostAccess(const QString& channel = {});
+    void resetPostAccess();
     // Перечитать только заголовок группы; история, прокрутка и черновик сохраняются.
     void refreshChannelTitle();
     // Переход по постоянному ID; false означает отсутствие цели в локальном снимке.
     bool jumpToMessage(const QString& messageId);
-    // Добавить отсутствующие сообщения (до 200); не вытеснять историческое окно цитаты.
-    void refresh(bool outgoing = false); // Новое своё сообщение возвращает к последним; входящее — только из близкой к низу позиции.
+    // Добавить сообщения в текущее окно. При сверке также обновить правки и удаления.
+    void refresh(bool outgoing = false, bool reconciledHistory = false);
     // Перечитать имена, обновить авторов и превью цитат.
     void reloadLocalNicks();
     // Для CHAT поставить read/верхнюю позицию в ui_state; окно старой цитаты сохраняет свежий watermark. PM пропускается.
@@ -118,6 +120,8 @@ signals:
     void filesRequested(const QString& channelId);
     void shareInviteRequested(const QString& channelId);
     void channelSettingsRequested(const QString& channelId);
+    void leaveGroupRequested(const QString& channelId);
+    void groupBlockchainRequested(const QString& channelId);
     void linkActivated(const QString& link);
 
 protected:
@@ -132,8 +136,11 @@ private:
     FormattingPanel    *m_formattingPanel;
     DbManager          *m_db;
     QString              m_currentChannelId; // Decimal CHAT id, dm:<conv_id> или пусто.
+    quint64 m_postAccessRevision = 0;
     quint64 m_currentDmGeneration = 0; /* Поколение выбранного PM; 0 для канала или отсутствующей беседы. */
     QHash<QString, quint64> m_dmDeleting; // Ожидающие удаления conv → generation.
+    quint64 m_moderationDeleteRequest = 0;
+    QString m_moderationDeleteChannel;
     struct DmFileAction { QString conv; QByteArray author; quint64 seq, generation; };
     QHash<QString, DmFileAction> m_openingDmFiles; // Независим от смены выбранной беседы во время открытия.
     bool downloadDmFile(const QModelIndex& index);
@@ -205,6 +212,10 @@ private:
     void showLatestMessages(); // Покинуть окно старой цитаты и прокрутить последние сообщения вниз.
     // Persistent index/QPointer защищают menu от замены модели/уничтожения UI.
     void onMessageContextMenu(const QPoint& pos);
+    void addMessageEditActions(QMenu* menu, const QModelIndex& index);
+    bool submitMessageChange(const QString& channel, const QByteArray& id, quint64 version, const QString& text, quint64 request,
+                             const QByteArray& author, const QByteArray& revision, bool deleting = false);
+    void moderationDeleteResult(bool committed);
     // Запросить выбранное поколение PM; ожидающее удаление блокирует запрос.
     void requestDmMessages(const QString& channelId);
     // Не более двух FFmpeg jobs; GUI callback защищён QPointer.

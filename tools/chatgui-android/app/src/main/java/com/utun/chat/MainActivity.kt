@@ -73,6 +73,7 @@ import com.utun.chat.data.RadioPttSource
 import com.utun.chat.headless.HeadlessService
 import com.utun.chat.ui.theme.VibeChatTheme
 import com.utun.chat.ui.components.ActiveCallBanner
+import com.utun.chat.ui.components.OwnJournalReviewDialog
 import com.utun.chat.ui.screens.*
 import com.utun.chat.viewmodel.ChatViewModel
 import com.utun.chat.viewmodel.MemberFilesViewModel
@@ -213,7 +214,9 @@ class MainActivity : AppCompatActivity() {
         setContent {
             VibeChatTheme {
                 val coreFailure by AppEventHandler.startupFailure.collectAsStateWithLifecycle()
+                val ownReview by AppEventHandler.ownReview.collectAsStateWithLifecycle()
                 val failure = coreFailure
+                if (failure == null) ownReview?.let { OwnJournalReviewDialog(it, AppEventHandler::decideOwnReview) }
                 if (failure != null) {
                     AlertDialog(
                         onDismissRequest = {},
@@ -224,6 +227,7 @@ class MainActivity : AppCompatActivity() {
                                     StartupIssue.DATABASE -> stringResource(R.string.startup_database_incompatible)
                                     StartupIssue.KEY_ACCESS -> stringResource(R.string.startup_key_access_failed)
                                     StartupIssue.KEY_SAVED -> stringResource(R.string.startup_key_saved)
+                                    StartupIssue.COMPROMISED_KEY -> stringResource(R.string.own_review_key_blocked)
                                     else -> failure.message
                                 })
                                 if (failure.canRecreate) {
@@ -242,7 +246,7 @@ class MainActivity : AppCompatActivity() {
                                 Text(stringResource(R.string.startup_database_recreate))
                             } else TextButton(onClick = { AppEventHandler.recoverStartup() }, enabled = !failure.recreating) {
                                 val label = when {
-                                    failure.issue != StartupIssue.INVALID_KEY -> R.string.retry
+                                    !failure.canReplaceKey -> R.string.retry
                                     failure.fromSettings -> R.string.overwrite
                                     else -> R.string.startup_replace_key
                                 }
@@ -356,7 +360,11 @@ class MainActivity : AppCompatActivity() {
                         if (pending.target.kind == 1) vm.showOriginal(pending.target.message, pending.revision)
                     }
                 }
-                if (showOpenLink) OpenLinkDialog(onOpen = { showOpenLink = false; vm.openLink(it) }, onDismiss = { showOpenLink = false })
+                if (showOpenLink) OpenLinkDialog(onOpen = {
+                    showOpenLink = false
+                    vm.openLink(it)
+                    null
+                }, onDismiss = { showOpenLink = false })
                 objectLinkError?.let { error ->
                     AlertDialog(onDismissRequest = vm::dismissObjectLinkError, text = { Text(stringResource(error.reason)) },
                         confirmButton = { if (error.retry) TextButton(onClick = { vm.openLink(error.url) }) { Text(stringResource(R.string.retry)) } },
@@ -562,11 +570,13 @@ class MainActivity : AppCompatActivity() {
                                         vm.openDm(dm)
                                         if (vm.currentDm.value?.convId == dm.convId) screen = Screen.Dm
                                     },
-                                    onCreateChannel = { name, type -> vm.createChannel(name, "channel_1", type) },
+                                    onCreateChannel = { name, type, policy -> vm.createChannel(name, "channel_1", type, policy) },
                                     onJoinChannel = { showJoinDialog = true },
                                     onOpenLink = { showOpenLink = true },
                                     onInviteClick = showInvite,
+                                    onAddServer = vm::openInviteLink,
                                     onDeleteChannel = { vm.deleteChannel(it.id) },
+                                    onLeaveGroup = { vm.leaveGroup(it.id) },
                                     onSettings = { screen = Screen.Settings },
                                     onLogs = { screen = Screen.Logs },
                                     onOwnStream = openOwnStream,
@@ -743,7 +753,7 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 serverLink?.let { link ->
-                    val channels = serverChannels.filter { NativeLib.isLocalChannelMember(it.id) }
+                    val channels = serverChannels.filter { it.groupType == "chat" && NativeLib.isLocalChannelMember(it.id) }
                     AlertDialog(
                         onDismissRequest = vm::dismissServerLink,
                         title = { Text(stringResource(R.string.server_add_channel)) },
@@ -765,26 +775,32 @@ class MainActivity : AppCompatActivity() {
                 linkJoin?.let { state ->
                     AlertDialog(
                         onDismissRequest = vm::dismissLinkJoin,
-                        title = { Text(stringResource(R.string.join_channel)) },
+                        title = { Text(stringResource(if (state.serverAddition) R.string.server_add_channel else R.string.join_channel)) },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (state.pending) {
                                     LinearProgressIndicator(Modifier.fillMaxWidth())
                                     Text(stringResource(R.string.connecting_peer))
+                                } else if (state.serverAddition && state.result == 0) {
+                                    Text(stringResource(R.string.server_added))
                                 } else {
                                     Text(when (state.result) { // CHAT_CONNECT_* из chat_sync.h.
                                         -11 -> stringResource(R.string.invite_not_allowed)
                                         -12 -> stringResource(R.string.server_add_bad_key)
+                                        -13 -> stringResource(R.string.invite_local_sockets_hidden)
                                         -10 -> stringResource(R.string.invite_authorization_failed)
-                                        else -> if (state.peer.isEmpty()) stringResource(R.string.invalid_invite_link)
-                                            else stringResource(R.string.invite_join_failed, state.result ?: -1)
+                                        else -> when {
+                                            state.serverAddition -> stringResource(R.string.server_add_failed, state.result ?: -1)
+                                            state.peer.isEmpty() -> stringResource(R.string.invalid_invite_link)
+                                            else -> stringResource(R.string.invite_join_failed, state.result ?: -1)
+                                        }
                                     },
                                         color = MaterialTheme.colorScheme.error)
                                 }
                             }
                         },
                         confirmButton = {
-                            if (!state.pending && state.peer.isNotEmpty()) TextButton(onClick = {
+                            if (!state.pending && state.result != 0 && state.peer.isNotEmpty()) TextButton(onClick = {
                                 vm.openInviteLink(state.link, if (state.serverAddition) state.channelId else "")
                             }) {
                                 Text(stringResource(R.string.retry))
@@ -809,12 +825,12 @@ class MainActivity : AppCompatActivity() {
                         onDispose { vm.clearInvite(chId) }
                     }
                     val candidates by vm.inviteCandidates.collectAsState()
-                    val link by vm.inviteLink.collectAsState()
-                    val pending by vm.inviteLinkPending.collectAsState()
+                    val invite by vm.inviteLink.collectAsState()
                     InviteLinkDialog(
                         candidates = candidates,
-                        link = link,
-                        pending = pending,
+                        link = invite.link,
+                        pending = invite.pending,
+                        errorRes = invite.errorRes,
                         onSelectNode = { nodeId -> vm.requestInviteLink(chId, nodeId) },
                         onDismiss = { vm.clearInvite(chId); inviteChannelId = null }
                     )

@@ -43,7 +43,8 @@ static unsigned replicaUploads, replicaPublications, ownPublications;
 static QString replicaFile;
 static QByteArray replicaGroup;
 static void mockReplica(void (*fn)(void*), void* arg) {
-    auto* manager = AvatarManager::instance(); if (!manager) { u_free(arg); return; }
+    auto release = qScopeGuard([arg] { u_free(arg); });
+    auto* manager = AvatarManager::instance(); if (!manager) return;
     if (fn == member_files_gui_request) {
         auto* q = (mf_gui_request*)arg; mf_message reply = q->message;
         reply.kind = MF_RESPONSE;
@@ -61,12 +62,11 @@ static void mockReplica(void (*fn)(void*), void* arg) {
         auto* q = (chat_avatar_req*)arg; replicaPublications++; replicaFile = QString::fromLatin1(q->file);
         uint8_t wire[CHAT_MEMBER_DISPLAY_SIZE];
         const QByteArray channel = QByteArray(reinterpret_cast<const char*>(q->group), 32).toHex();
-        Q_ASSERT(!chat_core_get_single_member(testInstance, channel.constData(), testInstance->my_ed25519_pubkey, wire));
+        QCOMPARE(chat_core_get_single_member(testInstance, channel.constData(), testInstance->my_ed25519_pubkey, wire), 0);
         memcpy(wire + 71, q->server, sizeof(q->server)); memcpy(wire + 103, q->file, sizeof(q->file));
         manager->onMembers(QString::fromLatin1(channel), 1, wire, sizeof(wire), false);
         uint8_t result[CHAT_AVATAR_RESULT_SIZE] = {0}; mf_put64(result, q->id); memcpy(result + 8, q->group, 32); manager->onPublished(result, sizeof(result));
     }
-    u_free(arg);
 }
 extern "C" int gui_bridge_is_uasync_ready(void) { return testInstance != nullptr; }
 extern "C" UTUN_INSTANCE* gui_bridge_get_inst(void) { return testInstance; }
@@ -254,6 +254,8 @@ private slots:
         debug_set_category_level(DEBUG_CATEGORY_MEDIA, DEBUG_LEVEL_DEBUG);
         debug_set_category_level(DEBUG_CATEGORY_SYS, DEBUG_LEVEL_ERROR);
         QTemporaryDir directory; QVERIFY(directory.isValid());
+        const QString legacyAvatars = directory.filePath("storage/1234567890123456789/7654321098765432109/avatars");
+        QVERIFY(QDir().mkpath(legacyAvatars));
         UASYNC* ua = uasync_create(); QVERIFY(ua);
         const QByteArray config = "[global]\nmy_private_key=704f2e012c8fa8768130cb0f988a997dccb628372bc5ceccacc78dcbfec5916f\n"
             "my_public_key=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b6274f\n"
@@ -446,6 +448,7 @@ private slots:
         }
         poll.stop(); chat_event_set_handler(testInstance, nullptr); db.setDb(nullptr);
         utun_instance_destroy(testInstance); testInstance = nullptr; uasync_destroy(ua, 0);
+        QVERIFY(QFileInfo(legacyAvatars).isDir());
     }
 };
 QTEST_MAIN(AvatarTest)

@@ -235,7 +235,7 @@ static void activation(struct UTUN_INSTANCE* inst, const char* path) {
     group_service_stop(inst); ready = 0;
     assert(!topo_groups_find_channel(inst->topo_groups, request.channel_id) && !topo_groups_find_channel(inst->topo_groups, second));
     assert(inst->nodeinfo_cbks == preserved_callback && number(reader, "SELECT count(*) FROM channels") == 2);
-    snprintf(sql, sizeof(sql), "SELECT count(*) FROM msg_%s", request.channel_id); assert(number(reader, sql) == 1);
+    snprintf(sql, sizeof(sql), "SELECT count(*) FROM chat_history WHERE group_id=x'%s'", request.channel_id); assert(number(reader, sql) == 1);
     assert(!chat_service_start(inst) && ready == 1 && chat_core_count(inst, request.channel_id) == 1);
     assert(topo_groups_find_channel(inst->topo_groups, request.channel_id) && topo_groups_find_channel(inst->topo_groups, second)); group_service_stop(inst);
     puts("PASS lifecycle:corrupt catalog rejected;second channel activation failure cleans all runtime,keeps data,and retries without false ready");

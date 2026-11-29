@@ -1,7 +1,7 @@
 /* Общие кнопки настроек захвата для звонка и трансляции: 48x48, значок 40x36, зазор 4.
  * MenuStyle назначается QMenuBar, родитель стиля должен пережить bar и его меню.
  * Меню вариантов должно содержать один QActionGroup; data хранит значение, checked — текущий выбор.
- * select меняет выбор без triggered; addOption отмечает первый вариант, clearOptions сохраняет группу и добавляет заголовок.
+ * select меняет выбор без triggered; addOption по умолчанию отмечает первый вариант, clearOptions сохраняет группу и заголовок.
  * controlIcon рисует выбранное значение внутри силуэта, detail — дополнительную короткую подпись, rotation — угол маркера. */
 #pragma once
 #include <QCoreApplication>
@@ -60,10 +60,10 @@ inline bool select(QMenu* menu, const QVariant& data) {
     if (action) action->setChecked(true);
     return action;
 }
-inline QAction* addOption(QMenu* menu, const QString& label, const QVariant& data) {
+inline QAction* addOption(QMenu* menu, const QString& label, const QVariant& data, bool selectFirst = true) {
     auto* group = menu->findChild<QActionGroup*>();
     auto* action = menu->addAction(label); action->setCheckable(true); action->setData(data); group->addAction(action);
-    if (!group->checkedAction()) action->setChecked(true);
+    if (selectFirst && !group->checkedAction()) action->setChecked(true);
     return action;
 }
 inline void clearOptions(QMenu* menu, const char* heading) { menu->clear(); menu->addSection(QCoreApplication::translate("ChatGui", heading)); }

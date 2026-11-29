@@ -20,10 +20,10 @@ import java.nio.ByteOrder
 
 /** Состояния карточки; PREPARING локален, ENDED соответствует FINISHED ядра либо локальному отказу очереди. */
 enum class RadioCallPhase { OUTGOING, INCOMING, RINGING, PREPARING, ENDED, WAIT_DECISION, ANSWERING }
-/** id — ненулевой uint64 как биты Long, peer — Ed25519, channelId — десятичный uint64.
+/** id — ненулевой uint64 как биты Long, peer и channelId — публичные Ed25519 в hex.
  * Имена — снимок для UI; incoming фиксирует роль, reason — radio_call_reason, без перевода в модели. */
 data class RadioCallState(
-    val id: Long, val channelId: String, val peer: String, val peerName: String, val channelName: String,
+    val id: Long, val channelId: String, val peer: String, val peerName: String?, val channelName: String?,
     val incoming: Boolean, val phase: RadioCallPhase, val reason: Int = 0
 )
 /** Ожидаемое включение рации Activity; результат возвращается в activated с тем же id. */
@@ -194,22 +194,19 @@ object RadioCallController {
             }
             if (pending?.id == id) pendingStart = null
             if (busy() || CallController.state.value?.ongoing == true) { command(id, BUSY); syncActivity(); return }
-            val channelId = group
-            var name = peer
-            var channelName = channelId
-            try {
-                val repo = ChatRepository()
-                name = repo.getMembers(channelId).firstOrNull { it.ed25519 == peer }?.name?.takeIf { it.isNotEmpty() } ?: name
-                channelName = repo.getChannels()?.firstOrNull { it.id == channelId }?.name ?: channelId
+            val name = peerLabel(id, group, peer)
+            val channelName = try {
+                ChatRepository().getChannels()?.firstOrNull { it.id == group }?.name?.takeIf { it.isNotBlank() && it != group }
             } catch (e: Exception) {
-                LogManager.addLog("WARN", "radio", "Call names unavailable id=$id group=$group peer=$peer; using identifiers: $e")
+                LogManager.addLog("WARN", "radio", "Call group lookup failed id=$id group=$group: $e"); null
             }
+            if (channelName == null) LogManager.addLog("WARN", "radio", "Call group name unavailable id=$id group=$group")
             clearJob?.cancel(); clearJob = null
-            _state.value = RadioCallState(id, channelId, peer, name, channelName, incoming,
+            _state.value = RadioCallState(id, group, peer, name, channelName, incoming,
                 if (incoming) RadioCallPhase.INCOMING else RadioCallPhase.OUTGOING)
             syncActivity()
             if (incoming) {
-                IncomingCallManager.show(id, channelId, peer, radio = true)
+                IncomingCallManager.show(id, group, peer, radio = true)
                 if (!command(id, READY)) finish(requireNotNull(_state.value), 7)
             } else CallRingback.startConnecting()
             return
@@ -246,13 +243,31 @@ object RadioCallController {
             if (reason == 1) {
                 if (incoming) { activationCleanup = null; clear() }
                 else {
-                    val name = if (peer == current.peer) current.peerName else peer
+                    val name = if (peer == current.peer) current.peerName else peerLabel(id, current.channelId, peer)
                     _state.value = current.copy(phase = RadioCallPhase.PREPARING, peer = peer, peerName = name)
                     _activation.value = RadioCallActivation(id, current.channelId)
                     LogManager.addLog("INFO", "radio", "Call audio requested id=$id channel=${current.channelId} incoming=false")
                 }
             } else finish(current, reason)
         } else LogManager.addLog("WARN", "radio", "Call event transition ignored id=$id current=${current.phase} phase=$phase")
+    }
+
+    private fun peerLabel(id: Long, group: String, peer: String): String? {
+        val cached = ChatApplication.instance.members.member(group, peer)?.name
+            ?.takeIf { it.isNotBlank() && it != peer.take(16) && !it.equals(peer, ignoreCase = true) }
+        val name = cached ?: try {
+            ChatRepository().getMembers(group).firstOrNull { it.ed25519 == peer }?.name
+                ?.takeIf { it.isNotBlank() && !it.equals(peer, ignoreCase = true) }
+        } catch (e: Exception) {
+            LogManager.addLog("WARN", "radio", "Call member lookup failed id=$id group=$group peer=$peer: $e"); null
+        }
+        val source = when {
+            cached != null -> "member snapshot"
+            name != null -> "database"
+            else -> "unknown"
+        }
+        LogManager.addLog(if (name == null) "WARN" else "DEBUG", "radio", "Call peer label id=$id group=$group peer=$peer source=$source")
+        return name
     }
 
     private fun finish(st: RadioCallState, reason: Int) {

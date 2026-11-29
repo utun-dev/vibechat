@@ -22,6 +22,8 @@
 #include <QPainter>
 #include <QMouseEvent>
 #include <QHelpEvent>
+#include <QContextMenuEvent>
+#include <QScrollBar>
 #include <QToolTip>
 #include <QStandardItemModel>
 #include <QScopeGuard>
@@ -92,6 +94,10 @@ static QByteArray testEd(quint64 node) {
     return QByteArray::fromHex(QByteArray::number(node, 16).rightJustified(64, '0'));
 }
 
+static QByteArray testHopEd(quint32 prefix) {
+    return QByteArray::fromHex(QByteArray::number(prefix, 16).rightJustified(8, '0') + QByteArray(56, 'a'));
+}
+
 static QByteArray row(quint64 node, bool online = true, int up = 5, int rtt = 30, int nat = 255, int intermediaries = 0, bool self = false) {
     chat_member_display member{};
     memcpy(member.ed25519, testEd(node).constData(), 32);
@@ -104,12 +110,12 @@ static QByteArray row(quint64 node, bool online = true, int up = 5, int rtt = 30
     return bytes;
 }
 
-static QByteArray reply(const chat_member_detail_req& req, const QList<quint64>& hops = {}, int result = 0) {
+static QByteArray reply(const chat_member_detail_req& req, const QList<QByteArray>& hops = {}, int result = 0) {
     QByteArray bytes(CHAT_MEMBER_DETAIL_HEADER_SIZE + hops.size() * 32, 0);
     auto* data = reinterpret_cast<uint8_t*>(bytes.data());
     mf_put64(data, req.request_id); memcpy(data + 8, req.group, 32); memcpy(data + 40, req.ed, sizeof(req.ed));
     data[CHAT_MEMBER_DETAIL_RESULT_OFF] = result; data[CHAT_MEMBER_DETAIL_RESULT_OFF + 1] = result ? 0 : 7; data[CHAT_MEMBER_DETAIL_HOP_COUNT_OFF] = hops.size();
-    for (int i = 0; i < hops.size(); i++) memcpy(data + CHAT_MEMBER_DETAIL_HEADER_SIZE + i * 32, testEd(hops[i]).constData(), 32);
+    for (int i = 0; i < hops.size(); i++) memcpy(data + CHAT_MEMBER_DETAIL_HEADER_SIZE + i * 32, hops[i].constData(), 32);
     return bytes;
 }
 
@@ -128,7 +134,23 @@ class MemberDetailTest : public QObject {
     static QString body(AccountList& p) { return p.findChild<QTextEdit*>("memberDetailText")->toPlainText(); }
     static QString header(AccountList& p) { return p.findChild<QLabel*>("memberDetailHeader")->text(); }
     static bool select(AccountList& p, int rowNumber) {
-        return QMetaObject::invokeMethod(&p, "onMemberClicked", Qt::DirectConnection, Q_ARG(QModelIndex, p.model()->index(rowNumber)));
+        auto* view = p.findChild<QListView*>("memberItems");
+        auto* model = qobject_cast<GroupedMemberModel*>(view->model());
+        const auto index = model->indexForId({MemberRowId::Kind::Member, p.model()->memberKeyAt(rowNumber)});
+        if (!index.isValid()) return false;
+        const auto rect = view->visualRect(index);
+        const QPoint point(rect.left() + 100, rect.center().y());
+        if (view->indexAt(point) != index) return false;
+        QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, point);
+        return view->currentIndex() == index;
+    }
+    static bool openContext(QListView* view, const QPoint& point, bool press = true) {
+        QPointer<QWidget> viewport(view->viewport());
+        if (press) QTest::mousePress(viewport, Qt::RightButton, Qt::NoModifier, point);
+        QContextMenuEvent event(QContextMenuEvent::Mouse, point, viewport->mapToGlobal(point));
+        QApplication::sendEvent(viewport, &event);
+        if (press && viewport) QTest::mouseRelease(viewport, Qt::RightButton, Qt::NoModifier, point);
+        return event.isAccepted();
     }
     static bool context(AccountList& panel, const QString& actionText, const std::function<void()>& change = {}, int row = 0) {
         auto* view = panel.findChild<QListView*>();
@@ -152,7 +174,7 @@ class MemberDetailTest : public QObject {
             menu->close(); QTest::qFail("member context action was not found", __FILE__, __LINE__);
         });
         choose.start(0); deadline.start(1000);
-        const bool invoked = QMetaObject::invokeMethod(&panel, "onMemberContextMenu", Qt::DirectConnection, Q_ARG(QPoint, point));
+        const bool invoked = openContext(view, point);
         return invoked && clicked;
     }
 private slots:
@@ -287,7 +309,7 @@ private slots:
             QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(action).center());
         });
         auto* view = panel.findChild<QListView*>(); const auto point = view->visualRect(view->model()->index(0, 0)).center();
-        QVERIFY(QMetaObject::invokeMethod(&panel, "onMemberContextMenu", Qt::DirectConnection, Q_ARG(QPoint, point))); QVERIFY(inspected);
+        QVERIFY(openContext(view, point)); QVERIFY(inspected);
         QCOMPARE(sent.count(), allowed && online && !self && !revoked ? 1 : 0);
         if (!sent.isEmpty()) {
             QByteArray address(32, '\0'); address[31] = char(7);
@@ -352,8 +374,11 @@ private slots:
         QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier,
                           view->visualRect(view->model()->index(0, 0)).topLeft() + QPoint(100, 16));
         const QPoint point = view->visualRect(view->model()->index(1, 0)).topLeft() + QPoint(100, 16);
-        // Правый press меняет Qt selection, но не обязан посылать clicked для обновления карточки.
         QTest::mousePress(view->viewport(), Qt::RightButton, Qt::NoModifier, point);
+        QVERIFY(header(panel).endsWith("peer8"));
+        const auto reordered = target + first + extra;
+        panel.onMemberList(testChannel, 3, reinterpret_cast<const uint8_t*>(reordered.constData()), reordered.size());
+        QVERIFY(view->indexAt(point).data(MemberListModel::AvatarEdRole).toByteArray() != testEd(8));
         bool inspected = false;
         QTimer::singleShot(0, &panel, [&] {
             auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
@@ -366,7 +391,7 @@ private slots:
             QCOMPARE(view->currentIndex().data(MemberListModel::AvatarEdRole).toByteArray(), testEd(8));
             QVERIFY(header(panel).contains("peer8")); inspected = true;
         });
-        QVERIFY(QMetaObject::invokeMethod(view, "customContextMenuRequested", Qt::DirectConnection, Q_ARG(QPoint, point)));
+        QVERIFY(openContext(view, point, false));
         QTest::mouseRelease(view->viewport(), Qt::RightButton, Qt::NoModifier, point);
         QVERIFY(inspected);
         QCOMPARE(view->currentIndex().data(MemberListModel::AvatarEdRole).toByteArray(), testEd(8));
@@ -472,7 +497,7 @@ private slots:
             QCOMPARE(found, scenario == "eligible"); inspected = true;
         });
         const QPoint point = view->visualRect(grouped->index(targetRow, 0)).center();
-        QVERIFY(QMetaObject::invokeMethod(&panel, "onMemberContextMenu", Qt::DirectConnection, Q_ARG(QPoint, point)));
+        QVERIFY(openContext(view, point));
         QVERIFY(inspected); QVERIFY(devgroupRequests.empty());
     }
 
@@ -693,6 +718,17 @@ private slots:
         const QRect peerRect = devices->visualRect(devices->model()->index(1, 0));
         QTest::mouseClick(devices->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(peerRect.right() - 49, peerRect.center().y()));
         QCOMPARE(calls.size(), 1); QCOMPARE(calls.last()[1].toByteArray(), QByteArray(31, '\0') + char(7)); QVERIFY(!calls.last()[3].toBool());
+        QVERIFY(devices->isVisible()); QVERIFY(requests.empty());
+        const QPoint peerPoint(peerRect.left() + 100, peerRect.center().y());
+        QTest::mousePress(devices->viewport(), Qt::LeftButton, Qt::NoModifier, peerPoint);
+        QVERIFY(devices->isVisible()); QVERIFY(requests.empty());
+        auto changedPeer = row(7, true, 5, 91);
+        memcpy(changedPeer.data() + CHAT_MEMBER_DEVGROUP_OFF, peer.constData() + CHAT_MEMBER_DEVGROUP_OFF,
+               CHAT_MEMBER_PROTOCOL_STATE_OFF - CHAT_MEMBER_DEVGROUP_OFF);
+        panel.onMemberUpdated(testChannel, reinterpret_cast<const uint8_t*>(changedPeer.constData()));
+        QTest::mouseRelease(devices->viewport(), Qt::LeftButton, Qt::NoModifier, peerPoint);
+        QVERIFY(!devices->isVisible()); QVERIFY(header(panel).endsWith("peer7"));
+        QVERIFY(body(panel).contains("RTT=9.1ms"));
         clickGroup(0);
         const QRect groupRect = view->visualRect(view->model()->index(0, 0));
         QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(groupRect.left() + 12, groupRect.center().y()));
@@ -1045,11 +1081,37 @@ private slots:
         const auto firstRequest = requests.back();
         auto second = std::make_unique<AccountList>(); second->show(); fill(*second, otherChannel, row(8)); QVERIFY(select(*second, 0));
         const auto secondRequest = requests.back();
-        deliver(reply(firstRequest, {7, 111})); QVERIFY(body(first).contains("000000000000006f"));
-        deliver(reply(secondRequest, {8, 222})); QVERIFY(body(*second).contains("00000000000000de"));
+        deliver(reply(firstRequest, {testEd(7), testHopEd(111)})); QVERIFY(body(first).contains("BGP: 0000006f... → peer7"));
+        deliver(reply(secondRequest, {testEd(8), testHopEd(222)})); QVERIFY(body(*second).contains("BGP: 000000de... → peer8"));
         second.reset();
         QVERIFY(QMetaObject::invokeMethod(&first, "onDetailTimerTick"));
-        deliver(reply(requests.back(), {7, 333})); QVERIFY(body(first).contains("000000000000014d"));
+        deliver(reply(requests.back(), {testEd(7), testHopEd(333)})); QVERIFY(body(first).contains("BGP: 0000014d... → peer7"));
+    }
+
+    void detailShowsNodeNamesAndShortKeys() {
+        sqlite3* database = nullptr; QCOMPARE(sqlite3_open(":memory:", &database), SQLITE_OK);
+        const auto close = qScopeGuard([&] { sqlite3_close(database); });
+        const auto relay = testHopEd(0xc001cafe);
+        const auto schema = QByteArray(
+            "CREATE TABLE nodes(node_id,last_seen_at,created_at,ed25519_pubkey,x25519_pubkey,name);"
+            "CREATE TABLE node_addresses(node_x,family,protocol,address,port,socket_id,addr_type,nat_mapping,nat_inbound,nat_source);"
+            "INSERT INTO nodes VALUES(91,0,0,x'") + relay.toHex() + "',NULL,'Relay <1> & peer');";
+        QCOMPARE(sqlite3_exec(database, schema.constData(), nullptr, nullptr, nullptr), SQLITE_OK);
+        DbManager manager; manager.setDb(database);
+        AccountList panel(&manager); panel.show();
+        auto unnamed = row(8);
+        chat_member_display member{};
+        QCOMPARE(chat_core_deserialize_member(reinterpret_cast<const uint8_t*>(unnamed.constData()), &member), 0);
+        snprintf(member.name, sizeof(member.name), "%.16s", testEd(8).toHex().constData());
+        chat_core_serialize_member(&member, reinterpret_cast<uint8_t*>(unnamed.data()));
+        fill(panel, testChannel, row(7) + unnamed);
+        QVERIFY(select(panel, 0));
+        QVERIFY(header(panel).endsWith("peer7"));
+        QVERIFY(!header(panel).contains(QString::fromLatin1(testEd(7).toHex())));
+        deliver(reply(requests.back(), {testEd(7), relay, testEd(8), testHopEd(0x12345678)}));
+        QVERIFY(body(panel).endsWith("BGP: 12345678... → 00000000... → Relay <1> & peer → peer7"));
+        QVERIFY(select(panel, 1));
+        QVERIFY(header(panel).endsWith("00000000..."));
     }
 
     void rejectedDetailRequestCanRetryImmediately() {
@@ -1057,7 +1119,7 @@ private slots:
         rejectOwned = true; QVERIFY(select(panel, 0)); QVERIFY(requests.empty());
         rejectOwned = false; QVERIFY(QMetaObject::invokeMethod(&panel, "onDetailTimerTick"));
         QCOMPARE(requests.size(), size_t(1));
-        deliver(reply(requests.back(), {7, 8})); QVERIFY(body(panel).contains("BGP:"));
+        deliver(reply(requests.back(), {testEd(7), testEd(8)})); QVERIFY(body(panel).contains("BGP:"));
     }
 
     void detailEscapesSocketNamesAndFormatsIpv6Ports() {
@@ -1148,8 +1210,8 @@ private slots:
         ready = false; QVERIFY(QMetaObject::invokeMethod(&panel, "onDetailTimerTick"));
         ready = true; QVERIFY(QMetaObject::invokeMethod(&panel, "onDetailTimerTick"));
         QCOMPARE(requests.size(), size_t(2));
-        deliver(reply(old, {111})); QVERIFY(!body(panel).contains("BGP:"));
-        deliver(reply(requests.back(), {7, 222})); QVERIFY(body(panel).contains("00000000000000de"));
+        deliver(reply(old, {testHopEd(111)})); QVERIFY(!body(panel).contains("BGP:"));
+        deliver(reply(requests.back(), {testEd(7), testHopEd(222)})); QVERIFY(body(panel).contains("BGP: 000000de... → peer7"));
     }
 
     void interfaceNamesBelongOnlyToOwnAddresses() {
@@ -1211,7 +1273,7 @@ private slots:
         const auto live = row(7, true, 4, 93);
         panel.onMemberUpdated(testChannel, reinterpret_cast<const uint8_t*>(live.constData()));
         QVERIFY(header(panel).contains("#4CAF50")); QVERIFY(body(panel).contains("RTT=9.3ms"));
-        deliver(reply(requests.back(), {7, 9})); QVERIFY(body(panel).contains("0000000000000009"));
+        deliver(reply(requests.back(), {testEd(7), testHopEd(9)})); QVERIFY(body(panel).contains("BGP: 00000009... → peer7"));
         const auto other = row(7, false, 0, 0xffff);
         panel.onMemberUpdated(otherChannel, reinterpret_cast<const uint8_t*>(other.constData()));
         QVERIFY(header(panel).contains("#4CAF50"));
@@ -1222,25 +1284,99 @@ private slots:
         QCOMPARE(panel.findChild<QListView*>()->currentIndex().row(), 1);
     }
 
+    void selectionAndViewportSurviveUpdateDuringPress_data() {
+        QTest::addColumn<QString>("update");
+        for (const char* update : {"same-snapshot", "rtt", "reorder"}) QTest::newRow(update) << QString(update);
+    }
+
+    void selectionAndViewportSurviveUpdateDuringPress() {
+        QFETCH(QString, update);
+        AccountList panel; panel.resize(480, 420); panel.show();
+        QByteArray snapshot;
+        for (int i = 1; i <= 100; ++i) snapshot += row(i);
+        fill(panel, testChannel, snapshot);
+        QVERIFY(select(panel, 0));
+        auto* view = panel.findChild<QListView*>("memberItems");
+        auto* grouped = qobject_cast<GroupedMemberModel*>(view->model());
+        view->scrollTo(grouped->index(25), QAbstractItemView::PositionAtTop);
+        view->verticalScrollBar()->setValue(view->verticalScrollBar()->value() + 7);
+        const auto anchor = view->indexAt(QPoint(1, 0));
+        const auto anchorId = grouped->rowId(anchor.row());
+        const auto offset = view->visualRect(anchor).top();
+        const auto target = view->visualRect(grouped->index(26));
+        const QPoint point(target.left() + 100, target.center().y());
+        QVERIFY(view->viewport()->rect().contains(point));
+
+        QSignalSpy sourceReset(panel.model(), &QAbstractItemModel::modelReset);
+        QSignalSpy groupedReset(grouped, &QAbstractItemModel::modelReset);
+        QTest::mousePress(view->viewport(), Qt::LeftButton, Qt::NoModifier, point);
+        QVERIFY(header(panel).endsWith("peer27"));
+        if (update == "rtt") {
+            const auto live = row(27, true, 5, 93);
+            panel.onMemberUpdated(testChannel, reinterpret_cast<const uint8_t*>(live.constData()));
+            QVERIFY(body(panel).contains("RTT=9.3ms"));
+        } else {
+            if (update == "reorder") snapshot = snapshot.mid(CHAT_MEMBER_DISPLAY_SIZE) + snapshot.left(CHAT_MEMBER_DISPLAY_SIZE);
+            panel.onMemberList(testChannel, 100, reinterpret_cast<const uint8_t*>(snapshot.constData()), snapshot.size());
+        }
+        QCOMPARE(sourceReset.size(), update == "reorder" ? 1 : 0);
+        QCOMPARE(groupedReset.size(), sourceReset.size());
+        QTest::mouseRelease(view->viewport(), Qt::LeftButton, Qt::NoModifier, point);
+        QApplication::processEvents();
+        QCOMPARE(view->currentIndex().data(MemberListModel::AvatarEdRole).toByteArray(), testEd(27));
+        QVERIFY(view->selectionModel()->isSelected(view->currentIndex()));
+        QVERIFY(header(panel).endsWith("peer27"));
+        const auto visibleTop = view->indexAt(QPoint(1, 0));
+        QVERIFY(grouped->rowId(visibleTop.row()) == anchorId);
+        QCOMPARE(view->visualRect(visibleTop).top(), offset);
+    }
+
+    void keyboardSelectionAndRegroupUseTheSameTarget() {
+        AccountList panel; panel.resize(480, 500); panel.show(); fill(panel, testChannel, row(7) + row(8) + row(9));
+        auto* view = panel.findChild<QListView*>("memberItems");
+        auto* grouped = qobject_cast<GroupedMemberModel*>(view->model());
+        QVERIFY(select(panel, 0));
+        QTest::keyClick(view, Qt::Key_Down);
+        QVERIFY(header(panel).endsWith("peer8"));
+        QCOMPARE(view->currentIndex().data(MemberListModel::AvatarEdRole).toByteArray(), testEd(8));
+        auto groupedPeer = row(8);
+        memset(groupedPeer.data() + CHAT_MEMBER_DEVGROUP_OFF, 42, 32);
+        memcpy(groupedPeer.data() + CHAT_MEMBER_DEVGROUP_NAME_OFF, "Devices", 8);
+        panel.onMemberUpdated(testChannel, reinterpret_cast<const uint8_t*>(groupedPeer.constData()));
+        QVERIFY(header(panel).endsWith("peer8"));
+        QVERIFY(!view->currentIndex().isValid());
+        QVERIFY(!view->selectionModel()->hasSelection());
+        QVERIFY(grouped->toggle(1));
+        QCOMPARE(view->currentIndex().data(MemberListModel::AvatarEdRole).toByteArray(), testEd(8));
+        const auto requestCount = requests.size();
+        panel.onMemberRemoved(testChannel, testEd(8));
+        QVERIFY(!view->currentIndex().isValid());
+        QApplication::processEvents();
+        // При получении фокуса Qt может поставить клавиатурный курсор на первую строку.
+        QVERIFY(!view->selectionModel()->hasSelection());
+        QVERIFY(header(panel).contains("Select a member"));
+        QCOMPARE(requests.size(), requestCount);
+    }
+
     void aToBToADiscardsOldResponsesWithoutClearingNewRequest() {
         AccountList panel; panel.show(); fill(panel, testChannel, row(7) + row(8));
         QVERIFY(select(panel, 0)); const auto first = requests.back();
         QVERIFY(select(panel, 1)); const auto second = requests.back();
         QVERIFY(select(panel, 0)); const auto third = requests.back();
         QVERIFY(first.request_id < second.request_id && second.request_id < third.request_id);
-        deliver(reply(first, {111})); deliver(reply(second, {222}));
+        deliver(reply(first, {testHopEd(111)})); deliver(reply(second, {testHopEd(222)}));
         QVERIFY(!body(panel).contains("BGP:"));
         auto wrongGroup = third; wrongGroup.group[31] ^= 1;
-        deliver(reply(wrongGroup, {333})); QVERIFY(!body(panel).contains("BGP:"));
+        deliver(reply(wrongGroup, {testHopEd(333)})); QVERIFY(!body(panel).contains("BGP:"));
         auto wrongKey = third; memcpy(wrongKey.ed, second.ed, 32);
-        deliver(reply(wrongKey, {333})); QVERIFY(!body(panel).contains("BGP:"));
-        deliver(reply(third, {7, 444})); QVERIFY(body(panel).contains("00000000000001bc"));
+        deliver(reply(wrongKey, {testHopEd(333)})); QVERIFY(!body(panel).contains("BGP:"));
+        deliver(reply(third, {testEd(7), testHopEd(444)})); QVERIFY(body(panel).contains("BGP: 000001bc... → peer7"));
         const auto pending = requests.size();
         QVERIFY(QMetaObject::invokeMethod(&panel, "onDetailTimerTick")); QCOMPARE(requests.size(), pending + 1);
         const auto oldChannel = requests.back();
         fill(panel, otherChannel, row(7)); QVERIFY(select(panel, 0)); const auto current = requests.back();
-        deliver(reply(oldChannel, {555})); QVERIFY(!body(panel).contains("BGP:"));
-        deliver(reply(current, {7, 666})); QVERIFY(body(panel).contains("000000000000029a"));
+        deliver(reply(oldChannel, {testHopEd(555)})); QVERIFY(!body(panel).contains("BGP:"));
+        deliver(reply(current, {testEd(7), testHopEd(666)})); QVERIFY(body(panel).contains("BGP: 0000029a... → peer7"));
     }
 
     void newMemberEventInvalidatesPendingPathEvenWhenFieldsAreEqual() {
@@ -1248,10 +1384,10 @@ private slots:
         fill(panel, testChannel, initial); QVERIFY(select(panel, 0)); const auto first = requests.back();
         panel.onMemberUpdated(testChannel, reinterpret_cast<const uint8_t*>(initial.constData()));
         QCOMPARE(requests.size(), size_t(1));
-        deliver(reply(first, {111})); QCOMPARE(requests.size(), size_t(2)); QVERIFY(!body(panel).contains("BGP:"));
-        const auto correct = reply(requests.back(), {7, 8});
+        deliver(reply(first, {testHopEd(111)})); QCOMPARE(requests.size(), size_t(2)); QVERIFY(!body(panel).contains("BGP:"));
+        const auto correct = reply(requests.back(), {testEd(7), testHopEd(8)});
         deliver(correct.left(correct.size() - 1)); QVERIFY(!body(panel).contains("BGP:"));
-        deliver(correct); QVERIFY(body(panel).contains("0000000000000008"));
+        deliver(correct); QVERIFY(body(panel).contains("BGP: 00000008... → peer7"));
         panel.onMemberRemoved(testChannel, QByteArray(31, '\0') + char(7)); QVERIFY(!header(panel).contains("peer7"));
         deliver(correct); QVERIFY(!body(panel).contains("BGP:"));
     }
@@ -1262,13 +1398,13 @@ private slots:
         QVERIFY(header(panel).contains("#4CAF50")); // Диагностическая ошибка не меняет live-снимок.
         QVERIFY(QMetaObject::invokeMethod(&panel, "onDetailTimerTick")); const auto expired = requests.back();
         QTRY_VERIFY_WITH_TIMEOUT(requests.back().request_id != expired.request_id, 6500);
-        const auto current = requests.back(); deliver(reply(expired, {111}));
-        deliver(reply(current, {7, 8})); QVERIFY(body(panel).contains("BGP:"));
+        const auto current = requests.back(); deliver(reply(expired, {testHopEd(111)}));
+        deliver(reply(current, {testEd(7), testHopEd(8)})); QVERIFY(body(panel).contains("BGP: 00000008... → peer7"));
         QVERIFY(QMetaObject::invokeMethod(&panel, "onDetailTimerTick")); const auto hidden = requests.back();
-        panel.hide(); deliver(reply(hidden, {222})); panel.show();
+        panel.hide(); deliver(reply(hidden, {testHopEd(222)})); panel.show();
         QVERIFY(requests.back().request_id > hidden.request_id);
-        deliver(reply(hidden, {222})); QVERIFY(!body(panel).contains("00000000000000de"));
-        ready = false; panel.setChannel(QString()); deliver(reply(requests.back(), {333}));
+        deliver(reply(hidden, {testHopEd(222)})); QVERIFY(!body(panel).contains("000000de..."));
+        ready = false; panel.setChannel(QString()); deliver(reply(requests.back(), {testHopEd(333)}));
         QCOMPARE(panel.model()->rowCount(), 0); QVERIFY(!body(panel).contains("BGP:"));
     }
 };

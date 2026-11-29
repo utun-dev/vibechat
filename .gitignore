@@ -2,6 +2,8 @@
 /build/
 build-win/
 tools/chatgui/build/
+tools/chatgui/build-debug/
+tools/chatgui/build-asan/
 tools/chatgui/build-deb/
 tools/chatgui/rlottie_build/
 tools/chatgui/ffmpeg/ffmpeg_build/

@@ -2,10 +2,12 @@
 """Подготовить Android-сборку на Linux x86_64: JDK → SDK/NDK/CMake → native-зависимости → Gradle."""
 
 import argparse
+from collections import deque
 import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -127,18 +129,32 @@ def main():
             raise RuntimeError(f"SDK-компонент {name} не установлен: {marker}; проверьте сеть и принятие лицензий SDK")
 
     configure_project(sdk, cmake)
-    for component in ("common", "android"):
-        deps.run([sys.executable, REPO / "tools/prepare_dependencies.py", "--only", component,
-                  "--ndk", ndk, "--jobs", args.jobs, "--cache", cache, *(["--if-needed"] if args.if_needed else [])], env=env)
+    log_path = PROJECT / "prepare_android.log"
+    deps.log(f"Подготовка native-зависимостей и Gradle. Полный лог: {log_path}")
+    commands = [[sys.executable, REPO / "tools/prepare_dependencies.py", "--only", component,
+                 "--ndk", ndk, "--jobs", str(args.jobs), "--cache", cache, *(["--if-needed"] if args.if_needed else [])]
+                for component in ("common", "android")]
     # Wrapper сам скачает закреплённый Gradle и сообщит о проблемах сети или JDK.
-    deps.run(["bash", PROJECT / "gradlew", "--version"], cwd=PROJECT, env=env)
-    deps.log("Android-сборка подготовлена. Собрать APK: bash tools/chatgui-android/build.sh noinstall")
+    commands.append(["bash", PROJECT / "gradlew", "--version"])
+    try:
+        with log_path.open("w", encoding="utf-8") as output:
+            for command in commands:
+                print(f"INFO: {shlex.join(map(str, command))}", file=output, flush=True)
+                subprocess.run(command, cwd=PROJECT, env=env, check=True, stdout=output, stderr=subprocess.STDOUT)
+    except subprocess.CalledProcessError as error:
+        with log_path.open(encoding="utf-8", errors="replace") as output:
+            sys.stderr.writelines(deque(output, maxlen=40))
+        raise RuntimeError(f"Подготовка Android завершилась с кодом {error.returncode}. Полный лог: {log_path}") from None
+    deps.log("Android SDK и native-зависимости готовы")
 
 
 if __name__ == "__main__":
     try:
         deps.configure_output()
         main()
+    except KeyboardInterrupt:
+        print("Подготовка Android прервана.", file=sys.stderr, flush=True)
+        sys.exit(130)
     except (OSError, RuntimeError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
         print(f"ERROR: {error}", file=sys.stderr, flush=True)
         sys.exit(1)

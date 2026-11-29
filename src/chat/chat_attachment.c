@@ -1007,8 +1007,9 @@ static int ak_queue(struct UTUN_INSTANCE* inst, const char* channel, const uint8
 
 /* Разрешение проверяет полное подписанное членство и immutable историю. */
 static int ak_authorized_read(sqlite3* db, const uint8_t self[32], const char* channel, const uint8_t message[32], const uint8_t peer[32]) {
-    char sql[256]; snprintf(sql, sizeof(sql), "SELECT 1 FROM msg_%s m JOIN attachment_keys a ON a.message_id=m.message_id"
-        " AND a.channel=? WHERE m.message_id=? AND m.accepted_key=a.author AND a.author=? AND length(a.key)=32", channel);
+    const char* sql = "SELECT 1 FROM chat_messages m JOIN attachment_keys a ON a.message_id=m.message_id AND a.channel=?1"
+        " WHERE m.group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND m.message_id=?2 AND m.hidden=0"
+        " AND m.author_ed=a.author AND a.author=?3 AND length(a.key)=32";
     sqlite3_stmt* st = NULL;
     const char* stage = "prepare";
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
@@ -1771,7 +1772,7 @@ static int ak_request_file(struct ak_file* job) {
 /* Используем ключ подписавшего сообщение из сохранённой записи, в том числе из архива. */
 static int ak_file_author_read(sqlite3* db, struct ak_file* job) {
     if (!ak_channel(job->channel)) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment author: invalid channel"); return SQLITE_MISUSE; }
-    char sql[192]; snprintf(sql, sizeof(sql), "SELECT 1 FROM history_msg_%s WHERE message_id=? AND accepted_key=?", job->channel);
+    char sql[192]; snprintf(sql, sizeof(sql), "SELECT 1 FROM chat_messages WHERE group_id=x'%s' AND message_id=? AND author_ed=? AND hidden=0", job->channel);
     sqlite3_stmt* st = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_blob(st, 1, job->message, 32, SQLITE_STATIC);
@@ -2280,8 +2281,7 @@ void chat_attachment_recover_legacy(struct UTUN_INSTANCE* inst) {
     char base[MEDIA_BASE_MAX];
     if (media_index_get_base(CC(inst)->db, base)) return;
     char** channels = NULL; int count = 0, columns = 0;
-    if (sqlite3_get_table(CC(inst)->db, "SELECT channel_id FROM channels WHERE group_type='chat' AND EXISTS"
-        "(SELECT 1 FROM sqlite_master WHERE name='history_msg_'||channel_id)", &channels, &count, &columns, NULL) != SQLITE_OK) {
+    if (sqlite3_get_table(CC(inst)->db, "SELECT channel_id FROM channels WHERE group_type='chat'", &channels, &count, &columns, NULL) != SQLITE_OK) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment keys: recovery channel scan failed: %s", sqlite3_errmsg(CC(inst)->db)); return;
     }
     for (int i = 0; i < count; i++) {
@@ -2289,7 +2289,7 @@ void chat_attachment_recover_legacy(struct UTUN_INSTANCE* inst) {
         if (!ak_channel(channel)) { DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "attachment keys: invalid channel in recovery"); continue; }
         char condition[640], sql[768];
         snprintf(condition, sizeof(condition), "a.channel='%s' AND a.author=x'%s' AND NOT EXISTS"
-            "(SELECT 1 FROM history_msg_%s m WHERE m.message_id=a.message_id) AND NOT EXISTS"
+            "(SELECT 1 FROM chat_messages m WHERE m.group_id=x'%s' AND m.message_id=a.message_id) AND NOT EXISTS"
             "(SELECT 1 FROM attachment_jobs j WHERE j.owner=1 AND j.namespace=a.channel"
             " AND j.source=a.cipher_path AND j.state IN(1,2))", channel, sc_public_key_hex(inst->my_ed25519_pubkey, (char[65]){0}), channel);
         snprintf(sql, sizeof(sql), "SELECT cipher_path,plain_path FROM attachment_keys a WHERE %s", condition);

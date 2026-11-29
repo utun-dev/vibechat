@@ -4,6 +4,8 @@
 #include "../db_changes.h"
 
 #include "chat_event.h"
+#include "chat_recovery.h"
+#include "../group/admin_log.h"
 #include "../group/group_protocol.h"
 #include "../routing_layer/topo_group.h"
 #include "../transport_layer/etcp_connections.h"
@@ -12,18 +14,18 @@
 #include <openssl/rand.h>
 #include <limits.h>
 
-/* Запросы Merkle: тип, субъект (автор или срез), далее числа BE и хеши.
+/* Запросы Merkle: тип, ключ автора, далее числа BE и хеши.
  * Ответ начинается с того же типа. Объём/идентичность запроса хранятся в сессии Merkle. */
-enum { CL_FETCH_TAIL = 1, CL_FETCH_PROOF, CL_FETCH_SEAL };
-enum { CL_SUBJECT = 33, CL_TAIL_QUERY_SIZE = 89, CL_PROOF_QUERY_SIZE = 105, CL_SEAL_QUERY_SIZE = 73 };
+enum { CL_FETCH_TAIL = 1, CL_FETCH_PROOF, CL_FETCH_POSITION };
+enum { CL_SUBJECT = 33, CL_TAIL_QUERY_SIZE = 89, CL_PROOF_QUERY_SIZE = 106, CL_POSITION_QUERY_SIZE = 89 };
 typedef char jl_proof_fits_merkle[(MS_HEADER + 1 + 4 + 2 * MEMBER_LOG_WIRE_MAX <= MT_PAGE_SIZE) ? 1 : -1];
 #define JL_STAGE_LIMIT (32u * 1024u * 1024u)
 struct jl_pull {
     char group[65];
     uint8_t id[16]; /* Только ключ временных SQL-строк. */
     struct merkle_sync_dependency fetch;
-    size_t staged_bytes; /* Тела, ключи, поля головы и резерв курсоров срезов. */
-    int changed;
+    size_t staged_bytes; /* Тела, ключи, поля головы. */
+    int own_checked; /* В текущем проходе собственный хвост уже обработан. */
 };
 static int eligible(void* ctx, const char* group, struct ETCP_CONN* conn) {
     struct UTUN_INSTANCE* inst = ctx;
@@ -49,7 +51,7 @@ static int jl_page_read(sqlite3* db, const char* group, uint64_t prefix, int av,
     if (!rc)
         while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
             size_t n = (size_t)sqlite3_column_bytes(st, 1);
-            if (n != CL_HEAD_SIZE && n != CL_SEAL_SIZE) {
+            if (n != CL_HEAD_SIZE) {
                 rc = SQLITE_CORRUPT;
                 break;
             }
@@ -73,12 +75,9 @@ static int page(void* ctx, const char* group, uint64_t prefix, int av, const mer
     return jl_page_read(((struct UTUN_INSTANCE*)ctx)->topo_sqlite_db, group, prefix, av, after, out, len, next, more);
 }
 int cl_stage_tables(sqlite3* db) {
-    int code = cl_exec(db, "CREATE TEMP TABLE IF NOT EXISTS chat_head_stage(pull BLOB,id BLOB,wire BLOB,checked INTEGER NOT NULL DEFAULT 0,"
-                           "scan INTEGER NOT NULL DEFAULT 0,"
-                           "PRIMARY KEY(pull,id)) WITHOUT ROWID");
-    if (!code)
-        code = cl_exec(db,
-                       "CREATE TEMP TABLE IF NOT EXISTS chat_seal_stage(pull BLOB,id BLOB,seq INTEGER,hash BLOB,PRIMARY KEY(pull,id)) WITHOUT ROWID");
+    int code = cl_exec(db, "CREATE TEMP TABLE IF NOT EXISTS chat_head_stage(pull BLOB,own INTEGER,id BLOB,wire BLOB,same INTEGER NOT NULL DEFAULT 0,"
+                           "different INTEGER NOT NULL DEFAULT 0,"
+                           "PRIMARY KEY(pull,own DESC,id)) WITHOUT ROWID");
     return code;
 }
 static int jl_begin_write(sqlite3* db, const char* group, void** out) {
@@ -121,9 +120,7 @@ static int jl_stage_write(sqlite3* db, struct jl_pull* p, uint64_t prefix, int a
         if (n > len - off || cl_inventory_key(data + off, n, key) || merkle_sync_level_prefix(cl_read64(key), MT_MAX_LEVEL) != prefix ||
             ((count || av) && memcmp(key, previous, 32) <= 0))
             return jl_bad_page(db, p->group, "invalid head or page position", NULL);
-        size_t charge = n + sizeof(p->id) + sizeof(key) + 2 * sizeof(uint64_t);
-        /* Один временный курсор на срез: pull, id, seq и hash. */
-        if (n == CL_SEAL_SIZE) charge += sizeof(p->id) + sizeof(key) + sizeof(uint64_t) + MT_HASH_SIZE;
+        size_t charge = n + sizeof(p->id) + sizeof(key) + 2 * sizeof(uint64_t) + 1;
         if (charge > JL_STAGE_LIMIT - staged) {
             DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "journal staging limit ch=%s bytes=%zu next=%zu max=%u",
                 p->group, staged, charge, JL_STAGE_LIMIT);
@@ -135,16 +132,20 @@ static int jl_stage_write(sqlite3* db, struct jl_pull* p, uint64_t prefix, int a
             const uint8_t zero[64] = {0};
             const uint8_t* hashes = head + CL_HEAD_FAULT_HASHES;
             uint64_t seq = cl_read64(head + CL_HEAD_SEQ), fault = cl_read64(head + CL_HEAD_FAULT);
+            int kind = head[CL_HEAD_FAULT_KIND];
             if (!memcmp(head + 1, zero, 32) || seq > INT64_MAX || fault > INT64_MAX ||
-                (fault && (seq >= fault || memcmp(hashes, hashes + 32, 32) >= 0)) ||
-                (!fault && memcmp(hashes, zero, 64)) || (!seq && memcmp(head + CL_HEAD_HASH, zero, 32))) {
+                (fault && (seq >= fault || memcmp(hashes, hashes + 32, 32) >= 0 ||
+                    (kind != ADMIN_LOG_PROOF_TIME && (kind != ADMIN_LOG_PROOF_FORK || seq != fault - 1)))) ||
+                (!fault && (kind || memcmp(hashes, zero, 64))) || (!seq && memcmp(head + CL_HEAD_HASH, zero, 32))) {
                 DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "journal invalid head ch=%s member=%s seq=%llu fault=%llu",
                     p->group, sc_public_key_hex(head + 1, (char[65]){0}), (unsigned long long)seq, (unsigned long long)fault);
                 return jl_bad_page(db, p->group, "inconsistent head or fork fields", head + 1);
             }
         }
         sqlite3_stmt* st = NULL;
-        int rc = sqlite3_prepare_v2(db, "INSERT INTO chat_head_stage(pull,id,wire) VALUES(?1,?2,?3) ON CONFLICT DO NOTHING", -1, &st, NULL);
+        int rc = sqlite3_prepare_v2(db, "INSERT INTO chat_head_stage(pull,id,wire,own)"
+            " VALUES(?1,?2,?3,COALESCE(substr(?3,2,32)=(SELECT ed25519_pubkey FROM local_identity WHERE id=1),0)) ON CONFLICT DO NOTHING",
+            -1, &st, NULL);
         if (!rc) rc = sqlite3_bind_blob(st, 1, p->id, 16, SQLITE_STATIC);
         if (!rc) rc = sqlite3_bind_blob(st, 2, key, 32, SQLITE_STATIC);
         if (!rc) rc = sqlite3_bind_blob(st, 3, data + off, (int)n, SQLITE_STATIC);
@@ -181,168 +182,85 @@ static uint8_t* jl_fetch(struct jl_pull* p, uint8_t kind, size_t size, const uin
 }
 static int jl_commit_write(sqlite3* db, struct jl_pull* p) {
     p->fetch.length = 0;
-    p->changed = 0;
     sqlite3_stmt* st = NULL;
-    int new_seal = 0, new_anchor = 0;
-    int rc = sqlite3_prepare_v2(db, "SELECT wire,checked,scan FROM chat_head_stage WHERE pull=? ORDER BY substr(wire,1,1) DESC,id", -1, &st, NULL);
+    int rc = sqlite3_prepare_v2(db, "SELECT wire,same,different,own FROM chat_head_stage WHERE pull=? ORDER BY own DESC,id", -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_blob(st, 1, p->id, 16, SQLITE_STATIC);
     if (!rc)
         while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+            if (!sqlite3_column_int(st, 3)) p->own_checked = 1;
             const uint8_t* w = sqlite3_column_blob(st, 0);
-            size_t n = (size_t)sqlite3_column_bytes(st, 0);
-            int code = 0;
-            if (n == CL_SEAL_SIZE) {
-                int inserted = cl_store_seal(db, p->group, w, n);
-                if (inserted < 0) { rc = -inserted; break; }
-                new_seal |= inserted;
-                if (inserted) {
-                    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "journal stored seal ch=%s member=%s cut=%llu", p->group,
-                        sc_public_key_hex(w + CL_SEAL_MEMBER, (char[65]){0}), (unsigned long long)cl_read64(w + CL_SEAL_SEQ));
-                }
-            } else {
-                const uint8_t* member = w + 1;
-                uint64_t seq = cl_read64(w + CL_HEAD_SEQ), fault = cl_read64(w + CL_HEAD_FAULT), ours = 0;
-                struct member_log_head head;
-                code = cl_valid_head(db, p->group, member, &head, &ours);
-                if (code) {
-                    rc = -code;
-                    break;
-                }
-                int fetch_proof = fault && (!ours || fault < ours);
-                if (fault && fault == ours) {
-                    uint8_t local[64];
-                    if (member_log_fault_hashes(db, p->group, member, &ours, local) != 1) {
-                        rc = SQLITE_CORRUPT;
-                        break;
-                    }
-                    const uint8_t* remote = w + CL_HEAD_FAULT_HASHES;
-                    /* Первый удалённый хеш, который ещё может войти в локальную пару. */
-                    const uint8_t* candidate = !memcmp(remote, local, 32) ? remote + 32 : remote;
-                    fetch_proof = memcmp(candidate, local + 32, 32) < 0;
-                }
-                if (fetch_proof) {
-                    uint8_t* args = jl_fetch(p, CL_FETCH_PROOF, CL_PROOF_QUERY_SIZE, member);
-                    cl_write64(args, fault);
-                    memcpy(args + 8, w + CL_HEAD_FAULT_HASHES, 64);
-                    break;
-                }
-                /* При компрометации сравниваем только разрешённый префикс. Другой узел также получит proof через обратный проход. */
-                uint64_t upto = ours && seq >= ours ? ours - 1 : seq;
-                int checkpoint = seq == upto ? member_log_checkpoint(db, p->group, member, seq, w + CL_HEAD_HASH) : head.seq >= upto;
-                if (checkpoint < 0) {
-                    rc = -checkpoint;
-                    break;
-                }
-                if (!checkpoint && upto) {
-                    int scan = sqlite3_column_int(st, 2);
-                    uint64_t from = !scan && head.seq < upto ? head.seq + 1 : (uint64_t)sqlite3_column_int64(st, 1) + 1;
-                    if (from > upto) {
-                        rc = SQLITE_MISMATCH;
-                        break;
-                    }
-                    uint8_t* args = jl_fetch(p, CL_FETCH_TAIL, CL_TAIL_QUERY_SIZE, member);
-                    cl_write64(args, from);
-                    cl_write64(args + 8, upto);
-                    cl_write64(args + 16, seq);
-                    memcpy(args + 24, w + CL_HEAD_HASH, 32);
-                    break;
-                }
-            }
+            if (!w || sqlite3_column_bytes(st, 0) != CL_HEAD_SIZE) { rc = SQLITE_CORRUPT; break; }
+            const uint8_t* member = w + 1;
+            uint64_t seq = cl_read64(w + CL_HEAD_SEQ), fault = cl_read64(w + CL_HEAD_FAULT), ours = 0;
+            struct member_log_head head;
+            int code = member_log_valid_head(db, p->group, member, &head, &ours);
             if (code) {
                 rc = -code;
                 break;
             }
-        }
-    if (p->fetch.length && rc == SQLITE_ROW) rc = SQLITE_DONE;
-    int code = cl_finish(db, st, rc, "verify advertised heads");
-    if (!code && !p->fetch.length) {
-        rc = sqlite3_prepare_v2(db, "SELECT id,wire FROM chat_head_stage WHERE pull=? AND substr(wire,1,1)=x'02'", -1, &st, NULL);
-        if (!rc) rc = sqlite3_bind_blob(st, 1, p->id, 16, SQLITE_STATIC);
-        if (!rc)
-            while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-                const uint8_t* id = sqlite3_column_blob(st, 0);
-                const uint8_t* w = sqlite3_column_blob(st, 1);
-                const uint8_t* member = w + CL_SEAL_MEMBER;
-                uint64_t cut = cl_read64(w + CL_SEAL_SEQ), fault = 0;
-                struct member_log_head head;
-                code = cl_valid_head(db, p->group, member, &head, &fault);
-                if (code) {
-                    rc = -code;
-                    break;
-                }
-                int valid = cl_seal_checkpoint(db, p->group, id, w);
-                if (valid < 0) {
-                    rc = -valid;
-                    break;
-                }
-                if (valid || !fault || cut < fault || head.seq != fault - 1) continue;
-                sqlite3_stmt* cursor = NULL;
-                int cr = sqlite3_prepare_v2(db, "INSERT INTO chat_seal_stage VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING", -1, &cursor, NULL);
-                if (!cr) cr = sqlite3_bind_blob(cursor, 1, p->id, 16, SQLITE_STATIC);
-                if (!cr) cr = sqlite3_bind_blob(cursor, 2, id, 32, SQLITE_STATIC);
-                if (!cr) cr = sqlite3_bind_int64(cursor, 3, (sqlite3_int64)cut);
-                if (!cr) cr = sqlite3_bind_blob(cursor, 4, w + CL_SEAL_HASH, 32, SQLITE_STATIC);
-                if (!cr) cr = sqlite3_step(cursor);
-                code = cl_finish(db, cursor, cr, "seal ancestry cursor");
-                if (code) {
-                    rc = -code;
-                    break;
-                }
-                cr = sqlite3_prepare_v2(db, "SELECT seq,hash FROM chat_seal_stage WHERE pull=? AND id=?", -1, &cursor, NULL);
-                if (!cr) cr = sqlite3_bind_blob(cursor, 1, p->id, 16, SQLITE_STATIC);
-                if (!cr) cr = sqlite3_bind_blob(cursor, 2, id, 32, SQLITE_STATIC);
-                if (!cr) cr = sqlite3_step(cursor);
-                if (cr != SQLITE_ROW) {
-                    sqlite3_finalize(cursor);
-                    rc = cr;
-                    break;
-                }
-                uint64_t seq = (uint64_t)sqlite3_column_int64(cursor, 0);
-                uint8_t hash[32];
-                memcpy(hash, sqlite3_column_blob(cursor, 1), 32);
-                int cf = sqlite3_finalize(cursor);
-                if (cf) {
-                    rc = cf;
-                    break;
-                }
-                if (seq == head.seq) {
-                    int same = member_log_checkpoint(db, p->group, member, seq, hash);
-                    if (same != 1) {
-                        rc = same < 0 ? -same : SQLITE_AUTH;
-                        break;
-                    }
-                    cr = sqlite3_prepare_v2(db, "INSERT INTO chat_seal_anchors VALUES((SELECT ed25519_pubkey FROM channels WHERE channel_id=?1),?2,?3,?4) ON CONFLICT DO NOTHING", -1, &cursor, NULL);
-                    if (!cr) cr = sqlite3_bind_text(cursor, 1, p->group, -1, SQLITE_STATIC);
-                    if (!cr) cr = sqlite3_bind_blob(cursor, 2, id, 32, SQLITE_STATIC);
-                    if (!cr) cr = sqlite3_bind_int64(cursor, 3, (sqlite3_int64)seq);
-                    if (!cr) cr = sqlite3_bind_blob(cursor, 4, hash, 32, SQLITE_STATIC);
-                    if (!cr) cr = sqlite3_step(cursor);
-                    if (cr == SQLITE_DONE) new_anchor |= sqlite3_changes(db);
-                    code = cl_finish(db, cursor, cr, "confirmed seal ancestry");
-                    if (code) {
-                        rc = -code;
-                        break;
-                    }
-                    DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "historical seal linked to safe prefix ch=%s member=%s cut=%llu prefix=%llu", p->group,
-                               sc_public_key_hex(member, (char[65]){0}), (unsigned long long)cut, (unsigned long long)seq);
-                } else if (seq > head.seq) {
-                    uint8_t* args = jl_fetch(p, CL_FETCH_SEAL, CL_SEAL_QUERY_SIZE, id);
-                    cl_write64(args, seq);
-                    memcpy(args + 8, hash, 32);
-                    break;
-                } else {
+            int fetch_proof = fault && (!ours || fault < ours);
+            int kind = w[CL_HEAD_FAULT_KIND];
+            if (fault && fault == ours) {
+                uint8_t local[64];
+                int local_kind;
+                if (member_log_fault_info(db, p->group, member, &ours, local, &local_kind) != 1) {
                     rc = SQLITE_CORRUPT;
                     break;
                 }
+                const uint8_t* remote = w + CL_HEAD_FAULT_HASHES;
+                if (kind != local_kind) fetch_proof = kind == ADMIN_LOG_PROOF_TIME;
+                else if (kind == ADMIN_LOG_PROOF_TIME) fetch_proof = memcmp(remote, local, 64) < 0;
+                else {
+                    /* Первый удалённый хеш, который ещё может войти в локальную пару. */
+                    const uint8_t* candidate = !memcmp(remote, local, 32) ? remote + 32 : remote;
+                    fetch_proof = memcmp(candidate, local + 32, 32) < 0;
+                }
             }
-        if (p->fetch.length && rc == SQLITE_ROW) rc = SQLITE_DONE;
-        code = cl_finish(db, st, rc, "closed checkpoint ancestry");
-    }
-    if (!code && (new_seal || new_anchor)) {
-        code = cl_rebuild_derived(db, p->group, new_anchor ? "confirmed seal ancestry" : "new seal");
-        p->changed = !code;
-    }
-    return code;
+            if (fetch_proof && kind == ADMIN_LOG_PROOF_FORK) {
+                int parent = member_log_checkpoint(db, p->group, member, fault - 1, w + CL_HEAD_HASH);
+                if (parent < 0) { rc = -parent; break; }
+                fetch_proof = parent; /* Сначала сверяется подписанный префикс до общего родителя. */
+            }
+            if (fetch_proof) {
+                uint8_t* args = jl_fetch(p, CL_FETCH_PROOF, CL_PROOF_QUERY_SIZE, member);
+                cl_write64(args, fault);
+                memcpy(args + 8, w + CL_HEAD_FAULT_HASHES, 64);
+                args[72] = (uint8_t)kind;
+                break;
+            }
+            /* При компрометации сравниваем только разрешённый префикс. Другой узел также получит proof через обратный проход. */
+            uint64_t upto = ours && seq >= ours ? ours - 1 : seq;
+            int checkpoint = seq == upto ? member_log_checkpoint(db, p->group, member, seq, w + CL_HEAD_HASH) : head.seq >= upto;
+            if (checkpoint < 0) {
+                rc = -checkpoint;
+                break;
+            }
+            if (!checkpoint && upto) {
+                uint64_t same = (uint64_t)sqlite3_column_int64(st, 1);
+                uint64_t different = (uint64_t)sqlite3_column_int64(st, 2);
+                if (!different || different > upto || different > head.seq) {
+                    same = 0;
+                    different = head.seq >= upto ? upto : 0;
+                }
+                if (different) {
+                    uint8_t* args = jl_fetch(p, CL_FETCH_POSITION, CL_POSITION_QUERY_SIZE, member);
+                    cl_write64(args, different);
+                    cl_write64(args + 8, same);
+                    cl_write64(args + 16, seq);
+                    memcpy(args + 24, w + CL_HEAD_HASH, 32);
+                } else {
+                    uint8_t* args = jl_fetch(p, CL_FETCH_TAIL, CL_TAIL_QUERY_SIZE, member);
+                    cl_write64(args, head.seq + 1);
+                    cl_write64(args + 8, upto);
+                    cl_write64(args + 16, seq);
+                    memcpy(args + 24, w + CL_HEAD_HASH, 32);
+                }
+                break;
+            }
+        }
+    if (rc == SQLITE_DONE) p->own_checked = 1;
+    if (p->fetch.length && rc == SQLITE_ROW) rc = SQLITE_DONE;
+    return cl_finish(db, st, rc, "verify advertised heads");
 }
 static int commit(void* ctx, void* p) {
     struct UTUN_INSTANCE* inst = ctx;
@@ -353,11 +271,6 @@ static int commit(void* ctx, void* p) {
     if (code && !sqlite3_get_autocommit(db)) cl_exec(db, "ROLLBACK");
     return code ? MT_ERR_DATA : ((struct jl_pull*)p)->fetch.length ? MT_APPLY_PENDING : MT_OK;
 }
-static void publish(void* ctx, void* data) {
-    struct jl_pull* p = data;
-    char channel[65];
-    if (p->changed) { strcpy(channel, p->group); chat_log_publish(ctx, channel); }
-}
 static int jl_dependency(const void* data, struct merkle_sync_dependency* request) {
     *request = ((const struct jl_pull*)data)->fetch;
     return 0;
@@ -367,12 +280,7 @@ static int jl_abort_write(sqlite3* db, struct jl_pull* p) {
     int rc = sqlite3_prepare_v2(db, "DELETE FROM chat_head_stage WHERE pull=?", -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_blob(st, 1, p->id, 16, SQLITE_STATIC);
     if (!rc) rc = sqlite3_step(st);
-    int code = cl_finish(db, st, rc, "abort head pull");
-    if (code) return code;
-    rc = sqlite3_prepare_v2(db, "DELETE FROM chat_seal_stage WHERE pull=?", -1, &st, NULL);
-    if (!rc) rc = sqlite3_bind_blob(st, 1, p->id, 16, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_step(st);
-    return cl_finish(db, st, rc, "abort seal proof");
+    return cl_finish(db, st, rc, "abort head pull");
 }
 static void abort_pull(void* ctx, void* p) {
     jl_abort_write(((struct UTUN_INSTANCE*)ctx)->topo_sqlite_db, p);
@@ -385,23 +293,6 @@ static void result(void* ctx, const char* group, const uint8_t peer[32], int sta
         db_sync_journal_synchronized(ctx, group, peer);
     } else
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "CHAT journal sync failed ch=%s peer=%s result=%d", group, sc_public_key_hex(peer, (char[65]){0}), status);
-}
-static int jl_finish_read(sqlite3* db, const char* group) {
-    sqlite3_stmt* st = NULL;
-    int rc = sqlite3_prepare_v2(db, "SELECT s.id FROM chat_seals s LEFT JOIN chat_heads h ON h.group_id=s.group_id AND h.id=s.id"
-        " WHERE s.group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?) AND h.id IS NULL LIMIT 1", -1, &st, NULL);
-    if (!rc) rc = sqlite3_bind_text(st, 1, group, -1, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_step(st);
-    if (rc == SQLITE_ROW) {
-        const uint8_t* id = sqlite3_column_blob(st, 0);
-        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "journal completion deferred ch=%s seal=%s: checkpoint unresolved", group,
-            id && sqlite3_column_bytes(st, 0) == 32 ? sc_public_key_hex(id, (char[65]){0}) : "?");
-        rc = SQLITE_CONSTRAINT;
-    }
-    return cl_finish(db, st, rc, "journal finish");
-}
-static int finish(void* ctx, const char* group) {
-    return jl_finish_read(((struct UTUN_INSTANCE*)ctx)->topo_sqlite_db, group);
 }
 struct jl_sql_scope {
     uint64_t generation;
@@ -443,7 +334,6 @@ static int jl_sql_work(sqlite3* db, void* data, struct merkle_sync_sql_request* 
         code = jl_abort_write(db, r->pull);
         break;
     case MT_SQL_FINISH:
-        code = jl_finish_read(db, r->ns);
         break;
     case MT_SQL_SERVE_DEPENDENCY:
     case MT_SQL_APPLY_DEPENDENCY:
@@ -460,7 +350,8 @@ static void jl_sql_publish(void* ctx, void* data, struct merkle_sync_sql_request
     struct jl_sql_scope* scope = data;
     struct UTUN_INSTANCE* inst = ctx;
     if (!inst->chat_content_started || inst->destroying || chat_core_generation(inst) != scope->generation) return;
-    if (r->action == MT_SQL_COMMIT_PULL) publish(ctx, r->pull);
+    if (r->action == MT_SQL_COMMIT_PULL && ((struct jl_pull*)r->pull)->own_checked)
+        db_sync_own_finish(inst, r->ns);
     if (r->action == MT_SQL_APPLY_DEPENDENCY) jl_dependency_committed(ctx, r);
 }
 static void free_data(void* data) {
@@ -476,9 +367,7 @@ static const struct merkle_sync_data_ops ops = {.group_scoped = 1, .update_bucke
                                                 .begin_pull = begin,
                                                 .stage_page = stage,
                                                 .commit_pull = commit,
-                                                .publish_pull = publish,
                                                 .abort_pull = abort_pull,
-                                                .finish = finish,
                                                 .dependency = jl_dependency,
                                                 .dependency_work = jl_dependency_work,
                                                 .dependency_committed = jl_dependency_committed,
@@ -522,14 +411,13 @@ static int accept_live(sqlite3* db, struct net_job* j) {
     }
     return code < 0 ? -code : code;
 }
-static int tail_scan(sqlite3* db, const uint8_t id[16], const uint8_t member[32], int* scan) {
+static int staged_author(sqlite3* db, const uint8_t id[16], const uint8_t member[32]) {
     sqlite3_stmt* st = NULL;
-    int rc = sqlite3_prepare_v2(db, "SELECT scan FROM chat_head_stage WHERE pull=? AND substr(wire,2,32)=? AND substr(wire,1,1)=x'01'", -1, &st, NULL);
+    int rc = sqlite3_prepare_v2(db, "SELECT 1 FROM chat_head_stage WHERE pull=? AND substr(wire,2,32)=? AND substr(wire,1,1)=x'01'", -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_blob(st, 1, id, 16, SQLITE_STATIC);
     if (!rc) rc = sqlite3_bind_blob(st, 2, member, 32, SQLITE_STATIC);
     if (!rc) rc = sqlite3_step(st);
     int found = rc == SQLITE_ROW;
-    if (found && scan) *scan = sqlite3_column_int(st, 0);
     int final = sqlite3_finalize(st);
     return (rc == SQLITE_ROW || rc == SQLITE_DONE) && !final ? found : cl_error(db, "tail stage cursor", rc);
 }
@@ -538,17 +426,22 @@ static int jl_stale(struct merkle_sync_sql_request* r, const char* reason) {
     r->result = MT_ERR_STALE;
     return SQLITE_ABORT;
 }
+static int check_source_head(sqlite3* db, struct merkle_sync_sql_request* r, const uint8_t author[32], uint64_t anchor, const uint8_t hash[32]) {
+    struct member_log_head head;
+    int code = member_log_valid_head(db, r->ns, author, &head, NULL);
+    if (code) return -code;
+    if (anchor > head.seq) return jl_stale(r, "anchor exceeds current prefix");
+    int matches = member_log_checkpoint(db, r->ns, author, anchor, hash);
+    if (matches < 0) return -matches;
+    if (!matches) return jl_stale(r, "anchor hash changed");
+    return SQLITE_OK;
+}
 static int jl_serve_tail(sqlite3* db, struct merkle_sync_sql_request* r) {
     const uint8_t* author = r->fetch.data + 1;
     const uint8_t* args = r->fetch.data + CL_SUBJECT;
     uint64_t from = cl_read64(args), upto = cl_read64(args + 8), anchor = cl_read64(args + 16);
-    struct member_log_head head;
-    int code = cl_valid_head(db, r->ns, author, &head, NULL);
-    if (code) return -code;
-    if (anchor > head.seq) return jl_stale(r, "tail exceeds current prefix");
-    int matches = member_log_checkpoint(db, r->ns, author, anchor, args + 24);
-    if (matches < 0) return -matches;
-    if (!matches) return jl_stale(r, "tail prefix hash");
+    int rc = check_source_head(db, r, author, anchor, args + 24);
+    if (rc) return rc;
     size_t off = 1;
     for (uint64_t seq = from; seq <= upto; seq++) {
         uint8_t wire[MEMBER_LOG_WIRE_MAX];
@@ -565,24 +458,23 @@ static int jl_serve_tail(sqlite3* db, struct merkle_sync_sql_request* r) {
     r->length = off;
     return SQLITE_OK;
 }
-static int tail_progress(sqlite3* db, const struct jl_pull* pull, const uint8_t author[32], uint64_t last, int scan) {
+static int fork_bounds(sqlite3* db, const struct jl_pull* pull, const uint8_t author[32], uint64_t same, uint64_t different) {
     sqlite3_stmt* st = NULL;
-    int rc = sqlite3_prepare_v2(db, "UPDATE chat_head_stage SET checked=CASE WHEN ?4 THEN 0 ELSE max(checked,?3) END,scan=max(scan,?4)"
+    int rc = sqlite3_prepare_v2(db, "UPDATE chat_head_stage SET same=?3,different=?4"
                                 " WHERE pull=?1 AND substr(wire,2,32)=?2 AND substr(wire,1,1)=x'01'", -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_blob(st, 1, pull->id, 16, SQLITE_STATIC);
     if (!rc) rc = sqlite3_bind_blob(st, 2, author, 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_int64(st, 3, (sqlite3_int64)last);
-    if (!rc) rc = sqlite3_bind_int(st, 4, scan);
+    if (!rc) rc = sqlite3_bind_int64(st, 3, (sqlite3_int64)same);
+    if (!rc) rc = sqlite3_bind_int64(st, 4, (sqlite3_int64)different);
     if (!rc) rc = sqlite3_step(st);
-    return -cl_finish(db, st, rc, "tail diagnostic progress");
+    return -cl_finish(db, st, rc, "fork bounds");
 }
 static int jl_apply_tail(sqlite3* db, struct merkle_sync_sql_request* r) {
     struct jl_pull* pull = r->pull;
     const uint8_t* author = r->fetch.data + 1;
     const uint8_t* args = r->fetch.data + CL_SUBJECT;
     uint64_t from = cl_read64(args), upto = cl_read64(args + 8), anchor = cl_read64(args + 16), seq = from;
-    int scan = 0;
-    int known = tail_scan(db, pull->id, author, &scan);
+    int known = staged_author(db, pull->id, author);
     if (known <= 0) return known < 0 ? -known : -cl_error(db, "tail author was not staged", SQLITE_MISMATCH);
     if (r->length < 1 + 2 + MEMBER_LOG_WIRE_MIN) return -jl_bad_page(db, r->ns, "empty tail response", author);
     /* Проверяем диапазон всей страницы до записи и до перехода к поиску развилки. */
@@ -604,32 +496,93 @@ static int jl_apply_tail(sqlite3* db, struct merkle_sync_sql_request* r) {
         }
         off += n;
     }
+    struct member_log_record first;
+    size_t first_size = (size_t)r->data[1] * 256 + r->data[2];
+    if (member_log_decode_group(db, r->ns, r->data + 3, first_size, author, &first)) return -jl_bad_page(db, r->ns, "tail start signature", author);
+    int parent = member_log_checkpoint(db, r->ns, author, from - 1, first.previous);
+    if (parent < 0) return -parent;
+    if (!parent) {
+        struct member_log_head head;
+        int rc = member_log_valid_head(db, r->ns, author, &head, NULL);
+        if (rc) return -rc;
+        if (from - 1 > head.seq) return jl_stale(r, "local tail prefix changed");
+        if (from == 1) return -jl_bad_page(db, r->ns, "tail initial block has a parent", author);
+        DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "journal tail requires fork search ch=%s member=%s different=%llu", r->ns,
+            sc_public_key_hex(author, (char[65]){0}), (unsigned long long)(from - 1));
+        return fork_bounds(db, pull, author, 0, from - 1);
+    }
     for (size_t off = 1; off < r->length;) {
         size_t n = (size_t)r->data[off] * 256 + r->data[off + 1];
         off += 2;
         int changes = 0;
         int code = cl_accept(db, r->ns, r->data + off, n, 1, &changes);
-        if (code == CL_DIVERGED) {
-            if (scan || off != 3 || from < 2) return -cl_error(db, "tail disagrees during fork search", SQLITE_MISMATCH);
-            DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "journal comparing overlapping blocks ch=%s member=%s continuation=%llu",
-                r->ns, sc_public_key_hex(author, (char[65]){0}), (unsigned long long)from);
-            return tail_progress(db, pull, author, 0, 1);
-        }
+        if (code == CL_DIVERGED) return -cl_error(db, "tail page is discontinuous", SQLITE_MISMATCH);
         if (code) return code == MEMBER_LOG_DEFERRED ? -cl_error(db, "tail response has gap", SQLITE_CONSTRAINT) : code < 0 ? -code : code;
         r->changes |= changes;
         off += n;
+        if (changes & CL_CHANGE_PROOF) { r->length = off - n - 2; break; }
     }
-    return tail_progress(db, pull, author, seq - 1, 0);
+    return SQLITE_OK;
 }
+
+/* Для поиска читаем одну индексированную позицию. При соседних границах нужен первый расходящийся блок. */
+static int jl_position(sqlite3* db, struct merkle_sync_sql_request* r, int serve) {
+    const uint8_t* author = r->fetch.data + 1;
+    const uint8_t* args = r->fetch.data + CL_SUBJECT;
+    uint64_t different = cl_read64(args), same = cl_read64(args + 8), anchor = cl_read64(args + 16);
+    uint64_t seq = different - same == 1 ? different : same + (different - same) / 2;
+    if (serve) {
+        int rc = check_source_head(db, r, author, anchor, args + 24);
+        if (rc) return rc;
+        if (r->capacity <= 3) return -cl_error(db, "fork position capacity", SQLITE_TOOBIG);
+        size_t bytes = r->capacity - 3;
+        int found = member_log_get(db, r->ns, author, seq, r->data + 3, &bytes);
+        if (found != 1) return -cl_error(db, "fork position unavailable", found < 0 ? -found : SQLITE_CORRUPT);
+        r->data[1] = (uint8_t)(bytes >> 8);
+        r->data[2] = (uint8_t)bytes;
+        r->length = 3 + bytes;
+        return SQLITE_OK;
+    }
+
+    struct jl_pull* pull = r->pull;
+    int known = staged_author(db, pull->id, author);
+    if (known <= 0) return known < 0 ? -known : -cl_error(db, "fork author was not staged", SQLITE_MISMATCH);
+    if (r->length < 3 || (size_t)r->data[1] * 256 + r->data[2] != r->length - 3)
+        return -jl_bad_page(db, r->ns, "invalid fork position size", author);
+    struct member_log_record block;
+    if (member_log_decode_group(db, r->ns, r->data + 3, r->length - 3, author, &block) || block.seq != seq ||
+        (seq == anchor && memcmp(block.hash, args + 24, 32))) return -jl_bad_page(db, r->ns, "fork position signature or anchor", author);
+    struct member_log_head head;
+    int rc = member_log_valid_head(db, r->ns, author, &head, NULL);
+    if (rc) return -rc;
+    if (different > head.seq) return jl_stale(r, "local fork search prefix changed");
+    int match = member_log_checkpoint(db, r->ns, author, seq, block.hash);
+    if (match < 0) return -match;
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "journal fork position ch=%s member=%s same=%llu different=%llu seq=%llu match=%d", r->ns,
+        sc_public_key_hex(author, (char[65]){0}), (unsigned long long)same, (unsigned long long)different, (unsigned long long)seq, match);
+    if (different - same > 1) return fork_bounds(db, pull, author, match ? seq : same, match ? different : seq);
+
+    int parent = member_log_checkpoint(db, r->ns, author, same, block.previous);
+    if (parent < 0) return -parent;
+    if (match || !parent) return -jl_bad_page(db, r->ns, "fork siblings do not share the confirmed parent", author);
+    int changes = 0;
+    rc = cl_accept(db, r->ns, r->data + 3, r->length - 3, 1, &changes);
+    if (rc < 0) return -rc;
+    if (rc || !(changes & CL_CHANGE_PROOF)) return -jl_bad_page(db, r->ns, "fork position did not produce proof", author);
+    r->changes |= changes;
+    return SQLITE_OK;
+}
+
 static int jl_serve_proof(sqlite3* db, struct merkle_sync_sql_request* r) {
     if (r->capacity < 1 + 4 + 2 * MEMBER_LOG_WIRE_MAX) return -cl_error(db, "fork proof capacity", SQLITE_TOOBIG);
     const uint8_t* author = r->fetch.data + 1;
     const uint8_t* args = r->fetch.data + CL_SUBJECT;
     uint8_t hashes[64];
     uint64_t fault;
-    int found = member_log_fault_hashes(db, r->ns, author, &fault, hashes);
+    int kind;
+    int found = member_log_fault_info(db, r->ns, author, &fault, hashes, &kind);
     if (found < 0) return SQLITE_ERROR;
-    if (!found || fault != cl_read64(args) || memcmp(hashes, args + 8, 64)) return jl_stale(r, "canonical fork proof");
+    if (!found || kind != args[72] || fault != cl_read64(args) || memcmp(hashes, args + 8, 64)) return jl_stale(r, "canonical member proof");
     size_t a = MEMBER_LOG_WIRE_MAX, b = MEMBER_LOG_WIRE_MAX;
     uint8_t second[MEMBER_LOG_WIRE_MAX];
     if (member_log_fault(db, r->ns, author, &fault, r->data + 3, &a, second, &b) != 1)
@@ -653,105 +606,22 @@ static int jl_apply_proof(sqlite3* db, struct merkle_sync_sql_request* r) {
     uint64_t local_id, fault = cl_read64(args);
     if (topo_node_sqlite_member_local_id(db, r->ns, author, 0, &local_id, NULL) ||
         member_log_decode_group(db, r->ns, first, a, author, &left) || member_log_decode_group(db, r->ns, second, b, author, &right) ||
-        left.seq != fault || right.seq != fault || memcmp(left.hash, args + 8, 32) || memcmp(right.hash, args + 40, 32))
-        return -cl_error(db, "fork proof differs from advertised hashes", SQLITE_AUTH);
-    int syntax = cl_validate_block(db, &left);
-    if (!syntax) syntax = cl_validate_block(db, &right);
-    if (syntax) return -syntax;
+        (args[72] == ADMIN_LOG_PROOF_FORK ? left.seq != fault || right.seq != fault :
+            !((left.seq == fault && right.seq == fault - 1) || (right.seq == fault && left.seq == fault - 1))) ||
+        memcmp(left.hash, args + 8, 32) || memcmp(right.hash, args + 40, 32))
+        return -cl_error(db, "member proof differs from advertised kind, sequence or hashes", SQLITE_AUTH);
     uint64_t prior_fault = 0;
     if (member_log_fault(db, r->ns, author, &prior_fault, NULL, NULL, NULL, NULL) < 0) return SQLITE_ERROR;
     int changed = member_log_prove(db, r->ns, author, first, a, second, b);
+    if (changed == MEMBER_LOG_DEFERRED) return jl_stale(r, "common parent is no longer available");
     if (changed <= 0) return changed < 0 ? SQLITE_CONSTRAINT : SQLITE_OK;
     return -cl_refresh_fault(db, r->ns, author, prior_fault, fault, &r->changes);
-}
-static int jl_seal_read(sqlite3* db, const char* group, const uint8_t id[32], uint8_t seal[CL_SEAL_SIZE]) {
-    sqlite3_stmt* st = NULL;
-    int rc = sqlite3_prepare_v2(db, "SELECT wire FROM chat_seals WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?) AND id=?", -1, &st, NULL);
-    if (!rc) rc = sqlite3_bind_text(st, 1, group, -1, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_blob(st, 2, id, 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_step(st);
-    int found = rc == SQLITE_ROW;
-    if (found) {
-        const void* wire = sqlite3_column_blob(st, 0);
-        if (!wire || sqlite3_column_bytes(st, 0) != CL_SEAL_SIZE) rc = SQLITE_CORRUPT;
-        else memcpy(seal, wire, CL_SEAL_SIZE);
-    }
-    int final = sqlite3_finalize(st);
-    return (rc == SQLITE_ROW || rc == SQLITE_DONE) && !final ? found : cl_error(db, "read checkpoint seal", rc == SQLITE_ROW ? final : rc);
-}
-static int jl_serve_seal(sqlite3* db, struct merkle_sync_sql_request* r, const uint8_t seal[CL_SEAL_SIZE]) {
-    const uint8_t *id = r->fetch.data + 1, *args = r->fetch.data + CL_SUBJECT, *author = seal + CL_SEAL_MEMBER;
-    uint64_t seq = cl_read64(args);
-    if (seq > cl_read64(seal + CL_SEAL_SEQ)) return -cl_error(db, "checkpoint request range", SQLITE_MISMATCH);
-    if (r->capacity < 1 + MEMBER_LOG_WIRE_MAX) return -cl_error(db, "checkpoint reply capacity", SQLITE_TOOBIG);
-    uint8_t* wire = r->data + 1;
-    size_t n = MEMBER_LOG_WIRE_MAX;
-    int found = member_log_get(db, r->ns, author, seq, wire, &n);
-    struct member_log_record block;
-    if (found < 0) return -found;
-    if (found != 1 || member_log_decode_group(db, r->ns, wire, n, author, &block) || memcmp(block.hash, args + 8, 32)) {
-        sqlite3_stmt* st = NULL;
-        int rc = sqlite3_prepare_v2(db, "SELECT wire FROM chat_seal_evidence WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?) AND seal_id=? AND seq=?", -1, &st, NULL);
-        if (!rc) rc = sqlite3_bind_text(st, 1, r->ns, -1, SQLITE_STATIC);
-        if (!rc) rc = sqlite3_bind_blob(st, 2, id, 32, SQLITE_STATIC);
-        if (!rc) rc = sqlite3_bind_int64(st, 3, (sqlite3_int64)seq);
-        if (!rc) rc = sqlite3_step(st);
-        if (rc == SQLITE_ROW) {
-            const void* value = sqlite3_column_blob(st, 0);
-            n = (size_t)sqlite3_column_bytes(st, 0);
-            if (!value || n < MEMBER_LOG_WIRE_MIN || n > MEMBER_LOG_WIRE_MAX) rc = SQLITE_CORRUPT;
-            else memcpy(wire, value, n);
-        }
-        int final = sqlite3_finalize(st);
-        if ((rc != SQLITE_ROW && rc != SQLITE_DONE) || final) return -cl_error(db, "checkpoint ancestry read", rc == SQLITE_ROW ? final : rc);
-        if (rc == SQLITE_DONE) return jl_stale(r, "checkpoint ancestry unavailable");
-    }
-    if (member_log_decode_group(db, r->ns, wire, n, author, &block) || block.seq != seq || memcmp(block.hash, args + 8, 32))
-        return -cl_error(db, "checkpoint ancestry hash", SQLITE_AUTH);
-    r->length = 1 + n;
-    return SQLITE_OK;
-}
-static int jl_apply_seal(sqlite3* db, struct merkle_sync_sql_request* r, const uint8_t seal[CL_SEAL_SIZE]) {
-    const struct jl_pull* pull = r->pull;
-    const uint8_t *id = r->fetch.data + 1, *args = r->fetch.data + CL_SUBJECT;
-    const uint8_t* wire = r->data + 1;
-    size_t n = r->length - 1;
-    struct member_log_record block;
-    if (member_log_decode_group(db, r->ns, wire, n, seal + CL_SEAL_MEMBER, &block))
-        return -cl_error(db, "checkpoint reply signature or format", SQLITE_AUTH);
-    if (block.seq != cl_read64(args) || memcmp(block.hash, args + 8, 32)) {
-        db_changes_warn_hash(db, NULL, r->ns, "Chat checkpoint", "reply differs from requested block",
-            block.member, block.signature, args + 8, block.hash);
-        return -cl_error(db, "checkpoint reply differs from requested block", SQLITE_AUTH);
-    }
-    int syntax = cl_validate_block(db, &block);
-    if (syntax) return -syntax;
-    sqlite3_stmt* st = NULL;
-    int rc = sqlite3_prepare_v2(db, "UPDATE chat_seal_stage SET seq=?1,hash=?2 WHERE pull=?3 AND id=?4 AND seq=?5 AND hash=?6", -1, &st, NULL);
-    if (!rc) rc = sqlite3_bind_int64(st, 1, (sqlite3_int64)block.seq - 1);
-    if (!rc) rc = sqlite3_bind_blob(st, 2, block.previous, 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_blob(st, 3, pull->id, 16, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_blob(st, 4, id, 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_int64(st, 5, (sqlite3_int64)block.seq);
-    if (!rc) rc = sqlite3_bind_blob(st, 6, block.hash, 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_step(st);
-    int updated = sqlite3_changes(db);
-    int code = cl_finish(db, st, rc, "advance checkpoint ancestry");
-    if (code) return -code;
-    if (updated != 1) return -cl_error(db, "checkpoint cursor is no longer active", SQLITE_MISMATCH);
-    rc = sqlite3_prepare_v2(db, "INSERT INTO chat_seal_evidence VALUES((SELECT ed25519_pubkey FROM channels WHERE channel_id=?1),?2,?3,?4) ON CONFLICT DO NOTHING", -1, &st, NULL);
-    if (!rc) rc = sqlite3_bind_text(st, 1, r->ns, -1, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_blob(st, 2, id, 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_int64(st, 3, (sqlite3_int64)block.seq);
-    if (!rc) rc = sqlite3_bind_blob(st, 4, wire, (int)n, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_step(st);
-    return -cl_finish(db, st, rc, "retain checkpoint evidence");
 }
 static int jl_dependency_sql(sqlite3* db, struct merkle_sync_sql_request* r) {
     int serve = r->action == MT_SQL_SERVE_DEPENDENCY;
     uint8_t kind = r->fetch.data[0];
     size_t expected = kind == CL_FETCH_TAIL ? CL_TAIL_QUERY_SIZE : kind == CL_FETCH_PROOF ? CL_PROOF_QUERY_SIZE :
-        kind == CL_FETCH_SEAL ? CL_SEAL_QUERY_SIZE : 0;
+        kind == CL_FETCH_POSITION ? CL_POSITION_QUERY_SIZE : 0;
     const uint8_t* args = r->fetch.data + CL_SUBJECT;
     uint64_t seq = cl_read64(args);
     if (!expected || r->fetch.length != expected || !seq || seq > INT64_MAX ||
@@ -766,15 +636,14 @@ static int jl_dependency_sql(sqlite3* db, struct merkle_sync_sql_request* r) {
         uint64_t upto = cl_read64(args + 8), anchor = cl_read64(args + 16);
         if (seq > upto || upto > anchor || anchor > INT64_MAX) return -cl_error(db, "journal dependency tail range", SQLITE_MISMATCH);
         rc = serve ? jl_serve_tail(db, r) : jl_apply_tail(db, r);
-    } else if (kind == CL_FETCH_PROOF) {
-        if (memcmp(args + 8, args + 40, 32) >= 0) return -cl_error(db, "journal dependency fork hash order", SQLITE_MISMATCH);
-        rc = serve ? jl_serve_proof(db, r) : jl_apply_proof(db, r);
+    } else if (kind == CL_FETCH_POSITION) {
+        uint64_t same = cl_read64(args + 8), anchor = cl_read64(args + 16);
+        if (same >= seq || seq > anchor || anchor > INT64_MAX) return -cl_error(db, "journal dependency fork bounds", SQLITE_MISMATCH);
+        rc = jl_position(db, r, serve);
     } else {
-        uint8_t seal[CL_SEAL_SIZE];
-        int found = jl_seal_read(db, r->ns, r->fetch.data + 1, seal);
-        if (found < 0) return -found;
-        if (!found) return serve ? jl_stale(r, "checkpoint seal unavailable") : -cl_error(db, "checkpoint seal absent", SQLITE_AUTH);
-        rc = serve ? jl_serve_seal(db, r, seal) : jl_apply_seal(db, r, seal);
+        if ((args[72] != ADMIN_LOG_PROOF_FORK && args[72] != ADMIN_LOG_PROOF_TIME) || memcmp(args + 8, args + 40, 32) >= 0)
+            return -cl_error(db, "journal dependency proof kind/hash order", SQLITE_MISMATCH);
+        rc = serve ? jl_serve_proof(db, r) : jl_apply_proof(db, r);
     }
     if (!rc) r->result = MT_OK;
     return rc;
@@ -821,6 +690,8 @@ static void publish_history_event(struct UTUN_INSTANCE* inst, const char* group)
 static void jl_dependency_committed(void* ctx, const struct merkle_sync_sql_request* r) {
     struct UTUN_INSTANCE* inst = ctx;
     if (!r->changes) return;
+    if (r->changes & CL_CHANGE_REVIEW) chat_recovery_publish(inst);
+    if (r->changes & (CL_CHANGE_REVIEW | CL_CHANGE_PROOF)) chat_event_post_access_changed(inst, r->ns);
     chat_log_changed(inst, r->ns);
     cl_effects_start(inst, r->ns);
     uint64_t generation = chat_core_generation(inst);
@@ -833,8 +704,17 @@ static void jl_dependency_committed(void* ctx, const struct merkle_sync_sql_requ
     }
     if ((r->changes & CL_CHANGE_HISTORY) && chat_core_generation(inst) == generation) publish_history_event(inst, r->ns);
 }
+static int start_merkle(struct UTUN_INSTANCE* inst, const char* group, struct ETCP_CONN* conn) {
+    int rc = merkle_sync_start(inst, MT_DATA_CHAT_LOG, conn, group, NULL, NULL);
+    if (rc < 0)
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "journal sync unavailable ch=%s peer=%s", group,
+            sc_public_key_hex(conn->peer_ed25519_pubkey, (char[65]){0}));
+    return rc;
+}
 static void net_done(void* data, const struct db_async_result* r) {
     struct net_job* j = data;
+    if (!r->status && (j->changes & CL_CHANGE_REVIEW) && chat_core_generation(j->inst) == j->generation)
+        chat_recovery_publish(j->inst);
     if (!net_guard(j)) return;
     if (r->status) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "journal packet failed ch=%s peer=%s type=%u rc=%d: %s", j->group, sc_public_key_hex(j->peer, (char[65]){0}),
@@ -843,6 +723,7 @@ static void net_done(void* data, const struct db_async_result* r) {
     }
     if (j->reply) db_sync_journal_send(j->inst, j->group, j->peer, j->reply, j->output, j->output_size);
     if (j->changes) {
+        if (j->changes & (CL_CHANGE_REVIEW | CL_CHANGE_PROOF)) chat_event_post_access_changed(j->inst, j->group);
         DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "journal packet committed ch=%s peer=%s type=%u", j->group, sc_public_key_hex(j->peer, (char[65]){0}), j->type);
         chat_log_changed(j->inst, j->group);
         cl_effects_start(j->inst, j->group);
@@ -853,7 +734,10 @@ static void net_done(void* data, const struct db_async_result* r) {
         if ((j->changes & CL_CHANGE_HISTORY) && chat_core_generation(j->inst) == j->generation)
             publish_history_event(j->inst, j->group);
     }
-    if (j->gap) chat_log_peer_ready(j->inst, j->group, j->peer);
+    if (j->gap) {
+        struct ETCP_CONN* conn = instance_find_conn_by_ed(j->inst, j->peer);
+        if (eligible(j->inst, j->group, conn)) start_merkle(j->inst, j->group, conn);
+    }
 }
 static void net_run(struct net_job* j) {
     if (db_async_can_write(j->inst->db_worker)) {
@@ -980,13 +864,16 @@ void chat_log_local_committed(struct UTUN_INSTANCE* inst, const char* group, uin
 }
 int chat_log_activate(struct UTUN_INSTANCE* inst) {
     int rc = merkle_sync_registered(inst, MT_DATA_CHAT_LOG) ? 0 : merkle_sync_register(inst, MT_DATA_CHAT_LOG, &ops, inst);
-    if (!rc && inst->chat_started) cl_effects_start(inst, NULL);
+    if (!rc && inst->chat_started) {
+        cl_effects_start(inst, NULL);
+        chat_recovery_publish(inst);
+    }
     return rc;
 }
 void chat_log_peer_ready(struct UTUN_INSTANCE* inst, const char* group, const uint8_t peer[32]) {
     struct ETCP_CONN* conn = instance_find_conn_by_ed(inst, peer);
-    if (eligible(inst, group, conn) && merkle_sync_start(inst, MT_DATA_CHAT_LOG, conn, group, NULL, NULL) < 0)
-        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "journal sync unavailable ch=%s peer=%s", group, sc_public_key_hex(peer, (char[65]){0}));
+    if (eligible(inst, group, conn) && db_sync_journal_can_run(inst, group, conn) && start_merkle(inst, group, conn) == 0)
+        db_sync_own_begin(inst, group);
     cl_effects_start(inst, group);
 }
 void chat_log_changed(struct UTUN_INSTANCE* inst, const char* group) {

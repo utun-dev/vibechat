@@ -309,7 +309,7 @@ static int check_snapshot_errors(const char* channel) {
     REQUIRE(sqlite3_set_authorizer(db, deny_snapshot, "channels") == SQLITE_OK);
     char* channels = utun_bridge_get_channels_json();
     REQUIRE(sqlite3_set_authorizer(db, NULL, NULL) == SQLITE_OK && !channels);
-    char table[80]; msg_table_name(channel, table, sizeof(table));
+    char table[80] = "chat_messages";
     REQUIRE(sqlite3_set_authorizer(db, deny_snapshot, table) == SQLITE_OK);
     char* messages = utun_bridge_get_messages_json(channel, 10, NULL, 0);
     REQUIRE(sqlite3_set_authorizer(db, NULL, NULL) == SQLITE_OK && !messages);
@@ -415,7 +415,7 @@ int main(void) {
 
     /* Отказ проекции оставляет READY intent; restart публикует тот же фрагмент вместе с файлом. */
     attachment_recovery_stop(instance);
-    char table[80]; snprintf(table, sizeof(table), "msg_%s", channel);
+    char table[] = "chat_messages";
     REQUIRE(sqlite3_set_authorizer(instance->topo_sqlite_db, deny_publication, table) == SQLITE_OK);
     source = fopen(file, "wb"); REQUIRE(source && fwrite("recover quote", 1, 13, source) == 13 && !fclose(source));
     REQUIRE(!utun_bridge_attachment_send(channel, file, directory, original, 29, quote_text) && wait_result(29) == -1);

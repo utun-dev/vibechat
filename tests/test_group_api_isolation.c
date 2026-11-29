@@ -112,23 +112,11 @@ static int api_group_keys(void) {
     int sent = send_routed(&saved, &payload, 1, ROUTE_CRYPTO_SIGN | ROUTE_CRYPTO_ENCRYPT);
     memcpy(client->my_ed25519_privkey, private, 32); REQUIRE(!sent);
     check("CHAT rejects signature matching poisoned BGP key but not its member", api_key_packets[1] == 2);
-    struct DB_SYNC db = {.inst = server, .db = server->topo_sqlite_db};
-    struct DB_SYNC_INSTANCE history = {.db_sync = &db, .group_id = 112, .ns = GROUP_B, .table_name = "key-test"};
-    struct db_record record = {.timestamp = 100, .author = client->node_id, .data = "history", .data_len = 7,
-        .sig_len = 64, .revision = {.ver = 1, .nonce = {1}}};
-    REQUIRE(!group_policy_message_generation(server->topo_sqlite_db, GROUP_B, record.author, record.revision.generation));
-    memcpy(record.accepted_key, client->my_ed25519_pubkey, 32);
-    REQUIRE(!db_sync_message_id(record.timestamp, record.accepted_key, &record.revision, record.message_id));
-    REQUIRE(!db_sync_sign_message(server->topo_sqlite_db, topo_groups_channel(server->topo_groups, 112), record.timestamp, record.accepted_key, &record.revision,
-        record.data, record.data_len, private, record.signature));
-    struct db_store store = db_store_for_instance(&history);
-    check("history ignores poisoned BGP author key", db_verify_author_sig(&store, &record) == DB_CHECK_VALID);
     REQUIRE(!api_admit(112, client->node_id, 0));
     uint8_t key[32];
     check("revoked member certificate still verifies history but cannot authorize new operations",
         !topo_node_sqlite_member_keys(server->topo_sqlite_db, GROUP_B, client->node_id, 0, NULL, key)
-        && topo_node_sqlite_member_keys(server->topo_sqlite_db, GROUP_B, client->node_id, 1, NULL, key) == TOPO_SQLITE_LOOKUP_MISSING
-        && db_verify_author_sig(&store, &record) == DB_CHECK_VALID && db_verify_incoming(&store, &record) != DB_CHECK_VALID);
+        && topo_node_sqlite_member_keys(server->topo_sqlite_db, GROUP_B, client->node_id, 1, NULL, key) == TOPO_SQLITE_LOOKUP_MISSING);
     REQUIRE(!api_admit(112, client->node_id, 1));
     memcpy(known->ed25519_public_key, client->my_ed25519_pubkey, 32);
     for (unsigned i = 0; i < 2; i++) REQUIRE(!etcp_router_unbind(fixture.nodes[i], service));

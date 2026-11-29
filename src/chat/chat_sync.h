@@ -78,6 +78,12 @@ void chat_sync_join_carrier_receive(struct UTUN_INSTANCE* inst, uint64_t handle,
 void chat_sync_join_carrier_closed(struct UTUN_INSTANCE* inst, uint64_t handle);
 /* Допуск двух конечных участников к первому MEMBERS по подтверждённому маршруту JOIN. */
 int chat_sync_join_members_allowed(struct UTUN_INSTANCE* inst, const struct chat_join_path* path, const char* channel);
+/* Полный маршрут A↔J. Подтверждённая запись user_join для attempt проверяется отдельно в SQL. */
+int chat_sync_join_admin_allowed(struct UTUN_INSTANCE* inst, const struct chat_join_path* path, const char* channel, uint64_t attempt);
+/* Локальная первая сверка ещё не подтвердила текущий user_join. */
+int chat_sync_join_admin_pending(struct UTUN_INSTANCE* inst, const char* channel);
+/* Завершить исходящее push-приглашение после COMMIT подтверждённого гостем user_join. Возвращает 1, если ожидалось это вступление. */
+int chat_sync_join_source_confirmed(struct UTUN_INSTANCE* inst, uint64_t group, uint64_t attempt);
 /* После публикации допуска MEMBERS завершить ожидающий JOIN, если локальный участник допущен. */
 void chat_sync_members_published(struct UTUN_INSTANCE* inst, const char* channel);
 /* Запустить административный обмен после COMMIT до закрытия групповых сессий.
@@ -92,13 +98,16 @@ void chat_sync_admission_changed(struct UTUN_INSTANCE* inst, const char* channel
 #define CS_MSG_CHANNEL_INVITE   0x0F  /* push-invite: inviter → joiner */
 #define CS_MSG_JOIN_INFO_REQ    0x10  /* J → A: ключ приглашения (u64BE) */
 #define CS_MSG_JOIN_INFO_RESP   0x11  /* A → J: ключи группы, подписанное описание и запись A */
-#define CS_MSG_JOIN_REQUEST     0x12  /* J → A: Ed25519 группы, ключ приглашения и запись J */
-#define CS_MSG_JOIN_READY       0x13  /* A → J: Ed25519 группы после COMMIT и публикации допуска */
+#define CS_MSG_JOIN_REQUEST     0x12  /* J → A: Ed25519 группы, ключ приглашения, подпись попытки и запись J */
+#define CS_MSG_JOIN_READY       0x13  /* A → J: Ed25519 группы после COMMIT вступления */
 #define CS_MSG_SOUND_SETTING    0x14  /* peer → server: {sound_on:1} — per-chat play sound on message */
 #define CS_MSG_SERVER_JOIN_REQ  0x15  /* client → server: operation:8BE, add_key:32, link_len:2BE, CHANNEL-link */
 #define CS_MSG_SERVER_JOIN_RESULT 0x16 /* server → client: operation:8BE, result:4BE (CHAT_CONNECT_*) */
 #define CS_MSG_JOIN_RELAY        0x17  /* Непрозрачный сквозной кадр JOIN; разрешён на JOIN carrier. */
 #define CS_MSG_JOIN_MEMBERS      0x18  /* Только внутри защищённого кадра JOIN. */
+#define CS_MSG_JOIN_ADMIN        0x19  /* Первая сверка журнала только внутри защищённого кадра JOIN. */
+#define CS_MSG_SELF_LEAVE        0x1A  /* Прямой ETCP: исходная подписанная запись выхода. */
+#define CS_MSG_SELF_LEAVE_ACK    0x1B  /* Прямой ETCP: подпись сохранённой исходной записи. */
 
 /* Доставить расшифрованный кадр JOIN конечному автомату в uasync. Все аргументы заимствованы. */
 void chat_sync_join_receive(struct UTUN_INSTANCE* inst, const struct chat_join_path* path,
@@ -134,6 +143,7 @@ void chat_sync_destroy(struct UTUN_INSTANCE* inst);
 #define CHAT_CONNECT_AUTH -10          /* Отказ авторизации JOIN/приглашения без более точной причины. */
 #define CHAT_CONNECT_INVITE_DENIED -11 /* Локальный участник не имеет права приглашать в группу. */
 #define CHAT_CONNECT_SERVER_KEY -12    /* Сервер отклонил постоянный ключ добавления из ссылки. */
+#define CHAT_CONNECT_LOCAL_SOCKETS_HIDDEN -13 /* Свой узел не может создать ссылку для подключения сервера. */
 int chat_sync_join_link(struct UTUN_INSTANCE* inst, uint64_t request, const char* link, size_t len);
 /* Единый формат результата: peer:8,result:4,channel:8,request:8, native; только uasync. */
 void chat_sync_join_result(struct UTUN_INSTANCE* inst, uint64_t request, uint64_t channel, const uint8_t peer[32], int result);

@@ -86,11 +86,12 @@ static int probe_work(sqlite3* db, void* data) {
     uint8_t self[32]; assert(sqlite3_column_bytes(st, 3) == 32); memcpy(self, sqlite3_column_blob(st, 3), 32); assert(!sqlite3_finalize(st));
     struct chat_member_display* members = NULL; size_t count = 0;
     int rc = chat_member_rows_read(db, probe->channel, NULL, self, &members, &count); assert(!rc && count == 1);
-    int enabled = !!(members[0].flags & CHAT_MEMBER_FLAG_ADMIN); u_free(members);
-    if (enabled != probe->administrator)
+    assert(members[0].flags & CHAT_MEMBER_FLAG_ADMIN); u_free(members);
+    int owner_tag = found && strrchr(admin, 'e') && (!strrchr(admin, 'd') || strrchr(admin, 'e') > strrchr(admin, 'd'));
+    if (owner_tag != probe->administrator)
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "admin probe channel=%s keys=%d expected_admin=%d found=%d value=%s events=%d",
             probe->channel, probe->has_keys, probe->administrator, found, found ? admin : "<missing>", events);
-    assert(enabled == probe->administrator); return SQLITE_OK;
+    assert(owner_tag == probe->administrator); return SQLITE_OK;
 }
 static void probe_done(void* data, const struct db_async_result* value) { done(&((struct probe*)data)->result, value); }
 static void probe(struct UTUN_INSTANCE* inst, struct probe* check) {

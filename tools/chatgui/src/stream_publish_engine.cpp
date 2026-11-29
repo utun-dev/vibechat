@@ -87,14 +87,16 @@ StreamPublishEngine::StreamPublishEngine(QObject* parent) : QObject(parent), m(s
 #ifdef HAVE_STREAM_CAPTURE
     m->capture = std::make_unique<VideoCapture>(this, VideoCapture::Usage::Stream);
     connect(m->capture.get(), &VideoCapture::devicesChanged, this, [this](const VideoCaptureDevices& devices) {
-        m->sources.clear();
+        QList<StreamVideoSource> sources; sources.reserve(devices.size());
         for (const auto& device : devices) {
             StreamVideoSource source;
             source.kind = static_cast<StreamVideoSource::Kind>(device.kind);
             source.id = device.id; source.name = device.id == "portal" ? text("Screen (system selection)") : device.name;
             source.size = device.size; source.modes = device.modes;
-            m->sources.append(source);
+            sources.append(source);
         }
+        if (sources == m->sources) return;
+        m->sources = std::move(sources);
         DEBUG_DEBUG(DEBUG_CATEGORY_VIDEO, "desktop capture source snapshot count=%lld", (long long)m->sources.size());
         emit sourcesChanged();
     });
@@ -117,7 +119,10 @@ StreamPublishEngine::StreamPublishEngine(QObject* parent) : QObject(parent), m(s
     connect(m->capture.get(), &VideoCapture::stopped, this, [this] {
         if (m->destroying) return;
         if (m->running) openSource(config());
-        else updatePreviewSource();
+        else {
+            updatePreviewSource();
+            emit sourceCatalogStopped();
+        }
     });
     connect(m->capture.get(), &VideoCapture::frameReady, this, [this](const QImage& image, qint64 pts, qint64) {
         if (!m->sourceConfig || (!m->running && !m->previewEnabled)) return;
@@ -493,13 +498,15 @@ void StreamPublishEngine::sourceFailed(uint64_t generation, const QString& error
     StreamPublishConfig restore; bool rollback;
     { std::lock_guard<std::mutex> guard(m->lock);
       if (generation != m->generation || !m->running) return;
-      rollback = m->hasGood && !m->rollingBack; restore = m->good; m->rollingBack = true; }
+      restore = m->good;
+      rollback = m->hasGood && !m->rollingBack;
+      m->rollingBack = true; }
     const QString details = rollback ? text("Video settings were restored: %1").arg(error) : error;
     const QString message = cameraError ? text("Camera connection error: %1").arg(details) : details;
     DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "desktop capture failed generation=%llu rollback=%d reason=%s",
         (unsigned long long)generation, rollback, qUtf8Printable(message));
     emit errorOccurred(message);
-    if (rollback) reconfigure(restore); else stop();
+    if (!rollback || !reconfigure(restore)) stop();
 }
 
 /* Ошибку общего audio worker нельзя исправить заменой только video encoder. */

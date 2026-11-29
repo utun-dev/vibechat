@@ -98,7 +98,7 @@ static void relay_members_frame(void* data) {
 }
 int __wrap_etcp_send(struct ETCP_CONN* c, struct ll_entry* entry) {
     unsigned inner = test_join_open(c->instance, entry->dgram, entry->len, NULL, NULL);
-    if (relay_members && inner == CS_MSG_JOIN_MEMBERS && (c == conn || c == server_conn)) {
+    if (relay_members && (inner == CS_MSG_JOIN_MEMBERS || inner == CS_MSG_JOIN_ADMIN) && (c == conn || c == server_conn)) {
         struct pending_members_frame* pending = u_malloc(sizeof(*pending)); CHECK(pending);
         pending->conn = c == conn ? server_conn : conn; pending->entry = entry;
         CHECK(uasync_call_soon(ua, pending, relay_members_frame));

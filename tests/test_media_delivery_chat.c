@@ -441,6 +441,9 @@ static void setup_chat_group(void) {
                     "node", g_inst[m]->my_keys.public_key, g_inst[m]->my_ed25519_pubkey,
                     (uint64_t)time(NULL), time(NULL));
             }
+            if (test_group_admin_chain(g_inst[i]->topo_sqlite_db, "test", x25519_pub, ed_pub, ed_priv, g_inst, N_NODES, 1)) {
+                FAIL("signed admin chain failed node=%d", i); return;
+            }
         }
         int ok = 1;
         for (i = 0; i < N_NODES; i++) if (member_sync_count(g_inst[i], CH_ID) < N_NODES) ok = 0;
@@ -489,7 +492,7 @@ static void setup_db_sync(void) {
             if (!g_si[i]) { ok = 0; DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "[mdc] db_sync_instance_add failed node=%d", i); }
             else if (setup_history_model(g_inst[i]) < 0) {
                 ok = 0; DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "[mdc] history model registration failed node=%d", i);
-            } else db_sync_instance_set_gated(g_si[i], 0);
+            }
         }
         if (ok) OK(); else FAIL();
     }
@@ -504,7 +507,7 @@ static void setup_db_sync(void) {
 /* Дождаться объекта через штатный ручной запрос чата, затем взять путь из индекса. */
 static int manual_download(int idx, int messages, char location[MEDIA_PATH_MAX]) {
     struct UTUN_INSTANCE* inst = g_inst[idx];
-    const char* query = "SELECT max(id) FROM msg_" CH_ID " HAVING count(*)>=?";
+    const char* query = "SELECT max(id) FROM chat_history WHERE group_id=x'" CH_ID "' HAVING count(*)>=?";
     sqlite3_stmt* st = NULL;
     uint64_t start = get_time_tb();
     int64_t id = 0;

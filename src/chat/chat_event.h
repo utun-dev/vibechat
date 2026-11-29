@@ -54,7 +54,8 @@ extern "C" {
 #define CHAT_EVT_MEMBER_REMOVED     25  /* [ch_id_len:1][ch_id:var][Ed25519:32] — мембер удалён из канала */
 #define CHAT_EVT_CONNECTING_NODES   27  /* [ch_id_len:1][ch_id:var][count:2][Ed25519:32]* */
 #define CHAT_EVT_ADMIN_KEY_RECEIVED 28  /* [ch_id_len:1][ch_id:var][from_ed:32] — получен канальный ключ (стал совладельцем) */
-#define CHAT_EVT_INVITE_LINK_READY  29  /* [ch_id_len:1][ch_id:var][request_id:8][link_len:2][link:var] — пустой link = ошибка */
+#define CHAT_EVT_INVITE_LINK_READY  29  /* [ch_id_len:1][ch_id][request_id:8LE][result:4LE signed][link_len:2LE][link] */
+#define CHAT_INVITE_LINK_RESULT_HEADER_SIZE 14 /* Фиксированная часть INVITE_LINK_READY после ch_id. */
 #define CHAT_EVT_INVITE_CANDIDATES  30  /* [ch_id_len:1][ch_id:var][auto_ed25519:32][count:2LE][ed25519:32]* — достижимые узлы для invite */
 #define CHAT_EVT_CHANNEL_DELETED    31  /* [ch_id_len:1][ch_id:var] — канал удалён локально */
 #define CHAT_EVT_DM_MSG_RECEIVED    32  /* [conv_id_len:1][conv_id:var][author Ed25519:32] */
@@ -109,11 +110,15 @@ extern "C" {
 #define CHAT_EVT_DM_MEMBERS 73 /* conv_len:1,conv,generation:LE8,count:LE2,(side:1,member:wire260)*count. */
 #define CHAT_EVT_GROUP_POLICY_RESULT 74 /* request:8LE + group Ed25519:32 + JSON: preview или результат смены прав приглашения. */
 #define CHAT_EVT_STARTUP_FAILED 75 /* kind:1, directory_len:2LE, directory:UTF8, reason:UTF8. */
-enum chat_startup_failure_kind { CHAT_STARTUP_ERROR, CHAT_STARTUP_DATABASE, CHAT_STARTUP_INVALID_KEY, CHAT_STARTUP_KEY_ACCESS };
+enum chat_startup_failure_kind { CHAT_STARTUP_ERROR, CHAT_STARTUP_DATABASE, CHAT_STARTUP_INVALID_KEY, CHAT_STARTUP_KEY_ACCESS,
+    CHAT_STARTUP_COMPROMISED_KEY };
 #define CHAT_EVT_GROUP_INFO_RESULT 76 /* request:8LE + group Ed25519:32 + JSON; снимок либо результат переименования группы. */
 #define CHAT_EVT_CLIPBOARD_RECEIVED 77 /* id16,group_ed32,peer_ed32,type1,scope1,data; frontend подтверждает применение. */
 #define CHAT_EVT_KANBAN_CHANGED 79 /* group Ed25519:32, reload board after commit. */
 #define CHAT_EVT_KANBAN_RESULT 80 /* request:8LE + group Ed25519:32 + JSON: command result or snapshot. */
+#define CHAT_EVT_GROUP_LEAVE 81 /* group Ed25519:32 + chat_leave_status:1, после COMMIT. */
+#define CHAT_EVT_OWN_REVIEW 82 /* JSON UTF-8: очередная страница собственных действий, idle, blocked или error. */
+#define CHAT_EVT_POST_ACCESS_CHANGED 83 /* ID чат-группы: 64 байта lowercase hex; перечитать право записи. */
 #define CHAT_EVT_CLIPBOARD_RESULT 78 /* request8LE,state1,total/delivered/unavailable/failed:4LE; chat_clipboard_result. */
 
 // ── Подключение получателя событий ──
@@ -130,6 +135,8 @@ void chat_event_set_handler(struct UTUN_INSTANCE* inst, chat_event_handler_fn ha
 void chat_event_post(struct UTUN_INSTANCE* inst, int type, const uint8_t* data, int len);
 /* Уведомить о новом сообщении. author=NULL означает обновление истории без одного автора. */
 void chat_event_message(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t author[32], int initial);
+/* Уведомить после commit, что разрешение нового сообщения могло измениться. */
+void chat_event_post_access_changed(struct UTUN_INSTANCE* inst, const char* channel);
 
 // Сообщить этап подготовки: state=0 начало,1 готово,2 ошибка; target — ID без префикса, is_dm добавляет "dm:".
 // target/id обязательны, копируются в синхронный payload; неверный state/переполнение строки только логируется.

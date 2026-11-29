@@ -14,7 +14,7 @@ set "MSYSTEM=UCRT64"
 set "CHERE_INVOKING=1"
 set "MSYS2_PATH_TYPE=strict"
 echo [INFO] Building and running tests in MSYS2 UCRT64
-"%CHECK_MSYS_ROOT%\usr\bin\bash.exe" --login -c "exec bash build.sh --no-gui check"
+"%CHECK_MSYS_ROOT%\usr\bin\bash.exe" --login -c "exec bash build.sh check"
 set "CHECK_RESULT=%ERRORLEVEL%"
 popd
 exit /b %CHECK_RESULT%

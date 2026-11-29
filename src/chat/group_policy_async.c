@@ -2,6 +2,7 @@
 #include "chat_core_priv.h"
 #include "chat_event.h"
 #include "../transport_layer/secure_channel.h"
+#include "../group/admin_state.h"
 #include "member_sync.h"
 #include "merkle_sync.h"
 #include "../utun_instance.h"
@@ -33,7 +34,7 @@ struct policy_job {
 };
 
 static void policy_reply(struct group_policy_request* request, char* result, const char* error, int committed) {
-    uint8_t fallback[192]; uint8_t* event = fallback; size_t bytes; int copied = 0;
+    uint8_t fallback[256]; uint8_t* event = fallback; size_t bytes; int copied = 0;
     if (result && result[0]) {
         bytes = strlen(result);
         if (bytes <= INT_MAX - 40) event = u_malloc(40 + bytes);
@@ -47,7 +48,10 @@ static void policy_reply(struct group_policy_request* request, char* result, con
     }
     if (!copied) {
         /* Даже при OOM не сообщаем отказ уже подтверждённой транзакции. Новый preview восстановит детали. */
-        int size = committed ? snprintf((char*)fallback + 40, sizeof(fallback) - 40,
+        int size = committed && request->change_chat_flags ? snprintf((char*)fallback + 40, sizeof(fallback) - 40,
+            "{\"ok\":true,\"applied\":true,\"all_members\":%s,\"can_edit\":true,\"journal\":true,\"chat_flags\":%u,\"details_unavailable\":true}",
+            request->all_members ? "true" : "false", request->chat_flags) :
+            committed ? snprintf((char*)fallback + 40, sizeof(fallback) - 40,
             "{\"ok\":true,\"applied\":true,\"all_members\":%s,\"can_edit\":true,\"details_unavailable\":true}",
             request->all_members ? "true" : "false") :
             snprintf((char*)fallback + 40, sizeof(fallback) - 40, "{\"ok\":false,\"error\":\"%s\"}", error);
@@ -96,14 +100,13 @@ static void policy_done(void* arg, const struct db_async_result* result) {
     } else if (job->sql.editing && job->worker_write) {
         command_rc = job->sql.mutation.status; committed = !command_rc;
         if (committed) {
-            struct group_policy_update* update = job->sql.mutation.admission; job->sql.mutation.admission = NULL;
-            group_policy_publish(inst, update);
-            if (policy_guard(job)) merkle_sync_changed(inst, MT_DATA_MEMBERS, job->sql.channel);
-            DEBUG_INFO(DEBUG_CATEGORY_MEMBER_SYNC, "group policy committed ch=%s all=%d version=%llu", job->sql.channel,
-                job->sql.all, (unsigned long long)job->sql.mutation.version);
+            group_policy_command_committed(inst, &job->sql.mutation);
+            DEBUG_INFO(DEBUG_CATEGORY_MEMBER_SYNC, "group policy committed ch=%s all=%d chat_flags_changed=%d chat_flags=%u version=%llu",
+                job->sql.channel, job->sql.all, request->change_chat_flags, request->chat_flags, (unsigned long long)job->sql.mutation.version);
         }
     } else if (job->sql.editing) {
-        command_rc = group_policy_command(inst, job->sql.channel, job->sql.all, request->token, job->sql.keep, &job->sql.result);
+        const unsigned* flags = request->change_chat_flags ? &request->chat_flags : NULL;
+        command_rc = group_policy_command_options(inst, job->sql.channel, job->sql.all, request->token, job->sql.keep, flags, &job->sql.result);
         committed = command_rc == 0;
     }
     DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "group policy result ch=%s request=%llu editing=%d sql_status=%d current=%d command_rc=%d bytes=%zu",
@@ -121,10 +124,11 @@ void group_policy_gui_command(void* arg) {
     int ready = cc && cc->initialized && (worker_write ? inst->group_started : cc->db != NULL);
     int valid_group = chat_channel_valid(request->group);
     int terminated = memchr(request->token, 0, sizeof(request->token)) != NULL;
-    if (!ready || !valid_group || !terminated || (request->all_members != 0 && request->all_members != 1)) {
+    if (!ready || !valid_group || !terminated || (request->all_members != 0 && request->all_members != 1) ||
+        (request->change_chat_flags && (request->chat_flags & ~ADMIN_POLICY_CONTENT))) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT, "group policy request refused group=%s request=%llu ready=%d valid_group=%d"
-            " token_terminated=%d all=%d",
-            request->group, (unsigned long long)request->id, ready, valid_group, terminated, request->all_members);
+            " token_terminated=%d all=%d chat_flags=%u",
+            request->group, (unsigned long long)request->id, ready, valid_group, terminated, request->all_members, request->chat_flags);
         policy_reply(request, NULL, "unavailable", 0); return;
     }
     struct policy_job* job = u_calloc(1, sizeof(*job));
@@ -143,7 +147,8 @@ void group_policy_gui_command(void* arg) {
 
         memcpy(job->sql.context.public_key, inst->my_ed25519_pubkey, 32); memcpy(job->sql.context.private_key, inst->my_ed25519_privkey, 32);
         job->sql.mutation = (struct group_policy_mutation){.channel=job->sql.channel, .token=request->token,
-            .keep=request->keep, .all_members=request->all_members, .context=&job->sql.context};
+            .keep=request->keep, .all_members=request->all_members, .context=&job->sql.context,
+            .chat_flags=request->chat_flags, .change_chat_flags=request->change_chat_flags};
     }
     if (inst->db_worker) {
         DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "group policy READ queued ch=%s request=%llu editing=%d", job->sql.channel,

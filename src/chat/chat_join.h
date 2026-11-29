@@ -17,6 +17,7 @@
 
 struct UTUN_INSTANCE;
 struct chat_join_route;
+struct admin_join_consent;
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,7 @@ void chat_join_receive_direct(struct UTUN_INSTANCE* inst, const struct chat_join
 void chat_join_relay_closed(struct UTUN_INSTANCE* inst, const uint8_t* x, uint64_t handle);
 #define JOIN_MEMBER_FIXED_SIZE (32 + 32 + 64 + 8 + 64 + 8 + 2) /* Поля member до байтов userinfo. */
 #define JOIN_REQUEST_MAX_SIZE (JOIN_MEMBER_FIXED_SIZE + MS_USERINFO_MAX) /* Полный запрос помещается в CHAT_JOIN_WIRE_MAX. */
+#define JOIN_REQUEST_PREFIX_SIZE (32 + 8 + 64) /* Ed25519 группы, ключ приглашения и подпись попытки. */
 
 #define JOIN_KEY_TTL_SECONDS 600   /* Время жизни ключей, созданных вне окна приглашения. */
 #define JOIN_KEYS_PER_INVITER 4u    /* Лимит локальных ключей по каналам, включая до одного ключа окна. */
@@ -101,11 +103,12 @@ int chat_join_key_matches(struct UTUN_INSTANCE* inst, uint64_t group, uint64_t k
 /* A: проверить подписанную запись J, полученную по аутентифицированному маршруту, и сохранить членство.
  * guest — Ed25519 из сквозного кадра. Буфер заимствован до возврата. 0/CHAT_CONNECT_* (RAM). */
 int chat_join_process_request(struct UTUN_INSTANCE* inst, uint64_t group_id, const uint8_t guest[32],
-    uint64_t key, uint64_t attempt, const uint8_t* request, size_t request_len);
+    uint64_t key, const struct admin_join_consent* consent, const uint8_t* request, size_t request_len);
 
 struct chat_join_request_result {
     int status, sqlite_code; /* 0/CHAT_CONNECT_*; SQLite уточняет SQL/очередь/отмену. */
     int committed; /* WRITE подтверждена даже при позднем stop, запрещающем runtime публикацию. */
+    int journal; /* user_join сохранён, профиль ожидает подтверждения. */
     uint8_t node[32]; /* Подтверждённый сквозным транспортом Ed25519 J. */
 };
 typedef void (*chat_join_done_fn)(void* arg, const struct chat_join_request_result* result);
@@ -113,7 +116,11 @@ typedef void (*chat_join_done_fn)(void* arg, const struct chat_join_request_resu
  * done ровно один раз, включая синхронный OOM/FULL/отказ; результат заимствован до возврата callback.
  * inst/arg живут до done и drain, ключи очищаются в cleanup, stop/destroy вне callbacks. */
 void chat_join_process_submit(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t guest[32], uint64_t key,
-    uint64_t attempt, const uint8_t* request, size_t size, chat_join_done_fn done, void* arg);
+    const struct admin_join_consent* consent, const uint8_t* request, size_t size, chat_join_done_fn done, void* arg);
+/* SQL WRITE после сквозного подтверждения: опубликовать профиль для проверенного текущего user_join. */
+struct group_policy_update;
+int chat_join_publish_write(sqlite3* db, struct member_sync_write_context* context, const char* channel, const uint8_t guest[32],
+    const uint8_t receipt[64], struct group_policy_update** admission, int* changed);
 
 #ifdef __cplusplus
 }

@@ -253,7 +253,7 @@ static char* make_cfg_client(void) {
         "socks_addr=127.0.0.1:%d\n"
         "http_proxy_enabled=yes\n"
         "http_proxy_addr=127.0.0.1:%d\n"
-        "via_node=e6a1785a9fa59bf5278e4d14c716dbe9782343092f301e02e8a6554998f13d64\n",
+        "via_node=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b6274f\n",
         g_cli_port, g_srv_port, g_socks_port, g_http_proxy_port);
     return buf;
 }

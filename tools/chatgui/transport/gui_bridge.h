@@ -167,6 +167,7 @@ void gui_bridge_set_msg_received_cb(gui_msg_received_fn cb);
 /* Обновление списка после изменения или завершённого локального удаления канала; GUI-поток. */
 typedef void (*gui_channel_updated_fn)(const char* ch_id, int ch_id_len);
 void gui_bridge_set_channel_updated_cb(gui_channel_updated_fn cb);
+void gui_bridge_set_post_access_cb(gui_channel_updated_fn cb);
 
 /* Callback для получения своего node_id после инициализации uTun */
 
@@ -244,7 +245,8 @@ typedef void (*gui_admin_key_received_fn)(const uint8_t* data, int len);
 void gui_bridge_set_admin_key_received_cb(gui_admin_key_received_fn cb);
 
 /* Готовая invite-ссылка: link — заимствованный NUL-terminated UTF-8; пустая строка при ошибке, детали в логе. */
-typedef void (*gui_invite_link_ready_fn)(const char* ch_id, int ch_id_len, uint64_t request_id, const char* link);
+/* result — результат invite_build; link заимствован на время вызова и содержит строку только при успехе. */
+typedef void (*gui_invite_link_ready_fn)(const char* ch_id, int ch_id_len, uint64_t request_id, int result, const char* link);
 void gui_bridge_set_invite_link_ready_cb(gui_invite_link_ready_fn cb);
 
 /* Callback: список достижимых узлов-кандидатов для invite — data: [auto_node_id:8][count:2][node_id:8]* */
@@ -348,6 +350,8 @@ void gui_bridge_set_group_avatar_result_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_group_policy_result_cb(gui_dm_messages_fn cb);
 /* Снимок/результат rename: request:8LE, group Ed25519:32 + JSON, callback выполняется в GUI-потоке. */
 void gui_bridge_set_group_info_result_cb(gui_dm_messages_fn cb);
+void gui_bridge_set_group_leave_cb(gui_dm_messages_fn cb);
+void gui_bridge_set_own_review_cb(gui_dm_messages_fn cb);
 /* Kanban changed: group Ed25519:32; result: request:8LE, group Ed25519:32 + JSON, GUI thread. */
 void gui_bridge_set_kanban_cb(gui_dm_messages_fn cb);
 /* Опросы/реакции: адресное изменение и коррелированный ответ команды, в GUI-потоке. */

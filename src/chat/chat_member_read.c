@@ -1,6 +1,8 @@
 #include "chat_member_read.h"
 #include "chat_core.h"
+#include "../group/admin_state.h"
 #include "../routing_layer/devgroup.h"
+#include "../routing_layer/topo_node.h"
 #include "../transport_layer/secure_channel.h"
 #include "../member_files/protocol.h"
 #include "../../lib/debug_config.h"
@@ -67,6 +69,26 @@ static void read_avatar(struct chat_member_display* member, const char* server, 
     memcpy(member->avatar_file, file, sizeof(member->avatar_file));
 }
 
+/* Запись уже проверена при сохранении; сверяем ключ участника перед чтением типа. */
+static uint8_t read_client_type(sqlite3_stmt* statement, int column, const uint8_t ed[32]) {
+    if (sqlite3_column_type(statement, column) == SQLITE_NULL) return UINT8_MAX;
+    const void* record = sqlite3_column_blob(statement, column);
+    int size = sqlite3_column_bytes(statement, column);
+    struct TOPOMSG_NODE header;
+    if (!record || size < (int)sizeof(header)) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "member device: short or unavailable snapshot peer=%s bytes=%d",
+            sc_public_key_hex(ed, (char[65]){0}), size);
+        return UINT8_MAX;
+    }
+    memcpy(&header, record, sizeof(header));
+    if (memcmp(header.ed25519_public_key, ed, 32) || header.client_type > CLIENT_TYPE_MOBILE) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "member device: invalid snapshot identity or type peer=%s snapshot_peer=%s type=%u",
+            sc_public_key_hex(ed, (char[65]){0}), sc_public_key_hex(header.ed25519_public_key, (char[65]){0}), header.client_type);
+        return UINT8_MAX;
+    }
+    return header.client_type;
+}
+
 /* Только собственные значения: даже последующие изменения БД не меняют полученную строку. */
 static int read_member(sqlite3* db, sqlite3_stmt* statement, const uint8_t* self, struct chat_member_display* member) {
     memset(member, 0, sizeof(*member)); member->rtt = UINT16_MAX;
@@ -93,8 +115,22 @@ static int read_member(sqlite3* db, sqlite3_stmt* statement, const uint8_t* self
     if (deleted) member->flags |= CHAT_MEMBER_FLAG_DELETED;
     if (sqlite3_column_int(statement, 7)) member->flags |= CHAT_MEMBER_FLAG_RADIO_MUTED;
     member->verified = !strcmp(tags[3], "yes");
+    if (sqlite3_column_bytes(statement, 18) == 32 && !sqlite3_column_int(statement, 5)) {
+        struct admin_member_state state;
+        rc = admin_state_member(db, sqlite3_column_blob(statement, 18), member->ed25519, &state);
+        if (rc) return rc;
+        unsigned rights = admin_state_member_rights(&state);
+        member->flags &= ~(CHAT_MEMBER_FLAG_SUPERNODE | CHAT_MEMBER_FLAG_ADMIN | CHAT_MEMBER_FLAG_MODER | CHAT_MEMBER_FLAG_DELETED);
+        if (state.active && state.supernode) member->flags |= CHAT_MEMBER_FLAG_SUPERNODE;
+        if (rights) member->flags |= CHAT_MEMBER_FLAG_ADMIN;
+        if (rights & (ADMIN_RIGHT_EDIT_MESSAGE | ADMIN_RIGHT_DELETE_MESSAGE)) member->flags |= CHAT_MEMBER_FLAG_MODER;
+        if (!state.active && (state.banned || !mf_zero(state.join, sizeof(state.join)))) member->flags |= CHAT_MEMBER_FLAG_DELETED;
+        member->verified = state.active && state.verified;
+        member->storage_role = state.active && state.storage;
+    }
     member->node_type = (uint8_t)sqlite3_column_int(statement, 8);
     member->nat_type = (uint8_t)sqlite3_column_int(statement, 9);
+    member->client_type = read_client_type(statement, 17, member->ed25519);
     read_avatar(member, tags[5], tags[6]);
     const char* label = nickname[0] ? nickname : name;
     if (label[0]) snprintf(member->name, sizeof(member->name), "%s", label);
@@ -117,7 +153,7 @@ int chat_member_rows_read(sqlite3* db, const char* ch, const uint8_t self[32], c
     if (!db || !out || !count || !chat_channel_valid(ch)) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member READ: invalid database/channel/output"); return SQLITE_MISUSE;
     }
-    char sql[2048];
+    char sql[2304];
     int length = snprintf(sql, sizeof(sql),
         "SELECT p.ed25519_pubkey,COALESCE(n.name,''),COALESCE(p.local_nick,''),p.storage,p.deleted,p.source,length(p.adm_tags_sig),"
         "p.radio_muted,p.node_type,"
@@ -127,10 +163,13 @@ int chat_member_rows_read(sqlite3* db, const char* ch, const uint8_t self[32], c
         "json_extract(NULLIF(p.adm_tags,''),'$.supernode'),json_extract(NULLIF(p.adm_tags,''),'$.admin'),"
         "json_extract(NULLIF(p.adm_tags,''),'$.moder'),json_extract(NULLIF(p.adm_tags,''),'$.verified'),"
         "json_extract(NULLIF(p.adm_tags,''),'$.storage'),json_extract(NULLIF(p.userinfo,''),'$.avatar_server'),"
-        "json_extract(NULLIF(p.userinfo,''),'$.avatar_file')"
+        "json_extract(NULLIF(p.userinfo,''),'$.avatar_file'),s.record,"
+        "(SELECT c.ed25519_pubkey FROM channels c WHERE c.channel_id='%s' AND c.group_type='chat' AND EXISTS("
+        "SELECT 1 FROM group_admin_chain a WHERE a.group_id=c.ed25519_pubkey AND a.seq=1))"
         " FROM \"peers_%s\" p LEFT JOIN nodes n ON n.x25519_pubkey=p.x25519_pubkey AND n.ed25519_pubkey=p.ed25519_pubkey"
+        " LEFT JOIN node_snapshots s ON s.x25519=p.x25519_pubkey AND s.node_id=p.node_id AND s.format=3 AND length(s.record)>0"
         " WHERE p.record_state=0 AND (p.admitted=1 OR p.source!=0 OR p.deleted!=0) %s ORDER BY p.ed25519_pubkey ASC",
-        ch, only_ed ? "AND p.ed25519_pubkey=?" : "");
+        ch, ch, only_ed ? "AND p.ed25519_pubkey=?" : "");
     if (length < 0 || (size_t)length >= sizeof(sql)) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member READ SQL exceeds buffer ch=%s bytes=%d", ch, length); return SQLITE_TOOBIG;
     }

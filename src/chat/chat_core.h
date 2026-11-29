@@ -40,6 +40,8 @@ void chat_service_stop(struct UTUN_INSTANCE* inst);
 /* Uasync: номер текущего initialized chat_core,0 при отсутствии/остановке. Номер меняется при каждом init,
  * включая reuse адреса cc; подходит для guard/publish отложенных операций. inst живёт до DB drain. */
 uint64_t chat_core_generation(struct UTUN_INSTANCE* inst);
+/* Подзапрос окна видимой истории. ?1 — размер, ?2 — ID якоря для around, ?3 — channel_id. */
+const char* chat_history_window_sql(int around);
 /* Uasync в начале общего group stop, до media drain: запретить новые команды/публикацию, generation getter вернёт0.
  * SQL/ожиданий нет, ресурсы сохраняются для завершения callbacks. Повтор безопасен; затем вызвать destroy. */
 void chat_core_quiesce(struct UTUN_INSTANCE* inst);
@@ -121,7 +123,8 @@ struct chat_msg_submit {
     uint64_t timestamp;         /* успешная отправка возвращает назначенное время */
     uint8_t  message_id[32];    /* успешная обычная отправка возвращает общий ID */
     uint64_t expected_ver;     /* >0: trampoline редактирует message_id вместо новой отправки. */
-    uint8_t delete_message;    /* 1: expected_ver/message_id задают удаление собственного сообщения с tombstone. */
+    uint8_t delete_message;    /* 1 — удаление сообщения, текст пуст. */
+    uint8_t moderation_author[32], expected_revision[32]; /* Ненулевой автор задаёт действие в главном журнале по точной видимой ревизии. */
     uint8_t  reply_to[32];      /* общий ID оригинала в этом канале; нули = не ответ */
     char reply_quote[DB_SYNC_MESSAGE_MAX + 1]; /* Снимок выделенного UTF-8 текста; пусто — обычный ответ. */
     uint64_t request_id;        /* ненулевой ID: trampoline/media отправляет CHAT_EVT_MSG_SUBMITTED */
@@ -136,13 +139,14 @@ int chat_core_submit_message(struct UTUN_INSTANCE* inst, struct chat_msg_submit*
 struct chat_message_result {
     int status, sqlite_code; /* 0/SQLITE_OK после commit; -1=ошибка/отмена,-2=устаревшая версия редактора. */
     int committed;          /* Успешный commit, даже если остановка запретила позднее уведомление. */
-    uint64_t timestamp, ver; /* Сохранённые время/версия;0 при отказе до commit. */
+    uint64_t timestamp, ver; /* Время/версия личного сообщения; 0 при модерации и при отказе до commit. */
     uint8_t message_id[32]; /* Постоянный ID сохранённого сообщения;не новый ID при редактировании. */
 };
 /* Uasync, результат заимствован до возврата. Callback обязателен и приходит ровно один раз,
  * включая синхронный отказ аргументов/OOM/FULL/CLOSED; arg живёт до done/DB drain. */
 typedef void (*chat_message_done_fn)(void* arg, const struct chat_message_result* result);
-/* Uasync: скопировать req/data/ключи и сохранить сообщение одной WRITE; expected_ver>0 редактирует message_id.
+/* Uasync: скопировать req/data/ключи и сохранить сообщение одной WRITE.
+ * expected_ver>0 — действие автора. moderation_author/expected_revision — действие модератора, expected_ver=0.
  * Worker проверяет допуск/поколение и подписывает запись; события/рассылка следуют после commit.
  * Обычный текст/описание вложения, без копирования media_src. Query/data после возврата не нужны.
  * При committed=1 либо неоднозначном IOERR подготовленные файлы сохраняют. Stop отменяет queued работу
@@ -193,11 +197,19 @@ int      chat_core_load_nodeinfo(struct UTUN_INSTANCE* inst, const uint8_t ed[32
 
 // ── Создание канала (GUI → uasync) ──
 
+/* Нулевые значения задают начальную политику CHAT: пишут проверенные,
+ * приглашают владелец и участники с выданным правом. Для Kanban передаём нули. */
+struct chat_initial_policy {
+    uint8_t allow_unverified_write; /* 0 — только проверенные, 1 — все допущенные. */
+    uint8_t allow_verified_invite; /* 1 — добавить право приглашать проверенным. */
+};
+
 struct chat_channel_create {
     struct UTUN_INSTANCE* inst; /* Заимствован trampoline; прямой вызов использует свой аргумент inst. */
     char     channel_id[65];    /* Публичный Ed25519 группы, 64 строчных HEX-символа. */
     char     group_type[8];    /* chat/kanban; пусто выбирает chat при создании. */
     char     name[128];         /* NUL-строка до127 байт, без молчаливого обрезания. */
+    struct chat_initial_policy initial_policy;
     uint8_t owner_node_id[32];  /* Ed25519 устройства, создавшего группу. */
     uint8_t  x25519_pubkey[32]; /* Канальный ключ шифрования; должен соответствовать privkey. */
     uint8_t  x25519_privkey[32];/* Скаляр из ed25519_privkey. При создании проверяются связь секретов и обе публичные части. */
@@ -206,7 +218,11 @@ struct chat_channel_create {
     uint8_t  signature[64];    /* Подпись JSON {name,ver:1} по group_info_message с привязкой к владельцу и ключам группы. */
 };
 
-struct chat_create_auto_arg { struct UTUN_INSTANCE* inst; char name[128]; char group_type[8]; };
+struct chat_create_auto_arg {
+    struct UTUN_INSTANCE* inst;
+    char name[128], group_type[8];
+    struct chat_initial_policy initial_policy;
+};
 
 /* Подготовить таблицы, группу и синхронизацию; 0/-1. Ошибка удаляет новые runtime-ресурсы,
  * проверенные данные БД сохраняются. Членства на других узлах не даёт. */
@@ -229,6 +245,9 @@ void chat_core_create_channel_trampoline(void* arg);
 uint64_t chat_core_create_channel_auto(struct UTUN_INSTANCE* inst, const char* name);
 /* Создать группу протокола chat или kanban. Результат и условия те же. */
 uint64_t group_core_create_auto(struct UTUN_INSTANCE* inst, const char* name, const char* type);
+/* То же создание с выбранными начальными правами чат-группы. */
+uint64_t group_core_create_auto_with_policy(struct UTUN_INSTANCE* inst, const char* name, const char* type,
+    struct chat_initial_policy policy);
 
 // Забирает и освобождает u_malloc-структуру chat_create_auto_arg; instance должен дожить до выполнения.
 void chat_core_create_channel_auto_trampoline(void* arg);

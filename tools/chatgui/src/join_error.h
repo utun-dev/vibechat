@@ -17,6 +17,8 @@ inline QString joinErrorText(int result) {
             "You do not have permission to invite members to this group. Ask the owner or an administrator.");
     case CHAT_CONNECT_SERVER_KEY:
         return QCoreApplication::translate("ChatGui", "The server access key is invalid or has changed.");
+    case CHAT_CONNECT_LOCAL_SOCKETS_HIDDEN:
+        return QCoreApplication::translate("ChatGui", "Could not create a link through this node. “Hide my sockets” is enabled in Network settings.");
     case CHAT_CONNECT_INVALID:
         return QCoreApplication::translate("ChatGui", "Invalid request or chat service unavailable.");
     case CHAT_CONNECT_TIMEOUT:

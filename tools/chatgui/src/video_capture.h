@@ -1,4 +1,4 @@
-/* Захват камеры/экрана/окна в отдельном процессе. GUI управляет только IPC и собственными CPU-кадрами.
+/* Захват камеры или дисплея в отдельном процессе. GUI управляет только IPC и собственными CPU-кадрами.
  * Все методы вызываются в GUI при работающем event loop. stop и деструктор не ждут аппаратное закрытие;
  * независимая сессия контролирует выход worker и завершает его при таймауте. main обрабатывает
  * --video-capture-worker до конфига, БД и single-instance. Поколение отсекает старые кадры/ошибки. */
@@ -8,13 +8,13 @@
 #include <QList>
 #include "stream_video_modes.h"
 
-enum class VideoCaptureKind : quint8 { Camera, Screen, Window };
-/* Только значения: QScreen/QCapturableWindow и аппаратные handles остаются в worker. */
+enum class VideoCaptureKind : quint8 { Camera, Screen };
+/* Только значения: QScreen и аппаратные handles остаются в worker. */
 struct VideoCaptureDevice {
     QString name; // Отображаемое имя устройства.
     QByteArray id; // Непрозрачный идентификатор Qt backend.
     QList<StreamVideoMode> modes; // Режимы камеры; Call ограничен Full HD, Stream — 4096 по каждой стороне.
-    VideoCaptureKind kind = VideoCaptureKind::Camera; // Тип источника; id окна действует в текущем процессе worker.
+    VideoCaptureKind kind = VideoCaptureKind::Camera; // Камера или дисплей.
     QSize size; // Исходные размеры экрана, пусто до выбора portal; камера использует modes.
 };
 using VideoCaptureDevices = QList<VideoCaptureDevice>;
@@ -32,12 +32,12 @@ struct VideoCaptureConfig {
 class VideoCapture : public QObject {
     Q_OBJECT
 public:
-    enum class Usage { Call, Stream }; // Call перечисляет камеры Full HD; Stream также экраны/окна и размеры до 4096.
+    enum class Usage { Call, Stream }; // Call перечисляет камеры Full HD; Stream также дисплеи и размеры до 4096.
     /* Создаёт сессию и откладывает запуск worker до event loop; без configure только опрашивает устройства. */
     explicit VideoCapture(QObject* parent = nullptr, Usage usage = Usage::Call);
     /* Отвязывает GUI-владельца и запрашивает асинхронный Quit; сессия сама дождётся выхода/убьёт зависший worker. */
     ~VideoCapture() override;
-    /* Call принимает камеры Full HD, Stream — камеры/экраны/окна до 4096. FPS 1..60 ограничивает выдачу.
+    /* Call принимает камеры Full HD, Stream — камеры и дисплеи до 4096. FPS 1..60 ограничивает выдачу.
      * Параметры проверяются и при enabled=false; повтор конфигурации без ошибки ничего не меняет.
      * После failed enabled=true допускает перезапуск; во время stop конфигурация отклоняется с WARN. */
     void configure(const VideoCaptureConfig& config);

@@ -816,7 +816,7 @@ struct invitation_audit {
     char channel[65];
     uint64_t self, now, generation, registration, seq;
     uint64_t peer_node;
-    int history_changed;
+    int history_changed, wait_for_peer;
     uint8_t key[32], secret[32];
     uint8_t peer[32];
     struct group_invitation_candidate candidate;
@@ -828,7 +828,28 @@ static int audit_current(void* arg) {
     return !job->inst->destroying && job->inst->group_started && job->generation == job->inst->group_generation &&
         (!job->registration || member_registration_current(job->inst, job->channel, job->registration));
 }
+static int audit_guard(void* arg) {
+    struct invitation_audit* job = arg;
+    if (!audit_current(job)) return 0;
+    job->wait_for_peer = !db_sync_own_checked(job->inst, job->channel) || db_sync_own_syncing(job->inst, job->channel);
+    return 1;
+}
 static int audit_append(sqlite3* db, struct invitation_audit* job) {
+    if (job->wait_for_peer) {
+        sqlite3_stmt* st = NULL;
+        int rc = sqlite3_prepare_v2(db, "SELECT 1 FROM channels c JOIN group_admin_state s ON s.group_id=c.ed25519_pubkey"
+            " WHERE c.channel_id=?1 AND c.group_type='chat' AND s.kind=1 AND s.subject<>?2 AND json_extract(s.value,'$[1]')=1 LIMIT 1",
+            -1, &st, NULL);
+        if (!rc) rc = sqlite3_bind_text(st, 1, job->channel, -1, SQLITE_STATIC);
+        if (!rc) rc = sqlite3_bind_blob(st, 2, job->key, 32, SQLITE_STATIC);
+        if (!rc) rc = sqlite3_step(st);
+        int final = sqlite3_finalize(st);
+        if (final || (rc != SQLITE_ROW && rc != SQLITE_DONE)) return final ? final : rc;
+        if (rc == SQLITE_ROW) {
+            DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC, "invitation audit waits for own journal check ch=%s", job->channel);
+            return SQLITE_OK;
+        }
+    }
     struct member_saved own;
     int found = member_read_saved_row(db, job->channel, 0, job->key, 0, &own);
     if (found < 0) return -found;
@@ -890,10 +911,10 @@ static void member_audit_invitation(struct UTUN_INSTANCE* inst, const char* chan
     }
     if (worker) {
         db_async_run(inst->db_worker, &(struct db_async_task){.name="invitation-audit", .mode=DB_ASYNC_WRITE, .data=job,
-            .guard=audit_current, .work=audit_write, .done=audit_done, .cleanup=audit_free});
+            .guard=audit_guard, .work=audit_write, .done=audit_done, .cleanup=audit_free});
         return;
     }
-    int rc = audit_current(job) ? sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) : SQLITE_ABORT;
+    int rc = audit_guard(job) ? sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) : SQLITE_ABORT;
     if (!rc) {
         rc = audit_write(db, job);
         if (!rc) rc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
@@ -2131,7 +2152,7 @@ static int member_commit_pull_write(sqlite3* db, struct member_sync_write_contex
     int have_self = member_read_saved_row(db, pull->channel, 0, context->public_key, 0, &self);
     if (have_self < 0) { rc = -have_self; goto fail; }
     if (have_self && topo_node_sqlite_member_key_allowed(db, pull->channel, self.x, self.ed, 0)) {
-        rc = member_delete_rows(db, "DELETE FROM chat_join_recovery WHERE channel=?", pull->channel);
+        rc = member_delete_rows(db, "DELETE FROM chat_join_recovery WHERE channel=? AND (admin_attempt=zeroblob(8) OR admin_confirmed=1)", pull->channel);
         if (rc) goto fail;
     }
     stage = "staging cleanup";
@@ -2279,7 +2300,10 @@ static int _member_validate_peer(void* ctx, const char* ns, struct ETCP_CONN* co
 int member_sync_admin_allowed(struct UTUN_INSTANCE* inst, const char* channel, struct ETCP_CONN* conn) {
     struct TOPO_GROUP* group = inst ? topo_groups_find_channel(inst->topo_groups, channel) : NULL;
     return group && group->group_type == TOPO_GROUP_TYPE_CHAT && !group->stopping &&
+        !chat_sync_join_admin_pending(inst, channel) &&
         conn && conn->instance == inst && conn->initialized && conn->links_up && conn->state == 1 && !conn->close_requested &&
+        !group_policy_journal_closed(inst, channel, inst->my_keys.public_key, inst->my_ed25519_pubkey) &&
+        !group_policy_journal_closed(inst, channel, conn->crypto_ctx.peer_public_key, conn->peer_ed25519_pubkey) &&
         group_policy_member_verified_key(inst, channel, inst->my_keys.public_key, inst->my_ed25519_pubkey) &&
         group_policy_member_verified_key(inst, channel, conn->crypto_ctx.peer_public_key, conn->peer_ed25519_pubkey);
 }

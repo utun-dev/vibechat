@@ -16,6 +16,7 @@ class QTextEdit;
 class QPushButton;
 class QCheckBox;
 class QLabel;
+class QStackedWidget;
 class QProgressBar;
 class QTimer;
 class EmojiPanel;
@@ -53,6 +54,7 @@ public:
      * Ограничение media/edit нужно применять после него через setMediaEnabled. */
     void setDmMode(bool enabled);
     void setMediaEnabled(bool enabled); // Разрешить media-кнопки с учётом edit; false не останавливает уже идущую запись.
+    void setPostBlockReason(const QString& reason, bool allowEdit = false); // Пустая причина разрешает запись; черновик сохраняется.
     /* Состояние подготовки job в target: 0=start, 1=готово, 2=ошибка; job — непрозрачный UUID задачи.
      * Кеширует и для невыбранных целей; индикатор показывает только текущую, активные задачи имеют приоритет над ошибкой. */
     void updatePreparation(const QString& target, const QByteArray& job, int state);
@@ -66,7 +68,7 @@ public:
     void submissionResult(quint64 request, bool success, bool tooLarge = false);
     /* Открыть edit канального сообщения: id=32 байта, version>0, text — исходный текст.
      * Сохраняет обычный черновик/reply, скрывает вложение; PM, pending edit/reply или PTT дают отказ с логом. */
-    void editMessage(const QByteArray& id, quint64 version, const QString& text);
+    void editMessage(const QByteArray& id, quint64 version, const QString& text, const QByteArray& author = {}, const QByteArray& revision = {});
     void cancelEdit(); // Восстановить обычный черновик/reply/preview; late result edit игнорируется, запрос ядра не отменяется.
 
     static quint64 nextSubmissionId() { return ++s_submissionSequence; } // Общий GUI-only ID отправки, включая отдельную видеозапись.
@@ -78,7 +80,8 @@ signals:
      * request ненулевой для канала (включая обычный текст), 0 для PM; обработчик фиксирует текущую цель синхронно. */
     void sendMessage(const QString &text, const QByteArray& replyTo, quint64 request, const QByteArray& quote);
     /* Снимок правки: channel/id/version/text и ненулевой request; ввод read-only до результата/отмены. */
-    void saveEdit(const QString& channel, const QByteArray& id, quint64 version, const QString& text, quint64 request);
+    void saveEdit(const QString& channel, const QByteArray& id, quint64 version, const QString& text, quint64 request,
+                  const QByteArray& author, const QByteArray& revision);
     /* Передать единственному GUI-обработчику собственный u_calloc-request голоса/видео/JPEG/PNG/зашифрованного файла.
      * target зафиксирован (для PTT при старте); обработчик заполняет inst/target/is_dm и передаёт владение ядру
      * либо освобождает request/PCM/compressor. После сигнала InputBar не использует request. */
@@ -122,6 +125,7 @@ private:
                            const QString& text = {}, const QString& source = {});
     bool submissionPending() const; // Есть ожидающая часть текущего контекста/выбора ответа.
     QByteArray m_editId, m_savedReply; // Ключ редактируемого сообщения и ответ обычного черновика, сохранённый на время edit.
+    QByteArray m_editAuthor, m_editRevision; // Для модерации: автор и хеш видимой редакции.
     QString m_savedText, m_savedReplyLabel; // Обычный текст/подпись ответа для cancelEdit или успешного сохранения.
     quint64 m_editVersion = 0, m_editRequest = 0; // Ожидаемая версия и ненулевой ID pending save; 0 — нет запроса.
     QPushButton* m_sendBtn = nullptr; // Send либо Save edit, действие определяется m_editId.
@@ -136,6 +140,11 @@ private:
     QHash<quint64, PendingSubmission> m_pendingSubmissions; // ID → ожидающая часть; чужие поколения удаляются при получении результата.
 
     QTextEdit    *m_input; // Plain-text поле и focusProxy composer.
+    QStackedWidget* m_composerField = nullptr;
+    QLabel* m_postNotice = nullptr;
+    QString m_postBlockReason;
+    bool m_allowEditWhenPostBlocked = false;
+    void updatePostControls();
     QPushButton  *m_emojiBtn = nullptr; // Переключает emoji и скрывает справку при её открытии.
     QPushButton  *m_formattingBtn = nullptr; // Переключает справку и скрывает emoji при её открытии.
     QPushButton  *m_pttBtn = nullptr; // Press/start, release/stop, красный фон при активной записи.

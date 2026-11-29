@@ -14,11 +14,29 @@
 
 extern "C" {
 #include "chat/chat_member.h"
+#include "routing_layer/topo_node.h"
 }
 
 static constexpr int NameOffset = GroupedMemberModel::DisclosureWidth + MemberListModel::kAvatarSize + 12;
 static constexpr int MinimumNameWidth = 56; // Примерно семь символов при принятом размере шрифта 13px.
 static constexpr int ActionStep = 32;
+
+/* Экран телефона вертикальный, монитор шире и имеет подставку. */
+static void drawDeviceIcon(QPainter* painter, int x, int y, bool mobile, const QColor& color) {
+    painter->save();
+    painter->translate(x, y);
+    painter->setPen(QPen(color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter->setBrush(Qt::NoBrush);
+    if (mobile) {
+        painter->drawRoundedRect(QRectF(3.5, 0.75, 7, 11.5), 1.3, 1.3);
+        painter->drawPoint(QPointF(7, 10));
+    } else {
+        painter->drawRoundedRect(QRectF(0.75, 1.25, 12.5, 7.5), 0.8, 0.8);
+        painter->drawLine(QPointF(7, 8.75), QPointF(7, 11.75));
+        painter->drawLine(QPointF(4.5, 11.75), QPointF(9.5, 11.75));
+    }
+    painter->restore();
+}
 
 int AccountDelegate::assignment(const QModelIndex& index) const {
     if (!assignmentState || index.data(GroupedMemberModel::GroupHeaderRole).toBool() ||
@@ -82,10 +100,14 @@ static QRect avatarRect(const QRect& row) {
     return QRect(row.left() + GroupedMemberModel::DisclosureWidth + 4, row.top() + (row.height() - size) / 2, size, size);
 }
 
-AccountDelegate::Action AccountDelegate::actionAt(const QPoint& position, const QRect& row, int actionCount, bool assignment) {
-    if (assignment && actionRect(row, Action::RadioMute).contains(position)) return Action::Assign;
-    const QRect controls = assignment ? row.adjusted(0, 0, -ActionStep, 0) : row;
-    if (avatarRect(row).contains(position)) return Action::Avatar;
+AccountDelegate::Action AccountDelegate::actionAt(const QPoint& position, const QStyleOptionViewItem& option,
+                                                  const QModelIndex& index) const {
+    const QRect& row = option.rect;
+    const bool hasAssignment = assignment(index) >= 0;
+    if (hasAssignment && actionRect(row, Action::RadioMute).contains(position)) return Action::Assign;
+    if (avatarRect(row).contains(position) && index.data(MemberListModel::HasAvatarRole).toBool()) return Action::Avatar;
+    const QRect controls = hasAssignment ? row.adjusted(0, 0, -ActionStep, 0) : row;
+    const int actionCount = visibleActionCount(option, index);
     if (actionCount >= 1 && actionRect(controls, Action::RadioMute).contains(position)) return Action::RadioMute;
     if (actionCount >= 2 && actionRect(controls, Action::Call).contains(position)) return Action::Call;
     if (actionCount >= 3 && actionRect(controls, Action::RadioCall).contains(position)) return Action::RadioCall;
@@ -198,7 +220,12 @@ void AccountDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
     painter->setFont(subFont);
     painter->setPen(guiSecondaryText(option.palette, option.state & QStyle::State_Selected));
 
-    QString sub = index.data(Qt::UserRole + 1).toString();
+    const QString sub = index.data(Qt::UserRole + 1).toString();
+    const int type = index.data(MemberListModel::DeviceTypeRole).toInt();
+    if (type == CLIENT_TYPE_MOBILE || type == CLIENT_TYPE_DESKTOP) {
+        drawDeviceIcon(painter, flagX, yMid + 2, type == CLIENT_TYPE_MOBILE, textColor);
+        flagX += 17;
+    }
     if (!sub.isEmpty())
         painter->drawText(QRect(flagX, yMid + 2, w - (flagX - x), option.rect.bottom() - yMid - 2),
                           Qt::AlignLeft | Qt::AlignTop, sub);
@@ -257,8 +284,7 @@ bool AccountDelegate::editorEvent(QEvent* event, QAbstractItemModel* model, cons
     if (mouse->button() != Qt::LeftButton) return false;
     const bool header = index.data(GroupedMemberModel::GroupHeaderRole).toBool();
     const bool self = index.data(Qt::UserRole + 2).toBool(), online = index.data(MemberListModel::OnlineRole).toBool();
-    const int actions = visibleActionCount(option, index);
-    Action action = actionAt(mouse->pos(), option.rect, actions, assignment(index) >= 0);
+    Action action = actionAt(mouse->pos(), option, index);
     if (index.data(GroupedMemberModel::DeletedGroupRole).toBool()) action = Action::ToggleGroup;
     if (header && action == Action::None && mouse->pos().x() < option.rect.left() + GroupedMemberModel::DisclosureWidth)
         action = Action::ToggleGroup;
@@ -266,7 +292,7 @@ bool AccountDelegate::editorEvent(QEvent* event, QAbstractItemModel* model, cons
     const bool enabled = action == Action::Assign || action == Action::Avatar || action == Action::ToggleGroup ||
         (isCall ? (header ? index.data(GroupedMemberModel::CallAvailableRole).toBool() : !self && online) : !self && (!header || online));
     if (event->type() == QEvent::MouseButtonPress) {
-        GUI_DEBUG("AccountDelegate: press row=%d width=%d visible_actions=%d action=%d", index.row(), option.rect.width(), actions, int(action));
+        GUI_DEBUG("AccountDelegate: press row=%d width=%d action=%d", index.row(), option.rect.width(), int(action));
         m_pressedIndex = action != Action::None && enabled ? index : QModelIndex();
         m_pressedPeer = index.data(GroupedMemberModel::ActionPeerRole).toByteArray();
         m_pressedAction = action; m_pressedPosition = mouse->pos();
@@ -305,7 +331,7 @@ bool AccountDelegate::helpEvent(QHelpEvent* event, QAbstractItemView* view, cons
     }
     const bool self = index.data(Qt::UserRole + 2).toBool();
     const bool header = index.data(GroupedMemberModel::GroupHeaderRole).toBool(), online = index.data(MemberListModel::OnlineRole).toBool();
-    const Action action = event ? actionAt(event->pos(), option.rect, visibleActionCount(option, index), assignment(index) >= 0) : Action::None;
+    const Action action = event ? actionAt(event->pos(), option, index) : Action::None;
     const QString warning = index.data(MemberListModel::ProtocolWarningRole).toString();
     if (!header && !warning.isEmpty() && action == Action::None && event) {
         QToolTip::showText(event->globalPos(), warning, view); return true;

@@ -111,4 +111,4 @@ foreground CLI также выводит её в stderr после старта.
 Возвращает 0/-1, проверяет запись/закрытие, но не атомарно и не согласует node_id; штатный путь — config_updater.
 `config_peer_in_clients(config, pubkey[32])` возвращает 1 при бинарном совпадении ключа, 0 при отсутствии/NULL.
 
-Собственный Ed25519 выводится из seed. Адрес узла в `nat_via`, NAT `forward` и `via_node` — канонический публичный Ed25519, ровно 64 HEX. В `allowed_group` задаётся такой же ключ группы или `utun`. Транспортные `my_public_key`, `peer_public_key` и `[allowed_keys] key` хранят полный X25519.
+Собственный Ed25519 выводится из seed. Адрес узла в `nat_via` и NAT `forward` — канонический публичный Ed25519, ровно 64 HEX. В `allowed_group` задаётся такой же ключ группы или `utun`. Транспортные `my_public_key`, `peer_public_key` и `[allowed_keys] key` хранят полный X25519. В `via_node` копируется `[global] my_public_key` exit-узла. Парсер вычисляет из этого X25519 канонический Ed25519 для маршрутизатора.

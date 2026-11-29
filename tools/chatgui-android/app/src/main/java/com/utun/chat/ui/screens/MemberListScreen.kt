@@ -27,6 +27,8 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DesktopWindows
+import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Shield
@@ -54,17 +56,22 @@ import androidx.compose.ui.unit.sp
 import com.utun.chat.data.Channel
 import com.utun.chat.data.ChatMember
 import com.utun.chat.data.MemberDetail
+import com.utun.chat.data.MemberDeviceType
 import com.utun.chat.data.MemberLinks
 import com.utun.chat.data.LinkDirection
 import com.utun.chat.data.LocalSocketState
+import com.utun.chat.data.NativeLib
 import com.utun.chat.ui.components.LocalSocketNatInfo
 import com.utun.chat.ui.components.PortableRadioIcon
 import com.utun.chat.ui.components.RadioSpeakerIcon
 import com.utun.chat.viewmodel.ChatViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 /** Список общего MemberRepository и карточка БД/live-состояния выбранного узла текущего канала.
- * Локальный nickname доступен без ключа владельца; изменение флагов и передача прав требуют isOwner.
- * Nickname записывается в локальную БД, флаги/права направляются в ядро; итог подтверждает последующий снимок, не закрытие редактора. */
+ * Права и свойства CHAT берутся из главного журнала, сохранение ждёт результата записи ядром. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MemberListScreen(
@@ -359,6 +366,7 @@ fun MemberListScreen(
     if (showEditDialog && editingMember != null) key(channel.id, editingMember.ed25519) {
         MemberEditDialog(
             member = editingMember,
+            signedChannel = channel.id.takeIf { channel.groupType == "chat" },
             isOwner = channelOwner,
             onDismiss = { showEditDialog = false },
             onSave = { nick, admin, supernode, moder, storage, verified, deleted ->
@@ -496,10 +504,19 @@ private fun MemberListItem(
                     member.connecting -> stringResource(R.string.connecting)
                     else -> stringResource(R.string.offline)
                 }
-                Text(
-                    text = if (header && actionsEnabled) member.name + " · " + connectionLabel else connectionLabel, fontSize = 11.sp,
-                    color = if (member.isSelf || member.online) Color(0xFF81C784) else Color(0xFFAEBCC8)
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    when (member.deviceType.takeIf { !header || actionsEnabled }) {
+                        MemberDeviceType.PHONE -> Icon(Icons.Filled.Smartphone, stringResource(R.string.member_device_phone),
+                            modifier = Modifier.size(16.dp))
+                        MemberDeviceType.DESKTOP -> Icon(Icons.Filled.DesktopWindows, stringResource(R.string.member_device_desktop),
+                            modifier = Modifier.size(16.dp))
+                        null -> Unit
+                    }
+                    Text(
+                        text = if (header && actionsEnabled) member.name + " · " + connectionLabel else connectionLabel, fontSize = 11.sp,
+                        color = if (member.isSelf || member.online) Color(0xFF81C784) else Color(0xFFAEBCC8)
+                    )
+                }
             }
 
             if (onMyDevice != null || onFinishPairing != null || onClipboard != null) Box {
@@ -814,6 +831,7 @@ private fun MemberDetailCard(
 @Composable
 private fun MemberEditDialog(
     member: ChatMember,
+    signedChannel: String?,
     isOwner: Boolean,
     onDismiss: () -> Unit,
     onSave: (nick: String, admin: Boolean, supernode: Boolean, moder: Boolean, storage: Boolean,
@@ -830,10 +848,52 @@ private fun MemberEditDialog(
     var verified by remember { mutableStateOf(member.isVerified) }
     var deleted by remember { mutableStateOf(member.isDeleted) }
     var showTransferConfirm by remember { mutableStateOf(false) }
+    var showExcludeConfirm by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
+    var initial by remember { mutableStateOf<JSONObject?>(null) }
+    var rights by remember { mutableIntStateOf(0) }
+    var flags by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(signedChannel, member.ed25519) {
+        if (signedChannel != null) {
+            val json = withContext(Dispatchers.IO) { NativeLib.adminMember(signedChannel, member.ed25519) }
+            if (json != null) {
+                val snapshot = JSONObject(json)
+                rights = snapshot.getInt("rights")
+                flags = snapshot.getInt("flags")
+                initial = snapshot
+            } else failed = true
+        }
+    }
+    fun saveSigned(exclude: Boolean) {
+        if (saving || signedChannel == null) return
+        val snapshot = initial
+        val json = if (snapshot == null) null else {
+            val oldRights = snapshot.getInt("rights")
+            val oldFlags = snapshot.getInt("flags")
+            when {
+                exclude -> JSONObject().put("admin_action", "exclude").put("join", snapshot.getString("join")).toString()
+                rights != oldRights || flags != oldFlags -> JSONObject().put("admin_action", "edit")
+                    .put("join", snapshot.getString("join")).put("rights_from", oldRights.toString()).put("rights_to", rights.toString())
+                    .put("flags_from", oldFlags.toString()).put("flags_to", flags.toString()).toString()
+                else -> null
+            }
+        }
+        if (exclude && json == null) return
+        val nickname = nick.trim().takeIf { !exclude && !member.isSelf && it != member.name }
+        if (json == null && nickname == null) { onDismiss(); return }
+        failed = false
+        saving = true
+        scope.launch {
+            val committed = withContext(Dispatchers.IO) { NativeLib.saveAdminMember(signedChannel, member.ed25519, nickname, json) }
+            saving = false
+            if (committed) onDismiss() else failed = true
+        }
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!saving) onDismiss() },
         title = { Text(stringResource(R.string.edit_member, member.name)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -841,47 +901,57 @@ private fun MemberEditDialog(
                     value = nick,
                     onValueChange = { nick = it },
                     label = { Text(stringResource(R.string.nickname)) },
-                    enabled = !member.isSelf,
+                    enabled = !member.isSelf && !saving,
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true
                 )
-                if (member.isSelf) TextButton(onClick = onDeviceAction, enabled = !member.isDeleted && canDisconnect) {
+                if (member.isSelf) TextButton(onClick = onDeviceAction, enabled = !saving && !member.isDeleted && canDisconnect) {
                     Text(stringResource(R.string.devgroup_disconnect))
                 }
                 Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = admin, onCheckedChange = { admin = it }, enabled = isOwner)
-                    Text(stringResource(R.string.admin), modifier = Modifier.clickable(enabled = isOwner) { admin = !admin })
+                if (signedChannel == null) {
+                    MemberProperty(R.string.admin, admin, isOwner) { admin = !admin }
+                    MemberProperty(R.string.supernode, supernode, isOwner) { supernode = !supernode }
+                    MemberProperty(R.string.moderator, moder, isOwner) { moder = !moder }
+                    MemberProperty(R.string.storage, storage, isOwner) { storage = !storage }
+                    MemberProperty(R.string.verified, verified, isOwner) { verified = !verified }
+                    MemberProperty(R.string.deleted, deleted, isOwner) { deleted = !deleted }
+                } else initial?.takeIf { it.getInt("active") == 1 }?.let { snapshot ->
+                    val grant = snapshot.getInt("grant")
+                    val revoke = snapshot.getInt("revoke")
+                    val oldRights = snapshot.getInt("rights")
+                    val flagLabels = listOf(R.string.verified, R.string.supernode, R.string.storage)
+                    flagLabels.forEachIndexed { index, label ->
+                        val bit = 1 shl index
+                        MemberProperty(label, flags and bit != 0, !saving && snapshot.getInt("editableFlags") and bit != 0) {
+                            flags = flags xor bit
+                        }
+                    }
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    val rightLabels = listOf(R.string.admin_invite_members, R.string.admin_exclude_members, R.string.admin_verify_members,
+                        R.string.admin_manage_infrastructure, R.string.admin_grant_rights, R.string.admin_revoke_rights,
+                        R.string.admin_edit_others_messages, R.string.admin_delete_others_messages)
+                    rightLabels.forEachIndexed { index, label ->
+                        val bit = 1 shl index
+                        val allowed = if (oldRights and bit != 0) revoke else grant
+                        MemberProperty(label, rights and bit != 0, !saving && allowed and bit != 0) { rights = rights xor bit }
+                    }
+                    if (snapshot.getInt("canExclude") == 1) {
+                        OutlinedButton(onClick = { showExcludeConfirm = true }, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.exclude_from_group), color = MaterialTheme.colorScheme.error)
+                        }
+                    }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = supernode, onCheckedChange = { supernode = it }, enabled = isOwner)
-                    Text(stringResource(R.string.supernode), modifier = Modifier.clickable(enabled = isOwner) { supernode = !supernode })
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = moder, onCheckedChange = { moder = it }, enabled = isOwner)
-                    Text(stringResource(R.string.moderator), modifier = Modifier.clickable(enabled = isOwner) { moder = !moder })
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = storage, onCheckedChange = { storage = it }, enabled = isOwner)
-                    Text(stringResource(R.string.storage), modifier = Modifier.clickable(enabled = isOwner) { storage = !storage })
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = verified, onCheckedChange = { verified = it }, enabled = isOwner)
-                    Text(stringResource(R.string.verified), modifier = Modifier.clickable(enabled = isOwner) { verified = !verified })
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = deleted, onCheckedChange = { deleted = it }, enabled = isOwner)
-                    Text(stringResource(R.string.deleted), modifier = Modifier.clickable(enabled = isOwner) { deleted = !deleted })
-                }
-                if (isOwner && !member.isSelf) {
+                if (isOwner && !member.isSelf && (signedChannel == null || initial?.optInt("active") == 1)) {
                     Spacer(Modifier.height(12.dp))
                     OutlinedButton(
                         onClick = { showTransferConfirm = true },
+                        enabled = !saving,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(stringResource(R.string.transfer_admin_rights))
                     }
-                } else if (!isOwner) {
+                } else if (!isOwner && signedChannel == null) {
                     Spacer(Modifier.height(4.dp))
                     Text(
                         stringResource(R.string.admin_requires_key),
@@ -893,17 +963,33 @@ private fun MemberEditDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                try { failed = false; onSave(nick, admin, supernode, moder, storage, verified, deleted) } catch (e: Exception) {
+            TextButton(enabled = !saving, onClick = {
+                if (signedChannel != null) saveSigned(false)
+                else try { failed = false; onSave(nick, admin, supernode, moder, storage, verified, deleted) } catch (e: Exception) {
                     failed = true; LogManager.addLog("ERROR", "Members", "Member changes submission failed peer=${member.ed25519}: $e")
                 }
             }) { Text(stringResource(R.string.save)) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+            TextButton(enabled = !saving, onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
         }
     )
 
+    if (showExcludeConfirm) {
+        AlertDialog(
+            onDismissRequest = { showExcludeConfirm = false },
+            title = { Text(stringResource(R.string.exclude_from_group)) },
+            text = { Text(stringResource(R.string.exclude_from_group_confirm, member.name)) },
+            confirmButton = {
+                TextButton(onClick = { showExcludeConfirm = false; saveSigned(true) }) {
+                    Text(stringResource(R.string.exclude_from_group), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExcludeConfirm = false }) { Text(stringResource(R.string.cancel)) }
+            }
+        )
+    }
     if (showTransferConfirm) {
         AlertDialog(
             onDismissRequest = { showTransferConfirm = false },
@@ -925,5 +1011,13 @@ private fun MemberEditDialog(
                 TextButton(onClick = { showTransferConfirm = false }) { Text(stringResource(R.string.cancel)) }
             }
         )
+    }
+}
+
+@Composable
+private fun MemberProperty(label: Int, checked: Boolean, enabled: Boolean, toggle: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked = checked, onCheckedChange = { toggle() }, enabled = enabled)
+        Text(stringResource(label), modifier = Modifier.clickable(enabled = enabled, onClick = toggle))
     }
 }

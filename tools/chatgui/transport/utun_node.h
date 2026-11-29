@@ -39,6 +39,7 @@ public:
     // GUI после отказа start: отличие схемы подтверждено, можно предложить пересоздание базы.
     bool startupConfigFailed() const { return m_startupConfigFailed; }
     bool startupDatabaseIncompatible() const { return m_startupDatabaseIncompatible; }
+    bool startupIdentityCompromised() const { return m_startupIdentityCompromised; }
     void requestStop(); // Попросить выход из poll и разбудить его; не ждёт уничтожения ядра.
     void stop(); // Идемпотентно запросить остановку, join worker и очистить опубликованное состояние.
     // true от начала start до stop/отката; самостоятельный выход worker сначала сообщает stopped.
@@ -106,6 +107,7 @@ private:
     QString m_startupError;
     bool m_startupConfigFailed = false; // Ошибка чтения/разбора INI в worker.
     bool m_startupDatabaseIncompatible = false; // Публикуется worker через startup promise до возврата start.
+    bool m_startupIdentityCompromised = false; // Старый ключ заблокирован в локальной БД.
     QString m_debugFile;
     QByteArray m_debugLogPath; // Стабильный UTF-8 путь, заимствованный общим logger-ом.
     QString m_dbPath;

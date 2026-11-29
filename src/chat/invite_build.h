@@ -20,6 +20,8 @@ extern "C" {
 
 struct UTUN_INSTANCE;
 struct chat_invite_build;
+/* Дополнительный результат сборки ссылки к общим CHAT_JOIN_* (chat_join.h). */
+enum { CHAT_INVITE_LOCAL_SOCKETS_HIDDEN = -4 };
 typedef void (*chat_invite_ready_fn)(void* arg, int result, const char* link);
 /* Uasync, после возврата start: result=chat_join_result, ids заимствованы только на время callback.
  * При ошибке best=NULL/ids=NULL/count=0. Stop/cancel также вызывают callback ровно один раз. */
@@ -34,7 +36,7 @@ int chat_server_link_build(struct UTUN_INSTANCE* inst, char* link, size_t capaci
  * target = NULL либо нулевой ключ → auto (достижимый суперузел → обычный узел → self).
  * target — полный Ed25519 узла (должен быть достижимым мембером канала).
  * NULL=ошибка запуска, callback не вызывается. Иначе callback после возврата,
- * ровно один раз, result из enum chat_join_result. link доступен только внутри callback,
+ * ровно один раз, result из enum chat_join_result или CHAT_INVITE_LOCAL_SOCKETS_HIDDEN. link доступен только внутри callback,
  * только при успехе, после сохранения ключа у пригласившего.
  * Handle действителен до callback; cancel/destroy завершают запрос синхронно с CANCELLED. */
 struct chat_invite_build* chat_invite_build_link(struct UTUN_INSTANCE* inst, uint64_t channel_id, const uint8_t target[32],

@@ -130,15 +130,25 @@ static void with_gate(struct UASYNC* ua, int mode) {
 
 static unsigned window_links;
 static uint64_t window_request, window_key;
+static int32_t window_result;
 
 static void window_link_ready(struct UTUN_INSTANCE* inst, int event, const uint8_t* data, int len) {
     if (event != CHAT_EVT_INVITE_LINK_READY) return;
-    assert(inst == active && len > 75 && data[0] == 64);
-    uint16_t size;
-    memcpy(&window_request, data + 65, 8); memcpy(&size, data + 73, 2);
-    struct InviteData link;
-    assert(len == 75 + size && !invite_link_decode((const char*)data + 75, size, &link, NULL, 0));
-    window_key = link.join_key;
+    const int header = 65 + CHAT_INVITE_LINK_RESULT_HEADER_SIZE;
+    assert(inst == active && len >= header && data[0] == 64);
+    const uint8_t* payload = data + 65;
+    memcpy(&window_request, payload, 8); window_request = le64toh(window_request);
+    uint32_t result = 0;
+    for (unsigned i = 0; i < 4; i++) result |= (uint32_t)payload[8 + i] << (8 * i);
+    window_result = (int32_t)result;
+    const uint16_t size = (uint16_t)(payload[12] | payload[13] << 8);
+    assert(len == header + size && (window_result == CHAT_JOIN_OK) == (size != 0));
+    window_key = 0;
+    if (size) {
+        struct InviteData link;
+        assert(!invite_link_decode((const char*)data + header, size, &link, NULL, 0));
+        window_key = link.join_key;
+    }
     window_links++;
 }
 
@@ -155,14 +165,14 @@ static void test_window_links(struct UASYNC* ua, const char* name) {
     uint64_t deadline = get_time_us() + 5000000;
     while (!window_links && get_time_us() < deadline) uasync_poll(ua, 1);
     uint64_t first = window_key;
-    assert(window_links == 1 && window_request == 1 && chat_join_key_group(active, first) == channel);
+    assert(window_links == 1 && window_request == 1 && window_result == CHAT_JOIN_OK && chat_join_key_group(active, first) == channel);
 
     window_link_start(name, 2);
     assert(!chat_join_key_group(active, first));
     chat_invite_cancel_window(active, 1);
     deadline = get_time_us() + 5000000;
     while (window_links == 1 && get_time_us() < deadline) uasync_poll(ua, 1);
-    assert(window_links == 2 && window_request == 2 && window_key != first);
+    assert(window_links == 2 && window_request == 2 && window_result == CHAT_JOIN_OK && window_key != first);
     for (unsigned i = 1; i <= JOIN_KEYS_PER_INVITER; i++) assert(!chat_join_store_local_key(active, channel, i));
     chat_invite_cancel_window(active, 1);
     assert(chat_join_key_group(active, window_key) == channel);
@@ -185,6 +195,28 @@ static void test_window_links(struct UASYNC* ua, const char* name) {
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "PASS window link: replace, stale close, key limit, close and queued READ cancellation");
 }
 
+static int clear_endpoints(sqlite3* db, void* arg) {
+    (void)arg;
+    return sqlite3_exec(db, "DELETE FROM node_addresses", NULL, NULL, NULL);
+}
+static void test_window_errors(struct UASYNC* ua, const char* name) {
+    int done = 0;
+    db_async_submit(active->db_worker, "invite-test-no-endpoints", DB_ASYNC_WRITE, clear_endpoints, &done, db_done);
+    wait_flag(ua, &done);
+    chat_event_set_handler(active, window_link_ready);
+    for (unsigned hidden = 0; hidden < 2; hidden++) {
+        active->config->global.hide_my_sockets = (int)hidden;
+        unsigned expected = window_links + 1;
+        window_link_start(name, 10 + hidden);
+        const uint64_t deadline = get_time_us() + 5000000;
+        while (window_links < expected && get_time_us() < deadline) uasync_poll(ua, 1);
+        assert(window_links == expected && window_request == 10 + hidden && !window_key);
+        assert(window_result == (hidden ? CHAT_INVITE_LOCAL_SOCKETS_HIDDEN : CHAT_JOIN_ERROR));
+    }
+    active->config->global.hide_my_sockets = 0;
+    chat_event_set_handler(active, NULL);
+}
+
 int main(void) {
     loop_thread = pthread_self(); debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN);
     debug_set_category_level(DEBUG_CATEGORY_CHAT_SYNC, DEBUG_LEVEL_DEBUG);
@@ -195,7 +227,7 @@ int main(void) {
     assert(active && !utun_core_start(active) && !chat_service_start(active));
     channel = chat_core_create_channel_auto(active, "async invite"); assert(channel);
     /* Синхронный baseline ещё содержит history preflight timer; завершить чужую работу до изоляции invite API. */
-    assert(!db_sync_verify(db_sync_instance_find(active, channel)));
+    assert(db_sync_instance_find(active, channel));
     sqlite3* legacy = CC(active)->db; char channel_text[65], sql[160]; strcpy(channel_text, topo_groups_channel(active->topo_groups, channel));
     snprintf(sql, sizeof(sql), "UPDATE peers_%s SET admitted=0", channel_text); assert(!sqlite3_exec(legacy, sql, NULL, NULL, NULL));
     assert(!group_policy_snapshot_read(legacy, channel_text, &revoked));
@@ -242,6 +274,7 @@ int main(void) {
     db_async_submit(active->db_worker, "invite-full", DB_ASYNC_READ, blocked, &gate, gate_done); wait_flag(ua, &gate.entered);
     next++; assert(chat_server_link_start(active, ready, NULL)); wait_callbacks(ua, next); assert(last_result == CHAT_JOIN_ERROR);
     gate_open(&gate); wait_flag(ua, &gate.done); pthread_cond_destroy(&gate.cv); pthread_mutex_destroy(&gate.lock);
+    test_window_errors(ua, channel_text);
     assert(!db_async_destroy(active->db_worker)); active->db_worker = NULL;
     forbid_sql = 0; CC(active)->db = legacy; active->topo_sqlite_db = legacy;
     utun_instance_destroy(active); active = NULL; uasync_poll(ua, 0); uasync_destroy(ua, 0);

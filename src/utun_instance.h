@@ -135,10 +135,12 @@ struct UTUN_INSTANCE {
     uint64_t group_generation; // Uasync: номер создания общего контекста групп; поздние команды не переходят в новый runtime.
     uint8_t destroying; // запрещает повторный запуск ядра/повторное destroy во время очистки
     uint8_t database_starting, database_ready, database_incompatible; // Асинхронный bootstrap БД / готовность / подтверждённое отличие схемы.
+    uint8_t identity_compromised; // Пользователь заблокировал текущий Ed25519-ключ на этом устройстве.
     char database_error[2048]; // Причина отказа worker bootstrap для frontend, без секретов; пусто при успехе.
     uint8_t chat_starting; // Ожидается SQL-подготовка чат-сервиса; повторный start отклоняется до done.
     uint64_t chat_start_generation; // Stop отменяет применение результата прежнего async start.
     uint8_t reload_pending; // Новый FILE instance восстанавливает прежние сервисы; running держит внешний poll до результата.
+    uint8_t reload_failed; // Ошибка восстановления сняла running; причина завершения для владельца.
 
     // Identification
     char name[MAX_CONN_NAME_LEN];    // Instance name from config
@@ -319,6 +321,8 @@ struct UTUN_INSTANCE {
     void*  ncd_registry;        // struct ncd_entry* linked list
     uint8_t ncd_control_bound;  // 1 = etcp_bind(ETCP_ID_NCD_CONTROL) сделан
     uint64_t chat_admin_generation; // Uasync: регистрация сервиса ключей; queued jobs предыдущей регистрации отменяются.
+    struct chat_admin_sync* chat_admin_sync; // Uasync: проходы сверки административных журналов общих групп.
+    struct chat_leave* chat_leave; // Uasync: доставка сохранённых выходов и подтверждения.
 };
 
 /* Синхронный bootstrap для offline/RAM fixtures: выполнять до запуска event loop.

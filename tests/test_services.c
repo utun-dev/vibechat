@@ -386,6 +386,7 @@ int main(void) {
     memcpy(node.public_key, keys.public_key, 32); node.node_id = sc_derive_node_id_from_pubkey(keys.public_key);
 
     assert(!topo_node_sqlite_channel_get_priv(db, chat->channel_id, group_private));
+    assert(!test_admin_admit_member(db, chat->channel_id, group_private, peer_ed, peer_private, 1));
     assert(test_member_seed(inst, chat->channel_id, keys.public_key, peer_ed, peer_private,
         group_private, "{}", NULL, NULL) >= 0);
     struct NODE_CONN_DIRECT* seed = NULL;

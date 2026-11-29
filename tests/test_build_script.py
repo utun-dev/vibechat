@@ -38,7 +38,7 @@ def run(args, ok=True, extra_environment=None):
     return result
 
 def build(*args, **kwargs):
-    return run(['bash', 'build.sh', '--no-gui', '-j', '2', *args], **kwargs)
+    return run(['bash', 'build.sh', '-j', '2', *args], **kwargs)
 
 def check(name, condition):
     if not condition:
@@ -67,7 +67,6 @@ with pathlib.Path('dependency-preparation.log').open('a') as log:
 if pathlib.Path('fail-dependency-preparation').exists() or pathlib.Path('fail-' + sys.argv[2] + '-preparation').exists():
     raise SystemExit('ERROR: dependency preparation failed')
 ''')
-    write('tools/chatgui/install_deps_win.sh', '#!/bin/sh\nexit 0\n')
     actual_configuration = (script.parent / 'configure.ac').read_text()
     hardening_start = actual_configuration.index('if test "x$enable_hardening" = "xyes"; then')
     hardening_end = actual_configuration.index('# ==================== НАДЁЖНЫЙ ДЕТЕКТ WINDOWS', hardening_start)
@@ -278,40 +277,20 @@ esac
     write('configure.ac', original)
     build()
     write('tools/chatgui/build/CMakeCache.txt', 'placeholder\n')
-    cmake = write('bin/cmake', '#!/usr/bin/env bash\nprintf "%s\\n" "$*" > gui-arguments\nexit 9\n')
-    cmake.chmod(0o755)
-    write('tools/chatgui/build_nix.sh', '#!/bin/sh\nprintf "%s\\n" "$*" > gui-arguments\nexit 9\n')
-    result = run(['bash', 'build.sh', '-j', '3'], ok=False)
-    check('GUI failure propagates and success is not printed', result.returncode != 0 and 'Build completed successfully!' not in result.stdout)
-    check('GUI receives selected job count through its preparation entry point', (base / 'gui-arguments').read_text().strip() == '-j3')
-    (base / 'tools/chatgui/build/CMakeCache.txt').unlink()
-    write('tools/chatgui/package_win.sh', '''#!/usr/bin/env bash
-printf '%s\\n' "$*" > installer-preflight
-[[ "${MSYSTEM:-}" = UCRT64 ]] || { echo 'ERROR: installer requires UCRT64'; exit 1; }
-''')
-    write('tools/chatgui/build.sh', '#!/usr/bin/env bash\nprintf "%s\\n" "$*" > gui-installer-arguments\nexit 9\n')
-    result = run(['bash', 'build.sh', '--installer', '-j5'], ok=False, extra_environment={'MSYSTEM': 'UCRT64'})
+    for name in ('build.sh', 'build_nix.sh', 'install_deps_win.sh', 'package_win.sh', 'package_deb.sh'):
+        write(f'tools/chatgui/{name}', '#!/bin/sh\ntouch gui-called\nexit 9\n')
+    result = build('--full')
+    check('full core build ignores an existing GUI cache',
+          'Build completed successfully!' in result.stdout and not (base / 'gui-called').exists())
+    result = build(extra_environment={'MSYSTEM': 'UCRT64'})
+    check('UCRT64 core build ignores the GUI and its dependencies',
+          'Build completed successfully!' in result.stdout and not (base / 'gui-called').exists())
     check('MSYS2 prepares Wintun before the Windows build',
           (base / 'dependency-preparation.log').read_text().splitlines()[-4:] == ['common', 'sodium', 'dnsmasq', 'wintun'])
-    check('installer builds GUI without an existing CMake cache',
-          (base / 'tools/chatgui/gui-installer-arguments').read_text().strip() == '-j5 --installer')
-    check('installer preflight runs before building', (base / 'installer-preflight').read_text().strip() == '--check')
-    check('installer failure propagates through the root build', result.returncode != 0 and 'Build completed successfully!' not in result.stdout)
-    write('tools/chatgui/package_deb.sh', '''#!/usr/bin/env bash
-printf '%s\\n' "$*" > deb-preflight
-''')
-    write('tools/chatgui/build_nix.sh', '#!/usr/bin/env bash\nprintf "%s\\n" "$*" > deb-arguments\nexit 9\n')
-    if sys.platform.startswith('linux'):
-        for flag in ('--installer', '--deb'):
-            result = run(['bash', 'build.sh', flag, '-j3'], ok=False)
-            check(f'{flag}: Linux preflight and GUI build without a CMake cache',
-                  (base / 'deb-preflight').read_text().strip() == '--check'
-                  and (base / 'deb-arguments').read_text().strip() == '--deb -j3')
-            check(f'{flag}: Linux packaging failure propagates', result.returncode != 0 and 'Build completed successfully!' not in result.stdout)
-    result = run(['bash', 'build.sh', '--deb'], ok=False, extra_environment={'MSYSTEM': 'UCRT64'})
-    check('DEB rejects a Windows build environment', result.returncode != 0 and '--deb requires Linux' in result.stderr)
-    result = run(['bash', 'build.sh', '--installer', '--no-gui'], ok=False)
-    check('installer rejects a disabled GUI', result.returncode != 0 and '--installer requires GUI' in result.stderr)
+    for flag in ('--installer', '--deb'):
+        result = build(flag, ok=False)
+        check(f'{flag}: root build directs packaging to tools/chatgui',
+              result.returncode != 0 and 'run the build script in tools/chatgui' in result.stderr and not (base / 'gui-called').exists())
 
     if sys.platform.startswith('linux'):
         openssl_root = base / 'openssl'

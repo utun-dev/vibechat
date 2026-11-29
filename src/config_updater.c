@@ -324,7 +324,7 @@ done:
 }
 
 /* Прочитать проверенный снимок, выбрать идентичность и опубликовать необходимые изменения. */
-static enum config_profile_status prepare_keys(const char *filename, int desktop, int replace_invalid) {
+static enum config_profile_status prepare_keys(const char *filename, int desktop, int replace_invalid, int replace_confirmed) {
     config_error_clear();
     if (!filename || !*filename) { CONFIG_ERROR("empty config filename"); return -1; }
     char *text = NULL;
@@ -400,7 +400,7 @@ static enum config_profile_status prepare_keys(const char *filename, int desktop
         result = CONFIG_PROFILE_INVALID_KEY; goto done;
     }
     if (!desktop && !malformed && rc) { CONFIG_ERROR("%s: invalid device Ed25519 seed rc=%d", filename, rc); goto done; }
-    if (malformed || (desktop && (rc || mismatch))) {
+    if (replace_confirmed || malformed || (desktop && (rc || mismatch))) {
         DEBUG_WARN(DEBUG_CATEGORY_CONFIG, "%s: generating device identity confirmed=%d", filename, replace_invalid);
         rc = sc_identity_generate(public_key, transport_secret, signing_public, private_key);
         OPENSSL_cleanse(transport_secret, sizeof(transport_secret));
@@ -464,9 +464,13 @@ done:
 }
 
 int config_ensure_keys(const char *filename) {
-    return prepare_keys(filename, 0, 0) == CONFIG_PROFILE_READY ? 0 : -1;
+    return prepare_keys(filename, 0, 0, 0) == CONFIG_PROFILE_READY ? 0 : -1;
 }
 
 enum config_profile_status config_prepare_profile(const char *filename, int replace_invalid) {
-    return prepare_keys(filename, 1, replace_invalid);
+    return prepare_keys(filename, 1, replace_invalid, 0);
+}
+
+enum config_profile_status config_replace_profile_key(const char* filename) {
+    return prepare_keys(filename, 1, 1, 1);
 }

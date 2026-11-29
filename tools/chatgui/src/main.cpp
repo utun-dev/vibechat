@@ -337,10 +337,10 @@ int main(int argc, char *argv[]) {
     std::unique_ptr<DbManager> database;
     std::unique_ptr<MainWindow> window;
     QByteArray debugFilePath;
-    bool replaceInvalid = false;
+    bool replaceInvalid = false, replaceCompromised = false;
     for (;;) {
-        const bool prepared = cfg.prepare(replaceInvalid);
-        replaceInvalid = false;
+        const bool prepared = cfg.prepare(replaceInvalid, replaceCompromised);
+        replaceInvalid = replaceCompromised = false;
         const QString selected = resolveGuiLanguage(cfg.language());
         if (language != selected && !loadLanguage(selected)) return 1;
         language = selected;
@@ -409,6 +409,7 @@ int main(int argc, char *argv[]) {
         if (window->utunNode() && window->utunNode()->isRunning()) break;
         QString reason = window->utunNode() ? window->utunNode()->startupError() : QStringLiteral("UtunNode was not created");
         const bool canRecreate = window->utunNode() && window->utunNode()->startupDatabaseIncompatible();
+        const bool compromised = window->utunNode() && window->utunNode()->startupIdentityCompromised();
         DEBUG_ERROR(DEBUG_CATEGORY_SYS, "GUI startup aborted: %s log=%s", qPrintable(reason), qPrintable(debugFile));
         const bool configFailed = window->utunNode() && window->utunNode()->startupConfigFailed();
         QFile startupLog(debugFile);
@@ -417,6 +418,13 @@ int main(int argc, char *argv[]) {
         window.reset();
         database.reset();
         debug_enable_file_output(startupLogPath.constData(), 0);
+        if (compromised) {
+            reason = QCoreApplication::translate("ChatGui", "This key was blocked because you did not recognize recovered actions.");
+            const auto action = recoveryChoice(reason, details, Kind::Identity);
+            if (action == Action::Exit) return 1;
+            replaceCompromised = action == Action::ReplaceKey;
+            continue;
+        }
         if (!canRecreate) {
             if (recoveryChoice(reason, details, configFailed ? Kind::Configuration : Kind::Service) == Action::Exit) return 1;
             continue;

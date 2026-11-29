@@ -1,4 +1,4 @@
-/* Производные реакции/ответы CHAT, feedback_<channel>.
+/* Производные реакции, ответы и счётчики CHAT.
  * У тройки (message_id,node_id,kind) хранится последнее разрешённое состояние; пустое data — отмена.
  * Единственная подпись и версия находятся в member_log. SQL helpers работают в caller WRITE/worker;
  * runtime публикуется в uasync после durable commit, отдельного сетевого набора FEEDBACK нет. */
@@ -18,6 +18,8 @@ extern "C" {
 
 #define CHAT_FEEDBACK_REACTION 1
 #define CHAT_FEEDBACK_ANSWER 2
+#define CHAT_TOTAL_VOTERS 3
+#define CHAT_TOTAL_CUSTOM 4
 #define CHAT_FEEDBACK_DATA_MAX 2048
 #define CHAT_MESSAGE_ID_SIZE 32
 
@@ -28,7 +30,7 @@ struct chat_feedback_record {
     uint8_t kind;                             /* REACTION либо ANSWER. */
     uint16_t data_len;                        /* Длина полного состояния,0 отменяет. */
     uint8_t data[CHAT_FEEDBACK_DATA_MAX];     /* Канонические байты codec из chat_poll.h. */
-    uint8_t signature[64];                    /* Подпись внешнего блока; проверяется по ссылке author_ed/ver. */
+    uint8_t signature[64];                    /* Подпись внешнего блока при приёме/создании. В кеше отсутствует. */
 };
 
 /* Синхронная подготовка SQL/модели CHAT вне внешней транзакции;0/-1, файловый worker использует prepare/activate. */
@@ -38,15 +40,17 @@ int chat_feedback_init(struct UTUN_INSTANCE* inst);
 int chat_feedback_prepare(sqlite3* db);
 /* Uasync после committed prepare: зарегистрировать журнал CHAT без SQL;0/-1. Общий Merkle уже создан. */
 int chat_feedback_activate(struct UTUN_INSTANCE* inst);
-/* Создать/проверить таблицу текущей проекции;0/отрицательный SQLite-код, без транзакции/публикации. */
-int chat_feedback_ensure_channel(sqlite3* db, const char* channel);
 /* Прочитать сохранённое состояние, включая неактивное:1 найдено,0 отсутствует,отрицательный SQLite-код при ошибке.
  * out меняется только при успехе1;ошибка bind/step/finalize не считается отсутствием. */
 int chat_feedback_get(sqlite3* db, const char* channel, const uint8_t message_id[32], const uint8_t author_ed[32], uint8_t kind,
                       struct chat_feedback_record* out);
-/* Только из проверенного журнала в caller WRITE: проверить ссылку и записать проекцию.
+/* Только из проверенного журнала в caller WRITE: обновить состояние и счётчики.
  * 1=изменилось,0=повтор/старая версия,отрицательный SQLite-код требует rollback. */
 int chat_feedback_project_write(sqlite3* db, const char* channel, const struct chat_feedback_record* record);
+/* Восстановить состояние из более раннего допустимого блока. ver=0 удаляет состояние. */
+int chat_feedback_restore_write(sqlite3* db, const char* channel, const struct chat_feedback_record* record);
+/* Удалить производные строки сообщения перед пересчётом в caller WRITE. */
+int chat_feedback_clear_scope(sqlite3* db, const char* channel, const uint8_t message_id[32]);
 /* Локально изменить состояние; транзакция и durable commit принадлежат вызову. 1/0/-1. */
 int chat_feedback_set(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t message_id[32], uint8_t kind, const uint8_t* data, size_t len,
                       uint64_t* out_ver);

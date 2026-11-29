@@ -18,6 +18,7 @@ extern "C" {
 #include "channellist.h"
 #include "clipboard_exchange.h"
 #include "messagelist.h"
+#include "blockchainwindow.h"
 #include "messagedelegate.h"
 #include "accountlist.h"
 #include "memberlistmodel.h"
@@ -68,6 +69,10 @@ extern "C" {
 #include <QClipboard>
 #include <QStyle>
 #include <QMessageBox>
+#include <QDialogButtonBox>
+#include <QPlainTextEdit>
+#include <QVBoxLayout>
+#include <QStatusBar>
 #include <QPointer>
 #include <QScopeGuard>
 #include <QPushButton>
@@ -83,12 +88,15 @@ extern "C" {
 #include <cmath>
 #include <utility>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QRandomGenerator>
 #include <csignal>
 
 extern "C" {
 #include "chat/chat_core.h"
+#include "chat/chat_leave.h"
+#include "chat/chat_recovery.h"
 #include "transport_layer/secure_channel.h"
 #include "chat/chat_attachment.h"
 #include "media_async/attachment_send.h"
@@ -101,6 +109,20 @@ extern "C" {
 }
 
 static MainWindow* s_mainWindow = nullptr;
+
+namespace {
+class RightColumnStack : public QStackedWidget {
+public:
+    using QStackedWidget::QStackedWidget;
+
+    QSize minimumSizeHint() const override {
+        QSize size = QStackedWidget::minimumSizeHint();
+        // Скрытая карточка Kanban не ограничивает ширину панели участников.
+        if (const auto* page = currentWidget()) size.setWidth(page->minimumSizeHint().width());
+        return size;
+    }
+};
+}
 
 #ifndef _WIN32
 static volatile std::sig_atomic_t g_signalFlag = 0;
@@ -237,6 +259,9 @@ MainWindow::~MainWindow() {
     delete AvatarManager::instance();
     delete GroupAvatarManager::instance();
     gui_bridge_set_group_avatar_result_cb(nullptr);
+    gui_bridge_set_group_leave_cb(nullptr);
+    gui_bridge_set_own_review_cb(nullptr);
+    gui_bridge_set_post_access_cb(nullptr);
     gui_bridge_set_feedback_changed_cb(nullptr);
     gui_bridge_set_attachment_keys_cb(nullptr);
     gui_bridge_set_feedback_result_cb(nullptr);
@@ -298,7 +323,7 @@ void MainWindow::setupUi() {
     m_contentStack->addWidget(m_messageList); m_contentStack->addWidget(m_kanban); m_contentStack->addWidget(m_unknownGroup);
     connect(m_kanban, &KanbanView::inviteRequested, this, &MainWindow::showShareInviteDialog);
     connect(m_kanban, &KanbanView::settingsRequested, this, &MainWindow::showChannelSettings);
-    m_rightColumns = new QStackedWidget(splitter);
+    m_rightColumns = new RightColumnStack(splitter);
     m_accountList = new AccountList(m_db, m_rightColumns);
     m_rightColumns->addWidget(m_accountList); m_rightColumns->addWidget(m_kanban->detailsPanel());
     m_rightColumns->setCurrentWidget(m_accountList);
@@ -492,6 +517,18 @@ void MainWindow::restoreMediaWindowGeometry(QWidget* window) {
                saved ? qPrintable(mode) : "normal", qPrintable(display->name()), qPrintable(display->serialNumber()));
 }
 
+static bool postOwnReview(int action, const QByteArray& channel = {}, uint64_t first = 0, uint64_t last = 0) {
+    auto* request = static_cast<chat_review_request*>(u_calloc(1, sizeof(chat_review_request)));
+    if (!request) return false;
+    request->action = action;
+    request->first = first;
+    request->last = last;
+    if (channel.size() == 64) memcpy(request->channel, channel.constData(), sizeof(request->channel));
+    if (gui_bridge_post_bound_fn(chat_recovery_trampoline, request, &request->inst) == 0) return true;
+    u_free(request);
+    return false;
+}
+
 void MainWindow::setupNode() {
     m_node = new UtunNode(this);
     connect(m_node, &UtunNode::error, this, [](const QString& msg) {
@@ -499,6 +536,7 @@ void MainWindow::setupNode() {
     });
     connect(m_node, &UtunNode::started, this, [this]() {
         qDebug("UtunNode started");
+        if (!postOwnReview(CHAT_REVIEW_REFRESH)) DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "desktop own journal review request unavailable");
     });
     connect(m_node, &UtunNode::stopping, this, [this] {
         ++m_objectLinkRevision; m_pendingObjectLink.clear(); m_objectLinkUrl.clear();
@@ -510,7 +548,7 @@ void MainWindow::setupNode() {
     });
     connect(m_node, &UtunNode::stopped, this, [this]() {
         qDebug("UtunNode stopped");
-        qApp->quit();
+        if (!m_identityBlocked) qApp->quit();
     });
 
     if (!m_cfgDebugFile.isEmpty())
@@ -674,6 +712,19 @@ void MainWindow::setupBridgeCallbacks() {
     gui_bridge_set_group_avatar_result_cb([](const uint8_t* data, int length) {
         if (GroupAvatarManager::instance()) GroupAvatarManager::instance()->onResult(data, length);
     });
+    gui_bridge_set_group_leave_cb([](const uint8_t* data, int length) {
+        if (!s_mainWindow || length != 33 || data[32] < CHAT_LEAVE_PENDING || data[32] > CHAT_LEAVE_ERROR) return;
+        const char* message = data[32] == CHAT_LEAVE_PENDING ? "Waiting for a group member to confirm your departure." :
+            data[32] == CHAT_LEAVE_CONFIRMED ? "You left the group." : "Could not leave the group.";
+        s_mainWindow->statusBar()->showMessage(QCoreApplication::translate("ChatGui", message), 6500);
+    });
+    gui_bridge_set_own_review_cb([](const uint8_t* data, int length) {
+        if (s_mainWindow) s_mainWindow->showOwnReview(data, length);
+    });
+    gui_bridge_set_post_access_cb([](const char* channel, int length) {
+        if (s_mainWindow && s_mainWindow->m_messageList)
+            s_mainWindow->m_messageList->refreshPostAccess(QString::fromLatin1(channel, length));
+    });
     gui_bridge_set_msg_received_cb(onMsgReceivedCallback);
     gui_bridge_set_msg_updated_cb([](const uint8_t* data, int length) {
         if (s_mainWindow && s_mainWindow->m_messageList) s_mainWindow->m_messageList->onMessageUpdated(data, length);
@@ -830,6 +881,7 @@ void MainWindow::setupBridgeCallbacks() {
     gui_bridge_set_network_changed_cb([](int type) {
         if (!s_mainWindow) return;
         if (type == 13) {
+            s_mainWindow->m_messageList->resetPostAccess();
             if (s_mainWindow->m_pendingDmStart) s_mainWindow->onDmStartResult(s_mainWindow->m_pendingDmStart, {}, 0, false);
             const auto pending = s_mainWindow->m_dmDeleteRequests;
             for (auto it = pending.cbegin(); it != pending.cend(); ++it)
@@ -887,8 +939,13 @@ void MainWindow::showStreamPublisher(const QString& group, StreamGridWindow* ret
     qint64 engineUs = elapsed.nsecsElapsed() / 1000;
     if (m_streamPublishWindow) delete m_streamPublishWindow.data();
     qint64 removedUs = elapsed.nsecsElapsed() / 1000;
-    m_streamPublishWindow = new StreamPublishWindow(m_streamPublisher, m_streamPublisher->active() ? m_streamPublisher->group() : group,
-        this, m_db ? m_db->getUiState("stream_capture_settings") : QString());
+    const bool active = m_streamPublisher->active();
+    const QString publishGroup = active ? m_streamPublisher->group() : group;
+    const auto* radio = RadioAudioEngine::instance();
+    const bool muteForRadio = !active && radio->isActive() && radio->groupId() == publishGroup;
+    if (muteForRadio) DEBUG_INFO(DEBUG_CATEGORY_STREAM, "desktop stream opens muted with radio active group=%s", qPrintable(publishGroup));
+    m_streamPublishWindow = new StreamPublishWindow(m_streamPublisher, publishGroup,
+        this, m_db ? m_db->getUiState("stream_capture_settings") : QString(), muteForRadio);
     qint64 constructedUs = elapsed.nsecsElapsed() / 1000;
     connect(m_streamPublishWindow, &StreamPublishWindow::settingsChanged, this,
         [](const QString& settings) { postUiStateKv("stream_capture_settings", settings); });
@@ -1038,6 +1095,14 @@ void MainWindow::setupConnects() {
     connect(m_channelList, &ChannelList::networkTrafficRequested, this, [] { NetworkTrafficWindow::showMonitor(); });
     connect(m_channelList, &ChannelList::dmDeleteRequested, this, &MainWindow::onDmDeleteRequested);
     connect(m_messageList, &MessageList::channelSettingsRequested, this, &MainWindow::showChannelSettings);
+    connect(m_messageList, &MessageList::leaveGroupRequested, this, &MainWindow::confirmGroupLeave);
+    connect(m_channelList, &ChannelList::leaveGroupRequested, this, &MainWindow::confirmGroupLeave);
+    const auto openGroupBlockchain = [this](const QString& channel) { BlockchainWindow::open(m_db, channel, {}, this); };
+    connect(m_messageList, &MessageList::groupBlockchainRequested, this, openGroupBlockchain);
+    connect(m_channelList, &ChannelList::groupBlockchainRequested, this, openGroupBlockchain);
+    connect(m_accountList, &AccountList::memberBlockchainRequested, this, [this](const QString& channel, const QByteArray& member) {
+        BlockchainWindow::open(m_db, channel, member, this);
+    });
     connect(m_accountList, &AccountList::memberRenamed,
             m_messageList, &MessageList::reloadLocalNicks);
     connect(m_accountList, &AccountList::filesRequested, this, &MainWindow::showMemberFiles);
@@ -1162,10 +1227,22 @@ void MainWindow::onRadioCallEvent(const uint8_t* data, int len) {
     }
     if (m_radioCallId == id) return;
     if (m_radioCallId || !m_activeCalls.isEmpty()) { gui_bridge_radio_call(GUI_RADIO_CALL_REJECT_BUSY, id, 0, 0); return; }
-    QString name = m_db->getDisplayName(peer, channel);
-    if (name.isEmpty()) name = QString::fromLatin1(peer.toHex());
-    QString channelName = channel;
+    const QString peerKey = QString::fromLatin1(peer.toHex());
+    const auto member = m_currentChannelId == channel ? m_accountList->model()->member(peer) : std::nullopt;
+    QString name = member ? QString::fromUtf8(member->name) : QString();
+    if (name.trimmed().isEmpty() || name == peerKey.left(16) || name.compare(peerKey, Qt::CaseInsensitive) == 0)
+        name = m_db->getDisplayName(peer, channel);
+    const bool hasName = !name.trimmed().isEmpty() && name.compare(peerKey, Qt::CaseInsensitive) != 0;
+    if (!hasName) name = QCoreApplication::translate("ChatGui", "Unknown member");
+    QString channelName;
     for (const auto& row : m_db->getChannels()) if (row.channelId == channel) { channelName = row.name; break; }
+    const bool hasChannelName = !channelName.trimmed().isEmpty() && channelName != channel;
+    if (!hasChannelName) channelName = QCoreApplication::translate("ChatGui", "Unknown group");
+    if (!hasName || !hasChannelName)
+        DEBUG_WARN(DEBUG_CATEGORY_RADIO, "desktop radio call label unavailable id=%016llx ch=%s peer=%s member_named=%d group_named=%d",
+            (unsigned long long)id, qPrintable(channel), qPrintable(peerKey), hasName, hasChannelName);
+    else DEBUG_DEBUG(DEBUG_CATEGORY_RADIO, "desktop radio call labels resolved id=%016llx ch=%s peer=%s",
+        (unsigned long long)id, qPrintable(channel), qPrintable(peerKey));
     auto* box = new QMessageBox(QMessageBox::Question, QCoreApplication::translate("ChatGui", "Radio call"),
         QCoreApplication::translate("ChatGui", incoming ? "Incoming radio call from %1\nGroup: %2" : "Calling %1 by radio\nGroup: %2")
             .arg(name, channelName), QMessageBox::NoButton, this);
@@ -1564,15 +1641,7 @@ void MainWindow::onMessageLinkActivated(const QString& link) {
         if (!accepted || index < 0) return;
         InviteByLinkDialog dialog(ids[index], m_node, this, link); dialog.exec(); return;
     }
-    JoinDialog dialog(m_node, m_db, this, link);
-    connect(&dialog, &JoinDialog::joined, this, [this](const QString& groupEd) {
-        const auto key = QByteArray::fromHex(groupEd.toLatin1());
-        QString channel;
-        if (m_db) for (const auto& row : m_db->getChannels()) if (row.ed25519_pubkey == key) { channel = row.channelId; break; }
-        if (channel.isEmpty()) { GUI_WARN("joined group not found key=%s", qPrintable(groupEd)); return; }
-        reloadChannels(); m_channelList->selectChannel(channel);
-    });
-    dialog.exec();
+    execJoinDialog(link);
 }
 
 /* Канал выбран и его виджет подготовлен; имя из URL никогда не участвует в поиске. */
@@ -1791,8 +1860,19 @@ void MainWindow::showJoinDialog() {
     if (!autoLink.isEmpty() && decodeInviteLink(autoLink).kind == INVITE_KIND_SERVER) {
         onMessageLinkActivated(autoLink); return;
     }
-    QPointer<JoinDialog> dialog = new JoinDialog(m_node, m_db, this, autoLink);
-    auto release = qScopeGuard([&] { delete dialog.data(); }); dialog->exec();
+    execJoinDialog(autoLink);
+}
+
+void MainWindow::execJoinDialog(const QString& link) {
+    QPointer<JoinDialog> dialog = new JoinDialog(m_node, m_db, this, link);
+    auto release = qScopeGuard([&] { delete dialog.data(); });
+    connect(dialog.data(), &JoinDialog::joined, this, [this](const QString& groupEd) {
+        GUI_INFO("join: refreshing channel list ch=%s", qPrintable(groupEd));
+        reloadChannels();
+        if (chat_channel_valid(qPrintable(groupEd))) m_channelList->selectChannel(groupEd);
+        else GUI_WARN("join: invalid group ID in successful result ch=%s", qPrintable(groupEd));
+    });
+    dialog->exec();
 }
 
 void MainWindow::showSettings() {
@@ -1860,7 +1940,7 @@ void MainWindow::onMessageReceived(const char* ch_id, int ch_id_len, const uint8
         SoundManager::instance()->play("msg_incoming");
     if (m_messageList) {
         if (cid == m_currentChannelId) {
-            m_messageList->refresh(!initialSync && m_db && own);
+            m_messageList->refresh(!initialSync && m_db && own, initialSync);
         } else if (m_channelList && !initialSync && m_db && !own) {
             int unread = m_channelList->getChannelUnreadCount(cid) + 1;
             DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "MainWindow::onMessageReceived increment unread ch=%s %d->%d",
@@ -1984,6 +2064,7 @@ void MainWindow::onCreateGroupRequested() {
     }
     memcpy(arg->name, bytes.constData(), size_t(bytes.size()) + 1);
     snprintf(arg->group_type, sizeof(arg->group_type), "%s", dialog->groupType().toUtf8().constData());
+    arg->initial_policy = dialog->initialPolicy();
     if (gui_bridge_post_bound_fn(chat_core_create_channel_auto_trampoline, arg, &arg->inst) < 0) { u_free(arg); return; }
     DEBUG_INFO(DEBUG_CATEGORY_CHAT, "MainWindow: create group request posted name=%s", qPrintable(name));
 }
@@ -2002,6 +2083,115 @@ void MainWindow::showChannelSettings(const QString& channelId) {
         auto release = qScopeGuard([&] { delete invite.data(); }); invite->exec();
     });
     dialog->exec();
+}
+
+void MainWindow::confirmGroupLeave(const QString& channelId) {
+    const QByteArray channel = channelId.toLatin1();
+    if (channel.size() != 64) return;
+    const auto text = [](const char* s) { return QCoreApplication::translate("ChatGui", s); };
+    auto* dialog = new QMessageBox(QMessageBox::Warning, text("Leave group"),
+        text("Leave this group? A new invitation will be required to rejoin. Local history will be kept."), QMessageBox::Cancel, this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("leaveGroupConfirmation"));
+    auto* confirm = dialog->addButton(text("Leave group"), QMessageBox::DestructiveRole);
+    dialog->setDefaultButton(QMessageBox::Cancel);
+    connect(confirm, &QPushButton::clicked, this, [this, channel, text] {
+        auto* request = static_cast<chat_leave_request*>(u_calloc(1, sizeof(chat_leave_request)));
+        if (request) {
+            memcpy(request->channel, channel.constData(), size_t(channel.size()) + 1);
+            if (gui_bridge_post_bound_fn(chat_leave_trampoline, request, &request->inst) == 0) return;
+            u_free(request);
+        }
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT, "group leave request could not be posted ch=%s", channel.constData());
+        statusBar()->showMessage(text("Could not leave the group."), 6500);
+    });
+    dialog->open();
+}
+
+void MainWindow::showOwnReview(const uint8_t* data, int size) {
+    if (!data || size <= 0 || m_identityBlocked) return;
+    const auto text = [](const char* s) { return QCoreApplication::translate("ChatGui", s); };
+    const QByteArray payload(reinterpret_cast<const char*>(data), size);
+    const QJsonObject page = QJsonDocument::fromJson(payload).object();
+    const auto state = page.value("state").toString();
+    if (state == "error") {
+        if (m_ownReviewDialog) {
+            if (auto* buttons = m_ownReviewDialog->findChild<QDialogButtonBox*>()) buttons->setEnabled(true);
+            QMessageBox::warning(m_ownReviewDialog, text("Recovered actions"), text("Could not save your decision. Try again."));
+        }
+        return;
+    }
+    if (payload == m_ownReviewPayload && m_ownReviewDialog) return;
+    m_ownReviewPayload = payload;
+    delete m_ownReviewDialog.data();
+    if (state == "idle") return;
+    if (state == "blocked") {
+        m_identityBlocked = true;
+        auto* notice = new QMessageBox(QMessageBox::Warning, text("Recovered actions"),
+            text("Your key is blocked. Restart the app to create a new key."), QMessageBox::Ok, this);
+        notice->setAttribute(Qt::WA_DeleteOnClose);
+        connect(notice, &QDialog::finished, qApp, &QApplication::quit);
+        notice->open();
+        return;
+    }
+    bool firstValid = false, lastValid = false;
+    const auto first = page.value("first").toString().toULongLong(&firstValid);
+    const auto last = page.value("through").toString().toULongLong(&lastValid);
+    const auto channel = page.value("channel").toString().toLatin1();
+    const auto actions = page.value("actions").toArray();
+    if (state != "review" || channel.size() != 64 || !firstValid || !lastValid || !first || last < first || actions.isEmpty()) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "desktop own review received invalid page bytes=%d", size);
+        return;
+    }
+    class ReviewDialog final : public QDialog {
+    public:
+        using QDialog::QDialog;
+        void reject() override {} // Решение сохраняется отдельной командой; закрытие окна его не подменяет.
+    };
+    auto* dialog = new ReviewDialog(this);
+    m_ownReviewDialog = dialog;
+    dialog->setWindowTitle(text("Recovered actions"));
+    dialog->setWindowFlag(Qt::WindowCloseButtonHint, false);
+    auto* layout = new QVBoxLayout(dialog);
+    auto* intro = new QLabel(text("Actions from your key were recovered in %1. This can happen after restoring an older copy of the database. Are these your actions?")
+        .arg(page.value("name").toString()), dialog);
+    intro->setTextFormat(Qt::PlainText);
+    intro->setWordWrap(true);
+    layout->addWidget(intro);
+    static const std::pair<const char*, const char*> names[] = {{"message","Sent a message"}, {"attachment","Sent an attachment"},
+        {"edit","Edited a message"}, {"delete","Deleted a message"}, {"poll","Created a poll"}, {"vote","Voted in a poll"},
+        {"remove_vote","Removed a vote"}, {"reaction","Reacted to a message"}, {"remove_reaction","Removed a reaction"},
+        {"invitation","Recorded a group invitation"}};
+    QStringList lines;
+    for (const auto& value : actions) {
+        const auto row = value.toObject();
+        const auto action = row.value("action").toString();
+        QString label = action;
+        for (const auto& entry : names) if (action == QLatin1String(entry.first)) { label = text(entry.second); break; }
+        QString line = QStringLiteral("#%1  %2").arg(row.value("seq").toString(), label);
+        const auto preview = row.value("preview").toString();
+        if (!preview.isEmpty()) line += '\n' + preview;
+        if (action == "delete" || action.contains("reaction") || action.contains("vote"))
+            line += '\n' + row.value("target").toString().left(16);
+        lines.push_back(line);
+    }
+    auto* history = new QPlainTextEdit(lines.join(QStringLiteral("\n\n")), dialog);
+    history->setReadOnly(true);
+    layout->addWidget(history, 1);
+    auto* buttons = new QDialogButtonBox(dialog);
+    auto* confirm = buttons->addButton(text("These are my actions"), QDialogButtonBox::AcceptRole);
+    auto* reject = buttons->addButton(text("Block this key"), QDialogButtonBox::DestructiveRole);
+    confirm->setAutoDefault(false);
+    reject->setAutoDefault(false);
+    layout->addWidget(buttons);
+    const auto decide = [this, buttons, channel, first, last, text](int action) {
+        if (postOwnReview(action, channel, first, last)) buttons->setEnabled(false);
+        else QMessageBox::warning(m_ownReviewDialog, text("Recovered actions"), text("Could not save your decision. Try again."));
+    };
+    connect(confirm, &QPushButton::clicked, dialog, [decide] { decide(CHAT_REVIEW_CONFIRM); });
+    connect(reject, &QPushButton::clicked, dialog, [decide] { decide(CHAT_REVIEW_REJECT); });
+    dialog->resize(540, 360);
+    dialog->open();
 }
 
 QString MainWindow::autoPlayMediaDir() const {

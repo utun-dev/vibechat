@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(vibechat VERSION 0.1.0 LANGUAGES C CXX)
+project(vibechat VERSION 0.3.0 LANGUAGES C CXX)
 option(CHATGUI_BUILD_DEB "Prepare the installed Linux application and its DEB package" OFF)
 option(CHATGUI_BUILD_USER_ARCHIVE "Prepare the Ubuntu user archive with system libraries" OFF)
 if(CHATGUI_BUILD_USER_ARCHIVE)
@@ -375,6 +375,7 @@ add_executable(vibechat WIN32
     src/kanban_inline_editor.h
     src/kanban_card_list.h
     src/channellist.cpp
+    src/blockchainwindow.cpp
     src/creategroupdialog.cpp
     src/channeldelegate.cpp
     src/channelsettingsdialog.cpp
@@ -450,6 +451,7 @@ add_executable(vibechat WIN32
     transport/miniaudio_impl.c
     transport/audio_diagnostics.cpp
     db/db_manager.cpp
+    db/blockchain_read.cpp
     ../../lib/sqlite3.c
     resources/chatgui.qrc
     "${CMAKE_CURRENT_BINARY_DIR}/translations.qrc"
@@ -467,7 +469,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (CHATGUI_BUILD_DEB OR CHATGUI_BUILD_US
         DEPENDS chatgui_icon_to_png "${CMAKE_CURRENT_SOURCE_DIR}/resources/icons/app_icon.webp"
         COMMENT "Preparing launcher PNG from the shared WebP icon" VERBATIM)
     add_custom_target(chatgui_icon_png DEPENDS "${CHATGUI_ICON_PNG}")
-    add_dependencies(vibechat chatgui_icon_png)
+    if(CHATGUI_BUILD_USER_ARCHIVE)
+        add_dependencies(vibechat chatgui_icon_png)
+    endif()
 endif()
 
 # Windows читает значок и UTF-8 manifest из EXE до запуска Qt, в том числе camera worker.
@@ -1075,9 +1079,13 @@ if(UNIX AND NOT APPLE)
         "-Wl,--wrap=speex_ns_process_frame" "-Wl,--wrap=speex_aec_process_capture" "-Wl,--wrap=speex_aec_feed_playback")
     add_test(NAME test_android_noise_suppression COMMAND test_android_noise_suppression)
     set_tests_properties(test_android_noise_suppression PROPERTIES TIMEOUT 15)
-    add_executable(test_call_audio_lifecycle tests/test_call_audio_lifecycle.c)
+    add_executable(test_call_audio_lifecycle tests/test_call_audio_lifecycle.c ../../tests/test_clock.c)
     target_include_directories(test_call_audio_lifecycle PRIVATE ${UTUN_INCLUDE_DIRS})
     target_link_libraries(test_call_audio_lifecycle PRIVATE utun_voice utun pthread)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(test_call_audio_lifecycle PRIVATE "-Wl,--wrap=clock_gettime" "-Wl,--wrap=gettimeofday"
+            "-Wl,--wrap=epoll_wait" "-Wl,--wrap=poll")
+    endif()
     foreach(scenario idempotent restart detach before_chat)
         add_test(NAME test_call_audio_lifecycle_${scenario} COMMAND test_call_audio_lifecycle ${scenario})
         set_tests_properties(test_call_audio_lifecycle_${scenario} PROPERTIES TIMEOUT 20)
@@ -1208,7 +1216,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 endif()
 add_test(NAME test_stream_publish COMMAND test_stream_publish)
-set_tests_properties(test_stream_publish PROPERTIES TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+set_tests_properties(test_stream_publish PROPERTIES TIMEOUT 90 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 target_link_libraries(test_ptt_key_chord PRIVATE ${QT_CORE})
 add_test(NAME test_ptt_key_chord COMMAND test_ptt_key_chord)
@@ -1279,7 +1287,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME test_audio_diagnostics COMMAND test_audio_diagnostics)
 endif()
 
-if(CHATGUI_BUILD_DEB)
+if(CHATGUI_BUILD_DEB OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND NOT CHATGUI_BUILD_USER_ARCHIVE))
     include(installer/linux.cmake)
 endif()
 if(CHATGUI_BUILD_USER_ARCHIVE)

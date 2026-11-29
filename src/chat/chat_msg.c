@@ -171,7 +171,7 @@ void chat_core_submit_trampoline(void* arg) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "message trampoline: unterminated channel");
         chat_event_submitted(req->inst, req->request_id, 0); u_free(req); return;
     }
-    if (!req->expected_ver && req->media_src[0] != '\0')
+    if (!req->expected_ver && !memcmp(req->moderation_author, (const uint8_t[32]){0}, 32) && req->media_src[0] != '\0')
         chat_core_submit_media_message(req->inst, req, NULL, NULL);
     else {
         chat_core_submit_message_async(req->inst, req, message_submitted, req); return;
@@ -472,30 +472,24 @@ void chat_core_submit_media_message(struct UTUN_INSTANCE* inst, struct chat_msg_
 /* Локальные атрибуты не подписаны: отдельный commit, JSON меняется целиком либо через json_set. */
 static int msg_attrs_write(sqlite3* db, const char* channel, uint64_t timestamp,
     const uint8_t* signature, const uint8_t* message_id, const char* attributes) {
-    char table[80], sql[768]; msg_table_name(channel, table, sizeof(table)); sqlite3_stmt* st = NULL;
-    if (signature) snprintf(sql, sizeof(sql),
-        "SELECT archived FROM %s WHERE timestamp=?1 AND author_signature=?2 ORDER BY id LIMIT 1", table);
-    else snprintf(sql, sizeof(sql), "SELECT archived FROM %s WHERE message_id=?1", table);
+    const char* sql = signature
+        ? "UPDATE chat_message_local SET local_attrs=?3 WHERE id=(SELECT id FROM chat_history"
+          " WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?4)"
+          " AND timestamp=?1 AND author_signature=?2 AND hidden=0 ORDER BY id LIMIT 1)"
+          " AND CASE WHEN json_valid(?3) THEN json_type(?3)='object' ELSE 0 END RETURNING id"
+        : "UPDATE chat_message_local SET local_attrs=json_set(CASE WHEN local_attrs=''"
+          " THEN '{}' ELSE local_attrs END,'$.pl',1) WHERE message_id=?1"
+          " AND group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?4)"
+          " AND CASE WHEN local_attrs='' THEN 1 WHEN json_valid(local_attrs)"
+          " THEN json_type(local_attrs)='object' ELSE 0 END RETURNING id";
+    sqlite3_stmt* st = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
     if (!rc && signature) rc = sqlite3_bind_int64(st, 1, (sqlite3_int64)timestamp);
     if (!rc) rc = sqlite3_bind_blob(st, signature ? 2 : 1, signature ? signature : message_id, signature ? DB_SIG_SIZE : 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_step(st);
-    int archived = rc == SQLITE_ROW && sqlite3_column_int(st, 0);
-    int final = sqlite3_finalize(st); st = NULL;
-    if (rc != SQLITE_ROW || final) return rc == SQLITE_ROW ? final : rc == SQLITE_DONE ? SQLITE_NOTFOUND : rc;
-    snprintf(table, sizeof(table), "%smsg_%s", archived ? "archive_" : "", channel);
-    if (signature) snprintf(sql, sizeof(sql), "UPDATE \"%s\" SET local_attrs=?3 WHERE timestamp=?1 AND author_signature=?2"
-        " AND CASE WHEN json_valid(?3) THEN json_type(?3)='object' ELSE 0 END RETURNING id", table);
-    else snprintf(sql, sizeof(sql), "UPDATE \"%s\" SET local_attrs=json_set(CASE WHEN local_attrs IS NULL OR local_attrs=''"
-        " THEN '{}' ELSE local_attrs END,'$.pl',1) WHERE message_id=?1"
-        " AND CASE WHEN local_attrs IS NULL OR local_attrs='' THEN 1 WHEN json_valid(local_attrs)"
-        " THEN json_type(local_attrs)='object' ELSE 0 END RETURNING id", table);
-    rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
-    if (!rc && signature) rc = sqlite3_bind_int64(st, 1, (sqlite3_int64)timestamp);
-    if (!rc) rc = sqlite3_bind_blob(st, signature ? 2 : 1, signature ? signature : message_id, signature ? DB_SIG_SIZE : 32, SQLITE_STATIC);
     if (!rc && signature) rc = sqlite3_bind_text(st, 3, attributes, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_text(st, 4, channel, -1, SQLITE_STATIC);
     int rows = 0; if (!rc) while ((rc = sqlite3_step(st)) == SQLITE_ROW) rows++;
-    final = sqlite3_finalize(st); return rc != SQLITE_DONE ? rc : final ? final : rows ? SQLITE_OK : SQLITE_NOTFOUND;
+    int final = sqlite3_finalize(st); return rc != SQLITE_DONE ? rc : final ? final : rows ? SQLITE_OK : SQLITE_NOTFOUND;
 }
 struct msg_attrs_job {
     struct msg_owner owner;
@@ -592,8 +586,8 @@ uint32_t chat_core_count(struct UTUN_INSTANCE* inst, const char* channel) {
     if (!cc || !cc->initialized || !chat_channel_valid(channel)) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "message count: invalid context/channel"); return 0;
     }
-    char table[80], sql[128]; msg_table_name(channel, table, sizeof(table));
-    snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM \"%s\"", table);
+    char table[CHAT_HISTORY_SELECT_MAX], sql[256]; chat_history_select(channel, table, sizeof(table));
+    snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM %s", table);
     sqlite3_stmt* st = NULL; sqlite3_int64 count = -1;
     int rc = sqlite3_prepare_v2(cc->db, sql, -1, &st, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_step(st);
@@ -730,8 +724,8 @@ struct md_done_ctx {
 
 /* Локальный номер не является сетевым ID; асинхронная загрузка сохраняет постоянный ключ из БД. */
 static int msg_read_id(struct chat_core_ctx* cc, const char* channel, int64_t id, uint8_t message_id[32]) {
-    char table[80], sql[160]; msg_table_name(channel, table, sizeof(table));
-    snprintf(sql, sizeof(sql), "SELECT message_id FROM \"%s\" WHERE id=?", table);
+    char table[CHAT_HISTORY_SELECT_MAX], sql[256]; chat_history_select(channel, table, sizeof(table));
+    snprintf(sql, sizeof(sql), "SELECT message_id FROM %s WHERE id=?", table);
     sqlite3_stmt* st = NULL; int rc = sqlite3_prepare_v2(cc->db, sql, -1, &st, NULL), result = -1;
     if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 1, id);
     if (rc == SQLITE_OK) rc = sqlite3_step(st);
@@ -893,8 +887,8 @@ static void wh_transcribe_done_cb(void* arg, const char* ch_id, const char* text
         memcpy(request.reply_to, reply_id, 32); chat_core_submit_message_async(inst, &request, wh_message_saved, job); return;
     }
     /* Не публикуем результат после удаления исходного сообщения/канала. */
-    char table[80], sql[192]; msg_table_name(ch_id, table, sizeof(table));
-    snprintf(sql, sizeof(sql), "SELECT 1 FROM \"%s\" WHERE message_id=?", table);
+    char table[CHAT_HISTORY_SELECT_MAX], sql[320]; chat_history_select(ch_id, table, sizeof(table));
+    snprintf(sql, sizeof(sql), "SELECT 1 FROM %s WHERE message_id=?", table);
     sqlite3_stmt* st = NULL;
     int rc = sqlite3_prepare_v2(cc->db, sql, -1, &st, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, reply_id, 32, SQLITE_STATIC);
@@ -1055,7 +1049,6 @@ void chat_content_effect_publish(struct UTUN_INSTANCE* inst,struct chat_content_
     if(e->error || !content_effect_live(inst,e->channel,generation,scope.instance_id)) return;
     if(!strcmp(e->content_type,ENCRYPTED_ATTACHMENT_TYPE)) chat_attachment_observe_committed(inst,e->channel);
     if(!content_effect_live(inst,e->channel,generation,scope.instance_id)) return;
-    chat_feedback_check_message(inst,e->channel,r->message_id);
     if (!e->fields && e->body && !e->initial && !e->updated && memcmp(r->author_ed, inst->my_ed25519_pubkey, 32) &&
         content_effect_live(inst, e->channel, generation, scope.instance_id)) {
         extract_base_filename(e->body,e->filename,sizeof(e->filename));
@@ -1095,8 +1088,8 @@ static int message_notice_work(sqlite3* db, void* data) {
         &notice->body, notice->content_type, notice->filename, &fields_error);
     if (notice->fields < 0) return fields_error;
     if (notice->fields || notice->initial) return SQLITE_OK;
-    char table[80], sql[192]; msg_table_name(notice->channel, table, sizeof(table));
-    snprintf(sql, sizeof(sql), "SELECT author_signature,id FROM \"%s\" WHERE message_id=?", table);
+    char table[CHAT_HISTORY_SELECT_MAX], sql[320]; chat_history_select(notice->channel, table, sizeof(table));
+    snprintf(sql, sizeof(sql), "SELECT author_signature,id FROM %s WHERE message_id=?", table);
     rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, notice->message, 32, SQLITE_STATIC);
     if (rc == SQLITE_OK) rc = sqlite3_step(st);
@@ -1116,7 +1109,6 @@ static void message_notice_done(void* data, const struct db_async_result* result
         chat_attachment_observe_committed(notice->inst, notice->channel);
         if (!message_notice_guard(notice)) return;
     }
-    chat_feedback_check_message(notice->inst, notice->channel, notice->message);
     if (!message_notice_guard(notice)) return;
     chat_event_message(notice->inst, notice->channel, notice->author_ed, notice->initial);
     if (!result->status && !notice->fields && !notice->initial && message_notice_guard(notice) &&
@@ -1174,7 +1166,6 @@ void on_msg_inserted(struct DB_SYNC_INSTANCE* si, const uint8_t message_id[32], 
     int touch_final = sqlite3_finalize(touched);
     if (touch != SQLITE_DONE || touch_final != SQLITE_OK)
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "message: channel timestamp failed ch=%s rc=%d finalize=%d", ch_id, touch, touch_final);
-    chat_feedback_check_message(inst, ch_id, message_id);
     chat_event_message(inst, ch_id, author_ed, initial_sync);
     if (attachment_result) return; // История уже committed; ошибка производного индекса не отменяет её уведомление.
 
@@ -1184,8 +1175,8 @@ void on_msg_inserted(struct DB_SYNC_INSTANCE* si, const uint8_t message_id[32], 
         int fields = msg_media_fields(cc->db, data, len, NULL, &body, content_type, filename);
         if (!fields) {
             extract_base_filename(body, filename, sizeof(filename));
-            char table[80], sql[192]; msg_table_name(ch_id, table, sizeof(table));
-            snprintf(sql, sizeof(sql), "SELECT author_signature,id FROM \"%s\" WHERE message_id=?", table);
+            char table[CHAT_HISTORY_SELECT_MAX], sql[320]; chat_history_select(ch_id, table, sizeof(table));
+            snprintf(sql, sizeof(sql), "SELECT author_signature,id FROM %s WHERE message_id=?", table);
             sqlite3_stmt* st = NULL; uint8_t signature[64]; int64_t id = 0;
             int rc = sqlite3_prepare_v2(cc->db, sql, -1, &st, NULL);
             if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, message_id, 32, SQLITE_STATIC);
@@ -1216,9 +1207,9 @@ struct msg_download_job {
 };
 static int msg_download_guard(void* data) { return msg_owner_current(&((struct msg_download_job*)data)->owner); }
 static int msg_download_work(sqlite3* db, void* data) {
-    struct msg_download_job* job = data; sqlite3_stmt* st = NULL; char table[80], sql[192];
-    msg_table_name(job->owner.channel, table, sizeof(table));
-    snprintf(sql, sizeof(sql), "SELECT data,timestamp,author_signature,message_id,accepted_key FROM \"%s\" WHERE id=?", table);
+    struct msg_download_job* job = data; sqlite3_stmt* st = NULL; char table[CHAT_HISTORY_SELECT_MAX], sql[320];
+    chat_history_select(job->owner.channel, table, sizeof(table));
+    snprintf(sql, sizeof(sql), "SELECT data,timestamp,author_signature,message_id,accepted_key FROM %s WHERE id=?", table);
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_int64(st, 1, job->id);
     if (!rc) rc = sqlite3_step(st);
@@ -1277,9 +1268,9 @@ void chat_core_attachment_download(struct UTUN_INSTANCE* inst, const char* chann
     if (!cc || !cc->initialized || !chat_channel_valid(channel_id) || msg_id <= 0 || !cc->db || !sqlite3_get_autocommit(cc->db)) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "manual media download: invalid state/arguments or external transaction"); return;
     }
-    char tbl[80]; msg_table_name(channel_id, tbl, sizeof(tbl));
+    char tbl[CHAT_HISTORY_SELECT_MAX]; chat_history_select(channel_id, tbl, sizeof(tbl));
     char sql[256];
-    snprintf(sql, sizeof(sql), "SELECT data, timestamp, author_signature, accepted_key FROM \"%s\" WHERE id=?", tbl);
+    snprintf(sql, sizeof(sql), "SELECT data, timestamp, author_signature, accepted_key FROM %s WHERE id=?", tbl);
     sqlite3_stmt* st = NULL;
     if (sqlite3_prepare_v2(cc->db, sql, -1, &st, NULL) != SQLITE_OK) {
         DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "%s: download sql prep failed ch=%s", CC_ID, channel_id);
@@ -1363,17 +1354,17 @@ void chat_media_backfill(struct UTUN_INSTANCE* inst) {
 
     int total = 0;
     sqlite3_stmt* cs = NULL; int rc, failed = 0;
-    rc = sqlite3_prepare_v2(cc->db, "SELECT channel_id FROM channels WHERE EXISTS(SELECT 1 FROM sqlite_master"
-        " WHERE type='table' AND name='msg_'||channel_id)", -1, &cs, NULL);
+    rc = sqlite3_prepare_v2(cc->db, "SELECT channel_id FROM channels WHERE EXISTS(SELECT 1 FROM chat_messages"
+        " WHERE group_id=channels.ed25519_pubkey AND hidden=0)", -1, &cs, NULL);
     if (rc != SQLITE_OK) goto finish;
 
     while ((rc = sqlite3_step(cs)) == SQLITE_ROW) {
         const char* ch_id = (const char*)sqlite3_column_text(cs, 0);
         if (!chat_channel_valid(ch_id) || strlen(ch_id) != (size_t)sqlite3_column_bytes(cs, 0)) { failed = 1; break; }
-        char tbl[80]; msg_table_name(ch_id, tbl, sizeof(tbl));
+        char tbl[CHAT_HISTORY_SELECT_MAX]; chat_history_select(ch_id, tbl, sizeof(tbl));
 
         char sql[256];
-        snprintf(sql, sizeof(sql), "SELECT data,message_id,local_attrs,accepted_key FROM \"%s\"", tbl);
+        snprintf(sql, sizeof(sql), "SELECT data,message_id,local_attrs,accepted_key FROM %s", tbl);
         sqlite3_stmt* ms = NULL;
         int mrc = sqlite3_prepare_v2(cc->db, sql, -1, &ms, NULL);
         if (mrc != SQLITE_OK) { sqlite3_finalize(ms); media_queue_channel_backfill(inst, ch_id); failed = 1; break; }
@@ -1490,19 +1481,19 @@ static int bf_cmp_ts_desc(const void* a, const void* b) {
 /* Собирает медиасообщения (presence + размеры + контекст докачки). only_ch_id != NULL — только этот канал. */
 static int bf_collect_sql(sqlite3* db, const uint8_t self[32], const char* media_base, const char* only_ch_id, int registration, struct bf_list* l) {
     sqlite3_stmt* cs = NULL; int rc, failed = 0;
-    rc = sqlite3_prepare_v2(db, "SELECT channel_id FROM channels WHERE EXISTS(SELECT 1 FROM sqlite_master"
-        " WHERE type='table' AND name='msg_'||channel_id)", -1, &cs, NULL);
+    rc = sqlite3_prepare_v2(db, "SELECT channel_id FROM channels WHERE EXISTS(SELECT 1 FROM chat_messages"
+        " WHERE group_id=channels.ed25519_pubkey AND hidden=0)", -1, &cs, NULL);
     if (rc != SQLITE_OK) goto finish;
 
     while ((rc = sqlite3_step(cs)) == SQLITE_ROW) {
         const char* ch_id = (const char*)sqlite3_column_text(cs, 0);
         if (!chat_channel_valid(ch_id) || strlen(ch_id) != (size_t)sqlite3_column_bytes(cs, 0)) { failed = SQLITE_CORRUPT; break; }
         if (only_ch_id && strcmp(only_ch_id, ch_id) != 0) continue;
-        char tbl[80]; msg_table_name(ch_id, tbl, sizeof(tbl));
+        char tbl[CHAT_HISTORY_SELECT_MAX]; chat_history_select(ch_id, tbl, sizeof(tbl));
 
         char sql[256];
         snprintf(sql, sizeof(sql),
-            "SELECT id, timestamp, data, author_signature, local_attrs, message_id, accepted_key FROM \"%s\"", tbl);
+            "SELECT id, timestamp, data, author_signature, local_attrs, message_id, accepted_key FROM %s", tbl);
         sqlite3_stmt* ms = NULL;
         int mrc = sqlite3_prepare_v2(db, sql, -1, &ms, NULL);
         if (mrc != SQLITE_OK) { sqlite3_finalize(ms); failed = mrc; break; }
@@ -1771,17 +1762,17 @@ typedef int (*media_msg_file_cb)(const struct media_msg_file* f, void* arg);
 static int chat_media_foreach_media_message(sqlite3* db, int attachments, const char* media_base, media_msg_file_cb cb, void* arg) {
     if (!db || !cb) return SQLITE_MISUSE;
     sqlite3_stmt* cs = NULL; int rc, failed = 0;
-    rc = sqlite3_prepare_v2(db, "SELECT channel_id FROM channels WHERE EXISTS(SELECT 1 FROM sqlite_master"
-        " WHERE type='table' AND name='msg_'||channel_id)", -1, &cs, NULL);
+    rc = sqlite3_prepare_v2(db, "SELECT channel_id FROM channels WHERE EXISTS(SELECT 1 FROM chat_messages"
+        " WHERE group_id=channels.ed25519_pubkey AND hidden=0)", -1, &cs, NULL);
     if (rc != SQLITE_OK) goto finish;
 
     while ((rc = sqlite3_step(cs)) == SQLITE_ROW) {
         const char* ch_id = (const char*)sqlite3_column_text(cs, 0);
         if (!chat_channel_valid(ch_id) || strlen(ch_id) != (size_t)sqlite3_column_bytes(cs, 0)) { failed = SQLITE_CORRUPT; break; }
-        char tbl[80]; msg_table_name(ch_id, tbl, sizeof(tbl));
+        char tbl[CHAT_HISTORY_SELECT_MAX]; chat_history_select(ch_id, tbl, sizeof(tbl));
 
         char sql[256];
-        snprintf(sql, sizeof(sql), "SELECT timestamp, data, local_attrs FROM \"%s\"", tbl);
+        snprintf(sql, sizeof(sql), "SELECT timestamp, data, local_attrs FROM %s", tbl);
         sqlite3_stmt* ms = NULL;
         int mrc = sqlite3_prepare_v2(db, sql, -1, &ms, NULL);
         if (mrc != SQLITE_OK) { sqlite3_finalize(ms); failed = mrc; break; }

@@ -67,7 +67,7 @@ bool NodeConfig::create(const QString& nodeName) {
     return save();
 }
 
-bool NodeConfig::prepare(bool replaceInvalid) {
+bool NodeConfig::prepare(bool replaceInvalid, bool replaceCompromised) {
     if (!read(false) || hasErrors()) return false;
     /* Проверка новых полей запускает штатный парсер, включая getaddrinfo.
      * Это происходит раньше uasync_create и его инициализации WinSock. */
@@ -78,7 +78,8 @@ bool NodeConfig::prepare(bool replaceInvalid) {
         m_errors = QStringList{QString::fromUtf8(config_error_text())};
         return false;
     }
-    m_startupStatus = config_prepare_profile(m_path.toUtf8().constData(), replaceInvalid);
+    const auto path = m_path.toUtf8();
+    m_startupStatus = replaceCompromised ? config_replace_profile_key(path.constData()) : config_prepare_profile(path.constData(), replaceInvalid);
     socket_platform_cleanup();
     if (m_startupStatus != CONFIG_PROFILE_READY) {
         m_errorLine = config_error_line();

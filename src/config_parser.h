@@ -221,7 +221,7 @@ struct global_config {
     char     tcp_proxy_client_tun_name[16];
     char     tcp_proxy_client_tun_ip[64];
     int      tcp_proxy_client_mtu;
-    uint8_t tcp_proxy_client_via_ed[32]; // Адрес exit в настройках клиента.
+    uint8_t tcp_proxy_client_via_ed[32]; // Адрес exit для router, вычисленный из X25519 в via_node.
     struct   tcp_proxy_client_mapping_config tcp_proxy_client_mappings[MAX_TCP_PROXY_CLIENT_MAPPINGS];
     int      tcp_proxy_client_mapping_count;
     int      tcp_proxy_client_socks_enabled;

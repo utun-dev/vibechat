@@ -126,6 +126,23 @@ private slots:
         QVERIFY(file.open(QIODevice::ReadOnly)); QCOMPARE(file.readAll(), saved);
     }
 
+    void approvedCompromisedKeyReplacementKeepsProfile() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        NodeConfig config(directory.filePath("compromised.cfg"));
+        QVERIFY(config.create("Retained profile"));
+        const auto address = config.nodeId();
+        const auto dbPath = config.dbPath();
+        QVERIFY(config.prepare(true));
+        QCOMPARE(config.nodeId(), address);
+        QVERIFY(config.prepare(false, true));
+        QVERIFY(config.nodeId() != address);
+        const auto replacement = config.nodeId();
+        QCOMPARE(config.dbPath(), dbPath);
+        QCOMPARE(config.nodeName(), QString("Retained profile"));
+        QVERIFY(config.prepare());
+        QCOMPARE(config.nodeId(), replacement);
+    }
+
     void syntaxErrorPrecedesKeyReplacement() {
         QTemporaryDir directory; QVERIFY(directory.isValid());
         const QString path = directory.filePath("vibechat.cfg");

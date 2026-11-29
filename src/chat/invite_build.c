@@ -212,6 +212,14 @@ int chat_server_link_build(struct UTUN_INSTANCE* inst, char* link, size_t capaci
     return 0;
 }
 
+static int invite_no_endpoints(const struct UTUN_INSTANCE* inst, uint64_t channel, const uint8_t selected[32]) {
+    const int hidden = channel && inst->config && inst->config->global.hide_my_sockets
+        && !memcmp(selected, inst->my_ed25519_pubkey, 32);
+    DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "invite endpoints absent channel=%llu node=%s local_sockets_hidden=%d",
+        (unsigned long long)channel, sc_public_key_hex(selected, (char[65]){0}), hidden);
+    return hidden ? CHAT_INVITE_LOCAL_SOCKETS_HIDDEN : CHAT_JOIN_ERROR;
+}
+
 static int prepare_link(struct UTUN_INSTANCE* inst, uint64_t channel_id, const uint8_t wanted[32],
                         char* out, size_t out_size, uint8_t target[32], uint64_t* key) {
     struct chat_core_ctx* cc = inst ? CC(inst) : NULL;
@@ -253,12 +261,9 @@ static int prepare_link(struct UTUN_INSTANCE* inst, uint64_t channel_id, const u
     /* Общая проекция NODEINFO уже исключает private/probe сокеты и содержит NAT/REALITY. */
     int count = collect_node_addrs_from_db(cc->db, ed, data.addrs, INVITE_ADDR_MAX, has_both_public, &data.reality);
     if (count < 0) return -1;
+    memcpy(target, ed, 32);
+    if (!count) return invite_no_endpoints(inst, channel_id, ed);
     data.addrCount = (uint8_t)count;
-    if (data.addrCount == 0) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "invite_build: no addrs for node=%s",
-                    sc_public_key_hex(ed, (char[65]){0}));
-        return -1;
-    }
 
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "invite_build: node=%s addrs=%d dir_only=%d",
                sc_public_key_hex(ed, (char[65]){0}), data.addrCount, has_both_public);
@@ -270,7 +275,6 @@ static int prepare_link(struct UTUN_INSTANCE* inst, uint64_t channel_id, const u
         return -1;
     }
 
-    memcpy(target, ed, 32);
     *key = data.join_key;
 
     return 0;
@@ -296,6 +300,7 @@ struct chat_invite_build {
     void* arg;
     enum invite_kind kind;
     int completed, sql_active, addresses;
+    int prepared_error; /* Результат RAM-подготовки, также доставляется после возврата start. */
     uint64_t channel;
     uint64_t window_request; /* Ненулевой для ссылки, которой владеет окно. */
     uint8_t self_key[32], wanted[32], selected[32], best[32];
@@ -363,7 +368,6 @@ static int invite_read_work(sqlite3* db, void* arg) {
     if (sc_identity_public_x("invite target", req->selected, req->data.pubkey) != SC_OK) return SQLITE_AUTH;
     int count = collect_node_addrs_from_db(db, req->selected, req->data.addrs, INVITE_ADDR_MAX, direct, &req->data.reality);
     if (count < 0) return -count;
-    if (!count) { DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "invite endpoints absent node=%s", sc_public_key_hex(req->selected, (char[65]){0})); return SQLITE_NOTFOUND; }
     req->data.addrCount = (uint8_t)count; return SQLITE_OK;
 }
 static void invite_read_done(void* arg, const struct db_async_result* result);
@@ -405,6 +409,9 @@ static void invite_read_done(void* arg, const struct db_async_result* result) {
         }
         req->addresses = 1; invite_dispatch(req); return;
     }
+    if (!req->data.addrCount) {
+        invite_finish(req, invite_no_endpoints(req->inst, req->channel, req->selected)); return;
+    }
     if (invite_link_encode(&req->data, req->link, sizeof(req->link)) < 0) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "invite encoding failed kind=%d channel=%llu", req->kind,
             (unsigned long long)req->channel); invite_finish(req, CHAT_JOIN_ERROR); return;
@@ -415,7 +422,8 @@ static void invite_read_done(void* arg, const struct db_async_result* result) {
 static void invite_kick(void* arg) {
     struct chat_invite_build* req = arg; req->timer = NULL;
     if (!invite_current(req)) { invite_finish(req, CHAT_JOIN_CANCELLED); return; }
-    if (req->kind == INVITE_BUILD_LINK && req->link[0]) invite_publish(req);
+    if (req->prepared_error) invite_finish(req, req->prepared_error);
+    else if (req->kind == INVITE_BUILD_LINK && req->link[0]) invite_publish(req);
     else invite_dispatch(req);
 }
 static struct chat_invite_build* invite_alloc(struct UTUN_INSTANCE* inst, uint64_t channel, enum invite_kind kind,
@@ -445,7 +453,8 @@ struct chat_invite_build* chat_invite_build_link(struct UTUN_INSTANCE* inst, uin
     if (!req) return NULL;
     if (target) memcpy(req->wanted, target, 32);
     if (inst->db_worker) return invite_start_read(req);
-    if (prepare_link(inst, channel_id, req->wanted, req->link, sizeof(req->link), req->selected, &req->data.join_key)) {
+    req->prepared_error = prepare_link(inst, channel_id, req->wanted, req->link, sizeof(req->link), req->selected, &req->data.join_key);
+    if (req->prepared_error && req->prepared_error != CHAT_INVITE_LOCAL_SOCKETS_HIDDEN) {
         invite_free(req); return NULL;
     }
     return invite_start_read(req);
@@ -522,14 +531,16 @@ static void gui_invite_ready(void* arg, int result, const char* link) {
     req->inst->invite_gui_request = NULL;
     size_t ch_len = strlen(req->ch_id);
     size_t link_len = result == CHAT_JOIN_OK && link ? strlen(link) : 0;
-    size_t evt_sz = 1 + ch_len + 8 + 2 + link_len;
-    uint8_t evt[1 + 64 + 8 + 2 + INVITE_LINK_MAX];
+    size_t evt_sz = 1 + ch_len + CHAT_INVITE_LINK_RESULT_HEADER_SIZE + link_len;
+    uint8_t evt[1 + 64 + CHAT_INVITE_LINK_RESULT_HEADER_SIZE + INVITE_LINK_MAX];
     evt[0] = (uint8_t)ch_len;
     memcpy(evt + 1, req->ch_id, ch_len);
-    uint16_t u16 = (uint16_t)link_len;
-    memcpy(evt + 1 + ch_len, &req->request_id, 8);
-    memcpy(evt + 1 + ch_len + 8, &u16, 2);
-    if (link_len) memcpy(evt + 1 + ch_len + 10, link, link_len);
+    uint8_t* payload = evt + 1 + ch_len;
+    for (unsigned i = 0; i < 8; i++) payload[i] = (uint8_t)(req->request_id >> (8 * i));
+    for (unsigned i = 0; i < 4; i++) payload[8 + i] = (uint8_t)((uint32_t)result >> (8 * i));
+    payload[12] = (uint8_t)link_len;
+    payload[13] = (uint8_t)(link_len >> 8);
+    if (link_len) memcpy(payload + CHAT_INVITE_LINK_RESULT_HEADER_SIZE, link, link_len);
     chat_event_post(req->inst, CHAT_EVT_INVITE_LINK_READY, evt, (int)evt_sz);
     OPENSSL_cleanse(evt, evt_sz);
     u_free(req);

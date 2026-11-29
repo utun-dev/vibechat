@@ -359,7 +359,8 @@ static void report_startup_failure(int kind, const char* directory, const char* 
 static void schema_startup_failure(const struct utun_config* config, const struct UTUN_INSTANCE* inst) {
     const char* reason = inst ? inst->database_error : db_schema_last_error();
     int incompatible = inst ? inst->database_incompatible : db_schema_is_incompatible();
-    report_startup_failure(incompatible ? CHAT_STARTUP_DATABASE : CHAT_STARTUP_ERROR, config->global.db_path,
+    int kind = inst && inst->identity_compromised ? CHAT_STARTUP_COMPROMISED_KEY : incompatible ? CHAT_STARTUP_DATABASE : CHAT_STARTUP_ERROR;
+    report_startup_failure(kind, config->global.db_path,
                           *reason ? reason : "Core initialization failed");
 }
 

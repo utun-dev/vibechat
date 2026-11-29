@@ -1,11 +1,20 @@
 /* Долговечные производные задания. Ошибка индекса не откатывает уже удостоверенное действие. */
 #include "chat_log_priv.h"
+#include "chat_admin_sync.h"
+#include "../group/admin_state.h"
+#include "../ntp_time.h"
+#include "../routing_layer/topo_group.h"
 #include "../../lib/db_async.h"
 #include "../../lib/u_async.h"
+#include <openssl/crypto.h>
 #define EFFECT_BATCH 16
 struct effects_job {
     struct UTUN_INSTANCE* inst;
-    uint64_t generation;
+    uint64_t generation, self, now;
+    uint8_t signer[32], seed[32];
+    char proof_channel[65];
+    int proof_history_changed;
+    struct group_policy_update* proof_admission;
     unsigned count;
     int retry;
     struct chat_content_effect entries[EFFECT_BATCH];
@@ -17,7 +26,13 @@ static int current(void* data) {
 static int work(sqlite3* db, void* data) {
     struct effects_job* j = data;
     sqlite3_stmt* st = NULL;
-    int rc = sqlite3_prepare_v2(
+    int rc = admin_state_publish_pending_proof(db, j->signer, j->seed, j->now, j->proof_channel);
+    if (!rc && j->proof_channel[0]) {
+        rc = -chat_log_apply_admin(db, j->proof_channel, &j->proof_history_changed);
+        if (!rc) rc = -group_policy_project(db, j->self, j->proof_channel, &j->proof_admission);
+    }
+    if (rc) return -cl_error(db, "publish pending member proof", rc);
+    rc = sqlite3_prepare_v2(
         db, "SELECT c.channel_id,e.message_id,e.version,e.initial,e.updated,e.notified FROM chat_effects e"
         " JOIN channels c ON c.ed25519_pubkey=e.group_id ORDER BY e.notified,e.group_id,e.message_id LIMIT 16", -1, &st,
         NULL);
@@ -36,10 +51,10 @@ static int work(sqlite3* db, void* data) {
     for (unsigned i = 0; i < j->count; i++) {
         struct chat_content_effect* e = &j->entries[i];
         struct db_sync_record* r = &e->record;
-        char sql[256];
+        char sql[360];
         snprintf(sql, sizeof(sql),
                  "SELECT timestamp,id,data,author_signature,nonce,edited_at,generation,accepted_key,json_extract(CAST(data AS TEXT),'$.deleted') "
-                 "FROM msg_%s WHERE message_id=?1 AND ver=?2",
+                 "FROM chat_history WHERE group_id=x'%s' AND message_id=?1 AND ver=?2",
                  e->channel);
         rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
         if (!rc) rc = sqlite3_bind_blob(st, 1, r->message_id, 32, SQLITE_STATIC);
@@ -98,15 +113,27 @@ static void schedule(struct UTUN_INSTANCE* inst, uint64_t delay) {
 static void done(void* data, const struct db_async_result* r) {
     struct effects_job* j = data;
     if (!current(j)) return;
+    if (!r->status && j->proof_channel[0]) {
+        struct group_policy_update* admission = j->proof_admission;
+        j->proof_admission = NULL;
+        DEBUG_INFO(DEBUG_CATEGORY_GROUP, "member proof committed to main journal ch=%s", j->proof_channel);
+        group_policy_publish(j->inst, admission);
+        if (current(j)) chat_admin_sync_changed(j->inst, topo_groups_channel_slot(j->inst->topo_groups, j->proof_channel));
+        if (current(j) && j->proof_history_changed) chat_log_publish(j->inst, j->proof_channel);
+    }
+    if (!current(j)) return;
     CC(j->inst)->journal_effect_running = 0;
     if (r->status) DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "content effects batch failed status=%d rc=%d: %s", r->status, r->sqlite_code, r->message);
-    if (current(j)) schedule(j->inst, r->status || j->retry ? 20000 : j->count == EFFECT_BATCH ? 1 : 100000);
+    uint64_t delay = j->proof_channel[0] || j->count == EFFECT_BATCH ? 1 : 100000;
+    schedule(j->inst, r->status || j->retry ? 20000 : delay);
     if (!r->status)
         for (unsigned i = 0; i < j->count && current(j); i++)
             chat_content_effect_publish(j->inst, &j->entries[i]);
 }
 static void cleanup(void* data) {
     struct effects_job* j = data;
+    group_policy_discard(j->proof_admission);
+    OPENSSL_cleanse(j->seed, sizeof(j->seed));
     for (unsigned i = 0; i < j->count; i++)
         u_free(j->entries[i].body);
     u_free(j);
@@ -126,6 +153,10 @@ void cl_effects_start(struct UTUN_INSTANCE* inst, const char* channel) {
     }
     j->inst = inst;
     j->generation = chat_core_generation(inst);
+    j->self = inst->node_id;
+    j->now = ntp_time_get_us(inst);
+    memcpy(j->signer, inst->my_ed25519_pubkey, sizeof(j->signer));
+    memcpy(j->seed, inst->my_ed25519_privkey, sizeof(j->seed));
     CC(inst)->journal_effect_running = 1;
     if (db_async_can_write(inst->db_worker)) {
         struct db_async_task task = {

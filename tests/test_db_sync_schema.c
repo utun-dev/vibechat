@@ -4,6 +4,7 @@
 #include "../src/chat/chat_core.h"
 #include "../src/chat/chat_feedback.h"
 #include "../src/chat/db_sync.h"
+#include "../src/db_schema.h"
 #include "../src/routing_layer/topo_group.h"
 #include "../lib/debug_config.h"
 #include <assert.h>
@@ -41,14 +42,14 @@ int main(void) {
     sqlite3* db = inst->topo_sqlite_db; sqlite3_stmt* st = NULL;
     assert(sqlite3_prepare_v2(db, "SELECT channel_id FROM channels", -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
     char channel[65], table[72], sql[2048]; snprintf(channel, sizeof(channel), "%s", sqlite3_column_text(st, 0)); sqlite3_finalize(st);
-    snprintf(table, sizeof(table), "msg_%s", channel);
+    strcpy(table, "chat_history");
     struct chat_msg_submit first = send_text(inst, channel, "До правки", NULL);
     snprintf(sql, sizeof(sql), "SELECT ver FROM \"%s\" WHERE id=1", table);
     uint64_t first_ver = (uint64_t)number(db, sql);
     struct chat_msg_submit reply = send_text(inst, channel, "Ответ", first.message_id);
     uint8_t reaction[] = {1, 0};
     assert(chat_feedback_set(inst, channel, first.message_id, CHAT_FEEDBACK_REACTION, reaction, sizeof(reaction), NULL) == 1);
-    snprintf(sql, sizeof(sql), "UPDATE \"%s\" SET local_attrs='saved',flags=1,delivered_peers=2,delivery_chain='peer' WHERE id=1", table);
+    strcpy(sql, "UPDATE chat_message_local SET local_attrs='saved',flags=1,delivered_peers=2,delivery_chain='peer' WHERE id=1");
     execute(db, sql);
     assert(chat_core_edit_message(inst, channel, first.message_id, first_ver, "После правки 👍", strlen("После правки 👍")) == 0);
     assert(chat_core_count(inst, channel) == 2);
@@ -79,14 +80,8 @@ int main(void) {
     assert(topo_groups_create_group(inst->topo_groups, 9001, TOPO_GROUP_TYPE_CHAT, LEGACY_CHANNEL));
     execute(db, "CREATE TABLE msg_" LEGACY_CHANNEL "(timestamp INTEGER,author_signature BLOB,data BLOB);"
         "INSERT INTO msg_" LEGACY_CHANNEL " VALUES(1,zeroblob(64),'old');");
-    assert(chat_feedback_ensure_channel(inst->topo_sqlite_db, LEGACY_CHANNEL) == 0);
-    execute(db, "INSERT INTO feedback_" LEGACY_CHANNEL " VALUES(zeroblob(32),0,zeroblob(32),zeroblob(32),1,1,x'0100',zeroblob(64));");
-    for (unsigned i = 0; i < 2; i++) {
-        assert(!db_sync_instance_add(inst, "msg_" LEGACY_CHANNEL "", 9001));
-        assert(sqlite3_get_autocommit(db) && number(db, "SELECT count(*) FROM msg_" LEGACY_CHANNEL " WHERE data='old'") == 1);
-        assert(number(db, "SELECT count(*) FROM feedback_" LEGACY_CHANNEL "") == 1);
-        assert(number(db, "SELECT count(*) FROM sqlite_master WHERE name IN ('history_msg_" LEGACY_CHANNEL "','archive_msg_" LEGACY_CHANNEL "')") == 0);
-    }
+    assert(db_schema_check(db) && db_schema_is_incompatible());
+    assert(sqlite3_get_autocommit(db) && number(db, "SELECT count(*) FROM msg_" LEGACY_CHANNEL " WHERE data='old'") == 1);
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "PASS old group format rejected intact, without clearing history or feedback");
     utun_instance_destroy(inst); uasync_poll(ua, 0);
     assert(ua->timer_alloc_count == ua->timer_free_count && ua->socket_alloc_count == ua->socket_free_count);

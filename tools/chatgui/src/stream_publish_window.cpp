@@ -39,6 +39,10 @@ constexpr int MaximumManualBitrate = 12000000;
 QString text(const char* value) { return QCoreApplication::translate("ChatGui", value); }
 QString bytes(uint64_t value) { return QString::number(value / 1024.0, 'f', 1) + " KiB"; }
 
+QList<StreamVideoMode> sourceModes(const StreamVideoSource& source) {
+    return source.kind == StreamVideoSource::Camera ? source.modes : stream_video_screen_modes(source.size);
+}
+
 using namespace CaptureControls;
 }
 
@@ -124,7 +128,8 @@ private:
     }
 };
 
-StreamPublishWindow::StreamPublishWindow(StreamPublishEngine* engine, const QString& group, QWidget* parent, const QString& saved)
+StreamPublishWindow::StreamPublishWindow(StreamPublishEngine* engine, const QString& group, QWidget* parent, const QString& saved,
+    bool muteForRadio)
     : QWidget(parent, Qt::Window), m_engine(engine), m_group(group) {
     if (!saved.isEmpty()) {
         QJsonParseError error; auto document = QJsonDocument::fromJson(saved.toUtf8(), &error);
@@ -132,7 +137,8 @@ StreamPublishWindow::StreamPublishWindow(StreamPublishEngine* engine, const QStr
             DEBUG_WARN(DEBUG_CATEGORY_STREAM, "desktop capture settings invalid: %s", qPrintable(error.errorString()));
         else m_settings = document.object();
     }
-    m_audioMuted = m_settings.value("muted").toBool();
+    m_preferredMuted = m_settings.value("muted").toBool();
+    m_audioMuted = m_preferredMuted || (muteForRadio && !engine->active());
     setWindowTitle(text("Broadcast stream")); resize(900, 620); setMinimumSize(780, 360);
     auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), this); escape->setContext(Qt::WidgetWithChildrenShortcut);
     connect(escape, &QShortcut::activated, this, &QWidget::close);
@@ -144,6 +150,8 @@ StreamPublishWindow::StreamPublishWindow(StreamPublishEngine* engine, const QStr
     auto makeMenu = [this](const char* heading, const char* name) {
         auto* menu = m_menuBar->addMenu(QString()); menu->setObjectName(QString::fromLatin1(name));
         menu->menuAction()->setToolTip(text(heading)); menu->setAccessibleName(text(heading));
+        // Обновление может удалить QAction, поэтому дожидаемся обработки triggered при закрытии меню.
+        connect(menu, &QMenu::aboutToHide, this, [this] { if (m_sourcesRefreshPending) refreshSources(); }, Qt::QueuedConnection);
         new QActionGroup(menu); menu->addSection(text(heading)); return menu;
     };
     m_source = makeMenu("Video source", "streamVideoSource");
@@ -225,7 +233,7 @@ StreamPublishWindow::StreamPublishWindow(StreamPublishEngine* engine, const QStr
         "Gradually raise the QP ceiling above the selected value when bitrate is too high, then return it. Requires live QP adjustment."));
     form->addRow(m_adaptiveQp);
     connect(m_sound, &QToolButton::toggled, this, [this](bool enabled) {
-        m_audioMuted = !enabled;
+        m_audioMuted = m_preferredMuted = !enabled;
         DEBUG_INFO(DEBUG_CATEGORY_STREAM, "desktop stream audio enabled=%d active=%d", enabled, m_engine->active());
         if (m_engine->active()) m_engine->setMuted(!enabled);
         else { updateMenuButtons(); saveSettings(); }
@@ -269,7 +277,14 @@ StreamPublishWindow::StreamPublishWindow(StreamPublishEngine* engine, const QStr
     connect(m_adaptiveQp, &QCheckBox::toggled, this, &StreamPublishWindow::apply);
     connect(engine, &StreamPublishEngine::codecsChanged, this, &StreamPublishWindow::refreshCodecs);
     connect(engine, &StreamPublishEngine::sourcesChanged, this, &StreamPublishWindow::refreshSources);
-    connect(engine, &StreamPublishEngine::configurationChanged, this, [this] { synchronize(); saveSettings(); });
+    connect(engine, &StreamPublishEngine::sourceCatalogStopped, this, [this] {
+        if (isVisible()) m_engine->refreshSources();
+    }, Qt::QueuedConnection);
+    connect(engine, &StreamPublishEngine::configurationChanged, this, [this] {
+        if (!m_engine->active() && !selected(m_source) && !m_sources.isEmpty()) refreshSources();
+        else synchronize();
+        saveSettings();
+    });
     connect(engine, &StreamPublishEngine::stateChanged, this, [this](const QString& value) {
         auto error = m_status->property("streamError").toString();
         m_status->setText(error.isEmpty() ? value : value + "\n" + error); synchronize();
@@ -324,7 +339,7 @@ void StreamPublishWindow::closeEvent(QCloseEvent* event) {
 StreamPublishWindow::~StreamPublishWindow() { m_engine->setPreview(false); }
 
 void StreamPublishWindow::showEvent(QShowEvent* event) {
-    QWidget::showEvent(event); updatePreview();
+    QWidget::showEvent(event); m_engine->refreshSources(); updatePreview();
 }
 
 void StreamPublishWindow::hideEvent(QHideEvent* event) {
@@ -344,20 +359,6 @@ void StreamPublishWindow::restoreSettings() {
         if (!select(menu, data))
             DEBUG_WARN(DEBUG_CATEGORY_STREAM, "desktop capture setting unavailable field=%s value=%s", field, qPrintable(data.toString()));
     };
-    int sourceIndex = -1;
-    for (int i = 0; i < m_sources.size(); i++) {
-        const auto& source = m_sources[i];
-        if (source.kind != m_settings.value("source_kind").toInt()) continue;
-        bool matches = source.kind == StreamVideoSource::Window ? source.name == m_settings.value("source_name").toString()
-            : source.id == QByteArray::fromBase64(m_settings.value("source_id").toString().toLatin1());
-        if (matches) { sourceIndex = i; break; }
-    }
-    if (sourceIndex >= 0) select(m_source, sourceIndex);
-    else DEBUG_WARN(DEBUG_CATEGORY_STREAM, "desktop saved capture source unavailable; using current source");
-    auto restored = selection();
-    restored.video.width = m_settings.value("width").toInt(1280); restored.video.height = m_settings.value("height").toInt(720);
-    restored.video.fps = m_settings.value("fps").toInt(30); restored.nativeSize = m_settings.value("native_size").toBool();
-    refreshModes(restored, sourceIndex < 0 && restored.source.kind == StreamVideoSource::Screen);
     int bitrate = m_settings.value("bitrate").toInt();
     if (bitrate > MaximumManualBitrate) {
         DEBUG_WARN(DEBUG_CATEGORY_STREAM, "desktop saved stream bitrate adjusted old_bps=%d maximum_bps=%d", bitrate, MaximumManualBitrate);
@@ -382,8 +383,8 @@ void StreamPublishWindow::saveSettings() {
     if (selected(m_source)) {
         saved["source_kind"] = config.source.kind;
         saved["source_id"] = QString::fromLatin1(config.source.id.toBase64());
-        saved["source_name"] = config.source.kind == StreamVideoSource::Window ? config.source.name : QString();
     }
+    saved.remove("source_name");
     if (selected(m_resolution) && selected(m_fps)) {
         saved["width"] = config.video.width; saved["height"] = config.video.height; saved["fps"] = config.video.fps;
         saved["native_size"] = config.nativeSize;
@@ -391,7 +392,7 @@ void StreamPublishWindow::saveSettings() {
     if (selected(m_codec)) saved["codec"] = config.video.codec;
     saved["bitrate"] = value(m_bitrate).toInt(); saved["rotation"] = config.video.rotation;
     saved["audio"] = config.audio; saved.remove("microphone");
-    saved["muted"] = m_audioMuted;
+    saved["muted"] = m_preferredMuted;
     saved["show_cursor"] = config.showCursor;
     saved["max_qp"] = value(m_maxQp).toInt(); saved["adaptive_qp"] = m_adaptiveQp->isChecked();
     if (saved == m_settings) return;
@@ -402,32 +403,55 @@ void StreamPublishWindow::saveSettings() {
 }
 
 void StreamPublishWindow::refreshSources() {
+    for (const auto* action : m_menuBar->actions()) {
+        if (action->menu() && action->menu()->isVisible()) {
+            if (!m_sourcesRefreshPending) DEBUG_DEBUG(DEBUG_CATEGORY_VIDEO, "desktop capture source refresh deferred while a menu is open");
+            m_sourcesRefreshPending = true;
+            return;
+        }
+    }
+    if (m_sourcesRefreshPending) DEBUG_DEBUG(DEBUG_CATEGORY_VIDEO, "desktop capture source refresh resumed after menu closed");
+    m_sourcesRefreshPending = false;
     QScopedValueRollback<bool> updating(m_updating, true);
-    auto config = m_engine->active() ? m_engine->config() : selection();
+    const bool active = m_engine->active();
+    auto config = active ? m_engine->config() : selection();
+    const int savedKind = m_settings.value("source_kind").toInt();
+    const auto savedId = QByteArray::fromBase64(m_settings.value("source_id").toString().toLatin1());
     m_sources = m_engine->sources(); clearOptions(m_source, "Video source");
-    int selected = -1;
+    int selected = -1, saved = -1, firstAvailable = -1;
     for (int i = 0; i < m_sources.size(); i++) {
         auto& source = m_sources[i];
-        if (source.sameSource(config.source)) {
-            selected = i;
-            if (m_engine->active() && !config.source.size.isEmpty()) source.size = config.source.size;
-        }
-        QString kind = source.kind == StreamVideoSource::Camera ? text("Camera") : source.kind == StreamVideoSource::Screen ? text("Screen") : text("Window");
+        const bool current = source.sameSource(config.source);
+        if (current && active && !config.source.size.isEmpty()) source.size = config.source.size;
+        const bool available = !source.id.isEmpty() && !sourceModes(source).isEmpty();
+        if (current && (active || available)) selected = i;
+        if (available && source.kind == savedKind && source.id == savedId) saved = i;
+        if (available && firstAvailable < 0) firstAvailable = i;
+        QString kind = source.kind == StreamVideoSource::Camera ? text("Camera") : text("Screen");
         QString label = kind + ": " + source.name;
         if (source.kind == StreamVideoSource::Screen && !source.size.isEmpty())
             label += QStringLiteral(" (%1 × %2)").arg(source.size.width()).arg(source.size.height());
-        addOption(m_source, label, i);
+        addOption(m_source, label, i, false)->setEnabled(available);
     }
-    bool changed = selected < 0;
-    if (changed && !m_engine->active() && !m_sources.isEmpty()) selected = 0;
+    const bool fallback = !active && selected < 0 && saved < 0;
+    if (!active && selected < 0) {
+        selected = saved >= 0 ? saved : firstAvailable;
+        if (saved >= 0) {
+            config.video.width = m_settings.value("width").toInt(1280); config.video.height = m_settings.value("height").toInt(720);
+            config.video.fps = m_settings.value("fps").toInt(30); config.nativeSize = m_settings.value("native_size").toBool();
+        } else if (!savedId.isEmpty() && !m_sources.isEmpty()) {
+            DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "desktop saved capture source unavailable kind=%d id=%s", savedKind, savedId.constData());
+        }
+        if (selected >= 0) DEBUG_DEBUG(DEBUG_CATEGORY_VIDEO, "desktop capture selected source=%s id=%s restored=%d",
+            qUtf8Printable(m_sources[selected].name), m_sources[selected].id.constData(), saved >= 0);
+        else if (!m_sources.isEmpty())
+            DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "desktop capture catalog has no selectable modes sources=%lld", (long long)m_sources.size());
+    }
     if (selected >= 0) select(m_source, selected);
-    else if (auto* action = ::selected(m_source)) {
-        auto* group = m_source->findChild<QActionGroup*>(); group->setExclusive(false); action->setChecked(false); group->setExclusive(true);
-    }
-    m_source->addSeparator();
-    connect(m_source->addAction(text("Refresh")), &QAction::triggered, m_engine, &StreamPublishEngine::refreshSources);
-    refreshModes(config, changed && selected >= 0 && m_sources[selected].kind == StreamVideoSource::Screen);
-    synchronize();
+    refreshModes(config, fallback && selected >= 0 && m_sources[selected].kind == StreamVideoSource::Screen);
+    const auto updated = selection();
+    synchronize(!updated.source.sameSource(config.source) || updated.video.width != config.video.width
+        || updated.video.height != config.video.height || updated.video.fps != config.video.fps);
 }
 
 /* Перестраиваем весь список под блокировкой, чтобы в engine не ушёл промежуточный режим другого источника. */
@@ -437,12 +461,7 @@ void StreamPublishWindow::refreshModes(const StreamPublishConfig& previous, bool
     int sourceIndex = selected(m_source) ? value(m_source).toInt() : -1;
     if (sourceIndex < 0 || sourceIndex >= m_sources.size()) return;
     const auto& source = m_sources[sourceIndex];
-    if (source.kind == StreamVideoSource::Camera) m_modes = source.modes;
-    else if (source.kind == StreamVideoSource::Screen) m_modes = stream_video_screen_modes(source.size);
-    else {
-        for (QSize size : {QSize(1920, 1080), QSize(1280, 720), QSize(640, 360)})
-            for (int fps : {15, 24, 25, 30, 50, 60}) m_modes.append({size, fps});
-    }
+    m_modes = sourceModes(source);
     for (const auto& mode : m_modes) {
         if (option(m_resolution, mode.size)) continue;
         QString label = mode.size.isEmpty() ? text("Original resolution")
@@ -515,7 +534,7 @@ void StreamPublishWindow::apply() {
     if (!m_engine->active()) synchronize(); else updateMenuButtons();
     saveSettings();
 }
-void StreamPublishWindow::synchronize() {
+void StreamPublishWindow::synchronize(bool preview) {
     QScopedValueRollback<bool> updating(m_updating, true); bool active = m_engine->active();
     if (!active) m_buffer->setPositions({});
     m_start->setText(active ? text("Stop stream") : text("Start stream"));
@@ -556,7 +575,7 @@ void StreamPublishWindow::synchronize() {
     m_cursor->setEnabled(!active || (m_engine->running() && !portal));
     m_cursor->setToolTip(portal ? text("Change cursor visibility before starting screen sharing") : QString());
     updateMenuButtons();
-    updatePreview();
+    if (preview) updatePreview();
 }
 
 void StreamPublishWindow::updateMenuButtons() {

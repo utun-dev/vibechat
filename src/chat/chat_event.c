@@ -25,6 +25,13 @@ void chat_event_set_handler(struct UTUN_INSTANCE* inst, chat_event_handler_fn ha
     inst->chat_event_handler = handler;
 }
 
+void chat_event_post_access_changed(struct UTUN_INSTANCE* inst, const char* channel) {
+    if (!inst || inst->destroying || !channel || strlen(channel) != 64) return;
+    char id[64]; memcpy(id, channel, sizeof(id));
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "CHAT post access changed ch=%s", channel);
+    chat_event_post(inst, CHAT_EVT_POST_ACCESS_CHANGED, (const uint8_t*)id, sizeof(id));
+}
+
 void chat_event_message(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t author[32], int initial) {
     uint8_t event[1 + 64 + CHAT_MSG_EVENT_SUFFIX_SIZE] = {0};
     size_t n = channel ? strlen(channel) : 0;
@@ -79,13 +86,13 @@ void chat_event_post(struct UTUN_INSTANCE* inst, int type, const uint8_t* data, 
         [65]="RADIO_CALL", [66]="CALL_PHONE_BUSY", [67]="MSG_UPDATED",
         [69]="NETWORK_STATS", [70]="DEVGROUP_CHANGED", [71]="DEVGROUP_RESULT",
         [77]="CLIPBOARD_RECEIVED", [78]="CLIPBOARD_RESULT",
-        [79]="KANBAN_CHANGED", [80]="KANBAN_RESULT",
+        [79]="KANBAN_CHANGED", [80]="KANBAN_RESULT", [81]="GROUP_LEAVE", [82]="OWN_REVIEW", [83]="POST_ACCESS_CHANGED",
     };
     const char* n = (type >= 1 && type < (int)(sizeof(names) / sizeof(names[0]))) ? names[type] : NULL;
     if (!n) n = "?";
     DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "chat_event: %s(%d) data=%d bytes", n, type, len);
     if (data && len > 0 && type != CHAT_EVT_CLIPBOARD_RECEIVED && type != CHAT_EVT_DEVGROUP_RESULT &&
-        type != CHAT_EVT_LOCAL_INVITE && type != CHAT_EVT_INVITE_LINK_READY && type != CHAT_EVT_KANBAN_RESULT)
+        type != CHAT_EVT_LOCAL_INVITE && type != CHAT_EVT_INVITE_LINK_READY && type != CHAT_EVT_KANBAN_RESULT && type != CHAT_EVT_OWN_REVIEW)
         log_dump(DEBUG_LEVEL_DEBUG, DEBUG_CATEGORY_CHAT, "  ", data, len);
 }
 

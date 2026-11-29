@@ -10,6 +10,7 @@ import android.hardware.SensorManager
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import com.utun.chat.data.HostConfigProvider
+import com.utun.chat.data.HostRadioMembers
 import java.io.File
 
 /** Только host-тест: управляемые Android managers, без устройств/разрешений ОС. */
@@ -57,6 +58,7 @@ open class Context {
     var subscriptionManager: SubscriptionManager? = SubscriptionManager()
     var telephonyManager: TelephonyManager? = TelephonyManager()
     val configProvider = HostConfigProvider()
+    val members = HostRadioMembers()
     val receivers = mutableMapOf<BroadcastReceiver, IntentFilter>()
     var receiverFailures = emptySet<String>()
     var registrationAttempts = 0

@@ -59,10 +59,13 @@ def package():
 
 
 try:
-    for name in ('package_win.sh', 'compiler_runtime.sh', 'runtime_cache.sh', 'build.sh', 'install_deps_win.sh', 'installer/vibechat.iss'):
+    for name in ('package_win.sh', 'compiler_runtime.sh', 'runtime_cache.sh', 'build.sh', 'installer/vibechat.iss'):
         target = gui / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, target)
+    deps_recipe = gui.parent / 'install_deps_win.sh'
+    shutil.copyfile(source.parent / 'install_deps_win.sh', deps_recipe)
+    gui_deps = ['bash', str(deps_recipe), '--gui']
     for name in ('LICENSE', 'LICENSING', 'THIRD_PARTY_NOTICES'):
         write(case / name, 'fixture license\n')
     for name in ('wintun-LICENSE.txt', 'wintun-api-LICENSE.txt'):
@@ -376,21 +379,28 @@ if [[ ${FFMPEG_FAIL:-0} = 1 ]]; then exit 1; fi
     assert 'mingw-w64-ucrt-x86_64-ffmpeg' in installed, 'Clean GUI builds require FFmpeg for video'
     assert 'mingw-w64-ucrt-x86_64-qt6-declarative' not in installed
     pacman_log.write_text('')
-    deps_ready = subprocess.run(['bash', str(gui / 'install_deps_win.sh')], env=environment, text=True, capture_output=True)
+    deps_ready = subprocess.run(gui_deps, env=environment, text=True, capture_output=True)
     assert deps_ready.returncode == 0 and 'установка пропущена' in deps_ready.stdout
     assert pacman_log.read_text().splitlines() == ['-Qq'], 'Ready build environment tried to install packages'
     pacman_log.write_text('')
-    deps_checked = subprocess.run(['bash', str(gui / 'install_deps_win.sh'), '--check'],
+    deps_checked = subprocess.run([*gui_deps, '--check'],
                                   env={**environment, 'PACMAN_FAIL': '-S'}, text=True, capture_output=True)
     assert deps_checked.returncode == 0 and pacman_log.read_text().splitlines() == ['-Qq']
     Path(environment['PACMAN_INSTALLED']).write_text('\n'.join(p for p in installed if p != 'python') + '\n')
     pacman_log.write_text('')
-    alternate_python = subprocess.run(['bash', str(gui / 'install_deps_win.sh'), '--check'],
+    alternate_python = subprocess.run([*gui_deps, '--check'],
                                       env={**environment, 'PACMAN_FAIL': '-S', 'USE_UCRT_PYTHON': '1'},
                                       text=True, capture_output=True)
     assert alternate_python.returncode == 0, alternate_python.stdout + alternate_python.stderr
     assert pacman_log.read_text().splitlines() == ['-Qq'], 'Usable UCRT Python caused package installation'
     assert 'Используется доступный Python 3.9+' in alternate_python.stdout
+    gui_package_prefixes = ('qt6-', 'syntax-highlighting', 'cmake', 'ninja', 'zlib')
+    core_packages = [package for package in installed if not package.removeprefix('mingw-w64-ucrt-x86_64-').startswith(gui_package_prefixes)]
+    Path(environment['PACMAN_INSTALLED']).write_text('\n'.join(core_packages) + '\n')
+    core_check = subprocess.run(['bash', str(deps_recipe), '--check'], env={**environment, 'PACMAN_FAIL': '-S'},
+                               text=True, capture_output=True)
+    assert core_check.returncode == 0, core_check.stdout + core_check.stderr
+    print('PASS: Windows core dependencies are complete without Qt, KSyntaxHighlighting, CMake, Ninja or zlib development files')
     Path(environment['PACMAN_INSTALLED']).write_text('\n'.join(installed) + '\n')
     print('PASS: usable UCRT Python without MSYS python/libtool packages passes the offline dependency check')
     offline_build = subprocess.run(['bash', str(gui / 'build.sh'), '--installer', '-j2'], cwd=gui,
@@ -417,12 +427,12 @@ if [[ ${FFMPEG_FAIL:-0} = 1 ]]; then exit 1; fi
     Path(environment['PACMAN_INSTALLED']).write_text('\n'.join(p for p in installed if p != syntax_package) + '\n')
     before_check = Path(environment['PACMAN_INSTALLED']).read_bytes()
     pacman_log.write_text('')
-    deps_checked = subprocess.run(['bash', str(gui / 'install_deps_win.sh'), '--check'],
+    deps_checked = subprocess.run([*gui_deps, '--check'],
                                   env={**environment, 'PACMAN_FAIL': '-S'}, text=True, capture_output=True)
     assert deps_checked.returncode == 3 and syntax_package in deps_checked.stdout
     assert pacman_log.read_text().splitlines() == ['-Qq'], 'Checking missing packages accessed installation or repositories'
     assert Path(environment['PACMAN_INSTALLED']).read_bytes() == before_check, 'Check-only changed installed packages'
-    deps_missing = subprocess.run(['bash', str(gui / 'install_deps_win.sh')], env=environment, text=True, capture_output=True)
+    deps_missing = subprocess.run(gui_deps, env=environment, text=True, capture_output=True)
     assert deps_missing.returncode == 0 and 'нужно установить: 1.' in deps_missing.stdout and syntax_package in deps_missing.stdout
     assert len(Path(environment['PACMAN_INSTALLED']).read_text().splitlines()) == len(installed)
     print('PASS: missing packages installed once, existing packages untouched; install failure stops before CMake')

@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /* FILE/RW controls: production handlers, durable snapshots in router/event callbacks, no service SQL in loop. */
-#include "test_join_id.h"
+#include "test_membership.h"
 #include "../src/chat/chat_attachment.c"
 #include "../src/db_storage.h"
 #include "test_utils.h"
@@ -125,6 +125,7 @@ int main(void) {
     uint8_t x[32], ed[32], key[32], seed[64], join[64], tree[64], body[MEMBER_JOIN_MSG_SIZE]; struct SC_MYKEYS keys;
     assert(!sc_identity_generate(keys.public_key, keys.private_key, peer_ed, seed));
     assert(!topo_node_sqlite_channel_get(legacy, channel, NULL, 0, NULL, x, ed, NULL) && !topo_node_sqlite_channel_get_priv(legacy, channel, key));
+    assert(!test_admin_admit_member(legacy, channel, key, peer_ed, seed, 1));
     assert(member_sync_build_join_msg(x, ed, peer_ed, keys.public_key, body, sizeof(body)) == MEMBER_JOIN_MSG_SIZE);
     assert(sc_ed25519_sign(seed, body, sizeof(body), join) == SC_OK && !member_sync_sign_join(key, channel, NULL, keys.public_key, peer_ed,
         TEST_JOIN_ID(x, ed, peer_ed, keys.public_key), 1, tree));

@@ -77,9 +77,9 @@ KSyntaxHighlighting возвращает цвета языковых токен�
 Ubuntu/Debian: `sudo apt-get install libkf6syntaxhighlighting-dev` (для Qt 5 — пакет `libkf5syntaxhighlighting-dev`).
 Ubuntu dev-пакет также требует инструменты Qt QML; само приложение связывается только с библиотекой подсветки,
 которая использует уже подключённые Qt Core/Gui/Network.
-В MSYS2 UCRT64 `build.sh` вызывает `install_deps_win.sh`: отсутствующие пакеты компилятора,
-CMake/Ninja, Qt 6, OpenSSL, zlib и `mingw-w64-ucrt-x86_64-syntax-highlighting` устанавливаются
-одним вызовом `pacman -S --needed`. Готовое окружение не требует сети.
+В MSYS2 UCRT64 `tools/chatgui/build.sh` вызывает `tools/install_deps_win.sh --gui`.
+Отсутствующие пакеты компилятора, CMake/Ninja, Qt 6, OpenSSL, zlib и `mingw-w64-ucrt-x86_64-syntax-highlighting`
+устанавливаются одним вызовом `pacman -S --needed`. Готовое окружение не требует сети.
 DLL подсветки и её лицензии попадают в установщик через существующий обход PE-зависимостей.
 
 Проверки: `test_message_text` — разбор, реальные определения C++, многострочное состояние,

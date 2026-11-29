@@ -1,6 +1,8 @@
 /* Проверяем границы автомата на точных wire-пакетах. Включение реализации позволяет
  * задать состояние без копирования private-структур и без подмены очередей/таймеров. */
 #include "../lib/platform_compat.h"
+
+#define TEST_AUX_DATASET 1
 static int fail_random;
 static int join_allowed;
 struct UTUN_INSTANCE;
@@ -441,21 +443,21 @@ static void test_pull_lifecycle(void) {
 /* Сессии и корни двух моделей одного канала не влияют друг на друга. */
 static void test_dataset_isolation(void) {
     struct fixture f; t_init(&f);
-    assert(merkle_sync_register(&f.inst, MT_DATA_FEEDBACK, &t_ops, &f) == 0);
-    assert(merkle_sync_register(&f.inst, MT_DATA_FEEDBACK, &t_ops, &f) < 0);
+    assert(merkle_sync_register(&f.inst, TEST_AUX_DATASET, &t_ops, &f) == 0);
+    assert(merkle_sync_register(&f.inst, TEST_AUX_DATASET, &t_ops, &f) < 0);
     assert(merkle_sync_recompute_path(&f.inst, MT_DATA_MEMBERS, "1001", 0) == 1);
     uint8_t member[32], feedback[32], empty[32] = {0};
     assert(merkle_sync_read_hash(&f.inst, MT_DATA_MEMBERS, "1001", 0, 0, member) == 0);
-    assert(merkle_sync_read_hash(&f.inst, MT_DATA_FEEDBACK, "1001", 0, 0, feedback) == 0);
+    assert(merkle_sync_read_hash(&f.inst, TEST_AUX_DATASET, "1001", 0, 0, feedback) == 0);
     assert(memcmp(member, empty, 32) && !memcmp(feedback, empty, 32));
-    assert(merkle_sync_recompute_path(&f.inst, MT_DATA_FEEDBACK, "1001", 0) == 1);
+    assert(merkle_sync_recompute_path(&f.inst, TEST_AUX_DATASET, "1001", 0) == 1);
     struct ms_session* a = ms_create(f.inst.msync, &f.conn, NULL, MT_DATA_MEMBERS, 1001, MS_EXCHANGE); assert(a);
-    struct ms_session* b = ms_create(f.inst.msync, &f.conn, NULL, MT_DATA_FEEDBACK, 1001, MS_EXCHANGE); assert(b);
+    struct ms_session* b = ms_create(f.inst.msync, &f.conn, NULL, TEST_AUX_DATASET, 1001, MS_EXCHANGE); assert(b);
     assert(a != b && ms_find(f.inst.msync, &f.conn, NULL, MT_DATA_MEMBERS, 1001, MS_EXCHANGE) == a);
     a->state = b->state = MS_SERVE;
-    merkle_sync_changed(&f.inst, MT_DATA_FEEDBACK, "1001");
+    merkle_sync_changed(&f.inst, TEST_AUX_DATASET, "1001");
     assert(!a->dirty && !a->revision && b->dirty && b->revision == 1);
-    merkle_sync_cancel(&f.inst, MT_DATA_FEEDBACK, f.conn.peer_ed25519_pubkey, "1001");
+    merkle_sync_cancel(&f.inst, TEST_AUX_DATASET, f.conn.peer_ed25519_pubkey, "1001");
     assert(f.inst.msync->sessions == a && !a->next);
     merkle_sync_cancel_ns(&f.inst, "1001"); assert(!f.inst.msync->sessions);
     t_destroy(&f);
@@ -537,12 +539,12 @@ static int t_full_page(void* ctx, const char* ns, uint64_t prefix, int av, const
 static void test_full_cursor(void) {
     struct fixture f; t_init(&f);
     struct merkle_sync_data_ops ops = t_ops; ops.get_page = t_full_page;
-    assert(merkle_sync_register(&f.inst, MT_DATA_FEEDBACK, &ops, &f) == 0);
-    struct ms_session* s = ms_create(f.inst.msync, &f.conn, NULL, MT_DATA_FEEDBACK, 1001, MS_EXCHANGE); assert(s);
+    assert(merkle_sync_register(&f.inst, TEST_AUX_DATASET, &ops, &f) == 0);
+    struct ms_session* s = ms_create(f.inst.msync, &f.conn, NULL, TEST_AUX_DATASET, 1001, MS_EXCHANGE); assert(s);
     s->state = MS_SERVE;
     uint8_t query[MS_QUERY_SIZE] = { MT_MAX_LEVEL };
     assert(ms_serve_query(s, 1, query, sizeof(query)) == 0);
-    assert(s->tx->dgram[MS_DATASET_OFF] == MT_DATA_FEEDBACK && s->tx->dgram[MS_HEADER] == 1);
+    assert(s->tx->dgram[MS_DATASET_OFF] == TEST_AUX_DATASET && s->tx->dgram[MS_HEADER] == 1);
     memcpy(query + 10, s->tx->dgram + MS_HEADER + 1, MT_KEY_SIZE); query[9] = 1;
     ms_discard_tx(s);
     assert(ms_serve_query(s, 2, query, sizeof(query)) == 0);
@@ -664,10 +666,10 @@ static void test_receive_only_boundaries(void) {
     struct fixture f; t_init(&f); f.running = 1;
     struct merkle_sync_data_ops ops = t_ops;
     ops.publish_pull = t_publish_pull;
-    assert(merkle_sync_register(&f.inst, MT_DATA_FEEDBACK, &ops, &f) < 0);
+    assert(merkle_sync_register(&f.inst, TEST_AUX_DATASET, &ops, &f) < 0);
     ops.publish_pull = NULL;
     ops.validate_peer = t_authorized; ops.validate_request = t_can_run;
-    assert(merkle_sync_register(&f.inst, MT_DATA_FEEDBACK, &ops, &f) < 0); /* Нужна изолированная загрузка. */
+    assert(merkle_sync_register(&f.inst, TEST_AUX_DATASET, &ops, &f) < 0); /* Нужна изолированная загрузка. */
     ops.begin_pull = t_begin_pull; ops.commit_pull = t_commit_pull; ops.abort_pull = t_abort_pull; ops.stage_page = t_stage_page;
     f.inst.msync->datasets[MT_DATA_MEMBERS].ops = &ops;
     assert(merkle_sync_start(&f.inst, MT_DATA_MEMBERS, &f.conn, "1001", t_done, &f) == 0);

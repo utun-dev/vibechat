@@ -1,5 +1,5 @@
 /* Настоящий router/UDP A ↔ B ↔ C: devgroup E2E, повтор PIN, потеря ACK, NODEINFO и выход. */
-#include "test_join_id.h"
+#include "test_membership.h"
 #include "utun_instance.h"
 #include "chat/chat_core.h"
 #include "chat/chat_devgroup.h"
@@ -123,6 +123,7 @@ static struct UTUN_INSTANCE* create_node(unsigned port) {
 
 /* Все три заранее принятых участника имеют настоящие подписи root/join. */
 static void seed_members(uint8_t channel_x[32], uint8_t channel_ed[32], uint8_t owner_private[32], int count) {
+    assert(!test_copy_group_admissions(nodes, (size_t)count, channel, channel_ed, owner_private));
     for (int dst = 0; dst < count; dst++) for (int author = 0; author < count; author++) {
         uint8_t body[MEMBER_JOIN_MSG_SIZE], join[64], tree[64];
         assert(member_sync_build_join_msg(channel_x, channel_ed, nodes[author]->my_ed25519_pubkey,

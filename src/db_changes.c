@@ -57,15 +57,10 @@ static const struct watched_table watched[] = {
         F(avatar_version) "," HB("avatar_hash",avatar_hash) "," HB("avatar_signature",avatar_signature), 0},
     {"group_policy", "group policy", "lower(hex(@.channel_id))", "lower(hex(@.channel_id))",
         F(version) "," F(all_members) "," H(signature), 0},
-    {"msg_", "chat message", NULL, "lower(hex(@.message_id))",
-        H(message_id) "," H(accepted_key) "," F(timestamp) "," F(ver) "," F(edited_at) "," H(generation) "," F(flags) ","
-        F(delivered_peers) "," F(delivery_chain) ",'local_status'," VALID("@.local_attrs", J("@.local_attrs", "st"))
-        ",'local_attributes_hash',db_changes_hash(@.local_attrs)," F(feedback_snapshot) "," H(author_signature) "," MESSAGE(MSG_BODY), 1},
-    {"archive_msg_", "archived message", NULL, "lower(hex(@.message_id))",
-        H(accepted_key) "," F(timestamp) "," F(ver) "," F(edited_at) "," H(generation) "," H(author_signature) "," MESSAGE(MSG_BODY), 1},
-    {"feedback_", "chat feedback", NULL, "lower(hex(@.record_key))",
-        H(message_id) "," H(author_ed) "," F(ver) ",'data_hex',lower(hex(@.data)),"
-        "'action',CASE @.kind WHEN 1 THEN 'reaction' WHEN 2 THEN 'poll answer' ELSE 'feedback' END," H(signature), 1},
+    {"chat_messages", "chat message", "lower(hex(@.group_id))", "lower(hex(@.message_id))",
+        H(message_id) "," H(author_ed) "," F(created_at) "," F(author_seq) "," F(edited_at) "," F(hidden) "," H(revision) "," MESSAGE(MSG_BODY), 0},
+    {"chat_message_local", "chat message local", "lower(hex(@.group_id))", "lower(hex(@.message_id))",
+        F(flags) "," F(delivered_peers) "," F(delivery_chain) ",'local_status'," VALID("@.local_attrs", J("@.local_attrs", "st")), 0},
     {"member_log", "signed chat block", "lower(hex(@.group_id))", "lower(hex(@.member_id))||'/'||@.seq",
         H(member_id) "," F(seq) "," F(time_us) "," H(scope_id) "," H(grant_id) "," H(prev_hash) "," H(block_hash) "," H(signature) "," F(applied) ","
         "'action',CASE hex(substr(@.body,1,1)) WHEN '01' THEN 'message creation' WHEN '02' THEN 'feedback' WHEN '03' THEN 'message edit'"
@@ -76,15 +71,6 @@ static const struct watched_table watched[] = {
     {"member_faults", "chat fork proof", "lower(hex(@.group_id))", "lower(hex(@.member_id))",
         H(member_id) "," F(seq) ",'first_hash',db_changes_hash(@.first_wire),'second_hash',db_changes_hash(@.second_wire),"
         "'first_signature',lower(hex(substr(@.first_wire,-64))),'second_signature',lower(hex(substr(@.second_wire,-64)))", 0},
-    {"chat_seals", "chat seal", "lower(hex(@.group_id))", "lower(hex(@.id))",
-        "'member_id',lower(hex(substr(@.wire,50,32))),'grant_id',lower(hex(substr(@.wire,82,32))),"
-        "'checkpoint',lower(hex(substr(@.wire,114,8))),'hash',lower(hex(substr(@.wire,122,32))),"
-        "'previous',lower(hex(substr(@.wire,154,32))),'signature',lower(hex(substr(@.wire,-64)))", 0},
-    {"chat_seal_anchors", "chat seal checkpoint", "lower(hex(@.group_id))", "lower(hex(@.seal_id))",
-        F(seq) "," H(hash), 0},
-    {"chat_seal_evidence", "chat seal evidence", "lower(hex(@.group_id))", "lower(hex(@.seal_id))||'/'||@.seq",
-        F(seq) ",'member_id',lower(hex(substr(@.wire,49,32))),'hash',db_changes_hash(@.wire),"
-        "'signature',lower(hex(substr(@.wire,-64)))", 0},
     {"kanban_ops", "kanban operation", "lower(hex(@.group_id))", "lower(hex(@.id))",
         H(author) "," F(time) "," H(generation) "," F(entity) "," F(active) ","
         "'action'," VALID("@.body", J("@.body", "action")) ",'details',"
@@ -325,13 +311,15 @@ static const char* action(sqlite3_stmt* st) {
     if (!strcmp(kind, "invitation")) return insert ? "Invitation added" : remove ? "Invitation removed" : "Invitation updated";
     if (!strcmp(kind, "chat message")) {
         if (insert) return "Chat message added to history";
-        if (remove) return sqlite3_column_int(st, 16) ? "Chat message moved out of active history" : "Chat message removed from history";
+        if (remove) return "Chat message removed from history";
         if (sqlite3_column_int(st, 13)) return "Chat message edited in history";
-        if (sqlite3_column_int(st, 14)) return "Chat message delivery confirmed";
         return "Chat message state changed";
     }
-    if (!strcmp(kind, "archived message")) return insert ? "Chat message archived" : remove ? "Archived message removed" : "Archived message updated";
-    if (!strcmp(kind, "chat feedback")) return insert ? "Chat feedback added" : remove ? "Chat feedback removed" : "Chat feedback updated";
+    if (!strcmp(kind, "chat message local")) {
+        if (insert) return "Chat message local state created";
+        if (remove) return "Chat message local state removed";
+        return sqlite3_column_int(st, 14) ? "Chat message delivery confirmed" : "Chat message local state updated";
+    }
     if (!strcmp(kind, "kanban operation")) {
         if (remove) return "Kanban operation removed";
         if (!insert) return sqlite3_column_int(st, 15) ? "Kanban operation activated" : "Kanban operation deactivated";
@@ -353,10 +341,6 @@ static const char* action(sqlite3_stmt* st) {
         return "Signed chat block saved";
     }
     if (!strcmp(kind, "chat fork proof")) return insert ? "Chat fork proof saved" : remove ? "Chat fork proof removed" : "Chat fork proof updated";
-    if (!strcmp(kind, "chat seal")) return insert ? "Chat seal saved" : remove ? "Chat seal removed" : "Chat seal updated";
-    if (!strcmp(kind, "chat seal checkpoint"))
-        return insert ? "Chat seal checkpoint confirmed" : remove ? "Chat seal checkpoint removed" : "Chat seal checkpoint updated";
-    if (!strcmp(kind, "chat seal evidence")) return insert ? "Chat seal evidence saved" : remove ? "Chat seal evidence removed" : "Chat seal evidence updated";
     if (!strcmp(kind, "group policy")) return insert ? "Group policy saved" : remove ? "Group policy removed" : "Group policy updated";
     return insert ? "Group added" : remove ? "Group removed" : "Group record updated";
 }
@@ -414,10 +398,8 @@ static int emit(struct db_changes* state, sqlite3_int64 batch) {
         " OR json_extract(a.old,'$.profile_signature') IS NOT json_extract(z.new,'$.profile_signature'),"
         " json_extract(a.old,'$.connected') IS NOT json_extract(z.new,'$.connected'),"
         " json_extract(a.old,'$.payload_hash') IS NOT json_extract(z.new,'$.payload_hash')"
-        " OR json_extract(a.old,'$.ver') IS NOT json_extract(z.new,'$.ver'),"
-        " json_extract(a.old,'$.delivered_peers') < json_extract(z.new,'$.delivered_peers'),json_extract(z.new,'$.active'),"
-        " a.kind='chat message' AND z.new IS NULL AND EXISTS(SELECT 1 FROM " AUDIT "." QUEUE " x"
-        " WHERE x.batch=a.batch AND x.kind='archived message' AND x.ch=a.ch AND x.record=a.record AND x.new IS NOT NULL)"
+        " OR json_extract(a.old,'$.revision') IS NOT json_extract(z.new,'$.revision'),"
+        " json_extract(a.old,'$.delivered_peers') < json_extract(z.new,'$.delivered_peers'),json_extract(z.new,'$.active')"
         " FROM groups g JOIN " AUDIT "." QUEUE " a ON a.id=g.first JOIN " AUDIT "." QUEUE " z ON z.id=g.last"
         " WHERE a.old IS NOT z.new ORDER BY a.id";
     static const char detail_query[] =

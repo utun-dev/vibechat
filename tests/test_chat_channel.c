@@ -412,7 +412,7 @@ static void sql_regressions(struct UTUN_INSTANCE* inst) {
     }
     const char* exec[] = {"BEGIN IMMEDIATE /* channel creation */", "SAVEPOINT channel_put", "CREATE TABLE \"peers_",
         "CREATE INDEX \"idx_peers_",
-        "CREATE TABLE \"feedback_", "RELEASE channel_put", "COMMIT /* channel creation */"};
+        "RELEASE channel_put", "COMMIT /* channel creation */"};
     for (unsigned i = 0; i < sizeof(exec) / sizeof(exec[0]); i++) {
         sql_prefix = exec[i]; sql_suffix = i == 3 ? "_storage\"" : NULL;
         sql_fault = Q_EXEC; refused(inst, "SQL transaction/schema refusal"); retry(inst); cases++;

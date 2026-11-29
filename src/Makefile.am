@@ -61,6 +61,15 @@ group_sources = \
 	attachments/download.h \
 	attachments/recovery.c \
 	attachments/recovery.h \
+	group/admin_log.c \
+	group/admin_log.h \
+	group/admin_log_proof.c \
+	group/admin_log_receive.c \
+	group/admin_log_receive.h \
+	group/admin_log_store.c \
+	group/admin_state.c \
+	group/admin_state.h \
+	group/admin_replay.c group/admin_replay.h \
 	group/member_log.c \
 	group/member_log.h \
 	group/group_protocol.c \
@@ -245,8 +254,10 @@ utun_CORE_SOURCES = \
 	chat/chat_log.c \
 	chat/chat_log_view.c chat/chat_log_index.c \
 	chat/chat_log_effects.c \
+	chat/chat_recovery.c \
 	chat/chat_log_sync.c \
 	chat/chat_log.h \
+	chat/chat_recovery.h \
 	chat/chat_log_priv.h \
 	chat/chat_feedback.c \
 	chat/chat_feedback.h \
@@ -278,6 +289,8 @@ utun_CORE_SOURCES = \
 	chat/chat_sync_sql.c \
 	chat/chat_sync_sql.h \
 	chat/chat_admin.c \
+	chat/chat_admin_sync.c chat/chat_admin_sync.h \
+	chat/chat_leave.c chat/chat_leave.h \
 	chat/chat_join.c \
 	chat/chat_join_port.c \
 	chat/chat_join_port.h \
@@ -503,8 +516,10 @@ libutun_a_SOURCES = \
 	chat/chat_log.c \
 	chat/chat_log_view.c chat/chat_log_index.c \
 	chat/chat_log_effects.c \
+	chat/chat_recovery.c \
 	chat/chat_log_sync.c \
 	chat/chat_log.h \
+	chat/chat_recovery.h \
 	chat/chat_log_priv.h \
 	chat/chat_feedback.c \
 	chat/chat_feedback.h \
@@ -535,6 +550,8 @@ libutun_a_SOURCES = \
 	chat/chat_sync_sql.c \
 	chat/chat_sync_sql.h \
 	chat/chat_admin.c \
+	chat/chat_admin_sync.c chat/chat_admin_sync.h \
+	chat/chat_leave.c chat/chat_leave.h \
 	chat/chat_join.c \
 	chat/chat_join_port.c \
 	chat/chat_join_port.h \

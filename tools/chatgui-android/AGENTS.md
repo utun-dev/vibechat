@@ -156,11 +156,13 @@ bash tools/chatgui-android/prepare_build.sh --sdk ~/Android/Sdk --jobs 4
 ./build.sh --release noinstall # clean + сборка подписанного релизного APK
 ./build_release.sh      # clean + подписанный релиз + установка на все подключённые устройства
 ./build_release.sh <SN> # то же, установка на конкретный девайс
-./publish_release.sh    # clean + подписанный релиз, версионная APK-ссылка в html/index.html и публикация на vc@vc
+./publish_release.sh    # публикация готового APK через FTPS и обновление APK-ссылки в html/index.html
 ```
 
 Обычный `./build.sh` собирает Debug с отладочной подписью. Для обновления установленного Release
 использовать `./build.sh --release <SN>` или `./build_release.sh <SN>` с тем же релизным ключом.
+Подробности подготовки native-зависимостей сохраняются в `prepare_android.log`, а сборки APK
+в `build_android_debug.log` или `build_android_release.log`. При ошибке скрипт показывает последние 40 строк лога соответствующего этапа.
 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` означает несовпадение подписей; `adb install -r` не заменяет подпись.
 Если на подключённых устройствах установлены разные варианты, обновлять их отдельно с `--release` или без него.
 
@@ -175,6 +177,9 @@ bash tools/chatgui-android/prepare_build.sh --sdk ~/Android/Sdk --jobs 4
 Прямой вызов `./gradlew :app:assembleRelease` также подписывает APK этим ключом;
 без настроек подписи release завершается ошибкой. Debug не требует релизного ключа.
 `./build.sh --release <SN>` собирает и устанавливает релиз на выбранное устройство.
+Для публикации готового релиза `publish_release.sh` берёт версию из `output-metadata.json`.
+Требуются Python 3, curl и локальный `ftp.txt` в корне репозитория. Части APK сохраняются
+в игнорируемом Git каталоге `html/file-parts/`; ссылка на главной обновляется после загрузки.
 
 ### APK (Android)
 

@@ -50,7 +50,8 @@ fun CreatePollDialog(onDismiss: () -> Unit, onCreate: (String, List<String>, Boo
  * Пока снимок poll отсутствует, показывается placeholder; нажатие с готовым poll открывает выбор/ответы участников. */
 @Composable
 fun PollMessageBubble(message: Message, onVote: (Message, List<Int>, String) -> Unit, authorName: (String) -> String,
-                      footer: @Composable () -> Unit = {}, header: @Composable () -> Unit = {}, onMenu: (() -> Unit)? = null) {
+                      footer: @Composable () -> Unit = {}, header: @Composable () -> Unit = {}, onMenu: (() -> Unit)? = null,
+                      onLoadAnswers: (Message, String) -> Unit = { _, _ -> }, onObserveAnswers: (String, Boolean) -> Unit = { _, _ -> }) {
     var showVote by rememberSaveable(message.messageId) { mutableStateOf(false) }
     val poll = message.feedback?.poll
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
@@ -81,7 +82,7 @@ fun PollMessageBubble(message: Message, onVote: (Message, List<Int>, String) -> 
             }
         }
     }
-    if (showVote && poll != null) PollVoteDialog(message, poll, { showVote = false }, onVote, authorName)
+    if (showVote && poll != null) PollVoteDialog(message, poll, { showVote = false }, onVote, authorName, onLoadAnswers, onObserveAnswers)
 }
 
 /** Локальный draft сохраняется по messageId, новые счётчики poll не перезаписывают редактируемый выбор.
@@ -89,7 +90,12 @@ fun PollMessageBubble(message: Message, onVote: (Message, List<Int>, String) -> 
  * и проверяет публикуемые байты; пустой выбор/текст снимает голос. onVote ставит команду, затем диалог закрывается. */
 @Composable
 internal fun PollVoteDialog(message: Message, poll: PollState, onDismiss: () -> Unit,
-                           onVote: (Message, List<Int>, String) -> Unit, authorName: (String) -> String) {
+                           onVote: (Message, List<Int>, String) -> Unit, authorName: (String) -> String,
+                           onLoadAnswers: (Message, String) -> Unit, onObserveAnswers: (String, Boolean) -> Unit) {
+    DisposableEffect(message.messageId) {
+        onObserveAnswers(message.messageId, true)
+        onDispose { onObserveAnswers(message.messageId, false) }
+    }
     var selected by rememberSaveable(message.messageId) { mutableStateOf(ArrayList(poll.myChoices)) }
     var custom by rememberSaveable(message.messageId) { mutableStateOf(poll.myCustom) }
     var customSelected by rememberSaveable(message.messageId) { mutableStateOf(!poll.multiple && custom.isNotEmpty()) }
@@ -123,6 +129,9 @@ internal fun PollVoteDialog(message: Message, poll: PollState, onDismiss: () -> 
                 val parts = answer.choices.mapNotNull { id -> poll.options.find { it.id == id }?.text } +
                     listOfNotNull(answer.custom.takeIf { it.isNotEmpty() })
                 Text("${authorName(answer.authorId)}: ${parts.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
+            }
+            if (poll.nextAnswer.isNotEmpty()) {
+                TextButton(onClick = { onLoadAnswers(message, poll.nextAnswer) }) { Text(stringResource(R.string.poll_more_answers)) }
             }
         } },
         confirmButton = { TextButton(enabled = valid, onClick = {

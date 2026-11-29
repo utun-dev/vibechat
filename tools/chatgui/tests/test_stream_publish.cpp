@@ -51,7 +51,6 @@ extern "C" {
 #endif
 }
 #ifdef HAVE_STREAM_CAPTURE
-#include <QWindowCapture>
 #include <QVideoWidget>
 #include <QVideoSink>
 #include <QVideoFrame>
@@ -1599,14 +1598,49 @@ private slots:
 #endif
     }
 
-    void screenAndWindowCapture() {
+    void defaultSourceSelection_data() {
+        QTest::addColumn<int>("kind");
+        QTest::addColumn<QByteArray>("savedId");
+        QTest::addColumn<QByteArray>("expected");
+        QTest::newRow("first available") << int(StreamVideoSource::Camera) << QByteArray() << QByteArray("fixture-red");
+        QTest::newRow("saved source") << int(StreamVideoSource::Screen) << QByteArray("fixture-screen") << QByteArray("fixture-screen");
+        QTest::newRow("unavailable modes") << int(StreamVideoSource::Camera) << QByteArray("fixture-no-modes") << QByteArray("fixture-red");
+        QTest::newRow("retired window") << 2 << QByteArray("old") << QByteArray("fixture-red");
+    }
+    void defaultSourceSelection() {
+#ifdef HAVE_STREAM_CAPTURE
+        QFETCH(int, kind); QFETCH(QByteArray, savedId); QFETCH(QByteArray, expected);
+        qputenv("UTUN_STREAM_CAPTURE_FIXTURE", "source-defaults");
+        auto reset = qScopeGuard([] { qunsetenv("UTUN_STREAM_CAPTURE_FIXTURE"); });
+        const auto settings = QJsonDocument(QJsonObject{{"source_kind", kind}, {"source_id", QString::fromLatin1(savedId.toBase64())},
+            {"width", 640}, {"height", 360}, {"fps", 15}}).toJson(QJsonDocument::Compact);
+        StreamPublishEngine engine;
+        for (int open = 0; open < 2; ++open) {
+            StreamPublishWindow controls(&engine, channel, nullptr, QString::fromUtf8(settings));
+            auto* sources = menu(controls, "streamVideoSource");
+            QTRY_COMPARE_WITH_TIMEOUT(choices(sources).size(), 5, 4000);
+            QVERIFY(!choices(sources).front()->isEnabled());
+            const auto selection = chosen(sources);
+            QVERIFY(selection.isValid());
+            QCOMPARE(engine.sources().at(selection.toInt()).id, expected);
+            if (expected == savedId) {
+                QCOMPARE(chosen(menu(controls, "streamVideoResolution")).toSize(), QSize(640, 360));
+                QCOMPARE(chosen(menu(controls, "streamVideoFps")).toInt(), 15);
+            }
+        }
+#else
+        QSKIP("Qt capture unavailable");
+#endif
+    }
+
+    void screenCapture() {
 #if defined(HAVE_STREAM_CAPTURE) && defined(TEST_NULL_AUDIO)
-        if (!qEnvironmentVariableIsSet("UTUN_TEST_SCREEN_CAPTURE")) QSKIP("Real screen/window capture runs separately under Xvfb");
+        if (!qEnvironmentVariableIsSet("UTUN_TEST_SCREEN_CAPTURE")) QSKIP("Real display capture runs separately under Xvfb");
         auto* sound = SoundManager::instance(); QVERIFY(sound->init());
         QLabel pattern("Desktop capture test"); pattern.setWindowTitle("UTUN capture fixture"); pattern.resize(320, 180);
         pattern.setStyleSheet("background: #c04020; color: white; font-size: 20px;"); pattern.show(); QTest::qWait(100);
 #ifdef UTUN_STREAM_X11_CURSOR
-        // Xvfb без WM: объявляем окно fixture через штатный EWMH-каталог, который читает Qt в дочернем процессе.
+        // Xvfb без WM: добавляем окно в EWMH-каталог, чтобы проверить его отсутствие среди источников.
         auto* native = qGuiApp->nativeInterface<QNativeInterface::QX11Application>(); QVERIFY(native);
         Display* display = native->display(); const Window root = XDefaultRootWindow(display);
         const Atom clients = XInternAtom(display, "_NET_CLIENT_LIST", False);
@@ -1629,6 +1663,10 @@ private slots:
             [&engine](uint64_t generation) { engine.answerSoftwareEncoding(generation, true); });
         StreamPublishConfig config; config.video.width = 640; config.video.height = 360; config.video.fps = 15;
         for (const auto& source : engine.sources()) if (source.kind == StreamVideoSource::Screen) { config.source = source; break; }
+        const auto sources = engine.sources();
+        QVERIFY(std::none_of(sources.cbegin(), sources.cend(), [&pattern](const auto& source) {
+            return source.name == pattern.windowTitle();
+        }));
         QVERIFY(!config.source.id.isEmpty());
         QSignalSpy errors(&engine, &StreamPublishEngine::errorOccurred);
         QVERIFY(engine.start(channel, config));
@@ -1724,22 +1762,6 @@ private slots:
             QTest::qWait(1);
         }
         QVERIFY(restored);
-#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
-        bool foundWindow = false;
-        QTRY_VERIFY_WITH_TIMEOUT(([&] {
-            for (const auto& source : engine.sources()) if (source.kind == StreamVideoSource::Window && source.name == pattern.windowTitle()) {
-                next.source = source; foundWindow = true; break;
-            }
-            return foundWindow;
-        })(), 5000);
-        QVERIFY(engine.reconfigure(next)); bool window = false;
-        elapsed.restart(); while (!window && elapsed.elapsed() < 5000) {
-            if (gui_stream_pull(202, out, 0, true, 60000000) && out.kind == StreamRecordKind::Video
-                && out.format.revision > workingRevision) window = true;
-            QTest::qWait(1);
-        }
-        QVERIFY(window);
-#endif
         QVERIFY(errors.isEmpty()); failAudioEncoding = true;
         QTRY_VERIFY(!engine.running()); QTRY_COMPARE(errors.size(), 1);
         QTRY_VERIFY_WITH_TIMEOUT(engine.captureReleased(), 2000);

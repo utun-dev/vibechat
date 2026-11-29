@@ -109,10 +109,12 @@ def cmd_channels():
 def cmd_members(ch_id):
     _req("members", ch=ch_id)
 
-def cmd_messages(ch_id, count=None):
+def cmd_messages(ch_id, count=None, before=None):
     params = {"ch": ch_id}
     if count:
         params["count"] = int(count)
+    if before:
+        params["before"] = before
     _req("messages", **params)
 
 def cmd_send(ch_id, text):
@@ -134,9 +136,9 @@ def cmd_invite_nodes(ch_id):
     _req("invite_nodes", ch=ch_id)
 
 def cmd_group_policy(args):
-    if len(args) < 2 or len(args) > 4 or args[1] not in ("admins", "all"):
-        _die("usage: group_policy <ch_id> <admins|all> [preview_token [keep_id,keep_id,...]]")
-    params = {"ch": args[0], "all_members": int(args[1] == "all")}
+    if len(args) < 2 or len(args) > 4 or args[1] not in ("admins", "verified", "all"):
+        _die("usage: group_policy <ch_id> <admins|verified> [preview_token]; Kanban: <admins|all> [preview_token [keep_id,...]]")
+    params = {"ch": args[0], "all_members": int(args[1] != "admins")}
     if len(args) >= 3:
         params["token"] = args[2]
     params["keep"] = json.dumps(args[3].split(",") if len(args) == 4 and args[3] else [])
@@ -308,7 +310,7 @@ def main():
             if len(args) not in (2, 3): _die('usage: group_info <ch_id> [\'{"name":"Group","ver":2,...}\']')
             _req("group_info", ch=args[1], **({"description": args[2]} if len(args) == 3 else {}))
         elif cmd == "members":         cmd_members(*args[1:2] if len(args) > 1 else (_die("usage: members <ch_id>"),))
-        elif cmd in ("messages","msgs"): cmd_messages(*args[1:3] if len(args) > 1 else (_die("usage: messages <ch_id> [count]"),))
+        elif cmd in ("messages","msgs"): cmd_messages(*args[1:4] if len(args) > 1 else (_die("usage: messages <ch_id> [count] [before]"),))
         elif cmd == "send":            cmd_send(*args[1:3] if len(args) > 2 else (_die("usage: send <ch_id> <text>"),))
         elif cmd == "attach":
             if len(args) < 3:

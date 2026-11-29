@@ -59,6 +59,7 @@ bool UtunNode::start(const QString& configPath) {
     m_configPath = configPath;
     m_startupConfigFailed = false;
     m_startupDatabaseIncompatible = false;
+    m_startupIdentityCompromised = false;
     m_stop = false;
     m_stopping = false;
     { std::lock_guard<std::mutex> guard(m_guiStopMutex); m_guiDetached = false; }
@@ -337,6 +338,7 @@ void UtunNode::runLoop(std::promise<QString> startup) {
     while (!database.ready && !m_stop) uasync_poll(ua, 50);
     if (!database.ready || database.result.status) {
         m_startupDatabaseIncompatible = inst->database_incompatible;
+        m_startupIdentityCompromised = inst->identity_compromised;
         failed(!database.ready ? QStringLiteral("Startup cancelled") : QString::fromUtf8(inst->database_error)); return;
     }
 

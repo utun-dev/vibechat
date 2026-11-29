@@ -28,6 +28,7 @@ extern "C" {
     #define ERR_AGAIN WSAEWOULDBLOCK
     #define ERR_NOBUFS WSAENOBUFS
     #define ERR_INTR WSAEINTR
+    #define ERR_CONNABORTED WSAECONNABORTED
     
 #else
     // POSIX systems
@@ -47,6 +48,7 @@ extern "C" {
     #define ERR_AGAIN EAGAIN
     #define ERR_NOBUFS ENOBUFS
     #define ERR_INTR EINTR
+    #define ERR_CONNABORTED ECONNABORTED
 #endif
 
 // POSIX: 0 без системной инициализации. Windows: WSAStartup при первом init, счётчик вложенности; 0 / -1.

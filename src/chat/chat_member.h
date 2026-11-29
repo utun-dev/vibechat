@@ -8,7 +8,7 @@
  * Все вызовы — в uasync-потоке. ch_id — публичный Ed25519 группы в строчном HEX.
  * В список входят self,placeholders и deleted;deleted показывается offline,self обычно online.
  *
- * Формат на проводе (ручная сериализация, фиксированный размер 313 байт):
+ * Формат на проводе (ручная сериализация, фиксированный размер 314 байт):
  *   [0]     online    uint8_t
  *   [1]     is_self   uint8_t
  *   [2]    flags     uint8_t     0x01=supernode 0x02=admin 0x04=moder 0x08=deleted 0x10=radio 0x20=local radio mute
@@ -24,13 +24,14 @@
  *   [175] node_type uint8_t, вычисленный тип узла из peers
  *   [176] conn_presence uint8_t, известные виды подключения NCONN_*
  *   [177] conn_up uint8_t, работающие виды подключения NCONN_*
+ *   [178-179] intermediaries uint16_t LE, число посредников выбранного пути
  *   [180-211] devgroup Ed25519 public key, нули — без группы
  *   [212-275] devgroup_name UTF-8 char[64], NUL-padded
  *   [276] protocol_state: 0 неизвестно, 1 совместимо, 2 несовместимо
  *   [277-278] protocol_local uint16_t LE
  *   [279-280] protocol_remote uint16_t LE
- *   [281-312] ed25519 полный адрес участника, 32 байта
- *   [178-179] intermediaries uint16_t LE, число посредников выбранного пути
+ *   [281] client_type uint8_t, CLIENT_TYPE_* или 255 без подписанного снимка
+ *   [282-313] ed25519 полный адрес участника, 32 байта
  */
 
 #ifndef CHAT_MEMBER_H
@@ -55,14 +56,15 @@ extern "C" {
 #define CHAT_MEMBER_FLAG_PHONE_KNOWN 0x40 /* опубликовано состояние телефонной занятости */
 #define CHAT_MEMBER_FLAG_PHONE_BUSY  0x80 /* занят звонком; цвет трубки в интерфейсе */
 
-#define CHAT_MEMBER_DISPLAY_SIZE 313
+#define CHAT_MEMBER_DISPLAY_SIZE 314
 #define CHAT_MEMBER_ONLINE_OFF 0
 #define CHAT_MEMBER_SELF_OFF 1
 #define CHAT_MEMBER_FLAGS_OFF 2
 #define CHAT_MEMBER_DEVGROUP_OFF 180
 #define CHAT_MEMBER_DEVGROUP_NAME_OFF 212
 #define CHAT_MEMBER_PROTOCOL_STATE_OFF 276
-#define CHAT_MEMBER_ED_OFF 281
+#define CHAT_MEMBER_CLIENT_TYPE_OFF 281
+#define CHAT_MEMBER_ED_OFF 282
 
 /* Legacy синхронный доступ для ещё не перенесённых SQL/CLI-путей, не frontend trampoline.
  * Снять полный список:0 — успех,-1 — ошибка/более65535 записей. Обязательные out/count сбрасываются в NULL/0.
@@ -95,6 +97,7 @@ struct chat_member_display {
     uint8_t  storage_role;   /* source=0,не deleted,adm_tags.storage=yes и64-байтовая подпись owner-блока;доверие записи — у member_sync. */
     uint8_t  verified;        /* административное подтверждение участника */
     uint8_t  node_type;       /* классификация узла, не состояние маршрута */
+    uint8_t  client_type;     /* CLIENT_TYPE_* из подписанного снимка или локального instance; UINT8_MAX — неизвестно. */
     uint8_t  conn_presence;   /* известные виды подключения NCONN_* */
     uint8_t  conn_up;         /* работающие виды подключения NCONN_* */
     uint16_t protocol_local, protocol_remote; /* версии протокола группы */
@@ -104,7 +107,7 @@ struct chat_member_display {
 
 /* Uasync: добавить/заменить live-поля собственного SQL-снимка, без обращения к БД.
  * inst/ch/member обязательны, полный Ed25519 находится в member->ed25519; 0/-1 при неверных аргументах.
- * Имя/роли/аватар/тип/NAT/devgroup не меняются; повторный вызов обновляет маршрут/RTT/рацию/телефон/протокол. */
+ * Повторный вызов обновляет маршрут/RTT/рацию/телефон/протокол и тип собственного устройства. */
 int chat_member_apply_live(struct UTUN_INSTANCE* inst, const char* ch, struct chat_member_display* member);
 
 /* Копирование снимка: src/dst обязательны,caller обеспечивает размеры.

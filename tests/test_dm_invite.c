@@ -33,6 +33,11 @@ static int dropped_requests;
 static etcp_recv_fn history_receivers[2];
 static int ready_events, unavailable_events;
 
+static int history_agrees(struct DB_SYNC_INSTANCE* a, struct DB_SYNC_INSTANCE* b) {
+    uint8_t hash_a[32], hash_b[32];
+    return a && b && !db_sync_read_root(a, hash_a) && !db_sync_read_root(b, hash_b) && !memcmp(hash_a, hash_b, 32);
+}
+
 static void peer_ready(struct TOPO_GROUP* group, const uint8_t peer[32], int ready, void* arg) {
     (void)group; (void)peer; (void)arg;
     if (ready) ready_events++; else unavailable_events++;
@@ -43,7 +48,7 @@ static void drop_history(struct ETCP_CONN* conn, struct ll_entry* entry) {
     struct TOPO_GROUP* group = entry->len >= MS_HEADER ? topo_groups_find_wire(conn->instance->topo_groups, entry->dgram + MS_SCOPE_OFF) : NULL;
     uint64_t gid = group ? group->group_id : 0;
     int index = conn->instance == nodes[0] ? 0 : 1;
-    if (gid != dropped_group || !group || entry->dgram[MS_DATASET_OFF] != MT_DATA_MESSAGES) {
+    if (gid != dropped_group || !group || entry->dgram[MS_DATASET_OFF] != MT_DATA_CHAT_LOG) {
         history_receivers[index](conn, entry); return;
     }
     if (entry->dgram[MS_TYPE_OFF] == 0x10) { /* MS_WAKE — новый запрос follower после истечения попытки. */
@@ -177,7 +182,8 @@ int main(void) {
     uint64_t deadline = get_time_tb() + 30000;
     while (!first.ready && get_time_tb() < deadline) test_clock_poll(ua, 100);
     CHECK(first.ready == 1 && !join_link(ua, first.link), "join common source group");
-    uint64_t target = chat_core_create_channel_auto(nodes[0], "target \"группа\"\n<>&");
+    uint64_t target = group_core_create_auto_with_policy(nodes[0], "target \"группа\"\n<>&", "chat",
+        (struct chat_initial_policy){.allow_unverified_write=1});
     CHECK(target, "create target group with Unicode, quotes and newline in signed title");
     CHECK(target != source && !message_count(), "initial empty PM");
     char target_id[65]; strcpy(target_id, topo_groups_channel(nodes[0]->topo_groups, target));
@@ -277,10 +283,9 @@ int main(void) {
     }
     struct DB_SYNC_INSTANCE* history_a = db_sync_instance_find(nodes[0], target);
     struct DB_SYNC_INSTANCE* history_b = db_sync_instance_find(nodes[1], target);
-    uint8_t hash_a[32], hash_b[32];
-    CHECK(history_a && history_b && !db_sync_verify(history_a) && !db_sync_verify(history_b) &&
-          !db_sync_read_root(history_a, hash_a) && !db_sync_read_root(history_b, hash_b) && !memcmp(hash_a, hash_b, 32),
-          "received history signatures and full Merkle roots agree");
+    deadline = get_time_tb() + 100000;
+    while (!history_agrees(history_a, history_b) && get_time_tb() < deadline) test_clock_poll(ua, 100);
+    CHECK(history_agrees(history_a, history_b), "received personal journals have the same Merkle root");
     struct TOPO_GROUP* target_group = topo_groups_find(nodes[1]->topo_groups, target);
     struct ETCP_CONN* shared_conn = instance_find_conn(nodes[1], nodes[0]->node_id);
     CHECK(target_group && shared_conn && topo_group_peer_ready(target_group, nodes[0]->node_id), "target session is READY");

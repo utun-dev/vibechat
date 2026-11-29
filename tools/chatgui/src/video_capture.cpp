@@ -44,7 +44,7 @@ struct VideoCapture::Session : QObject {
                 if (!reader.read(*socket, [this](quint8 type, quint64 revision, QDataStream& in) { return receive(type, revision, in); }))
                     fail(QStringLiteral("Invalid capture worker response"));
             });
-            if (retiring) send(packet(Quit, generation));
+            if (stopping || retiring) send(packet(Quit, generation));
             else {
                 send(packet(Buffer, 0, [this](QDataStream& out) {
                     out << buffer.name() << quint32(usage == Usage::Stream ? MaxFrameBytes : FrameBytes);
@@ -101,11 +101,16 @@ struct VideoCapture::Session : QObject {
                 stopAt = 0;
                 forced = true;
                 if (!stopping && !retiring) fail(QStringLiteral("Capture did not stop")); else process.kill();
-            } else if (!stopping && !retiring && !failureReported && ((phase != "idle" && now - progressAt >= 5000000)
-                       || (enabled && kind == VideoCaptureKind::Camera && now - frameAt >= 5000000))) {
-                DEBUG_ERROR(DEBUG_CATEGORY_VIDEO, "camera stalled generation=%llu phase=%s operation_age_us=%lld frame_age_us=%lld",
-                    (unsigned long long)generation, qPrintable(phase), (long long)(now - progressAt), (long long)(now - frameAt));
-                fail(QStringLiteral("Camera stopped responding"));
+            } else if (!stopping && !retiring && !failureReported) {
+                const bool frameTimeout = enabled && kind == VideoCaptureKind::Camera && now - frameAt >= 5000000;
+                if (frameTimeout || (phase != "idle" && now - progressAt >= 5000000)) {
+                    DEBUG_ERROR(DEBUG_CATEGORY_VIDEO,
+                        "capture stalled generation=%llu kind=%u device=%s phase=%s operation_age_us=%lld frame_age_us=%lld",
+                        (unsigned long long)generation, unsigned(kind), device.constData(), qPrintable(phase),
+                        (long long)(now - progressAt), (long long)(now - frameAt));
+                    fail(kind == VideoCaptureKind::Camera ? QStringLiteral("Camera stopped responding")
+                        : QStringLiteral("Video capture stopped responding"));
+                }
             }
         });
         // При выходе приложения не вызываем деструктор живого QProcess: он синхронно ждёт child.
@@ -150,7 +155,7 @@ struct VideoCapture::Session : QObject {
         const auto [active, id, w, h, rate, nextKind, showCursor] = config;
         if (stopping) { DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "capture configure refused while process is closing"); return; }
         if (!(usage == Usage::Stream ? validStreamSize(w, h) : validSize(w, h)) || rate < 1 || rate > 60
-            || quint8(nextKind) > quint8(VideoCaptureKind::Window) || (usage == Usage::Call && nextKind != VideoCaptureKind::Camera)) {
+            || quint8(nextKind) > quint8(VideoCaptureKind::Screen) || (usage == Usage::Call && nextKind != VideoCaptureKind::Camera)) {
             fail(QStringLiteral("Invalid capture source/size/frame rate")); return;
         }
         if (enabled == active && device == id && width == w && height == h && fps == rate
@@ -197,7 +202,7 @@ struct VideoCapture::Session : QObject {
             for (quint32 i = 0; i < count; ++i) {
                 VideoCaptureDevice device; quint32 modes = 0; quint8 kind = 0;
                 in >> device.name >> device.id >> modes >> kind >> device.size;
-                if (in.status() != QDataStream::Ok || modes > 256 || kind > quint8(VideoCaptureKind::Window)) return false;
+                if (in.status() != QDataStream::Ok || modes > 256 || kind > quint8(VideoCaptureKind::Screen)) return false;
                 device.kind = VideoCaptureKind(kind);
                 for (quint32 j = 0; j < modes; ++j) {
                     qint32 w = 0, h = 0, rate = 0; in >> w >> h >> rate;
@@ -206,7 +211,7 @@ struct VideoCapture::Session : QObject {
                 }
                 devices.append(device);
             }
-            if (owner) emit owner->devicesChanged(devices);
+            if (!stopping && !retiring && !failureReported && owner) emit owner->devicesChanged(devices);
         } else if (type == Stage) {
             QString next; in >> next;
             const qint64 now = call_video_playout_now_us();
@@ -250,7 +255,11 @@ void VideoCapture::configure(const VideoCaptureConfig& config) { m->configure(co
 void VideoCapture::stop() { m->stop(); }
 bool VideoCapture::closing() const { return m->stopping; }
 void VideoCapture::refresh() {
-    if (m->exiting || m->stopping) return;
+    if (m->exiting || m->retiring) return;
+    if (m->stopping || (m->failureReported && m->process.state() != QProcess::NotRunning)) {
+        m->restartRequested = true;
+        return;
+    }
     if (m->process.state() == QProcess::NotRunning) m->launch();
     else m->send(packet(Refresh, m->generation));
 }

@@ -30,6 +30,30 @@ static const struct schema_table tables[] = {
         "CHECK(channel_id=lower(hex(ed25519_pubkey))))"},
     {"group_policy", "(channel_id BLOB PRIMARY KEY NOT NULL CHECK(typeof(channel_id)='blob' AND length(channel_id)=32)"
         " REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,version INTEGER NOT NULL,all_members INTEGER NOT NULL,signature BLOB NOT NULL)"},
+    {"group_admin_records", "(group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "signature BLOB NOT NULL CHECK(typeof(signature)='blob' AND length(signature)=64),"
+        "signer BLOB NOT NULL CHECK(typeof(signer)='blob' AND length(signer)=32),wire BLOB NOT NULL CHECK(typeof(wire)='blob'),"
+        "PRIMARY KEY(group_id,signature)) WITHOUT ROWID"},
+    {"group_admin_chain", "(group_id BLOB NOT NULL,seq INTEGER NOT NULL CHECK(seq>0),"
+        "signature BLOB NOT NULL CHECK(typeof(signature)='blob' AND length(signature)=64),"
+        "unit_start INTEGER NOT NULL CHECK(unit_start BETWEEN 1 AND seq),"
+        "boundary INTEGER NOT NULL CHECK(boundary IN(0,1)),PRIMARY KEY(group_id,seq),"
+        "FOREIGN KEY(group_id,signature) REFERENCES group_admin_records(group_id,signature) ON DELETE CASCADE) WITHOUT ROWID"},
+    {"group_admin_state", "(group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "kind INTEGER NOT NULL,subject BLOB NOT NULL CHECK(typeof(subject)='blob' AND length(subject)=32),"
+        "value TEXT NOT NULL CHECK(json_valid(value)),PRIMARY KEY(group_id,kind,subject)) WITHOUT ROWID"},
+    {"group_admin_undo", "(group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "seq INTEGER NOT NULL CHECK(seq>0),kind INTEGER NOT NULL,subject BLOB NOT NULL CHECK(typeof(subject)='blob' AND length(subject)=32),"
+        "value TEXT CHECK(value IS NULL OR json_valid(value)),PRIMARY KEY(group_id,seq,kind,subject)) WITHOUT ROWID"},
+    {"group_admin_replay", "(group_id BLOB NOT NULL,first_sig BLOB NOT NULL,last_sig BLOB NOT NULL,"
+        "first_seq INTEGER NOT NULL CHECK(first_seq>0),last_seq INTEGER NOT NULL CHECK(last_seq>=first_seq),"
+        "proof INTEGER NOT NULL CHECK(proof IN(0,1)),PRIMARY KEY(group_id,last_sig),"
+        "FOREIGN KEY(group_id,first_sig) REFERENCES group_admin_records(group_id,signature) ON DELETE CASCADE,"
+        "FOREIGN KEY(group_id,last_sig) REFERENCES group_admin_records(group_id,signature) ON DELETE CASCADE) WITHOUT ROWID"},
+    {"group_leave_receipts", "(group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "signature BLOB NOT NULL CHECK(length(signature)=64),PRIMARY KEY(group_id,signature)) WITHOUT ROWID"},
+    {"group_leave_outbox", "(group_id BLOB NOT NULL PRIMARY KEY REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "episode BLOB NOT NULL CHECK(length(episode)=64),wire BLOB NOT NULL CHECK(typeof(wire)='blob')) WITHOUT ROWID"},
     {"member_invitations", "(channel TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,"
         "subject BLOB NOT NULL CHECK(length(subject)=32),signer BLOB NOT NULL CHECK(length(signer)=32),"
         "stamp INTEGER NOT NULL CHECK(stamp>0),signature BLOB NOT NULL CHECK(length(signature)=64),"
@@ -37,7 +61,12 @@ static const struct schema_table tables[] = {
     {"member_sync_items", "(channel TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,"
         "key BLOB NOT NULL CHECK(length(key)=32),wire BLOB NOT NULL,PRIMARY KEY(channel,key)) WITHOUT ROWID"},
     {"chat_join_recovery", "(channel TEXT NOT NULL PRIMARY KEY REFERENCES channels(channel_id) ON DELETE CASCADE,"
-        "peer BLOB NOT NULL CHECK(length(peer)=32),inviter BLOB NOT NULL CHECK(length(inviter)=32),hints BLOB NOT NULL) WITHOUT ROWID"},
+        "peer BLOB NOT NULL CHECK(length(peer)=32),inviter BLOB NOT NULL CHECK(length(inviter)=32),hints BLOB NOT NULL,"
+        "admin_attempt BLOB NOT NULL CHECK(typeof(admin_attempt)='blob' AND length(admin_attempt)=8),"
+        "admin_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(admin_confirmed IN(0,1))) WITHOUT ROWID"},
+    {"chat_join_profiles", "(channel TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,"
+        "guest BLOB NOT NULL CHECK(length(guest)=32),receipt BLOB NOT NULL CHECK(length(receipt)=64),"
+        "wire BLOB NOT NULL,PRIMARY KEY(channel,guest)) WITHOUT ROWID"},
     {"member_sync_receives", "(id INTEGER PRIMARY KEY AUTOINCREMENT)"},
     {"member_sync_records", "(receive_id INTEGER NOT NULL REFERENCES member_sync_receives(id) ON DELETE CASCADE,"
         "key BLOB NOT NULL CHECK(length(key)=32),wire BLOB NOT NULL,PRIMARY KEY(receive_id,key)) WITHOUT ROWID"},
@@ -177,21 +206,48 @@ static const struct schema_table tables[] = {
         "applied INTEGER NOT NULL CHECK(applied IN(0,1)),PRIMARY KEY(group_id,member_id,seq),"
         "FOREIGN KEY(group_id,member_id) REFERENCES member_chains(group_id,member_id) ON DELETE CASCADE"
         " DEFERRABLE INITIALLY DEFERRED) WITHOUT ROWID"},
-    {"chat_seals", "(group_id BLOB NOT NULL CHECK(typeof(group_id)='blob' AND length(group_id)=32) REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
-        "id BLOB NOT NULL CHECK(length(id)=32),wire BLOB NOT NULL CHECK(length(wire)=249),PRIMARY KEY(group_id,id)) WITHOUT ROWID"},
-    {"chat_seal_evidence", "(group_id BLOB NOT NULL CHECK(typeof(group_id)='blob' AND length(group_id)=32) REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
-        "seal_id BLOB NOT NULL CHECK(length(seal_id)=32),seq INTEGER NOT NULL CHECK(seq>0),wire BLOB NOT NULL,"
-        "PRIMARY KEY(group_id,seal_id,seq)) WITHOUT ROWID"},
-    {"chat_seal_anchors", "(group_id BLOB NOT NULL CHECK(typeof(group_id)='blob' AND length(group_id)=32) REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
-        "seal_id BLOB NOT NULL CHECK(length(seal_id)=32),seq INTEGER NOT NULL,hash BLOB NOT NULL CHECK(length(hash)=32),"
-        "PRIMARY KEY(group_id,seal_id)) WITHOUT ROWID"},
     {"chat_heads", "(group_id BLOB NOT NULL CHECK(typeof(group_id)='blob' AND length(group_id)=32) REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
-        "id BLOB NOT NULL CHECK(length(id)=32),bucket INTEGER NOT NULL,wire BLOB NOT NULL,PRIMARY KEY(group_id,id)) WITHOUT ROWID"},
+        "id BLOB NOT NULL CHECK(length(id)=32),bucket INTEGER NOT NULL,wire BLOB NOT NULL CHECK(length(wire)=146),"
+        "PRIMARY KEY(group_id,id)) WITHOUT ROWID"},
+    {"chat_own_review", "(member_id BLOB NOT NULL CHECK(length(member_id)=32),group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "first_seq INTEGER NOT NULL CHECK(first_seq>0),last_seq INTEGER NOT NULL CHECK(last_seq>=first_seq),"
+        "PRIMARY KEY(member_id,group_id)) WITHOUT ROWID"},
+    {"chat_compromised_keys", "(member_id BLOB NOT NULL PRIMARY KEY CHECK(length(member_id)=32)) WITHOUT ROWID"},
+    {"chat_messages", "(group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "message_id BLOB NOT NULL CHECK(length(message_id)=32),author_ed BLOB NOT NULL CHECK(length(author_ed)=32),"
+        "created_at INTEGER NOT NULL,edited_at INTEGER NOT NULL,author_seq INTEGER NOT NULL CHECK(author_seq>0),"
+        "revision BLOB NOT NULL CHECK(length(revision)=32),data TEXT NOT NULL CHECK(json_valid(data)),"
+        "hidden INTEGER NOT NULL CHECK(hidden IN(0,1)),PRIMARY KEY(group_id,message_id)) WITHOUT ROWID"},
+    {"chat_grants", "(group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "member_id BLOB NOT NULL CHECK(length(member_id)=32),right INTEGER NOT NULL CHECK(right IN(1,2,4)),"
+        "grant_id BLOB NOT NULL CHECK(length(grant_id)=32),opened INTEGER NOT NULL,from_seq INTEGER NOT NULL,"
+        "from_hash BLOB NOT NULL CHECK(length(from_hash)=32),closed INTEGER,to_seq INTEGER,to_hash BLOB CHECK(length(to_hash)=32),"
+        "PRIMARY KEY(group_id,member_id,grant_id)) WITHOUT ROWID"},
+    {"chat_dirty_messages", "(group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "message_id BLOB NOT NULL CHECK(length(message_id)=32),author_ed BLOB NOT NULL DEFAULT x'',kind INTEGER NOT NULL DEFAULT 0,"
+        "CHECK((kind=0 AND length(author_ed)=0) OR (kind IN(1,2) AND length(author_ed)=32)),"
+        "PRIMARY KEY(group_id,message_id,author_ed,kind)) WITHOUT ROWID"},
+    {"chat_cache_ready", "(group_id BLOB NOT NULL PRIMARY KEY REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE) WITHOUT ROWID"},
+    {"chat_message_local", "(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "message_id BLOB NOT NULL CHECK(length(message_id)=32),local_attrs TEXT NOT NULL DEFAULT '',"
+        "flags INTEGER NOT NULL DEFAULT 0,delivered_peers INTEGER NOT NULL DEFAULT 0,delivery_chain TEXT NOT NULL DEFAULT '',"
+        "UNIQUE(group_id,message_id))"},
+    {"chat_reactions", "(group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "message_id BLOB NOT NULL CHECK(length(message_id)=32),author_ed BLOB NOT NULL CHECK(length(author_ed)=32),"
+        "emoji INTEGER CHECK(emoji BETWEEN 0 AND 15),seq INTEGER NOT NULL CHECK(seq>0),"
+        "PRIMARY KEY(group_id,message_id,author_ed)) WITHOUT ROWID"},
+    {"chat_poll_answers", "(group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "message_id BLOB NOT NULL CHECK(length(message_id)=32),author_ed BLOB NOT NULL CHECK(length(author_ed)=32),"
+        "choices INTEGER NOT NULL CHECK(choices BETWEEN 0 AND 4294967295),custom TEXT NOT NULL,seq INTEGER NOT NULL CHECK(seq>0),"
+        "PRIMARY KEY(group_id,message_id,author_ed)) WITHOUT ROWID"},
+    {"chat_totals", "(group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
+        "message_id BLOB NOT NULL CHECK(length(message_id)=32),kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 4),"
+        "option INTEGER NOT NULL,count INTEGER NOT NULL CHECK(count>=0),PRIMARY KEY(group_id,message_id,kind,option)) WITHOUT ROWID"},
     {"chat_effects", "(group_id BLOB NOT NULL CHECK(typeof(group_id)='blob' AND length(group_id)=32) REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
         "message_id BLOB NOT NULL CHECK(length(message_id)=32),version INTEGER NOT NULL,"
         "initial INTEGER NOT NULL CHECK(initial IN(0,1)),updated INTEGER NOT NULL CHECK(updated IN(0,1)),"
         "notified INTEGER NOT NULL DEFAULT 0 CHECK(notified IN(0,1)),PRIMARY KEY(group_id,message_id)) WITHOUT ROWID"},
-    /* Последние три записи — шаблоны таблиц групп, не общие таблицы БД. */
+    /* Шаблон таблицы участников группы. */
     {"peers", "(id INTEGER PRIMARY KEY AUTOINCREMENT,node_id INTEGER NOT NULL,"
         "record_state INTEGER NOT NULL DEFAULT 0 CHECK(record_state IN (0,2)),"
         "x25519_pubkey BLOB NOT NULL,ed25519_pubkey BLOB NOT NULL,"
@@ -200,14 +256,7 @@ static const struct schema_table tables[] = {
         "connected INTEGER NOT NULL DEFAULT 0,storage INTEGER NOT NULL DEFAULT 0,deleted INTEGER NOT NULL DEFAULT 0,"
         "local_nick TEXT,radio_muted INTEGER NOT NULL DEFAULT 0,admitted INTEGER NOT NULL DEFAULT 0,identity_verified INTEGER NOT NULL DEFAULT 0,"
         "source INTEGER NOT NULL DEFAULT 0)"},
-    {"messages", "(timestamp INTEGER NOT NULL,id INTEGER NOT NULL,flags INTEGER NOT NULL DEFAULT 0,data BLOB,"
-        "author_signature BLOB NOT NULL,message_id BLOB NOT NULL UNIQUE CHECK(length(message_id)=32),bucket INTEGER NOT NULL,"
-        "local_attrs TEXT DEFAULT '',delivered_peers INTEGER NOT NULL DEFAULT 0,delivery_chain TEXT NOT NULL DEFAULT '',"
-        "nonce BLOB NOT NULL CHECK(length(nonce)=16),ver INTEGER NOT NULL CHECK(ver>0),edited_at INTEGER NOT NULL CHECK(edited_at>=0),"
-        "generation BLOB NOT NULL CHECK(length(generation)=32),accepted_key BLOB NOT NULL CHECK(length(accepted_key)=32),feedback_snapshot TEXT)"},
-    {"feedback", "(record_key BLOB PRIMARY KEY CHECK(length(record_key)=32),bucket INTEGER NOT NULL,"
-        "message_id BLOB NOT NULL CHECK(length(message_id)=32),author_ed BLOB NOT NULL CHECK(length(author_ed)=32),kind INTEGER NOT NULL,"
-        "ver INTEGER NOT NULL CHECK(ver>0),data BLOB NOT NULL,signature BLOB NOT NULL CHECK(length(signature)=64),UNIQUE(message_id,author_ed,kind))"}
+
 };
 
 static __thread char last_error[2048];
@@ -238,14 +287,9 @@ static int schema_failure(sqlite3* db, const char* object, const char* reason, i
 
 static const char* table_body(const char* name, const char* type) {
     if (!type) {
-        const char* prefixes[] = {"peers_", "archive_msg_", "msg_", "feedback_"};
-        const char* types[] = {"peers", "messages", "messages", "feedback"};
-        for (unsigned i = 0; i < 4; i++) {
-            size_t n = strlen(prefixes[i]);
-            if (!strncmp(name, prefixes[i], n) && name[n] && strlen(name + n) == 64 && strspn(name + n, "0123456789abcdef") == 64) type = types[i];
-        }
+        if (!strncmp(name, "peers_", 6) && strlen(name + 6) == 64 && strspn(name + 6, "0123456789abcdef") == 64) type = "peers";
     }
-    unsigned limit = sizeof(tables) / sizeof(tables[0]) - (type ? 0 : 3);
+    unsigned limit = sizeof(tables) / sizeof(tables[0]) - (type ? 0 : 1);
     for (unsigned i = 0; i < limit; i++)
         if (!strcmp(type ? type : name, tables[i].name)) return tables[i].body;
     return NULL;
@@ -296,10 +340,20 @@ static int sql_equal(const char* a, const char* b) {
 
 struct schema_index { const char* owner; const char* name; const char* columns; int unique; };
 static const struct schema_index indexes[] = {
+    {"group_admin_replay", "group_admin_replay_order", "(group_id,proof DESC,first_seq,last_sig)", 0},
     {"attachment_refs", "attachment_refs_object", "(scope,namespace,object)", 0},
     {"member_log", "member_log_scope", "(group_id,scope_id,member_id,seq)", 0},
+    {"member_log", "member_log_chat_messages", "(group_id,scope_id,member_id,seq) WHERE substr(body,1,1) IN(x'01',x'03',x'04')", 0},
+    {"chat_messages", "chat_messages_timeline", "(group_id,created_at,message_id) WHERE hidden=0", 0},
+    {"chat_grants", "chat_grants_current", "(group_id,member_id,right) WHERE closed IS NULL", 1},
+    {"chat_grants", "chat_grants_opened", "(group_id,opened)", 0},
+    {"chat_grants", "chat_grants_closed", "(group_id,closed)", 0},
+    {"chat_grants", "chat_grants_start", "(group_id,member_id,from_seq,from_hash)", 0},
+    {"chat_grants", "chat_grants_end", "(group_id,member_id,to_seq,to_hash)", 0},
+    {"member_log", "member_log_grant", "(group_id,member_id,grant_id,seq)", 0},
+    {"chat_message_local", "chat_message_local_order", "(group_id,id)", 0},
+    {"chat_poll_answers", "chat_poll_answers_active", "(group_id,message_id,author_ed) WHERE choices<>0 OR custom<>''", 0},
     {"chat_heads", "chat_heads_bucket", "(group_id,bucket,id)", 0},
-    {"chat_seals", "chat_seals_checkpoint", "(group_id,substr(wire,50,32),substr(wire,114,40))", 0},
     {"kanban_ops", "kanban_ops_bucket", "(group_id,bucket,id) WHERE active=1", 0},
     {"kanban_ops", "kanban_ops_entity", "(group_id,entity,time)", 0},
     {"nodes", "idx_nodes_route", "(node_id)", 0},
@@ -322,10 +376,6 @@ static const struct schema_index indexes[] = {
     {"peers", "idx_%s_member_node", "(node_id) WHERE record_state=0", 0},
     {"peers", "idx_%s_transport_key", "(x25519_pubkey) WHERE record_state=0", 0},
     {"peers", "idx_%s_member_join", "(ed25519_pubkey) WHERE record_state=0", 0},
-    {"messages", "idx_%s_ttl", "(accepted_key,timestamp)", 0},
-    {"messages", "idx_%s_bucket", "(bucket,message_id)", 0},
-    {"feedback", "idx_%s_bucket", "(bucket,record_key)", 0},
-    {"feedback", "idx_%s_author", "(author_ed,bucket)", 0}
 };
 
 static const char attachment_trigger[] = "CREATE TRIGGER attachment_channel_delete AFTER DELETE ON channels BEGIN"
@@ -343,6 +393,19 @@ static const char public_objects_view[] = "CREATE VIEW attachment_public_objects
     " WHERE o.scope=1 AND EXISTS(SELECT 1 FROM attachment_refs r WHERE r.scope=o.scope AND r.namespace=o.namespace AND r.object=o.id)";
 static const char public_files_view[] = "CREATE VIEW media_public_files AS SELECT f.* FROM media_files f JOIN attachment_public_objects o"
     " ON o.namespace=f.chat_id AND o.id=f.media_id AND o.hash=f.content_hash AND o.size=f.file_size";
+static const char chat_history_view[] = "CREATE VIEW chat_history AS SELECT c.channel_id,m.group_id,m.message_id,m.created_at AS timestamp,"
+    "m.edited_at,m.author_seq AS ver,m.data,m.hidden,m.revision,m.author_ed AS accepted_key,"
+    "l.id,l.local_attrs,l.flags,l.delivered_peers,l.delivery_chain,"
+    "b.signature AS author_signature,substr(b.body,10,16) AS nonce,substr(b.body,26,32) AS generation"
+    " FROM chat_messages m JOIN channels c ON c.ed25519_pubkey=m.group_id"
+    " JOIN chat_message_local l ON l.group_id=m.group_id AND l.message_id=m.message_id"
+    " JOIN member_log b ON b.group_id=m.group_id AND b.member_id=m.author_ed AND b.seq=m.author_seq";
+
+static const char chat_action_scopes_view[] = "CREATE VIEW chat_action_scopes AS"
+    " SELECT group_id,scope_id,member_id,seq,grant_id,"
+    " CASE WHEN substr(body,1,1)=x'02' THEN member_id ELSE x'' END AS feedback_author,"
+    " CASE substr(body,1,2) WHEN x'0201' THEN 1 WHEN x'0202' THEN 2 ELSE 0 END AS feedback_kind"
+    " FROM member_log WHERE substr(body,1,1)<>x'05'";
 
 /* create разрешён только для нового объекта. Проверка никогда не восстанавливает отсутствующие объекты. */
 static int schema_object(sqlite3* db, const char* name, const char* type, const char* ddl, int create) {
@@ -374,7 +437,6 @@ static int schema_indexes(sqlite3* db, const char* table, const char* type, int 
     for (unsigned i = 0; i < sizeof(indexes) / sizeof(indexes[0]); i++) {
         const struct schema_index* index = &indexes[i];
         if (table_body(index->owner, index->owner) != body) continue;
-        if (!strncmp(table, "archive_", 8)) continue;
         char* name = sqlite3_mprintf(index->name, table);
         char* ddl = name ? sqlite3_mprintf("CREATE %sINDEX \"%w\" ON \"%w\"%s",
             index->unique ? "UNIQUE " : "", name, table, index->columns) : NULL;
@@ -452,24 +514,6 @@ int db_schema_table(sqlite3* db, const char* name, const char* type) {
     return db_schema_table_ex(db, name, type) == SQLITE_OK ? 0 : -1;
 }
 
-int db_schema_history(sqlite3* db, const char* table) {
-    if (!db || !table || !*table) return schema_error(db, table, "invalid history table", 0);
-    if (sqlite3_exec(db, "SAVEPOINT history_schema", NULL, NULL, NULL) != SQLITE_OK)
-        return schema_error(db, table, sqlite3_errmsg(db), 0);
-    char* archive = sqlite3_mprintf("archive_%s", table);
-    char* view = sqlite3_mprintf("history_%s", table);
-    char* ddl = archive && view ? sqlite3_mprintf("CREATE VIEW \"%w\" AS SELECT *,0 AS archived FROM \"%w\""
-        " UNION ALL SELECT *,1 AS archived FROM \"%w\"", view, table, archive) : NULL;
-    int failed = !ddl ? schema_error(db, table, "history allocation failed", 0) :
-        db_schema_table(db, table, "messages") || db_schema_table(db, archive, "messages") || schema_object(db, view, "view", ddl, 1);
-    sqlite3_free(ddl); sqlite3_free(view); sqlite3_free(archive);
-    if (!failed && sqlite3_exec(db, "RELEASE history_schema", NULL, NULL, NULL) == SQLITE_OK) return 0;
-    if (!failed) schema_error(db, table, sqlite3_errmsg(db), 0);
-    if (sqlite3_exec(db, "ROLLBACK TO history_schema; RELEASE history_schema", NULL, NULL, NULL) != SQLITE_OK)
-        DEBUG_ERROR(DEBUG_CATEGORY_SYS, "History schema rollback failed: %s", sqlite3_errmsg(db));
-    return -1;
-}
-
 int db_schema_attachment_views(sqlite3* db) {
     if (db_schema_table(db, "attachment_objects", NULL) || db_schema_table(db, "attachment_refs", NULL)) return -1;
     return schema_object(db, "attachment_public_objects", "view", public_objects_view, 1) ||
@@ -477,9 +521,11 @@ int db_schema_attachment_views(sqlite3* db) {
 }
 
 static int schema_create(sqlite3* db) {
-    for (unsigned i = 0; i < sizeof(tables) / sizeof(tables[0]) - 3; i++)
+    for (unsigned i = 0; i < sizeof(tables) / sizeof(tables[0]) - 1; i++)
         if (db_schema_table(db, tables[i].name, NULL)) return -1;
-    return db_schema_attachment_views(db) || schema_object(db, "attachment_channel_delete", "trigger", attachment_trigger, 1) ? -1 : 0;
+    return db_schema_attachment_views(db) || schema_object(db, "attachment_channel_delete", "trigger", attachment_trigger, 1)
+        || schema_object(db, "chat_history", "view", chat_history_view, 1)
+        || schema_object(db, "chat_action_scopes", "view", chat_action_scopes_view, 1) ? -1 : 0;
 }
 
 /* Эталон уже содержит общие таблицы; добавляем только обнаруженные шаблоны групп. */
@@ -491,13 +537,12 @@ static int schema_check_reference(sqlite3* db, sqlite3* expected) {
         if (!name) {
             sqlite3_finalize(st); return schema_error(db, NULL, "table name unavailable", 0);
         }
-        int dynamic = !strncmp(name, "peers_", 6) || !strncmp(name, "msg_", 4) ||
-            !strncmp(name, "archive_msg_", 12) || !strncmp(name, "feedback_", 9);
+        int dynamic = !strncmp(name, "peers_", 6);
         if (!table_body(name, NULL)) {
             schema_error(db, name, "unknown table", 1); sqlite3_finalize(st); return -1;
         }
         if (!dynamic) continue;
-        int failed = !strncmp(name, "msg_", 4) ? db_schema_history(expected, name) : db_schema_table(expected, name, NULL);
+        int failed = db_schema_table(expected, name, NULL);
         if (failed) { sqlite3_finalize(st); return -1; }
     }
     int final = sqlite3_finalize(st);

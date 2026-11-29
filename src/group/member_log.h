@@ -35,8 +35,9 @@ extern "C" {
 
 struct member_log_head {
     uint64_t seq;                 /* 0 — пустая цепочка. */
+    uint64_t time_us;             /* Время сохранённого блока, ноль при пустом префиксе. */
     uint8_t hash[32];             /* Нули при seq=0. */
-    int blocked;                 /* Две проверенные подписи автора на разные блоки одного номера. */
+    int blocked;                 /* Сохранено проверенное доказательство развилки или нарушения времени. */
 };
 struct member_log_record {
     char channel[65];            /* Ключ строки группы, устанавливается SQL-вызовами. */
@@ -57,6 +58,9 @@ typedef int (*member_log_apply_fn)(void* context, const struct member_log_record
 
 /* Прочитать голову; отсутствующая цепочка даёт seq=0/hash=0. 0/-1, out сбрасывается при ошибке. */
 int member_log_head(sqlite3* db, const char* channel, const uint8_t member[32], struct member_log_head* out);
+/* Голова проверенного префикса, до первого блока с сохранённым доказательством.
+ * fault — необязательный выход с номером блока нарушения. 0 или отрицательный SQLite-код. */
+int member_log_valid_head(sqlite3* db, const char* channel, const uint8_t member[32], struct member_log_head* out, uint64_t* fault);
 /* Прочитать time_us блока головы в транзакции caller; 0 для пустой цепочки, результат — код SQLite. */
 int member_log_head_time(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t* time_us);
 /* Перед запуском сетевых сервисов: проверить до100 последних записей своих цепочек
@@ -108,15 +112,21 @@ int member_log_checkpoint(sqlite3* db, const char* channel, const uint8_t member
  * 1 — блок найден,0 — отсутствует,отрицательный SQLite-код — ошибка/порча. */
 int member_log_get(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t seq, uint8_t* wire, size_t* size);
 
-/* Принять два разных подписанных блока одного номера, в том числе до получения префикса.
- * Приоритет у меньшего seq. При равном seq храним два разных блока с наименьшими SHA256.
- * Caller WRITE; 1=доказательство изменилось, 0=уже есть равное или более раннее, -1=ошибка. */
+/* Сохранить доказательство по двум подписанным блокам. Для развилки точный общий родитель уже должен быть в цепочке.
+ * При равном seq доказательство времени приоритетно, затем сравниваются хеши.
+ * Caller WRITE; 1 — изменилось, 0 — сохранилось, -1 — ошибка, DEFERRED — нужен общий родитель. */
 int member_log_prove(sqlite3* db, const char* channel,const uint8_t public_key[32],const uint8_t* first,size_t first_size,const uint8_t* second,size_t second_size);
+/* Принять уже проверенную подпись и точные байты. validate вызывается до вставки нового блока и после проверки доказательств.
+ * Код 1/0/BLOCKED/DIVERGED либо отрицательный SQLite-код validate. Caller WRITE. */
+int member_log_receive_verified(sqlite3* db, const struct member_log_record* record, const uint8_t* wire, size_t size,
+    member_log_apply_fn validate, void* context);
 /* Прочитать доказательство; выходные wire необязательны, size=ёмкость->длина. 1/0/-1; seq=0 если доказательства нет. */
 int member_log_fault(sqlite3* db,const char* channel,const uint8_t member[32],uint64_t* seq,
     uint8_t* first,size_t* first_size,uint8_t* second,size_t* second_size);
 /* Прочитать seq и два проверенных хеша в порядке возрастания. 1/0/-1; без доказательства выходы нулевые. */
 int member_log_fault_hashes(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t* seq, uint8_t hashes[64]);
+/* Те же хеши и вид ADMIN_LOG_PROOF_*. При отсутствии вид равен 0. */
+int member_log_fault_info(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t* seq, uint8_t hashes[64], int* kind);
 
 /* Бинарная сверка двух непрерывных цепочек. Только один незавершённый запрос.
  * Контекст заимствован caller и привязан к выбранному пиру до завершения проверки. */

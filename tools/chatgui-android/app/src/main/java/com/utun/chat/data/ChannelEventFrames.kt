@@ -6,9 +6,10 @@ import java.nio.ByteOrder
 /** Полные бинарные снимки событий 27/29/30 из chat_event.h. Некорректный кадр бросает
  * IllegalArgumentException до изменения UI; вызывающий обработчик логирует тип события и причину. */
 object ChannelEventFrames {
+    const val INVITE_LOCAL_SOCKETS_HIDDEN = -4 // CHAT_INVITE_LOCAL_SOCKETS_HIDDEN в invite_build.h.
     data class Nodes(val channel: String, val addresses: List<String>)
     data class Candidates(val channel: String, val automatic: String, val addresses: List<String>)
-    data class Invite(val channel: String, val request: Long, val link: String?)
+    data class Invite(val channel: String, val request: Long, val result: Int, val link: String?)
 
     private fun header(data: ByteArray?, tail: Int): Pair<String, ByteBuffer> {
         require(data != null && data.isNotEmpty()) { "Missing channel frame" }
@@ -42,13 +43,16 @@ object ChannelEventFrames {
         return Candidates(channel, automatic.takeIf(MemberFilesProtocol::validAddress).orEmpty(), addresses)
     }
 
-    /** Пустой link — подтверждённая ошибка C; усечённый/дополненный кадр не завершает запрос. */
+    /** Код результата из invite_build; link передаётся только при успехе. */
     fun invite(data: ByteArray?): Invite {
-        val (channel, buffer) = header(data, 10)
+        val (channel, buffer) = header(data, 14)
         val request = buffer.long
+        val result = buffer.int
         val length = buffer.short.toInt() and 65535
-        require(buffer.remaining() == length) { "Invalid invite link channel=$channel length=$length bytes=${buffer.remaining()}" }
+        require(request != 0L && buffer.remaining() == length && (result == 0) == (length != 0)) {
+            "Invalid invite link channel=$channel request=$request result=$result length=$length bytes=${buffer.remaining()}"
+        }
         val bytes = ByteArray(length); buffer.get(bytes)
-        return Invite(channel, request, if (length == 0) null else String(bytes, Charsets.UTF_8))
+        return Invite(channel, request, result, if (length == 0) null else String(bytes, Charsets.UTF_8))
     }
 }

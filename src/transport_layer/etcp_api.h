@@ -81,6 +81,7 @@ extern "C" {
 #define ETCP_RT_ID_DEVGROUP         0x43 // объединение устройств, E2E приглашения
 #define ETCP_RT_ID_CLIPBOARD        0x44 // буфер обмена своих устройств через общую CHAT-группу
 #define ETCP_RT_ID_CLIPBOARD_FILES  0x45 // файлы буфера по запросу, только свои устройства, E2E router
+#define ETCP_RT_ID_ADMIN_LOG        0x46 // сверка подписанного административного журнала группы
 #define ETCP_RT_ID_ATTACHMENT_KEYS 0x42 // запросы и ручная E2E-выдача ключей групповых вложений
 
 // Connection status events (instance-level callback).

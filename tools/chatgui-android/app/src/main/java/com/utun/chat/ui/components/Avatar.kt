@@ -26,9 +26,8 @@ import com.utun.chat.ui.screens.AvatarViewerScreen
 
 /** Круглое превью участника из app-scoped AvatarRepository с инициалами до загрузки.
  * group=null ищет ссылку owner среди доступных групп; revision запускает повторную проверку кеша.
- * Короткое нажатие открывает галерею оригиналов, удержание передаётся onLongClick; enabled выключает оба жеста.
- * profile=true показывает локальный профиль текущего аккаунта и отключает жесты независимо от enabled. */
-@OptIn(ExperimentalFoundationApi::class)
+ * На загруженном превью короткое нажатие открывает галерею, удержание передаётся onLongClick.
+ * enabled=false и локальный profile=true отключают жесты. */
 @Composable
 fun UserAvatar(group: String?, owner: String, name: String, modifier: Modifier = Modifier,
                size: Dp = 40.dp, profile: Boolean = false, enabled: Boolean = true, onLongClick: (() -> Unit)? = null) {
@@ -38,25 +37,30 @@ fun UserAvatar(group: String?, owner: String, name: String, modifier: Modifier =
     LaunchedEffect(group, owner, revision, profile) {
         if (profile) repository.ensureProfile() else repository.ensureUser(group, owner)
     }
-    AvatarImage(if (profile) repository.profileBitmap() else repository.userBitmap(group, owner), name,
-        modifier.combinedClickable(enabled = enabled && !profile, onLongClick = onLongClick,
-            onLongClickLabel = if (onLongClick != null) stringResource(R.string.options) else null, onClick = { viewing = true }), size)
+    val bitmap = if (profile) repository.profileBitmap() else repository.userBitmap(group, owner)
+    AvatarImage(bitmap, name, modifier, size, onClick = if (enabled && !profile) ({ viewing = true }) else null,
+        onLongClick = onLongClick)
     if (viewing) AvatarViewerScreen(group,owner,name,onClose={ viewing=false })
 }
 
-/** Превью отдельного аватара группы, подгружаемое через ensureGroup; клики задаёт содержащий компонент. */
+/** Превью аватара группы, подгружаемое через ensureGroup; жесты доступны после загрузки. */
 @Composable
-fun GroupAvatar(group: String, name: String, modifier: Modifier = Modifier, size: Dp = 44.dp) {
+fun GroupAvatar(group: String, name: String, modifier: Modifier = Modifier, size: Dp = 44.dp,
+                onClick: (() -> Unit)? = null, onLongClick: (() -> Unit)? = null) {
     val repository = ChatApplication.instance.avatars
     val revision by repository.revision.collectAsState()
     LaunchedEffect(group, revision) { repository.ensureGroup(group) }
-    AvatarImage(repository.groupBitmap(group), name, modifier, size)
+    AvatarImage(repository.groupBitmap(group), name, modifier, size, onClick, onLongClick)
 }
 
-/** Круглый crop Bitmap либо инициалы первых двух слов name; при пустом имени — "#". Bitmap не изменяется. */
+/** Круглое превью или инициалы первых двух слов name. Обработчики устанавливаются только на изображение. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AvatarImage(bitmap: Bitmap?, name: String, modifier: Modifier, size: Dp) {
-    Box(modifier.size(size).clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer),
+private fun AvatarImage(bitmap: Bitmap?, name: String, modifier: Modifier, size: Dp,
+                        onClick: (() -> Unit)?, onLongClick: (() -> Unit)?) {
+    val gestures = if (bitmap != null && onClick != null) Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick,
+        onLongClickLabel = if (onLongClick != null) stringResource(R.string.options) else null) else Modifier
+    Box(modifier.size(size).clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer).then(gestures),
         contentAlignment = Alignment.Center) {
         if (bitmap != null) Image(bitmap.asImageBitmap(), contentDescription = null,
             modifier = Modifier.size(size), contentScale = ContentScale.Crop)

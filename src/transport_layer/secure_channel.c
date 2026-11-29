@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include "crc32.h"
 
+#include <openssl/bn.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 #include <openssl/err.h>
@@ -176,6 +177,40 @@ sc_status_t sc_identity_check(const char* scope, const uint8_t x[32], const uint
     }
     DEBUG_DEBUG(DEBUG_CATEGORY_CRYPTO, "identity key binding verified scope=%s", scope);
     return SC_OK;
+}
+
+/* RFC 7748 §4.1: y = (u - 1) / (u + 1) mod (2^255 - 19). У адреса uTun бит знака Ed25519 равен нулю. */
+sc_status_t sc_identity_public_ed(const char* scope, const uint8_t x[32], uint8_t ed[32]) {
+    if (!scope || !x || !ed) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "X25519 identity conversion requires scope, key and output"); return SC_ERR_INVALID_ARG;
+    }
+    BN_CTX* ctx = BN_CTX_new();
+    if (!ctx) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "X25519 identity conversion scope=%s: BN_CTX allocation failed", scope); return SC_ERR_CRYPTO;
+    }
+    BN_CTX_start(ctx);
+    BIGNUM* prime = BN_CTX_get(ctx);
+    BIGNUM* u = BN_CTX_get(ctx);
+    BIGNUM* denominator = BN_CTX_get(ctx);
+    BIGNUM* inverse = BN_CTX_get(ctx);
+    BIGNUM* y = BN_CTX_get(ctx);
+    sc_status_t rc = SC_ERR_CRYPTO;
+    uint8_t candidate[32];
+    if (!y || !BN_set_bit(prime, 255) || !BN_sub_word(prime, 19) || !BN_lebin2bn(x, 32, u) ||
+        !BN_mod_add(denominator, u, BN_value_one(), prime, ctx)) goto done;
+    if (BN_is_zero(u) || BN_cmp(u, prime) >= 0 || BN_is_zero(denominator)) {
+        DEBUG_WARN(DEBUG_CATEGORY_CRYPTO, "X25519 identity conversion scope=%s: zero, out-of-range or singular coordinate", scope);
+        rc = SC_ERR_AUTH_FAILED; goto done;
+    }
+    if (!BN_sub_word(u, 1) || !BN_mod_inverse(inverse, denominator, prime, ctx) || !BN_mod_mul(y, u, inverse, prime, ctx) ||
+        BN_bn2lebinpad(y, candidate, sizeof(candidate)) != sizeof(candidate)) goto done;
+    rc = sc_identity_check(scope, x, candidate);
+    if (rc == SC_OK) memcpy(ed, candidate, sizeof(candidate));
+done:
+    if (rc == SC_ERR_CRYPTO) DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "X25519 identity conversion scope=%s: cannot derive Ed25519 address", scope);
+    BN_CTX_end(ctx);
+    BN_CTX_free(ctx);
+    return rc;
 }
 
 /* RFC 8032: первые 32 байта раскрытого seed после pruning служат также секретом X25519. */

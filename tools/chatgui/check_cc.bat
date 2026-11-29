@@ -19,7 +19,7 @@ if not exist "%MSYS2_PATH%\msys2_shell.cmd" (
     goto finish
 )
 
-echo [INFO] Checking the UCRT64 C compiler and Opus build...
+echo [INFO] Checking the UCRT64 C compiler and the ChatGUI Opus build...
 call "%MSYS2_PATH%\msys2_shell.cmd" -ucrt64 -here -defterm -no-start -c "bash ./check_cc.sh" >> "%PROBE_LOG%" 2>&1
 set "PROBE_RESULT=%ERRORLEVEL%"
 

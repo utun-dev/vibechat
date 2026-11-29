@@ -10,6 +10,8 @@
 #include "../src/messagedelegate.h"
 #include "../src/messagelist.h"
 #include "../src/sound_manager.h"
+#include "../src/radio_audio_engine.h"
+#include "../src/stream_publish_window.h"
 #include "../src/imageviewer_window.h"
 #include "../src/videoplayer_window.h"
 #ifdef HAVE_STREAM_CAPTURE
@@ -30,9 +32,11 @@
 #include <QListView>
 #include <QLabel>
 #include <QPushButton>
+#include <QToolButton>
 #include <QStandardItemModel>
 #include <QPainter>
 #include <QScopeGuard>
+#include <algorithm>
 #include <atomic>
 #include <thread>
 #include <mutex>
@@ -204,6 +208,59 @@ private slots:
             DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "Unfreed radio command ptr=%p source=%s", item.first, item.second);
         QCOMPARE(outstanding.size(), size_t(0));
 #endif
+    }
+    void publisherOpensMutedWithRadioInSameChannel() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const QString path = directory.filePath("stream.cfg"); QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly));
+        const QByteArray config = "[global]\nauto_sockets=no\n"
+            "my_private_key=704f2e012c8fa8768130cb0f988a997dccb628372bc5ceccacc78dcbfec5916f\n"
+            "my_public_key=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b6274f\n"
+            "[chatserver]\ngroup_autoconnect=0\nstorage_autoload=0\n"
+            "member_files_enabled=0\nlocal_invites_enabled=0\nlocal_broadcasts_enabled=0\n[ntp]\nenabled=no\n";
+        QCOMPARE(file.write(config), config.size()); file.close();
+        const auto logger = qScopeGuard([] { debug_disable_file_output(); });
+        DbManager db; MainWindow window(nullptr, &db, path, directory.path(), directory.filePath("stream.log"));
+        auto* node = window.utunNode(); QVERIFY(node && node->isRunning()); QTRY_VERIFY(db.isOpen());
+        for (const char* name : {"Radio channel", "Other channel"}) {
+            auto* request = static_cast<chat_create_auto_arg*>(u_calloc(1, sizeof(chat_create_auto_arg))); QVERIFY(request);
+            qstrncpy(request->name, name, sizeof(request->name));
+            qstrncpy(request->group_type, "chat", sizeof(request->group_type));
+            const int result = gui_bridge_post_bound_fn(chat_core_create_channel_auto_trampoline, request, &request->inst);
+            if (result < 0) u_free(request);
+            QCOMPARE(result, 0);
+        }
+        QTRY_COMPARE(db.getChannels().size(), 2);
+        QString radioGroup, otherGroup;
+        for (const auto& group : db.getChannels()) {
+            if (group.name == QStringLiteral("Radio channel")) radioGroup = group.channelId;
+            if (group.name == QStringLiteral("Other channel")) otherGroup = group.channelId;
+        }
+        QVERIFY(!radioGroup.isEmpty() && !otherGroup.isEmpty());
+        auto* radio = RadioAudioEngine::instance();
+        const auto stopRadio = qScopeGuard([radio] { radio->stop(); });
+        auto* history = window.findChild<MessageList*>(); QVERIFY(history);
+        QCOMPARE(radio->start(radioGroup), 0);
+
+        history->streamPublishRequested(radioGroup);
+        auto* publisher = window.findChild<StreamPublishWindow*>(); QVERIFY(publisher);
+        auto* mute = publisher->findChild<QToolButton*>("streamSound"); QVERIFY(mute);
+        QVERIFY(mute->isEnabled()); QVERIFY(!mute->isChecked());
+        QSignalSpy settings(publisher, &StreamPublishWindow::settingsChanged);
+        auto* audio = publisher->findChild<QMenu*>("streamAudioSource"); QVERIFY(audio);
+        const auto actions = audio->actions();
+        const auto selected = std::find_if(actions.cbegin(), actions.cend(), [](const auto* action) { return action->isChecked(); });
+        QVERIFY(selected != actions.cend()); (*selected)->trigger();
+        QVERIFY(!settings.isEmpty());
+        const auto saved = QJsonDocument::fromJson(settings.last().front().toString().toUtf8()).object();
+        QVERIFY(!saved.value("muted").toBool());
+        QTest::mouseClick(mute, Qt::LeftButton);
+        QVERIFY(mute->isChecked()); QVERIFY(radio->isActive());
+
+        history->streamPublishRequested(otherGroup);
+        publisher = window.findChild<StreamPublishWindow*>(); QVERIFY(publisher);
+        mute = publisher->findChild<QToolButton*>("streamSound"); QVERIFY(mute && mute->isChecked());
+        QSignalSpy stopped(node, &UtunNode::stopped);
+        window.requestShutdown(); QTRY_COMPARE_WITH_TIMEOUT(stopped.size(), 1, 5000);
     }
     void kanbanVideoRequestOpensSharedRecorder() {
         if (!VideoRecordingEngine::supported()) QSKIP("Capture unavailable in this build");

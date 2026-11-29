@@ -1,4 +1,4 @@
-/* Подключение настоящей MESSAGES-модели к общему Merkle для тестов с заранее заданными участниками.
+/* Подключение настоящей CHAT_LOG-модели к общему Merkle для тестов с заранее заданными участниками.
  * При отсутствии inst->msync создаёт его с пустой MEMBERS-моделью: она не выдаёт/не принимает удостоверения.
  * Существующий Merkle и его MEMBERS-модель не заменяются. READY, допуск пира и подписи истории остаются настоящими.
  * Вызовы в uasync-потоке; фикстура не запускает core/chat и не владеет instance.
@@ -7,7 +7,7 @@
 #define TEST_DB_SYNC_FIXTURE_H
 #include "../src/utun_instance.h"
 #include "../src/transport_layer/etcp_api.h"
-#include "../src/chat/db_sync.h"
+#include "../src/chat/chat_log.h"
 #include "../src/chat/merkle_sync.h"
 #include <string.h>
 
@@ -26,12 +26,12 @@ static int fixture_member_apply(void* ctx, const char* ns, const uint8_t peer[32
     (void)ctx; (void)ns; (void)peer; (void)data; return len ? -1 : 0;
 }
 /* После init ядра/db_sync и регистрации таблиц; inst обязателен, db_sync должен быть enabled.
- * 0 — MESSAGES зарегистрирована/уже была, -1 — отказ. Созданный Merkle при отказе MESSAGES не откатывается. */
+ * 0 — CHAT_LOG зарегистрирована/уже была, -1 — отказ. Созданный Merkle при отказе CHAT_LOG не откатывается. */
 static int setup_history_model(struct UTUN_INSTANCE* inst) {
     static const struct merkle_sync_data_ops ops = {
         .update_bucket_hash = fixture_member_hash, .get_page = fixture_member_page, .apply_items = fixture_member_apply
     };
     if (!inst->msync && merkle_sync_init(inst, ETCP_ID_MEMBER_SYNC, &ops, inst) < 0) return -1;
-    return db_sync_register_model(inst);
+    return chat_log_activate(inst);
 }
 #endif

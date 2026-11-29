@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.utun.chat.ChatApplication
 import com.utun.chat.data.Channel
+import com.utun.chat.data.ChatPostAccess
 import com.utun.chat.data.Message
 import com.utun.chat.data.RadioAudioEngine
 import com.utun.chat.data.RadioAutoSettings
@@ -68,6 +69,7 @@ import com.utun.chat.ui.components.ConversationComposer
 import com.utun.chat.ui.components.PortableRadioIcon
 import com.utun.chat.ui.components.GroupAvatar
 import com.utun.chat.ui.components.GroupPropertiesDialog
+import com.utun.chat.ui.components.GroupLeaveDialog
 import com.utun.chat.ui.components.OwnStreamButton
 import com.utun.chat.ui.components.MediaAudioDeviceButton
 import com.utun.chat.data.ConversationTarget
@@ -109,6 +111,35 @@ fun ChatScreen(
     val scope = rememberCoroutineScope()
     var properties by remember(channel.id) { mutableStateOf(false) }
     var menu by remember(channel.id) { mutableStateOf(false) }
+    var moderationDelete by remember(channel.id) { mutableStateOf<Message?>(null) }
+    var moderationSaving by remember(channel.id) { mutableStateOf(false) }
+    var moderationFailed by remember(channel.id) { mutableStateOf(false) }
+    moderationDelete?.let { message ->
+        AlertDialog(
+            onDismissRequest = { if (!moderationSaving) moderationDelete = null },
+            title = { Text(stringResource(R.string.moderation_delete)) },
+            text = { Text(stringResource(if (moderationFailed) R.string.moderation_delete_failed else R.string.moderation_delete_confirm)) },
+            confirmButton = {
+                TextButton(enabled = !moderationSaving && !moderationFailed, onClick = {
+                    moderationSaving = true
+                    scope.launch {
+                        try {
+                            if (viewModel.deleteModeratedMessage(channel.id, message).await()) moderationDelete = null
+                            else moderationFailed = true
+                        } finally { moderationSaving = false }
+                    }
+                }) { Text(stringResource(R.string.moderation_delete), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(enabled = !moderationSaving, onClick = { moderationDelete = null }) { Text(stringResource(R.string.cancel)) }
+            }
+        )
+    }
+    var confirmLeave by rememberSaveable(channel.id) { mutableStateOf(false) }
+    if (confirmLeave) GroupLeaveDialog(channel.name, onConfirm = {
+        confirmLeave = false
+        viewModel.leaveGroup(channel.id)
+    }, onDismiss = { confirmLeave = false })
     val streams by viewModel.streamSources.collectAsState()
     val watchSources = streams.filterNot { it.self }
     var chooseStream by remember(channel.id) { mutableStateOf(false) }
@@ -261,11 +292,13 @@ fun ChatScreen(
                         DropdownMenuItem(text = { Text(stringResource(R.string.sound)) },
                             trailingIcon = { Text(if (soundOn) "\uD83D\uDD14" else "\uD83D\uDD15") },
                             onClick = { menu = false; viewModel.toggleSound() })
+                        DropdownMenuItem(text = { Text(stringResource(R.string.group_leave)) },
+                            onClick = { menu = false; confirmLeave = true })
                     }
                 }
             }
         )
-        if (properties) GroupPropertiesDialog(channel, onDismiss = {
+        if (properties) GroupPropertiesDialog(channel, onAddServer = viewModel::openInviteLink, onDismiss = {
             properties = false
             if (soundOn == com.utun.chat.data.NotificationSound.isMuted(channel.id)) viewModel.toggleSound()
         })
@@ -310,9 +343,12 @@ fun ChatScreen(
                 },
                 onOpenImage = onViewPhoto, onPlayVideo = onPlayVideo, onInviteLink = viewModel::openLink, groupName = channel.name, groupEd = channel.groupEd,
                 reactionCatalog = reactionCatalog, onVote = viewModel::vote, onReact = viewModel::react, authorName = viewModel::pollAuthorName,
+                onLoadPollAnswers = viewModel::loadPollAnswers,
+                onObservePollAnswers = viewModel::observePollAnswers,
                 onReply = { viewModel.selectReply(it) }, onQuote = viewModel::selectReply,
                 onOriginal = viewModel::showOriginal, originals = originals, highlightedId = highlighted,
-                onEdit = viewModel::selectEdit
+                onEdit = viewModel::selectEdit,
+                onDeleteModerated = { moderationFailed = false; moderationDelete = it }
             )
             if (anchor.isNotEmpty()) FilledTonalButton(onClick = viewModel::showLatestMessages,
                 modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp)) { Text(stringResource(R.string.reply_latest)) }
@@ -326,7 +362,21 @@ fun ChatScreen(
                 )
             }
         }
-        ConversationComposer(ConversationTarget.Channel(channel.id), viewModel, onRecordVideo, onCapturePhoto)
+        val postAccess by viewModel.postAccess.collectAsState()
+        val access = postAccess?.takeIf { it.channel == channel.id }?.access
+        val reason = when (access) {
+            ChatPostAccess.Allowed -> null
+            ChatPostAccess.VerifiedOnly -> R.string.post_verified_only
+            ChatPostAccess.NotMember -> R.string.post_not_member
+            ChatPostAccess.Joining -> R.string.post_joining
+            ChatPostAccess.Review -> R.string.post_review
+            ChatPostAccess.Denied -> R.string.post_denied
+            ChatPostAccess.Unavailable -> R.string.post_unavailable
+            null -> R.string.post_checking
+        }
+        ConversationComposer(ConversationTarget.Channel(channel.id), viewModel, onRecordVideo, onCapturePhoto,
+            postBlockReason = reason?.let { stringResource(it) },
+            allowEditWhenPostBlocked = access == ChatPostAccess.VerifiedOnly || access == ChatPostAccess.Denied)
     }
 }
 

@@ -35,7 +35,8 @@ public:
                 if (raw.map(QVideoFrame::WriteOnly)) { std::memset(raw.bits(0), 0, raw.mappedBytes(0)); raw.unmap(); }
                 emit frame(raw); return;
             }
-            QImage image(mode == "camera" ? QSize(selected.width, selected.height) : QSize(640, 360), QImage::Format_RGB32);
+            QSize size = mode == "camera" ? QSize(selected.width, selected.height) : QSize(640, 360);
+            QImage image(size, QImage::Format_RGB32);
             image.fill(selected.device == "fixture-blue" ? Qt::blue : Qt::red);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
             QVideoFrame raw(image);
@@ -51,18 +52,25 @@ public:
     }
     ~StreamCaptureFixture() override { if (started && mode == "destroy") QThread::sleep(60); }
     VideoCaptureDevices devices(bool) override {
-        if (mode == "camera") {
+        if (mode == "camera" || mode == "source-defaults") {
             const QList<StreamVideoMode> modes{{QSize(640, 360), 30}, {QSize(320, 180), 15}};
-            return {{QStringLiteral("Test red camera"), "fixture-red", modes, VideoCaptureKind::Camera, {}},
+            VideoCaptureDevices devices{{QStringLiteral("Test red camera"), "fixture-red", modes, VideoCaptureKind::Camera, {}},
                 {QStringLiteral("Test blue camera"), "fixture-blue", modes, VideoCaptureKind::Camera, {}},
                 {QStringLiteral("Test unavailable camera"), "fixture-error", modes, VideoCaptureKind::Camera, {}},
                 {QStringLiteral("Test screen"), "fixture-screen", {}, VideoCaptureKind::Screen, QSize(640, 360)}};
+            if (mode == "source-defaults") {
+                devices.back().size = QSize(1280, 720);
+                devices.prepend({QStringLiteral("Camera without modes"), "fixture-no-modes", {}});
+            }
+            return devices;
         }
         return {{QStringLiteral("Isolated test screen"), "fixture", {}, VideoCaptureKind::Screen, QSize(640, 360)}};
     }
     bool start(const VideoCaptureConfig& config) override {
         if (config.device == "fixture-error") { emit error(QStringLiteral("Test camera is unavailable")); return false; }
-        selected = config; started = true; timer.start(mode == "camera" ? 1000 / config.fps : 1); return true;
+        selected = config; started = true;
+        timer.start(mode == "camera" ? 1000 / config.fps : 1);
+        return true;
     }
     void stop() override {
         timer.stop(); emit stage(QStringLiteral("screen.stop"));

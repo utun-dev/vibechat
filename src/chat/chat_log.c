@@ -1,4 +1,6 @@
 #include "chat_log_priv.h"
+#include "chat_recovery.h"
+#include "../group/admin_state.h"
 #include "../db_changes.h"
 #include "../db_schema.h"
 #include "chat_poll.h"
@@ -30,179 +32,34 @@ int cl_finish(sqlite3* db, sqlite3_stmt* st, int rc, const char* stage) {
     int final = sqlite3_finalize(st);
     return rc == SQLITE_DONE && !final ? 0 : cl_error(db, stage, rc == SQLITE_DONE ? final : rc);
 }
-static void hex(const uint8_t* id, char out[65]) {
-    for (unsigned i = 0; i < 32; i++)
-        snprintf(out + 2 * i, 3, "%02x", id[i]);
-}
-static int unhex(const char* in, uint8_t out[32]) {
-    if (!in || strlen(in) != 64) return -1;
-    for (unsigned i = 0; i < 32; i++) {
-        unsigned n = 0;
-        for (unsigned j = 0; j < 2; j++) {
-            char c = in[i * 2 + j];
-            if (c >= '0' && c <= '9')
-                n = n * 16 + c - '0';
-            else if (c >= 'a' && c <= 'f')
-                n = n * 16 + c - 'a' + 10;
-            else
-                return -1;
-        }
-        out[i] = (uint8_t)n;
-    }
-    return 0;
-}
-static int seal_valid(sqlite3* db, const char* channel, const uint8_t* wire, size_t size) {
-    uint8_t key[32];
-    if (size != CL_SEAL_SIZE || wire[0] != 2 || memcmp(wire + 1, "chat-log-seal-v3", 16) ||
-        !memcmp(wire + CL_SEAL_MEMBER, (uint8_t[32]){0}, 32) || cl_read64(wire + CL_SEAL_SEQ) > INT64_MAX || topo_node_sqlite_channel_get(db, channel, NULL, 0, NULL, NULL, key, NULL) ||
-        memcmp(wire + CL_SEAL_GROUP, key, 32) || sc_ed25519_verify(key, wire, CL_SEAL_SIZE - 64, wire + CL_SEAL_SIZE - 64) != SC_OK) {
-        db_changes_warn(db, NULL, channel, "Chat seal", "invalid signature or seal fields",
-            size == CL_SEAL_SIZE ? wire + CL_SEAL_MEMBER : NULL, size == CL_SEAL_SIZE ? wire + CL_SEAL_SIZE - 64 : NULL, NULL);
-        return cl_error(db, "seal signature/format", SQLITE_AUTH);
-    }
-    uint8_t zero[32] = {0};
-    if (!cl_read64(wire + CL_SEAL_SEQ) && memcmp(wire + CL_SEAL_HASH, zero, 32)) return cl_error(db, "empty checkpoint hash", SQLITE_MISMATCH);
-    return 0;
-}
-static int seal_head(sqlite3* db, const char* channel, const uint8_t member[32], uint8_t out[32]) {
-    char sql[256];
-    sqlite3_stmt* st = NULL;
-    memset(out, 0, 32);
-    snprintf(sql, sizeof(sql), "SELECT json_extract(adm_tags,'$._chat_seal') FROM peers_%s WHERE ed25519_pubkey=? AND record_state=0 AND source=0", channel);
-    int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
-    if (!rc) rc = sqlite3_bind_blob(st, 1, member, 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_step(st);
-    int bad = 0;
-    if (rc == SQLITE_ROW && sqlite3_column_type(st, 0) != SQLITE_NULL) bad = unhex((const char*)sqlite3_column_text(st, 0), out);
-    int final = sqlite3_finalize(st);
-    return (rc == SQLITE_ROW || rc == SQLITE_DONE) && !final && !bad ? 0 : cl_error(db, "owner seal head", SQLITE_CORRUPT);
-}
-int cl_authorized(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t seq, const uint8_t grant[32]) {
-    sqlite3_stmt* st = NULL;
-    uint64_t fault = 0;
-    if (member_log_fault(db, channel, member, &fault, NULL, NULL, NULL, NULL) < 0) return -SQLITE_ERROR;
-    if (fault && seq >= fault) return 0;
-    int rc, final;
-    uint8_t head[32], zero[32] = {0}, generation[32];
-    uint64_t local_id;
-    int error = SQLITE_OK, active = topo_node_sqlite_member_local_id(db, channel, member, 1, &local_id, &error);
-    if (active == TOPO_SQLITE_LOOKUP_ERROR) return cl_error(db, "current author", error);
-    int epoch = group_policy_key_generation(db, channel, member, generation);
-    if (epoch < 0) return -SQLITE_ERROR;
-    if (!active && !epoch && !memcmp(generation, grant, 32)) return 1;
-    if (seal_head(db, channel, member, head)) return -SQLITE_ERROR;
-    /* Хеш previous делает циклы невозможными без коллизии SHA256; лимит — число сохранённых срезов. */
-    rc = sqlite3_prepare_v2(db, "SELECT count(*) FROM chat_seals WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?)", -1, &st, NULL);
-    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_step(st);
-    uint64_t limit = rc == SQLITE_ROW ? (uint64_t)sqlite3_column_int64(st, 0) : 0;
-    final = sqlite3_finalize(st);
-    if (rc != SQLITE_ROW || final) return cl_error(db, "seal traversal limit", rc);
-    while (memcmp(head, zero, 32) && limit--) {
-        rc = sqlite3_prepare_v2(db, "SELECT wire FROM chat_seals WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?) AND id=?", -1, &st, NULL);
-        if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
-        if (!rc) rc = sqlite3_bind_blob(st, 2, head, 32, SQLITE_STATIC);
-        if (!rc) rc = sqlite3_step(st);
-        if (rc == SQLITE_DONE) {
-            sqlite3_finalize(st);
-            return 0;
-        }
-        if (rc != SQLITE_ROW || sqlite3_column_bytes(st, 0) != CL_SEAL_SIZE) {
-            sqlite3_finalize(st);
-            return cl_error(db, "seal chain", SQLITE_CORRUPT);
-        }
-        uint8_t wire[CL_SEAL_SIZE];
-        memcpy(wire, sqlite3_column_blob(st, 0), sizeof(wire));
-        final = sqlite3_finalize(st);
-        if (final || seal_valid(db, channel, wire, sizeof(wire)) || memcmp(wire + CL_SEAL_MEMBER, member, 32)) return -SQLITE_CORRUPT;
-        if (!memcmp(wire + CL_SEAL_GRANT, grant, 32)) {
-            uint64_t cut = cl_read64(wire + CL_SEAL_SEQ);
-            int checkpoint = cl_seal_checkpoint(db, channel, head, wire);
-            DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "journal historical admission ch=%s member=%s seq=%llu cut=%llu checkpoint=%d allowed=%d",
-                        channel, sc_public_key_hex(member, (char[65]){0}), (unsigned long long)seq, (unsigned long long)cut, checkpoint,
-                        checkpoint == 1 && seq <= cut);
-            return checkpoint < 0 ? checkpoint : checkpoint && seq <= cut;
-        }
-        memcpy(head, wire + CL_SEAL_PREVIOUS, 32);
-    }
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "journal action has no confirmed admission ch=%s member=%s seq=%llu grant=%02x%02x%02x%02x", channel,
-                sc_public_key_hex(member, (char[65]){0}), (unsigned long long)seq, grant[0], grant[1], grant[2], grant[3]);
-    return 0;
-}
-int cl_seal_checkpoint(sqlite3* db, const char* channel, const uint8_t id[32], const uint8_t wire[CL_SEAL_SIZE]) {
-    const uint8_t* member = wire + CL_SEAL_MEMBER;
-    uint64_t cut = cl_read64(wire + CL_SEAL_SEQ);
-    int checkpoint = member_log_checkpoint(db, channel, member, cut, wire + CL_SEAL_HASH);
-    if (checkpoint) return checkpoint;
-    sqlite3_stmt* st = NULL;
-    int rc = sqlite3_prepare_v2(db, "SELECT seq,hash FROM chat_seal_anchors WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?) AND seal_id=?", -1, &st, NULL);
-    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_blob(st, 2, id, 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_step(st);
-    if (rc == SQLITE_ROW)
-        checkpoint = member_log_checkpoint(db, channel, member, (uint64_t)sqlite3_column_int64(st, 0), sqlite3_column_blob(st, 1));
-    int final = sqlite3_finalize(st);
-    return (rc == SQLITE_ROW || rc == SQLITE_DONE) && !final ? checkpoint : cl_error(db, "seal prefix anchor", rc);
-}
-int chat_log_seal(sqlite3* db, const char* channel, const uint8_t member[32], char head[65]) {
-    if (!db || !head || !member || !chat_channel_valid(channel)) return cl_error(db, "seal arguments", SQLITE_MISUSE);
-    uint8_t wire[CL_SEAL_SIZE] = {2}, key[32], id[32];
-    struct member_log_head checkpoint;
-    if (sqlite3_get_autocommit(db) || cl_valid_head(db, channel, member, &checkpoint, NULL)) return cl_error(db, "seal context", SQLITE_AUTH);
-    memcpy(wire + 1, "chat-log-seal-v3", 16);
-    memcpy(wire + CL_SEAL_MEMBER, member, 32);
-    int rc = topo_node_sqlite_channel_get(db, channel, NULL, 0, NULL, NULL, wire + CL_SEAL_GROUP, NULL) ||
-             group_policy_key_generation(db, channel, member, wire + CL_SEAL_GRANT) || seal_head(db, channel, member, wire + CL_SEAL_PREVIOUS) ||
-             topo_node_sqlite_channel_get_priv(db, channel, key);
-    cl_write64(wire + CL_SEAL_SEQ, checkpoint.seq);
-    memcpy(wire + CL_SEAL_HASH, checkpoint.hash, 32);
-    if (!rc) rc = sc_ed25519_sign(key, wire, CL_SEAL_SIZE - 64, wire + CL_SEAL_SIZE - 64) != SC_OK;
-    OPENSSL_cleanse(key, sizeof(key));
-    if (rc || EVP_Digest(wire, sizeof(wire), id, NULL, EVP_sha256(), NULL) != 1) return cl_error(db, "sign seal", SQLITE_ERROR);
-    rc = cl_store_seal(db, channel, wire, sizeof(wire));
-    if (rc > 0) rc = cl_reindex(db, channel);
-    if (!rc) {
-        hex(id, head);
-        DEBUG_INFO(DEBUG_CATEGORY_MEMBER_SYNC, "chat history sealed ch=%s member=%s seq=%llu seal=%s", channel, sc_public_key_hex(member, (char[65]){0}),
-                   (unsigned long long)checkpoint.seq, head);
-    }
-    return rc;
+static unsigned content_right(unsigned action) {
+    if (action == CL_EDIT) return ADMIN_CHAT_EDIT;
+    if (action == CL_DELETE) return ADMIN_CHAT_DELETE;
+    return ADMIN_CHAT_WRITE;
 }
 
-int cl_store_seal(sqlite3* db, const char* channel, const uint8_t* wire, size_t size) {
-    if (seal_valid(db, channel, wire, size)) return -SQLITE_AUTH;
-    uint8_t id[32];
-    if (EVP_Digest(wire, size, id, NULL, EVP_sha256(), NULL) != 1) return cl_error(db, "seal digest", SQLITE_ERROR);
+int cl_authorized(sqlite3* db, const struct member_log_record* b) {
+    int allowed = admin_state_chat_authorized(db, b->channel, b->member, content_right(b->body[0]), b->seq, b->grant);
+    if (allowed < 0) return allowed;
     sqlite3_stmt* st = NULL;
-    int rc = sqlite3_prepare_v2(db, "INSERT INTO chat_seals VALUES((SELECT ed25519_pubkey FROM channels WHERE channel_id=?1),?2,?3) ON CONFLICT DO NOTHING", -1, &st, NULL);
-    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_blob(st, 2, id, 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_blob(st, 3, wire, (int)size, SQLITE_STATIC);
+    const char* sql = allowed == 2
+        ? "SELECT applied FROM member_log WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND member_id=?2 AND seq=?3"
+        : "UPDATE member_log SET applied=?4 WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1)"
+          " AND member_id=?2 AND seq=?3 AND applied<>?4";
+    int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_text(st, 1, b->channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 2, b->member, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_int64(st, 3, (sqlite3_int64)b->seq);
+    if (!rc && allowed != 2) rc = sqlite3_bind_int(st, 4, allowed);
     if (!rc) rc = sqlite3_step(st);
-    int inserted = rc == SQLITE_DONE ? sqlite3_changes(db) : 0;
-    int code = cl_finish(db, st, rc, "store seal");
-    return code ? code : inserted;
-}
-int cl_valid_head(sqlite3* db, const char* channel, const uint8_t member[32], struct member_log_head* head, uint64_t* fault_out) {
-    if (member_log_head(db, channel, member, head)) return -SQLITE_ERROR;
-    uint64_t fault = 0;
-    if (member_log_fault(db, channel, member, &fault, NULL, NULL, NULL, NULL) < 0) return -SQLITE_ERROR;
-    if (fault_out) *fault_out = fault;
-    if (fault && head->seq >= fault) {
-        head->seq = fault - 1;
-        memset(head->hash, 0, 32);
-        if (head->seq) {
-            uint8_t wire[MEMBER_LOG_WIRE_MAX];
-            size_t size = sizeof(wire);
-            struct member_log_record r;
-            if (member_log_get(db, channel, member, head->seq, wire, &size) != 1 ||
-                member_log_decode(wire, size, member, &r))
-                return -SQLITE_CORRUPT;
-            memcpy(head->hash, r.hash, 32);
-        }
+    if (allowed == 2 && rc == SQLITE_ROW) {
+        allowed = sqlite3_column_int(st, 0);
+        rc = SQLITE_DONE;
     }
-    return 0;
+    int code = cl_finish(db, st, rc, "content grant projection");
+    return code ? code : allowed;
 }
+
 /* Тело сообщения не содержит повторную подпись или версию: они принадлежат внешнему блоку. */
 int cl_decode_message(const struct member_log_record* b, struct db_sync_record* r) {
     if (b->body_size <= 57 || b->body_size > 57 + DB_SYNC_MESSAGE_MAX ||
@@ -301,50 +158,59 @@ static int retain(void* unused, const struct member_log_record* record) {
     (void)record;
     return 0;
 }
-int cl_rebuild_derived(sqlite3* db, const char* channel, const char* reason) {
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "rebuild CHAT history ch=%s reason=%s", channel, reason);
-    int code = chat_log_rebuild(db, channel);
-    return code ? code : cl_reindex(db, channel);
+static int validate_incoming(void* db, const struct member_log_record* block) {
+    return cl_validate_block(db, block);
 }
-
 int cl_refresh_fault(sqlite3* db, const char* channel, const uint8_t author[32], uint64_t before, uint64_t fault, int* changes) {
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "refresh CHAT fork ch=%s author=%s previous=%llu fault=%llu",
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "refresh CHAT proof ch=%s author=%s previous=%llu fault=%llu",
         channel, sc_public_key_hex(author, (char[65]){0}), (unsigned long long)before, (unsigned long long)fault);
-    int code = before != fault ? cl_rebuild_derived(db, channel, "fork boundary") : cl_reindex_author(db, channel, author);
+    int code = 0;
+    if (before != fault) {
+        uint64_t first = !before ? fault : !fault ? before : before < fault ? before : fault;
+        sqlite3_stmt* st = NULL;
+        int rc = sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO chat_dirty_messages SELECT group_id,scope_id,feedback_author,feedback_kind FROM chat_action_scopes"
+            " WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND member_id=?2"
+            " AND seq>=?3"
+            " UNION SELECT b.group_id,b.scope_id,b.feedback_author,b.feedback_kind FROM chat_grants g JOIN chat_action_scopes b"
+            " ON b.group_id=g.group_id AND b.member_id=g.member_id AND b.grant_id=g.grant_id"
+            " WHERE g.group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND g.member_id=?2"
+            " AND g.to_seq>=?3 AND b.seq<?3", -1, &st, NULL);
+        if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
+        if (!rc) rc = sqlite3_bind_blob(st, 2, author, 32, SQLITE_STATIC);
+        if (!rc) rc = sqlite3_bind_int64(st, 3, (sqlite3_int64)first);
+        if (!rc) rc = sqlite3_step(st);
+        code = cl_finish(db, st, rc, "mark invalid personal suffix");
+        if (!code) code = chat_log_apply_admin(db, channel, NULL);
+    }
+    if (!code) code = cl_reindex_author(db, channel, author);
     if (!code && changes) *changes = CL_CHANGE_PROOF | (before != fault ? CL_CHANGE_HISTORY : 0);
     return code;
 }
 
-/* Новый блок может подтвердить только совпадающую контрольную точку. Якорь уже подтверждён в момент записи. */
-static int pending_seal_checkpoint(sqlite3* db, const struct member_log_record* block) {
-    uint8_t checkpoint[40];
-    cl_write64(checkpoint, block->seq);
-    memcpy(checkpoint + 8, block->hash, 32);
+/* Обнаружить точную границу, относящуюся к полученному личному блоку. */
+static int mark_grant_checkpoint(sqlite3* db, const struct member_log_record* block) {
     sqlite3_stmt* st = NULL;
-    /* Позиции SQLite начинаются с 1. Выражения должны совпадать с индексом chat_seals_checkpoint. */
-    int rc = sqlite3_prepare_v2(db,
-        "SELECT 1 FROM chat_seals s WHERE s.group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1)"
-        " AND substr(wire,50,32)=?2 AND substr(wire,114,40)=?3"
-        " AND NOT EXISTS(SELECT 1 FROM chat_heads h WHERE h.group_id=s.group_id AND h.id=s.id) LIMIT 1", -1, &st, NULL);
-    if (!rc) rc = sqlite3_bind_text(st, 1, block->channel, -1, SQLITE_STATIC);
+    int rc = sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO chat_dirty_messages"
+        " SELECT b.group_id,b.scope_id,b.feedback_author,b.feedback_kind FROM chat_grants g JOIN chat_action_scopes b"
+        " ON b.group_id=g.group_id AND b.member_id=g.member_id AND b.grant_id=g.grant_id"
+        " WHERE g.group_id=?1 AND g.member_id=?2 AND ((g.from_seq=?3 AND g.from_hash=?4) OR"
+        " (g.to_seq=?3 AND g.to_hash=?4))", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_blob(st, 1, block->group_ed, 32, SQLITE_STATIC);
     if (!rc) rc = sqlite3_bind_blob(st, 2, block->member, 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_blob(st, 3, checkpoint, sizeof(checkpoint), SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_int64(st, 3, (sqlite3_int64)block->seq);
+    if (!rc) rc = sqlite3_bind_blob(st, 4, block->hash, 32, SQLITE_STATIC);
     if (!rc) rc = sqlite3_step(st);
-    int found = rc == SQLITE_ROW, final = sqlite3_finalize(st);
-    if ((rc != SQLITE_ROW && rc != SQLITE_DONE) || final)
-        return cl_error(db, "pending checkpoint lookup", (rc == SQLITE_ROW || rc == SQLITE_DONE) ? final : rc);
-    return found;
+    return cl_finish(db, st, rc, "mark confirmed grant checkpoint");
 }
 
 static int project_append(sqlite3* db, const struct member_log_record* block, int initial, int* history_changed) {
-    int code = block->body[0] == MEMBER_LOG_INVITATION ? 0 : cl_project_scope(db, block->channel, block->scope, initial);
-    if (code) return code;
-    int checkpoint = pending_seal_checkpoint(db, block);
-    if (checkpoint < 0) return checkpoint;
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "project CHAT block ch=%s author=%s seq=%llu action=%u confirmed_seal=%d",
-        block->channel, sc_public_key_hex(block->member, (char[65]){0}), (unsigned long long)block->seq, block->body[0], checkpoint);
-    code = checkpoint ? cl_rebuild_derived(db, block->channel, "seal checkpoint") : cl_reindex_author(db, block->channel, block->member);
-    if (!code && history_changed) *history_changed = checkpoint;
+    int code = mark_grant_checkpoint(db, block);
+    int rebuilt = 0;
+    if (!code) code = chat_log_apply_admin(db, block->channel, &rebuilt);
+    if (!code) code = cl_project_block(db, block, initial);
+    if (!code) code = cl_reindex_author(db, block->channel, block->member);
+    if (!code) code = cl_cache_ready(db, block->channel);
+    if (!code && history_changed) *history_changed = rebuilt;
     return code;
 }
 
@@ -359,8 +225,6 @@ int cl_accept(sqlite3* db, const char* channel, const uint8_t* wire, size_t size
     if (known == TOPO_SQLITE_LOOKUP_ERROR) return cl_error(db, "block author lookup", error);
     if (known || member_log_decode_group(db, channel, wire, size, member, &b))
         return cl_error(db, "block signature/namespace", SQLITE_AUTH);
-    int rc = cl_validate_block(db, &b);
-    if (rc) return rc;
     struct member_log_head head;
     if (member_log_head(db, b.channel, b.member, &head)) return -SQLITE_ERROR;
     uint64_t prior_fault = 0;
@@ -369,13 +233,13 @@ int cl_accept(sqlite3* db, const char* channel, const uint8_t* wire, size_t size
     if (b.seq > head.seq + 1 && (!prior_fault || b.seq < prior_fault)) return MEMBER_LOG_DEFERRED;
     uint8_t before[64];
     if (b.seq == prior_fault && member_log_fault_hashes(db, channel, member, &prior_fault, before) != 1) return -SQLITE_ERROR;
-    rc = member_log_accept(db, &b, member, retain, NULL);
+    int rc = member_log_receive_verified(db, &b, wire, size, validate_incoming, db);
     if (rc == MEMBER_LOG_DIVERGED) return CL_DIVERGED;
-    if (rc < 0) return -SQLITE_CONSTRAINT;
+    if (rc < 0) return rc == -1 ? -SQLITE_CONSTRAINT : rc;
     if (rc == MEMBER_LOG_BLOCKED) {
         uint64_t fault = 0;
         if (member_log_fault(db, b.channel, b.member, &fault, NULL, NULL, NULL, NULL) != 1)
-            return cl_error(db, "accepted fork missing proof", SQLITE_CORRUPT);
+            return cl_error(db, "accepted fault missing proof", SQLITE_CORRUPT);
         if (fault == prior_fault) {
             uint8_t after[64];
             if (b.seq != fault) return 0;
@@ -387,7 +251,10 @@ int cl_accept(sqlite3* db, const char* channel, const uint8_t* wire, size_t size
     if (rc != 1) return 0;
     int history_changed = 0;
     rc = project_append(db, &b, initial, &history_changed);
-    if (!rc && changes) *changes = CL_CHANGE_BLOCK | (history_changed ? CL_CHANGE_HISTORY : 0);
+    if (rc) return rc;
+    int review = chat_recovery_note(db, &b);
+    if (review < 0) return review;
+    if (changes) *changes = CL_CHANGE_BLOCK | (history_changed ? CL_CHANGE_HISTORY : 0) | (review ? CL_CHANGE_REVIEW : 0);
     return rc;
 }
 static int durable_database(sqlite3* db) {
@@ -426,6 +293,8 @@ int chat_log_invitation(sqlite3* db, const char* channel, uint64_t now, const ui
     if (final) return final;
     if (rc == SQLITE_ROW) return SQLITE_OK;
     if (rc != SQLITE_DONE) return rc;
+    rc = chat_recovery_write_allowed(db, channel, key);
+    if (rc) return rc;
     struct member_log_record block;
     if (member_log_make(db, channel, key, now, scope, (uint8_t[32]){0}, body, bytes, secret, &block)) return SQLITE_CONSTRAINT;
     rc = cl_validate_block(db, &block);
@@ -439,9 +308,13 @@ static int append(sqlite3* db, const char* channel, const uint8_t member[32], ui
                   const uint8_t private_key[32], struct member_log_record* out, int* history_changed) {
     int rc = durable_database(db);
     if (rc) return -rc;
+    rc = chat_recovery_write_allowed(db, channel, member);
+    if (rc) return rc;
     uint8_t grant[32]; uint64_t local_id;
-    if (topo_node_sqlite_member_local_id(db, channel, member, 1, &local_id, NULL) || group_policy_key_generation(db, channel, member, grant))
+    if (topo_node_sqlite_member_local_id(db, channel, member, 1, &local_id, NULL))
         return -cl_error(db, "writer admission", SQLITE_AUTH);
+    rc = admin_state_chat_grant(db, channel, member, content_right(body[0]), grant);
+    if (rc) return -cl_error(db, "writer grant", rc);
     if (member_log_make(db, channel, member, now, scope, grant, body, size, private_key, out)) return SQLITE_CONSTRAINT;
     rc = cl_validate_block(db, out);
     if (rc) return -rc;
@@ -467,12 +340,12 @@ int chat_log_message(sqlite3* db, const char* channel, struct db_sync_record* r,
         int projected = chat_log_effect_current(db, channel, r->message_id, block.seq);
         if (projected != 1) return -cl_error(db, "local action denied by projection", projected < 0 ? -projected : SQLITE_AUTH);
         sqlite3_stmt* st = NULL;
-        char sql[256];
         if (r->local_attrs) {
-            snprintf(sql, sizeof(sql), "UPDATE msg_%s SET local_attrs=? WHERE message_id=?", channel);
-            int local = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
+            int local = sqlite3_prepare_v2(db, "UPDATE chat_message_local SET local_attrs=?1"
+                " WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?2) AND message_id=?3", -1, &st, NULL);
             if (!local) local = sqlite3_bind_text(st, 1, r->local_attrs, -1, SQLITE_STATIC);
-            if (!local) local = sqlite3_bind_blob(st, 2, r->message_id, 32, SQLITE_STATIC);
+            if (!local) local = sqlite3_bind_text(st, 2, channel, -1, SQLITE_STATIC);
+            if (!local) local = sqlite3_bind_blob(st, 3, r->message_id, 32, SQLITE_STATIC);
             if (!local) local = sqlite3_step(st);
             local = cl_finish(db, st, local, "local message attributes");
             if (local) return -local;

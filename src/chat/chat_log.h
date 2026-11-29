@@ -18,11 +18,13 @@ int chat_log_feedback(sqlite3* db, const struct member_sync_write_context* conte
 /* Проверка производной строки по удостоверяющему блоку;1/0/-SQLite, без изменения данных. */
 int chat_log_message_check(sqlite3* db, const char* channel, const struct db_sync_record* record);
 int chat_log_feedback_check(sqlite3* db, const char* channel, const struct chat_feedback_record* record);
-/* Подписать срез последнего проверенного префикса; head[65] получает его hex ID. Caller WRITE;0/-SQLite. */
-int chat_log_seal(sqlite3* db, const char* channel, const uint8_t member[32], char head[65]);
-/* Пересчитать разрешённые представления после изменения MEMBERS;0/-SQLite. */
+/* Восстановить кеш допущенной группы из сохранённых журналов в WRITE. 0 или отрицательный код SQLite. */
 int chat_log_rebuild(sqlite3* db, const char* channel);
-int chat_log_rebuild_changed(sqlite3* db, const char* channel, int* changed);
+/* Применить изменение административной проекции в caller WRITE. 0 или отрицательный код SQLite. */
+int chat_log_apply_admin(sqlite3* db, const char* channel, int* changed);
+/* При подтверждении JOIN в той же WRITE восстановить отсутствующий кеш CHAT и применить отложенные изменения.
+ * changed сообщает о пересчитанной истории. Возврат как у chat_log_apply_admin. */
+int chat_log_resume_after_join(sqlite3* db, const char* channel, int* changed);
 /* Runtime: регистрация/READY, публикация после commit и live-рассылка своей записи seq (0 — без live). */
 int chat_log_activate(struct UTUN_INSTANCE* inst);
 void chat_log_peer_ready(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t peer[32]);
@@ -33,7 +35,7 @@ int chat_log_invitation(sqlite3* db, const char* channel, uint64_t now, const ui
     const uint8_t key[32], const uint8_t secret[32], uint64_t* seq, int* history_changed);
 void chat_log_local_committed(struct UTUN_INSTANCE* inst, const char* channel, uint64_t seq, int history_changed);
 /* DB_SYNC передаёт оперативный блок и ACK. Запросы истории принадлежат раунду Merkle. */
-enum { CHAT_LOG_PUSH = 0x30, CHAT_LOG_ACK = 0x36 };
+enum { CHAT_LOG_PUSH = 0x37, CHAT_LOG_ACK = 0x38 };
 void chat_log_receive(struct ETCP_CONN* conn, const char* channel, uint8_t type, const uint8_t* data, size_t size);
 /* Долговечное задание индекса вложения: проверить актуальность и завершить строго в его WRITE. */
 int chat_log_effect_current(sqlite3* db, const char* channel, const uint8_t message[32], uint64_t version);

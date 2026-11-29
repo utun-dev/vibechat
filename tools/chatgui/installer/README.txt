@@ -14,13 +14,11 @@ ISCC.exe ищется в PATH и стандартных каталогах Progr
 Создание инсталлятора
 --------------------
 Из корня репозитория:
-    tools\chatgui\build.bat    только ChatGUI и его инсталлятор
-    build.bat                  ядро, тесты, ChatGUI и его инсталлятор
-    build_full.bat             полная сборка и инсталлятор
+    tools\chatgui\build.bat
 
-BAT-скрипты автоматически включают --installer. Отсутствие Inno Setup или
+Скрипт автоматически включает --installer. Отсутствие Inno Setup или
 ошибка упаковки завершают сборку с ненулевым кодом, даже при выводе через tee.
-Корневые BAT собирают ChatGUI и при отсутствии предыдущего CMakeCache.txt.
+Для подготовки пакетов и Inno Setup можно вызвать tools\chatgui\build.bat -PrepareOnly.
 
 Из UCRT64 shell можно запускать вручную:
     cd tools/chatgui
@@ -35,8 +33,8 @@ BAT-скрипты автоматически включают --installer. От
 
 Версия берётся из project(vibechat VERSION ...) в CMakeLists.txt.
 --installer задаёт Release; без этого флага поведение shell-сборки прежнее.
-Логи: tools\chatgui\build_win.log, а для корневых BAT также build_win.log
-или build_full.log в корне. Итоговый путь печатается после успеха компилятора.
+Журнал оболочки сохраняется в tools\chatgui\build_win.log. BAT-скрипт также пишет
+build_chatgui.log и build_windows_setup.log в корне. Итоговый путь печатается после сборки.
 
 Состав и поведение
 ------------------
@@ -80,7 +78,6 @@ EXE собирается как GUI-приложение: запуск чере�
 На Linux/Unix: python3 tools/chatgui/tests/test_windows_installer.py
 Тест запускает настоящие скрипты с подставленными objdump/pacman/ISCC:
 проверяет комплект, ошибки, повторную упаковку и GUI-флаг --installer.
-Корневой флаг проверяет python3 tests/test_build_script.py build.sh.
 Это не заменяет проверку настоящего Inno-компилятора и установщика на Windows.
 
 На чистой Windows без MSYS2/Qt: установка, запуск обычным пользователем,

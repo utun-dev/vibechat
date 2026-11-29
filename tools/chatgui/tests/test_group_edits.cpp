@@ -3,23 +3,34 @@
 #include "../src/kanbanview.h"
 #include "../src/kanban_card_list.h"
 #include "../src/messagelist.h"
+#include "../src/accountlist.h"
+#include "../src/blockchainwindow.h"
 #include "../src/messagedelegate.h"
 #include "../src/chatview.h"
 #include "../src/inputbar.h"
 #include "../src/soundsettingspage.h"
 #include "../src/channelsettingsdialog.h"
 #include "../src/animtimer.h"
+#include "../src/channellist.h"
+#include "../src/creategroupdialog.h"
+#include "../src/channeldelegate.h"
+#include "../src/joindialog.h"
 #include "../db/db_manager.h"
 #include "../transport/utun_node.h"
 #include "../transport/gui_bridge.h"
 #include "clipboard_fixture.h"
 #include <QtTest>
+#include <QElapsedTimer>
 #include <QTemporaryDir>
 #include <QFile>
 #include <QTextEdit>
+#include <QPlainTextEdit>
+#include <QTableView>
+#include <QContextMenuEvent>
 #include <QMenu>
 #include <QSlider>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QScopeGuard>
 #include <QPointer>
 #include <QClipboard>
@@ -48,11 +59,20 @@ extern "C" {
 #include "utun_instance.h"
 #include "chat/chat_core.h"
 #include "chat/chat_channel.h"
+#include "chat/chat_join.h"
+#include "chat/chat_log_priv.h"
+#include "chat/invite_link.h"
 #include "chat/chat_poll.h"
+#include "chat/group_policy.h"
+#include "group/admin_state.h"
+#include "group/member_log.h"
+#include "routing_layer/topo_node_sqlite.h"
 #include "kanban/kanban.h"
 #include "chat/chat_event.h"
 #include "dm/dm_core.h"
 #include "dm/dm_crypto.h"
+#include "transport_layer/etcp_connections.h"
+#include "socket_compat.h"
 #include "debug_config.h"
 #include "mem.h"
 }
@@ -106,7 +126,7 @@ struct SendCore {
     void openHistory() {
         history = new MessageList(&db); sendHistory = history; history->loadChannel(channel);
     }
-    bool start(bool reply = false, const QString& dbPath = {}, bool durable = false) {
+    bool start(bool reply = false, const QString& dbPath = {}, bool durable = false, bool asyncReads = true) {
         debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN);
         debug_set_category_level(DEBUG_CATEGORY_CHAT, DEBUG_LEVEL_DEBUG);
         debug_set_category_level(DEBUG_CATEGORY_GENERAL, DEBUG_LEVEL_DEBUG); gui_bridge_init();
@@ -131,8 +151,12 @@ struct SendCore {
         chat_event_set_handler(instance, [](UTUN_INSTANCE*, int type, const uint8_t* data, int len) { gui_bridge_post(type, data, len); });
         gui_bridge_set_msg_submitted_cb([](const uint8_t* data, int len) { if (sendHistory) sendHistory->onMessageSubmitted(data, len); });
         attach();
-        if (durable) db.setAsyncReader(gui_bridge_db_read);
-        openHistory(); pump();
+        if (durable && asyncReads) db.setAsyncReader(gui_bridge_db_read);
+        openHistory();
+        QElapsedTimer deadline; deadline.start();
+        while (!editor()->isEnabled() && deadline.elapsed() < 3000) { pump(); QTest::qWait(1); }
+        if (!editor()->isEnabled()) return false;
+        pump();
         if (reply) input()->setReply(original, "Member", "Original");
         return true;
     }
@@ -164,6 +188,337 @@ static Result inCoreAsync(std::function<void(UTUN_INSTANCE*, void (*)(void*, con
 class GroupEditTest : public QObject {
     Q_OBJECT
 private slots:
+    void newGroupUsesSelectedInitialPolicy() {
+        SendCore core;
+        QVERIFY(core.start(false, {}, true));
+        const auto current = QByteArray::fromHex(core.channel.toLatin1());
+        unsigned flags = 0;
+        QCOMPARE(admin_state_policy(core.db.m_db, reinterpret_cast<const uint8_t*>(current.constData()), &flags), SQLITE_OK);
+        QCOMPARE(flags, unsigned(ADMIN_POLICY_VERIFIED_WRITE | ADMIN_POLICY_EDIT_OWN | ADMIN_POLICY_DELETE_OWN));
+
+        CreateGroupDialog dialog;
+        dialog.show();
+        auto* type = dialog.findChild<QComboBox*>("newGroupType");
+        auto* writers = dialog.findChild<QComboBox*>("newGroupWriters");
+        auto* inviters = dialog.findChild<QComboBox*>("newGroupInviters");
+        QVERIFY(type && writers && inviters && writers->isVisible() && inviters->isVisible());
+        QCOMPARE(dialog.initialPolicy().allow_unverified_write, 0);
+        QCOMPARE(dialog.initialPolicy().allow_verified_invite, 0);
+        writers->setCurrentIndex(1);
+        inviters->setCurrentIndex(1);
+        type->setCurrentIndex(1);
+        QVERIFY(!writers->isVisible() && !inviters->isVisible());
+        QCOMPARE(dialog.initialPolicy().allow_unverified_write, 0);
+        QCOMPARE(dialog.initialPolicy().allow_verified_invite, 0);
+        type->setCurrentIndex(0);
+        QVERIFY(writers->isVisible() && inviters->isVisible());
+        QCOMPARE(dialog.initialPolicy().allow_unverified_write, 1);
+        QCOMPARE(dialog.initialPolicy().allow_verified_invite, 1);
+
+        chat_channel_result created{};
+        chat_channel_create_auto_with_policy_submit(core.instance, "Selected permissions", "chat", dialog.initialPolicy(),
+            [](void* value, const chat_channel_result* result) { *static_cast<chat_channel_result*>(value) = *result; }, &created);
+        core.pump();
+        QVERIFY(!created.status && created.committed);
+        const auto group = QByteArray::fromHex(created.channel);
+        QCOMPARE(admin_state_policy(core.db.m_db, reinterpret_cast<const uint8_t*>(group.constData()), &flags), SQLITE_OK);
+        QCOMPARE(flags, unsigned(ADMIN_POLICY_VERIFIED_INVITE | ADMIN_POLICY_EDIT_OWN | ADMIN_POLICY_DELETE_OWN));
+    }
+
+    void verifiedOwnerCanCreatePollThroughDesktop() {
+        SendCore core;
+        QVERIFY(core.start(false, {}, true));
+        core.history->show();
+        auto* create = core.history->findChild<QPushButton*>("createPollButton");
+        QVERIFY(create && create->isVisible());
+        QTimer::singleShot(0, [] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) qFatal("Create poll dialog missing");
+            const auto text = dialog->findChildren<QPlainTextEdit*>();
+            if (text.size() != 2) qFatal("Create poll fields missing");
+            text[0]->setPlainText("Question from the desktop");
+            text[1]->setPlainText(QStringLiteral("Yes\nNo"));
+            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+        });
+        create->click();
+        core.pump();
+        const auto messages = core.db.getMessages(core.channel);
+        QCOMPARE(messages.size(), 1);
+        QCOMPARE(messages.first().contentType, QString("poll"));
+    }
+
+    void composerShowsPostDenialAndRestoresDraftAfterVerification() {
+        SendCore core;
+        QVERIFY(core.start(true, {}, true));
+        debug_set_category_level(DEBUG_CATEGORY_SYS, DEBUG_LEVEL_ERROR);
+        gui_bridge_set_post_access_cb([](const char* channel, int size) {
+            if (sendHistory) sendHistory->refreshPostAccess(QString::fromLatin1(channel, size));
+        });
+        const auto resetCallback = qScopeGuard([] { gui_bridge_set_post_access_cb(nullptr); });
+        QTimer pump;
+        connect(&pump, &QTimer::timeout, &pump, [&] { uasync_poll(core.ua, 0); });
+        pump.start(1);
+        core.history->show();
+        QTRY_VERIFY_WITH_TIMEOUT(core.editor()->isEnabled(), 3000);
+        core.editor()->setPlainText("Unsent draft");
+
+        const QByteArray channel = core.channel.toLatin1(), groupId = QByteArray::fromHex(channel);
+        const auto* group = reinterpret_cast<const uint8_t*>(groupId.constData());
+        auto* db = core.instance->topo_sqlite_db;
+        uint8_t seed[32];
+        QCOMPARE(topo_node_sqlite_channel_get_priv(db, channel.constData(), seed), 0);
+        const auto changeVerification = [&](int verified) {
+            int changed = 0;
+            QCOMPARE(sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+            QCOMPARE(admin_state_chat_member_flags_write(db, group, group, seed, core.instance->my_ed25519_pubkey,
+                10, verified, -1, -1, &changed), SQLITE_OK);
+            QVERIFY(changed);
+            QCOMPARE(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK);
+            QCOMPARE(group_policy_refresh(core.instance, channel.constData()), 0);
+        };
+
+        changeVerification(0);
+        auto* reason = core.input()->findChild<QLabel*>("composerWriteReason");
+        QVERIFY(reason);
+        QTRY_VERIFY_WITH_TIMEOUT(reason->isVisible() && !core.editor()->isEnabled(), 3000);
+        QCOMPARE(reason->text(), QString("Only verified members can post."));
+        QCOMPARE(core.editor()->toPlainText(), QString("Unsent draft"));
+        QSignalSpy sends(core.input(), &InputBar::sendMessage);
+        QVERIFY(core.send());
+        QCOMPARE(sends.size(), 0);
+
+        const auto original = core.db.getMessageByKey(core.channel, core.original);
+        core.input()->editMessage(original.messageId, original.version, "Editable existing message");
+        QVERIFY(core.editor()->isEnabled() && !reason->isVisible());
+        core.input()->cancelEdit();
+        QVERIFY(!core.editor()->isEnabled() && reason->isVisible());
+        changeVerification(1);
+        QTRY_VERIFY_WITH_TIMEOUT(core.editor()->isEnabled() && !reason->isVisible(), 3000);
+        QCOMPARE(core.editor()->toPlainText(), QString("Unsent draft"));
+    }
+
+    void blockchainDiagnostics() {
+        SendCore core;
+        QVERIFY(core.start(true, {}, true));
+        auto* inst = core.instance;
+        auto* handle = inst->topo_sqlite_db;
+        const auto channel = core.channel.toLatin1();
+        const auto groupId = QByteArray::fromHex(channel);
+        const auto* group = reinterpret_cast<const uint8_t*>(groupId.constData());
+        const auto* member = inst->my_ed25519_pubkey;
+        const QByteArray memberId(reinterpret_cast<const char*>(member), 32);
+        unsigned char seed[32];
+        QCOMPARE(topo_node_sqlite_channel_get_priv(handle, channel.constData(), seed), 0);
+        unsigned flags = 0;
+        QCOMPARE(admin_state_policy(handle, group, &flags), SQLITE_OK);
+        QCOMPARE(sqlite3_exec(handle, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+        for (int i = 0; i < 69; ++i) {
+            int changed = 0;
+            flags ^= ADMIN_POLICY_VERIFIED_INVITE;
+            QCOMPARE(admin_state_policy_write(handle, group, seed, uint64_t(100 - i / 2), flags, &changed), SQLITE_OK);
+            QVERIFY(changed);
+        }
+        QCOMPARE(sqlite3_exec(handle, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK);
+
+        QWidget owner;
+        QTimer timer;
+        connect(&timer, &QTimer::timeout, &timer, [&] { uasync_poll(core.ua, 0); });
+        timer.start(1);
+        const auto choose = [](const QString& name) {
+            QTimer::singleShot(0, [name] {
+                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if (!menu) qFatal("Diagnostics context menu missing");
+                auto* action = menu->findChild<QAction*>(name);
+                if (!action) qFatal("Diagnostics action missing: %s", qPrintable(name));
+                menu->setActiveAction(action);
+                QTest::keyClick(menu, Qt::Key_Return);
+            });
+        };
+        connect(core.history.data(), &MessageList::groupBlockchainRequested, &owner, [&](const QString& ch) {
+            BlockchainWindow::open(&core.db, ch, {}, &owner);
+        });
+        core.history->resize(820, 550);
+        core.history->show();
+        auto* menuButton = core.history->findChild<QPushButton*>("groupMenuButton");
+        QVERIFY(menuButton && menuButton->isVisible());
+        choose(QStringLiteral("groupBlockchainAction"));
+        menuButton->click();
+        auto windows = owner.findChildren<QDialog*>("blockchainWindow");
+        QCOMPARE(windows.size(), 1);
+        auto* groupWindow = windows.first();
+        auto* table = groupWindow->findChild<QTableView*>("blockchainRecords");
+        auto* details = groupWindow->findChild<QPlainTextEdit*>("blockchainDetail");
+        QVERIFY(table && details);
+        QTRY_COMPARE(table->model()->rowCount(), 64);
+        QCOMPARE(table->model()->index(0, 0).data().toLongLong(), 70);
+
+        ChannelList channels(&core.db);
+        channels.resize(360, 440);
+        channels.show();
+        channels.loadChannels();
+        auto* groupList = channels.findChild<QListView*>();
+        QVERIFY(groupList);
+        QTRY_COMPARE(groupList->model()->rowCount(), 1);
+        QSignalSpy groupContext(&channels, &ChannelList::groupBlockchainRequested);
+        choose(QStringLiteral("groupBlockchainAction"));
+        const QPoint groupRow = groupList->visualRect(groupList->model()->index(0, 0)).center();
+        QVERIFY(QMetaObject::invokeMethod(groupList, "customContextMenuRequested", Qt::DirectConnection, Q_ARG(QPoint, groupRow)));
+        QCOMPARE(groupContext.size(), 1);
+        QCOMPARE(groupContext.first().first().toString(), core.channel);
+
+        table->verticalScrollBar()->setValue(table->verticalScrollBar()->maximum());
+        QTRY_COMPARE(table->model()->rowCount(), 70);
+        groupWindow->findChild<QLineEdit*>("blockchainNumber")->setText("1");
+        groupWindow->findChild<QPushButton*>("blockchainJump")->click();
+        QTRY_COMPARE(table->model()->rowCount(), 1);
+        QCOMPARE(table->model()->index(0, 0).data().toLongLong(), 1);
+        QTRY_VERIFY(details->toPlainText().contains("Signed JSON"));
+        auto* memberLink = groupWindow->findChild<QPushButton*>("blockchainOpenMember");
+        QVERIFY(memberLink->isVisible());
+        memberLink->click();
+        QCOMPARE(owner.findChildren<QDialog*>("blockchainWindow").size(), 2);
+
+        AccountList accounts(&core.db);
+        connect(&accounts, &AccountList::memberBlockchainRequested, &owner, [&](const QString& ch, const QByteArray& ed) {
+            QCOMPARE(ed, memberId);
+            BlockchainWindow::open(&core.db, ch, ed, &owner);
+        });
+        accounts.setChannel(core.channel);
+        uint8_t* members = nullptr;
+        int count = 0;
+        QCOMPARE(chat_core_get_member_list(inst, channel.constData(), &members, &count), 0);
+        QVERIFY(count > 0);
+        accounts.onMemberList(core.channel, count, members, count * CHAT_MEMBER_DISPLAY_SIZE);
+        u_free(members);
+        accounts.resize(400, 500);
+        accounts.show();
+        auto* list = accounts.findChild<QListView*>("memberItems");
+        QVERIFY(list && list->model()->rowCount() == 1);
+        list->setCurrentIndex(list->model()->index(0, 0));
+        choose(QStringLiteral("memberBlockchainAction"));
+        QContextMenuEvent menuEvent(QContextMenuEvent::Keyboard, QPoint(20, 20), list->viewport()->mapToGlobal(QPoint(20, 20)));
+        QApplication::sendEvent(list->viewport(), &menuEvent);
+        QCOMPARE(owner.findChildren<QDialog*>("blockchainWindow").size(), 3);
+        auto* memberWindow = owner.findChildren<QDialog*>("blockchainWindow").last();
+        auto* memberDetails = memberWindow->findChild<QPlainTextEdit*>("blockchainDetail");
+        QTRY_VERIFY(memberDetails->toPlainText().contains("Original"));
+        QTRY_VERIFY(memberDetails->toPlainText().contains("Block hash"));
+
+        Blockchain::Page groupPage;
+        QCOMPARE(Blockchain::readPage(core.db, {groupId, {}}, nullptr, 0, groupPage), SQLITE_OK);
+        QByteArray oldWire(ADMIN_LOG_FRAME_MAX, '\0'), newWire(ADMIN_LOG_FRAME_MAX, '\0');
+        size_t oldSize = size_t(oldWire.size()), newSize = 0;
+        QCOMPARE(admin_log_get(handle, group, groupPage.head.seq, reinterpret_cast<uint8_t*>(oldWire.data()), &oldSize), SQLITE_OK);
+        admin_log_frame oldFrame{reinterpret_cast<const uint8_t*>(oldWire.constData()), oldSize};
+        admin_log_record record{};
+        QCOMPARE(admin_log_decode(&oldFrame, group, &record), SQLITE_OK);
+        auto* signedWire = reinterpret_cast<uint8_t*>(newWire.data());
+        bool wins = false;
+        for (unsigned stamp = 1; stamp < 10000 && !wins; ++stamp) {
+            newSize = size_t(newWire.size());
+            record.timestamp = stamp;
+            QCOMPARE(admin_log_sign(&record, seed, signedWire, &newSize), SQLITE_OK);
+            wins = memcmp(signedWire + newSize - 64, record.signature, 64) < 0;
+        }
+        QVERIFY(wins);
+        int changed = 0;
+        admin_log_frame replacement{signedWire, newSize};
+        QCOMPARE(sqlite3_exec(handle, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+        QCOMPARE(admin_state_update(handle, group, groupPage.head.seq - 1, &replacement, 1, &changed), SQLITE_OK);
+        QVERIFY(changed);
+        QCOMPARE(sqlite3_exec(handle, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK);
+        Blockchain::Page older;
+        QCOMPARE(Blockchain::readPage(core.db, {groupId, {}}, &groupPage.head, 6, older), SQLITE_OK);
+        QVERIFY(older.changed);
+        QVERIFY(older.rows.isEmpty());
+        table->clearSelection();
+        table->setCurrentIndex({});
+        table->setCurrentIndex(table->model()->index(0, 0));
+        QTRY_VERIFY(groupWindow->findChild<QLabel*>("blockchainStatus")->text().contains("Blockchain changed"));
+
+        uint8_t guestX[32], guestXPrivate[32], guest[32], guestSeed[32];
+        QCOMPARE(sc_identity_generate(guestX, guestXPrivate, guest, guestSeed), SC_OK);
+        admin_join_consent consent{1, {}};
+        QCOMPARE(admin_join_consent_sign(group, group, guest, guestSeed, &consent), SQLITE_OK);
+        struct admin_log_head join{};
+        struct member_log_head cutoff{};
+        QCOMPARE(sqlite3_exec(handle, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+        QCOMPARE(admin_state_join_write(handle, group, group, seed, guest, &consent, 200, &join, &changed), SQLITE_OK);
+        QCOMPARE(admin_state_exclude_write(handle, group, group, seed, guest, 200, join.signature, &cutoff, &changed), SQLITE_OK);
+        QCOMPARE(sqlite3_exec(handle, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK);
+        groupWindow->findChild<QPushButton*>("blockchainRefresh")->click();
+        QTRY_COMPARE(table->model()->index(0, 2).data().toString(), QString("Member removed"));
+        QTRY_VERIFY(memberLink->isVisible());
+        memberLink->click();
+        QCOMPARE(owner.findChildren<QDialog*>("blockchainWindow").size(), 4);
+        auto* formerMember = owner.findChildren<QDialog*>("blockchainWindow").last();
+        QTRY_VERIFY(formerMember->findChild<QLabel*>("blockchainStatus")->text().contains("No records"));
+        QVERIFY(formerMember->findChild<QLabel*>("blockchainStatus")->isVisible());
+
+        BlockchainWindow::open(&core.db, core.channel, QByteArray(32, '\x7f'), &owner);
+        auto* empty = owner.findChildren<QDialog*>("blockchainWindow").last();
+        QTRY_VERIFY(empty->findChild<QLabel*>("blockchainStatus")->text().contains("No records"));
+        empty->findChild<QPushButton*>("blockchainRefresh")->click();
+        QPointer<QDialog> closed = empty;
+        empty->close();
+        QTRY_VERIFY(closed.isNull());
+    }
+
+    void blockchainEvidence_data() {
+        QTest::addColumn<bool>("timeViolation");
+        QTest::newRow("fork") << false;
+        QTest::newRow("timestamp") << true;
+    }
+
+    void blockchainEvidence() {
+        QFETCH(bool, timeViolation);
+        SendCore core;
+        QVERIFY(core.start(true, {}, true));
+        auto* inst = core.instance;
+        auto* db = inst->topo_sqlite_db;
+        const auto channel = core.channel.toLatin1();
+        const auto* author = inst->my_ed25519_pubkey;
+        const auto* seed = inst->my_ed25519_privkey;
+        const Blockchain::Target member{QByteArray::fromHex(channel), QByteArray(reinterpret_cast<const char*>(author), 32)};
+        Blockchain::Page before;
+        QCOMPARE(Blockchain::readPage(core.db, member, nullptr, 0, before), SQLITE_OK);
+        struct member_log_head parent{};
+        QCOMPARE(member_log_head(db, channel.constData(), author, &parent), 0);
+        QVERIFY(parent.seq > 0);
+        uint8_t first[MEMBER_LOG_WIRE_MAX], second[MEMBER_LOG_WIRE_MAX];
+        size_t firstSize = sizeof(first), secondSize = sizeof(second);
+        uint8_t body[] = {CL_FEEDBACK, CHAT_FEEDBACK_REACTION}; // Пустое состояние реакции.
+        const auto* scope = reinterpret_cast<const uint8_t*>(core.original.constData());
+        member_log_record a{}, b{};
+        QCOMPARE(sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+        QCOMPARE(member_log_make(db, channel.constData(), author, parent.time_us + 1, scope, scope, body, sizeof(body), seed, &a), 0);
+        QCOMPARE(member_log_make(db, channel.constData(), author, parent.time_us + 2, scope, scope, body, sizeof(body), seed, &b), 0);
+        QCOMPARE(member_log_accept(db, &a, author, [](void*, const member_log_record*) { return 0; }, nullptr), 1);
+        if (timeViolation) {
+            QCOMPARE(member_log_get(db, channel.constData(), author, parent.seq, first, &firstSize), 1);
+            b.time_us = parent.time_us;
+        } else {
+            QCOMPARE(member_log_encode(&a, first, &firstSize), 0);
+        }
+        QCOMPARE(member_log_encode(&b, second, &secondSize), 0);
+        if (timeViolation) {
+            uint8_t hash[32];
+            QCOMPARE(EVP_Digest(second, secondSize - 64, hash, nullptr, EVP_sha256(), nullptr), 1);
+            QCOMPARE(sc_ed25519_sign(seed, hash, sizeof(hash), second + secondSize - 64), SC_OK);
+        }
+        QCOMPARE(member_log_prove(db, channel.constData(), author, first, firstSize, second, secondSize), 1);
+        QCOMPARE(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK);
+        Blockchain::Page after;
+        QCOMPARE(Blockchain::readPage(core.db, member, &before.head, 1, after), SQLITE_OK);
+        QVERIFY(after.changed);
+        QCOMPARE(Blockchain::readPage(core.db, member, nullptr, 0, after), SQLITE_OK);
+        QCOMPARE(after.head.invalidFrom, qint64(parent.seq + 1));
+        QCOMPARE(after.head.proofKind, int(timeViolation ? ADMIN_LOG_PROOF_TIME : ADMIN_LOG_PROOF_FORK));
+        QVERIFY(after.rows.first().invalid);
+        QVERIFY(!after.rows.at(1).invalid);
+        QCOMPARE(after.rows.first().action, QString("Reaction removed"));
+    }
+
     void kanbanVideoButtonPinsSelectedCard() {
         SendCore core; QVERIFY(core.start()); QVERIFY(!kanban_service_start(core.instance));
         debug_set_category_level(DEBUG_CATEGORY_KANBAN, DEBUG_LEVEL_INFO);
@@ -582,12 +937,13 @@ private slots:
     void channelSend() {
         QFETCH(bool, reply); QFETCH(QString, failure); const auto baseline = u_get_allocated_count();
         {
-            SendCore core; QVERIFY(core.start(reply, {}, true)); QSignalSpy errors(core.input(), &InputBar::attachmentRejected);
+            // В тестах отмены учитываются аллокации одной команды, без фоновых запросов к БД.
+            SendCore core; QVERIFY(core.start(reply, {}, true, false)); QSignalSpy errors(core.input(), &InputBar::attachmentRejected);
             QSignalSpy sends(core.input(), &InputBar::sendMessage), accepted(core.input(), &InputBar::messageAccepted);
             const auto before = u_get_allocated_count();
             if (failure == "unavailable") gui_bridge_set_inst(nullptr);
             if (failure == "stopped") uasync_mark_stopped(core.ua);
-            QByteArray table = core.db.msgTableName(core.channel).toUtf8();
+            QByteArray table = "chat_messages";
             const auto clearAuthorizer = qScopeGuard([&] { sqlite3_set_authorizer(core.db.m_db, nullptr, nullptr); });
             if (failure == "sql") QCOMPARE(sqlite3_set_authorizer(core.db.m_db,
                 [](void* arg, int action, const char* table, const char*, const char*, const char*) {
@@ -623,6 +979,28 @@ private slots:
             }
         }
         QCOMPARE(u_get_allocated_count(), baseline);
+    }
+
+    void reconciledHistoryUpdatesExistingRows() {
+        QTemporaryDir directory; QVERIFY(directory.isValid()); SendCore core;
+        QVERIFY(core.start(true, directory.path()));
+        auto* view = core.history->findChild<ChatView*>(); QVERIFY(view);
+        QCOMPARE(view->model()->rowCount(), 1);
+        const QPersistentModelIndex row(view->model()->index(0, 0));
+        const auto original = core.db.getMessageByKey(core.channel, core.original);
+        QCOMPARE(chat_core_edit_message(core.instance, qPrintable(core.channel), reinterpret_cast<const uint8_t*>(core.original.constData()),
+            original.version, "Synced edit", 11), 0);
+        core.history->refresh(false, true);
+        QCOMPARE(row.data(MsgTextRole).toString(), QString("Synced edit"));
+        chat_msg_submit remove{};
+        snprintf(remove.channel_id, sizeof(remove.channel_id), "%s", qPrintable(core.channel));
+        memcpy(remove.message_id, core.original.constData(), 32);
+        remove.expected_ver = core.db.getMessageByKey(core.channel, core.original).version;
+        remove.delete_message = 1;
+        QCOMPARE(chat_core_submit_message(core.instance, &remove), 0);
+        core.history->refresh(false, true);
+        QCOMPARE(view->model()->rowCount(), 0);
+        QVERIFY(!row.isValid());
     }
 
     void quoteSelectionThroughMenu() {
@@ -712,9 +1090,105 @@ private slots:
     void lateResultCannotAcknowledgeNewComposer() {
         SendCore core; QVERIFY(core.start(false, {}, true)); core.editor()->setPlainText("old composer"); QVERIFY(core.send());
         uasync_poll(core.ua, 0); // Старый success уже в Qt-очереди, новый запрос ещё не выполнялся.
-        delete core.history.data(); core.openHistory(); core.editor()->setPlainText("new composer"); QVERIFY(core.send());
+        delete core.history.data();
+        core.db.setAsyncReader({}); core.openHistory(); core.db.setAsyncReader(gui_bridge_db_read);
+        core.editor()->setPlainText("new composer"); QVERIFY(core.send());
         QCoreApplication::processEvents(); QCOMPARE(core.editor()->toPlainText(), QString("new composer"));
         core.pump(); QVERIFY(core.editor()->toPlainText().isEmpty()); QCOMPARE(core.db.getMessages(core.channel, 200).size(), 2);
+    }
+
+    void joinSelectsGroup_data() {
+        QTest::addColumn<bool>("joinButton"); QTest::addColumn<bool>("validKey");
+        QTest::newRow("join-button") << true << true;
+        QTest::newRow("open-link") << false << true;
+        QTest::newRow("rejected") << true << false;
+    }
+
+    void joinSelectsGroup() {
+        QFETCH(bool, joinButton); QFETCH(bool, validKey);
+        debug_config_init(); gui_bridge_init();
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const auto log = directory.filePath("join.log");
+        auto diagnostics = qScopeGuard([&] {
+            if (QTest::currentTestFailed()) {
+                directory.setAutoRemove(false);
+                qWarning("JOIN test diagnostics: %s", qPrintable(log));
+            }
+        });
+        const QByteArray services = "auto_sockets=no\ntun_enabled=no\n"
+            "[server: loop]\naddr=127.0.0.1:0\ntype=public\n[allowed_keys]\nallow_all=1\n"
+            "[chatserver]\ngroup_autoconnect=0\nstorage_autoload=0\nmember_files_enabled=0\n"
+            "local_invites_enabled=0\nlocal_broadcasts_enabled=0\n[ntp]\nenabled=no\n";
+        const QByteArray config = "[global]\n"
+            "my_private_key=704f2e012c8fa8768130cb0f988a997dccb628372bc5ceccacc78dcbfec5916f\n"
+            "my_public_key=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b6274f\n" + services;
+        const auto path = directory.filePath("node.cfg"); QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly)); QCOMPARE(file.write(config), config.size()); file.close();
+
+        UASYNC* loop = uasync_create(); QVERIFY(loop);
+        auto releaseLoop = qScopeGuard([&] { uasync_destroy(loop, 0); });
+        UTUN_INSTANCE* inviter = utun_instance_create_from_str(loop, ("[global]\n" + services).constData()); QVERIFY(inviter);
+        auto releaseInviter = qScopeGuard([&] { utun_instance_destroy(inviter); });
+        QCOMPARE(utun_core_start(inviter), 0); QCOMPARE(chat_service_start(inviter), 0);
+        const auto group = chat_core_create_channel_auto(inviter, "Joined group"); QVERIFY(group);
+        const QString target = QString::fromLatin1(topo_groups_channel(inviter->topo_groups, group));
+        QVERIFY(!target.isEmpty());
+        struct InviteData invite{};
+        QCOMPARE(chat_join_store_local_key(inviter, group, 123), 0);
+        invite.join_key = validKey ? 123 : 124; invite.addrCount = 1;
+        memcpy(invite.pubkey, inviter->my_keys.public_key, 32); memcpy(invite.inviter_pubkey, inviter->my_ed25519_pubkey, 32);
+        auto* socket = inviter->etcp_sockets; QVERIFY(socket);
+        invite.addrs[0].family = 4; invite.addrs[0].proto = INVITE_PROTO_UDP; invite.addrs[0].port = ss_get_port(&socket->local_addr);
+        invite.addrs[0].address[0] = 127; invite.addrs[0].address[3] = 1;
+        char encoded[INVITE_LINK_MAX]; QVERIFY(invite_link_encode(&invite, encoded, sizeof(encoded)) > 0);
+        const QString link = QString::fromLatin1(encoded);
+        QTimer poll; connect(&poll, &QTimer::timeout, &poll, [=] { uasync_poll(loop, 0); }); poll.start(1);
+
+        DbManager db; db.setAsyncReader(gui_bridge_db_read);
+        MainWindow window(nullptr, &db, path, directory.filePath("db"), log, "warn", "general=info,chat_sync=info,member_sync=info");
+        window.show(); QVERIFY2(window.utunNode()->isRunning(), qPrintable(window.utunNode()->startupError()));
+        QTRY_VERIFY(db.isOpen());
+        const auto existing = inCoreAsync<chat_channel_result>([](auto* inst, auto done, void* arg) {
+            chat_channel_create_auto_submit(inst, "Current group", "chat", done, arg);
+        });
+        QCOMPARE(existing.status, 0);
+        auto* list = window.findChild<ChannelList*>(); QVERIFY(list);
+        auto* view = list->findChild<QListView*>(); QVERIFY(view);
+        const auto selected = [&] { return view->currentIndex().data(ChannelChannelIdRole).toString(); };
+        const QString current = QString::fromLatin1(existing.channel);
+        QTRY_COMPARE(selected(), current); QCOMPARE(view->model()->rowCount(), 1);
+
+        int dialogResult = -1;
+        bool rejectionShown = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto* dialog = window.findChild<JoinDialog*>(); QVERIFY(dialog);
+            connect(dialog, &QDialog::finished, &window, [&](int result) { dialogResult = result; });
+            QTimer::singleShot(8000, dialog, &QDialog::reject);
+            if (validKey) return;
+            auto* status = dialog->findChild<QLabel*>("joinStatus"); QVERIFY(status);
+            auto* observe = new QTimer(dialog);
+            const auto rejected = QCoreApplication::translate("ChatGui", "Connection failed: %1").arg(QString());
+            connect(observe, &QTimer::timeout, dialog, [&, dialog, status, rejected] {
+                if (!status->text().startsWith(rejected)) return;
+                rejectionShown = true; dialog->reject();
+            });
+            observe->start(10);
+        });
+        if (joinButton) {
+            auto* button = list->findChild<QPushButton*>("joinGroupButton"); QVERIFY(button);
+            auto* clipboard = QApplication::clipboard(); const auto saved = clipboard->text();
+            auto restore = qScopeGuard([&] { clipboard->setText(saved); });
+            clipboard->setText(link); button->click();
+        } else window.onMessageLinkActivated(link);
+
+        if (validKey) {
+            QCOMPARE(dialogResult, int(QDialog::Accepted));
+            QTRY_COMPARE(selected(), target); QCOMPARE(view->model()->rowCount(), 2);
+            QVERIFY(db.getMessages(target, 1).isEmpty());
+        } else {
+            QVERIFY(rejectionShown); QCOMPARE(dialogResult, int(QDialog::Rejected));
+            QCOMPARE(selected(), current); QCOMPARE(view->model()->rowCount(), 1);
+        }
     }
 
     void channelSettingsCanLoseMainWindow() {

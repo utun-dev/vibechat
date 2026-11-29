@@ -149,6 +149,11 @@ static int store_scan_entry(void* arg, const char* name, const struct mf_disk_in
         return rc ? -rc : 0;
     }
     if (!strcmp(name, ".uploads") && !*c->path) return 0;
+    // Числовые каталоги групп остались от прежнего формата и недоступны по адресам Ed25519.
+    if (c->depth == 0 && info->type == MF_DIRECTORY && chat_numeric_id(name)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: skipping legacy numeric group directory root=%s group=%s", c->s->path, name);
+        return 0;
+    }
     struct store_user* user = c->user;
     if (c->depth < 2) {
         uint8_t owner[MF_ADDRESS_SIZE], x[MF_ADDRESS_SIZE];

@@ -1,5 +1,6 @@
 #include <QCoreApplication>
 #include "inputbar.h"
+#include <QStackedWidget>
 #include <QScrollArea>
 #include "emojipanel.h"
 #include "formattingpanel.h"
@@ -344,7 +345,17 @@ InputBar::InputBar(EmojiPanel *emojiPanel, FormattingPanel *formattingPanel, Aud
     m_input->installEventFilter(this);
     QFontMetrics fm(m_input->font());
     m_input->setFixedHeight(fm.lineSpacing() + 12);
-    layout->addWidget(m_input, 1);
+    m_composerField = new QStackedWidget(this);
+    m_composerField->addWidget(m_input);
+    m_postNotice = new QLabel(m_composerField);
+    m_postNotice->setObjectName(QStringLiteral("composerWriteReason"));
+    m_postNotice->setTextFormat(Qt::PlainText);
+    m_postNotice->setWordWrap(true);
+    m_postNotice->setStyleSheet("QLabel { border: 1px solid palette(mid); border-radius: 6px;"
+                                " padding: 4px 8px; background: palette(base); color: palette(text); }");
+    m_composerField->addWidget(m_postNotice);
+    m_composerField->setFixedHeight(m_input->height());
+    layout->addWidget(m_composerField, 1);
 
     m_formattingBtn = makeIconBtn(QIcon(), QCoreApplication::translate("ChatGui", "Message formatting"), this);
     m_formattingBtn->setObjectName(QStringLiteral("messageFormattingHelpButton"));
@@ -541,8 +552,9 @@ void InputBar::submissionResult(quint64 request, bool success, bool tooLarge) {
 }
 
 /* Черновик и выбранный ответ восстанавливаются после сохранения/отмены. Вложения остаются в composer. */
-void InputBar::editMessage(const QByteArray& id, quint64 version, const QString& text) {
-    if (m_dmMode || id.size() != 32 || !version || m_editRequest || submissionPending() || m_pttActive) {
+void InputBar::editMessage(const QByteArray& id, quint64 version, const QString& text, const QByteArray& author, const QByteArray& revision) {
+    const bool valid = author.isEmpty() ? version && revision.isEmpty() : author.size() == 32 && revision.size() == 32 && !version;
+    if (m_dmMode || id.size() != 32 || !valid || m_editRequest || submissionPending() || m_pttActive) {
         GUI_WARN("edit: composer busy/invalid target=%s", qPrintable(m_channelIdForRecord)); return;
     }
     cancelClipboardPreparation();
@@ -550,9 +562,12 @@ void InputBar::editMessage(const QByteArray& id, quint64 version, const QString&
     m_savedText = m_input->toPlainText(); m_savedReply = m_replyTo; m_savedReplyLabel = m_replyLabel->text();
     m_savedQuote = m_replyQuote;
     clearReply(); m_editId = id; m_editVersion = version;
-    m_replyLabel->setText(QCoreApplication::translate("ChatGui", "Editing message")); m_replyPreview->show();
+    m_editAuthor = author; m_editRevision = revision;
+    m_replyLabel->setText(QCoreApplication::translate("ChatGui", author.isEmpty() ? "Editing message" : "Editing as moderator"));
+    m_replyPreview->show();
     m_attachPreview->hide(); m_videoRecordBtn->setEnabled(false); m_attachBtn->setEnabled(false); m_pttBtn->setEnabled(false);
     m_sendBtn->setToolTip(QCoreApplication::translate("ChatGui", "Save edit"));
+    updatePostControls();
     m_input->setPlainText(text); m_input->setFocus();
     GUI_INFO("edit: opened target=%s id=%s ver=%llu", qPrintable(m_channelIdForRecord), id.toHex().constData(),
         (unsigned long long)version);
@@ -561,12 +576,12 @@ void InputBar::editMessage(const QByteArray& id, quint64 version, const QString&
 void InputBar::cancelEdit() {
     if (m_editId.isEmpty()) return;
     m_editId.clear(); m_editVersion = 0; m_editRequest = 0; m_input->setReadOnly(false);
+    m_editAuthor.clear(); m_editRevision.clear();
     m_input->setPlainText(m_savedText); m_savedText.clear();
     m_replyTo = m_savedReply; m_savedReply.clear(); m_replyLabel->setText(m_savedReplyLabel); m_savedReplyLabel.clear();
     m_replyQuote = m_savedQuote; m_savedQuote.clear();
     m_replyPreview->setVisible(!m_replyTo.isEmpty()); m_attachPreview->setVisible(!m_pendingAttachSrc.isEmpty());
-    m_attachBtn->setEnabled(m_mediaEnabled); m_pttBtn->setEnabled(m_mediaEnabled);
-    m_videoRecordBtn->setEnabled(m_videoRecordingEnabled && m_mediaEnabled);
+    updatePostControls();
     m_sendBtn->setToolTip(QCoreApplication::translate("ChatGui", "Send"));
     showPreparation();
 }
@@ -757,6 +772,7 @@ void InputBar::adjustInputHeight() {
     int maxH = 12 * lineSpacing + 12;
     int h = qBound(lineSpacing + 12, docH, maxH);
     m_input->setFixedHeight(h);
+    if (m_composerField->currentWidget() == m_input) m_composerField->setFixedHeight(h);
 
     bool needScroll = docH > maxH;
     m_input->setVerticalScrollBarPolicy(needScroll ? Qt::ScrollBarAlwaysOn
@@ -771,14 +787,15 @@ void InputBar::adjustInputHeight() {
 }
 
 void InputBar::onSendClicked() {
-    if (!isEnabled() || m_channelIdForRecord.isEmpty()) {
+    if (!isEnabled() || m_channelIdForRecord.isEmpty() ||
+        (!m_postBlockReason.isEmpty() && (m_editId.isEmpty() || !m_allowEditWhenPostBlocked))) {
         GUI_WARN("send: composer unavailable target=%s", qPrintable(m_channelIdForRecord)); return;
     }
     if (!m_editId.isEmpty()) {
         const QString text = m_input->toPlainText();
         if (m_editRequest || text.isEmpty()) return;
         m_editRequest = ++s_submissionSequence; m_input->setReadOnly(true);
-        emit saveEdit(m_channelIdForRecord, m_editId, m_editVersion, text, m_editRequest); return;
+        emit saveEdit(m_channelIdForRecord, m_editId, m_editVersion, text, m_editRequest, m_editAuthor, m_editRevision); return;
     }
     if (m_clipboardPreparing) {
         GUI_WARN("send: clipboard image still preparing target=%s", qPrintable(m_channelIdForRecord)); return;
@@ -945,19 +962,43 @@ void InputBar::setDmMode(bool enabled) {
     m_dmMode = enabled;
     m_encryptCheck->setVisible(!enabled);
     if (enabled) m_encryptCheck->setChecked(false);
-    m_pttBtn->setEnabled(true);
-    m_attachBtn->setEnabled(true);
+    setMediaEnabled(m_mediaEnabled);
+}
+
+void InputBar::setPostBlockReason(const QString& reason, bool allowEdit) {
+    if (m_postBlockReason == reason && m_allowEditWhenPostBlocked == allowEdit) return;
+    m_postBlockReason = reason;
+    m_allowEditWhenPostBlocked = allowEdit;
+    m_postNotice->setText(reason);
+    updatePostControls();
+}
+
+void InputBar::updatePostControls() {
+    const bool allowed = m_postBlockReason.isEmpty() || (m_allowEditWhenPostBlocked && !m_editId.isEmpty());
+    m_composerField->setCurrentWidget(allowed ? static_cast<QWidget*>(m_input) : m_postNotice);
+    m_composerField->setFixedHeight(allowed ? m_input->height() : 2 * m_postNotice->fontMetrics().lineSpacing() + 12);
+    m_input->setEnabled(allowed);
+    m_sendBtn->setEnabled(allowed);
+    m_emojiBtn->setEnabled(allowed);
+    m_formattingBtn->setEnabled(allowed);
+    if (!allowed) {
+        if (m_emojiPanel) m_emojiPanel->hide();
+        if (m_formattingPanel) m_formattingPanel->hide();
+        if (m_pttActive) onPttReleased();
+    }
+    setMediaEnabled(m_mediaEnabled);
 }
 
 void InputBar::setVideoRecordingEnabled(bool enabled) {
     m_videoRecordingEnabled = enabled;
     m_videoRecordBtn->setToolTip(QCoreApplication::translate("ChatGui", enabled ? "Record video" : "Video capture requires Qt Multimedia and FFmpeg"));
-    m_videoRecordBtn->setEnabled(enabled && m_mediaEnabled && m_editId.isEmpty());
+    m_videoRecordBtn->setEnabled(enabled && m_mediaEnabled && m_editId.isEmpty() && m_postBlockReason.isEmpty());
 }
 
 void InputBar::setMediaEnabled(bool enabled) {
-    m_videoRecordBtn->setEnabled(enabled && m_videoRecordingEnabled && m_editId.isEmpty());
     m_mediaEnabled = enabled;
+    enabled = enabled && m_postBlockReason.isEmpty();
+    m_videoRecordBtn->setEnabled(enabled && m_videoRecordingEnabled && m_editId.isEmpty());
     if (m_encryptCheck) m_encryptCheck->setEnabled(enabled);
     if (m_pttBtn)    m_pttBtn->setEnabled(enabled && m_editId.isEmpty());
     if (m_attachBtn) m_attachBtn->setEnabled(enabled && m_editId.isEmpty());
@@ -968,7 +1009,7 @@ void InputBar::setMediaEnabled(bool enabled) {
 
 void InputBar::onPttPressed() {
     if (!m_editId.isEmpty()) { GUI_WARN("voice: blocked while editing"); return; }
-    if (!isEnabled() || m_channelIdForRecord.isEmpty()) { GUI_WARN("voice: composer unavailable"); return; }
+    if (!isEnabled() || !m_postBlockReason.isEmpty() || m_channelIdForRecord.isEmpty()) { GUI_WARN("voice: composer unavailable"); return; }
     if (submissionPending() || m_clipboardPreparing) { GUI_WARN("send: recording blocked while submission/image pending"); return; }
     if (!m_recorder || !m_recorder->isInitialized()) return;
     m_recorder->startRecording();
@@ -990,7 +1031,7 @@ void InputBar::onPttReleased() {
         "QPushButton { border: none; border-radius: 4px; background: transparent; }"
         "QPushButton:hover { background: palette(light); }");
 
-    if (!isEnabled()) {
+    if (!isEnabled() || !m_postBlockReason.isEmpty()) {
         GUI_INFO("voice: discarded recording while composer unavailable target=%s", qPrintable(m_recordTarget)); return;
     }
 
@@ -1143,7 +1184,7 @@ void InputBar::showPreparation() {
 void InputBar::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
     if (m_recordOverlay) {
-        QRect r = m_input->geometry();
+        QRect r = m_composerField->geometry();
         int margin = 4;
         m_recordOverlay->setGeometry(r.adjusted(margin, margin, -margin, -margin));
         m_recordOverlay->raise();
@@ -1152,7 +1193,7 @@ void InputBar::resizeEvent(QResizeEvent* event) {
 
 void InputBar::showRecordOverlay() {
     if (m_recordOverlay) {
-        m_recordOverlay->setGeometry(m_input->geometry().adjusted(4, 4, -4, -4));
+        m_recordOverlay->setGeometry(m_composerField->geometry().adjusted(4, 4, -4, -4));
         m_recordOverlay->show();
         m_recordOverlay->raise();
         m_recordLabel->setText(QCoreApplication::translate("ChatGui", "🔴 Recording 0:00"));

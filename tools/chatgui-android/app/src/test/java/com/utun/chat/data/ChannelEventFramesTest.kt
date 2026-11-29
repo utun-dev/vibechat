@@ -28,10 +28,17 @@ class ChannelEventFramesTest {
     }
     @Test fun inviteDistinguishesExplicitFailureFromTruncatedSuccess() {
         val text = "utun://😀".toByteArray()
-        val bytes = frame(10 + text.size) { putLong(991); putShort(text.size.toShort()); put(text) }
-        assertEquals(ChannelEventFrames.Invite("42", 991, "utun://😀"), ChannelEventFrames.invite(bytes))
+        val bytes = frame(14 + text.size) { putLong(991); putInt(0); putShort(text.size.toShort()); put(text) }
+        assertEquals(ChannelEventFrames.Invite("42", 991, 0, "utun://😀"), ChannelEventFrames.invite(bytes))
         for (end in bytes.indices) rejected(bytes.copyOf(end)) { ChannelEventFrames.invite(it) }
         rejected(bytes + 0) { ChannelEventFrames.invite(it) }
-        assertEquals(ChannelEventFrames.Invite("42", 991, null), ChannelEventFrames.invite(frame(10) { putLong(991); putShort(0) }))
+        for (result in listOf(-1, -4)) {
+            val failure = frame(14) { putLong(991); putInt(result); putShort(0) }
+            assertEquals(ChannelEventFrames.Invite("42", 991, result, null), ChannelEventFrames.invite(failure))
+        }
+        rejected(frame(14) { putLong(991); putInt(0); putShort(0) }) { ChannelEventFrames.invite(it) }
+        rejected(frame(14 + text.size) { putLong(991); putInt(-4); putShort(text.size.toShort()); put(text) }) {
+            ChannelEventFrames.invite(it)
+        }
     }
 }

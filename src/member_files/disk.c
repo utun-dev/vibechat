@@ -13,6 +13,9 @@
 #include <dirent.h>
 #endif
 
+/* Для обхода каталога добавляем служебный компонент /_ к полному пути хранилища. */
+#define DISK_LIST_PATH_CAPACITY (MF_PATH_STORAGE_MAX + 2)
+
 static int disk_error(const char* operation, const char* path) {
     int error = errno;
     int status = error == ENOENT ? MF_NOT_FOUND : error == EEXIST ? MF_EXISTS :
@@ -35,10 +38,39 @@ static int disk_error(const char* operation, const char* path) {
 #ifdef _WIN32
 struct disk_parent { HANDLE held[66]; unsigned count; wchar_t path[4096]; };
 
+/* Раскрываем относительные пути и добавляем префикс Win32 для длинных путей диска или UNC. */
 static int disk_wide(const char* path, wchar_t* wide, size_t cap) {
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, (int)cap)) {
-        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: invalid UTF-8 path winerr=%lu", GetLastError()); return MF_INVALID_PATH;
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: UTF-8 path conversion failed path=%s winerr=%lu", path, GetLastError());
+        return MF_INVALID_PATH;
     }
+    for (wchar_t* part = wide; *part; part++) if (*part == L'/') *part = L'\\';
+    if (!wcsncmp(wide, L"\\\\?\\", 4) || !wcsncmp(wide, L"\\\\.\\", 4)) return MF_OK;
+
+    wchar_t absolute[4096];
+    DWORD length = GetFullPathNameW(wide, sizeof(absolute) / sizeof(*absolute), absolute, NULL);
+    if (!length || length >= sizeof(absolute) / sizeof(*absolute)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: absolute path conversion failed path=%s length=%lu winerr=%lu",
+                   path, length, length ? 0UL : GetLastError());
+        return MF_INVALID_PATH;
+    }
+    const wchar_t* prefix = L"";
+    const wchar_t* tail = absolute;
+    // Для создания каталога Win32 оставляет место для добавления короткого имени 8.3.
+    if (length >= MAX_PATH - 12 && wcsncmp(absolute, L"\\\\.\\", 4) && wcsncmp(absolute, L"\\\\?\\", 4)) {
+        int unc = absolute[0] == L'\\' && absolute[1] == L'\\';
+        prefix = unc ? L"\\\\?\\UNC\\" : L"\\\\?\\";
+        if (unc) { tail += 2; length -= 2; }
+        DEBUG_TRACE(DEBUG_CATEGORY_MEDIA, "member_files: extended Windows path chars=%lu unc=%d path=%s", length, unc, path);
+    }
+    size_t prefix_length = wcslen(prefix);
+    if (prefix_length + length >= cap) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: Windows path does not fit chars=%zu capacity=%zu path=%s",
+                   prefix_length + length, cap, path);
+        return MF_INVALID_PATH;
+    }
+    wmemcpy(wide, prefix, prefix_length);
+    wmemcpy(wide + prefix_length, tail, length + 1);
     return MF_OK;
 }
 
@@ -83,10 +115,12 @@ static void disk_parent_close(struct disk_parent* p) {
 static int disk_parent_open(struct mf_disk_root* root, const char* path, struct disk_parent* p) {
     memset(p, 0, sizeof(*p));
     char full[4096];
-    int n = snprintf(full, sizeof(full), "%s/%s", root->path, path);
+    size_t root_length = strlen(root->path);
+    int separator = root_length && root->path[root_length - 1] != '/' && root->path[root_length - 1] != '\\';
+    int n = snprintf(full, sizeof(full), "%s%s%s", root->path, separator ? "/" : "", path);
     if (n < 0 || (size_t)n >= sizeof(full) || disk_wide(full, p->path, 4096)) return MF_INVALID_PATH;
-    size_t begin = strlen(root->path) + 1;
-    char relative[MF_PATH_STORAGE_MAX];
+    size_t begin = root_length + separator;
+    char relative[DISK_LIST_PATH_CAPACITY];
     if (strlen(path) >= sizeof(relative)) return MF_INVALID_PATH;
     snprintf(relative, sizeof(relative), "%s", path);
     for (char* s = relative; *s; s++) {
@@ -176,14 +210,23 @@ int mf_disk_rename(struct mf_disk_root* root, const char* from, const char* to) 
     if (rc) return rc;
     rc = disk_parent_open(root, to, &b);
     if (!rc) {
-        if (!MoveFileExW(a.path, b.path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) rc = disk_win_error("publish/rename");
+        if (!MoveFileExW(a.path, b.path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DWORD error = GetLastError(); rc = disk_win_error("publish/rename");
+            DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: Windows rename failed root=%s from=%s to=%s winerr=%lu",
+                       root->path, from, to, error);
+        }
         disk_parent_close(&b);
     }
     disk_parent_close(&a); return rc;
 }
 
 int mf_disk_list(struct mf_disk_root* root, const char* path, mf_disk_entry_fn cb, void* arg) {
-    char probe[MF_PATH_MAX + 100]; snprintf(probe, sizeof(probe), "%s%s_", path, *path ? "/" : "");
+    char probe[DISK_LIST_PATH_CAPACITY];
+    int length = snprintf(probe, sizeof(probe), "%s%s_", path, *path ? "/" : "");
+    if (length < 0 || (size_t)length >= sizeof(probe)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "member_files: directory probe does not fit path=%s bytes=%d", path, length);
+        return MF_INVALID_PATH;
+    }
     struct disk_parent p; int rc = disk_parent_open(root, probe, &p);
     if (rc) return rc;
     size_t n = wcslen(p.path); p.path[n - 1] = L'*';
@@ -195,11 +238,15 @@ int mf_disk_list(struct mf_disk_root* root, const char* path, mf_disk_entry_fn c
     }
     for (;;) {
         if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L"..")) goto next;
-        char name[MF_NAME_MAX * 4 + 1], child[MF_PATH_MAX + 100];
+        char name[MF_NAME_MAX * 4 + 1], child[MF_PATH_STORAGE_MAX];
         if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data.cFileName, -1, name, sizeof(name), NULL, NULL)) {
             rc = MF_INVALID_PATH; break;
         }
-        if (snprintf(child, sizeof(child), "%s/%s", path, name) >= (int)sizeof(child)) { rc = MF_INVALID_PATH; break; }
+        length = snprintf(child, sizeof(child), "%s%s%s", path, *path ? "/" : "", name);
+        if (length < 0 || (size_t)length >= sizeof(child)) {
+            DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "member_files: directory entry path does not fit path=%s name=%s bytes=%d", path, name, length);
+            rc = MF_INVALID_PATH; break;
+        }
         struct mf_disk_info info; rc = mf_disk_stat(root, child, &info);
         if (rc) break;
         int result = cb(arg, name, &info);
@@ -238,7 +285,7 @@ int mf_disk_local_remove(const char* path) {
 struct disk_parent { int fd; char leaf[MF_NAME_MAX + 1]; };
 
 static int disk_parent_open(struct mf_disk_root* root, const char* path, struct disk_parent* p) {
-    char copy[MF_PATH_STORAGE_MAX];
+    char copy[DISK_LIST_PATH_CAPACITY];
     if (strlen(path) >= sizeof(copy)) return MF_INVALID_PATH;
     snprintf(copy, sizeof(copy), "%s", path);
     p->fd = dup(root->fd);
@@ -334,8 +381,12 @@ int mf_disk_rename(struct mf_disk_root* root, const char* from, const char* to) 
     close(a.fd); return rc;
 }
 int mf_disk_list(struct mf_disk_root* root, const char* path, mf_disk_entry_fn cb, void* arg) {
-    char probe[MF_PATH_MAX + 100];
-    if (snprintf(probe, sizeof(probe), "%s%s_", path, *path ? "/" : "") >= (int)sizeof(probe)) return MF_INVALID_PATH;
+    char probe[DISK_LIST_PATH_CAPACITY];
+    int length = snprintf(probe, sizeof(probe), "%s%s_", path, *path ? "/" : "");
+    if (length < 0 || (size_t)length >= sizeof(probe)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "member_files: directory probe does not fit path=%s bytes=%d", path, length);
+        return MF_INVALID_PATH;
+    }
     struct disk_parent p; int rc = disk_parent_open(root, probe, &p);
     if (rc) return rc;
     DIR* dir = fdopendir(p.fd);

@@ -48,10 +48,8 @@ enum {
 };
 #define MT_KEY_SIZE 32
 #define MT_DATA_MEMBERS 0
-#define MT_DATA_FEEDBACK 1
-#define MT_DATA_MESSAGES 2
 #define MT_DATA_KANBAN 3
-#define MT_DATA_CHAT_LOG 4
+#define MT_DATA_CHAT_LOG 6
 #define MT_DATA_MEMBER_ADMIN 5 /* Подписанные административные записи MEMBERS. */
 
 /* Полный ключ курсора, big-endian; первые 8 байт задают ветвь дерева.

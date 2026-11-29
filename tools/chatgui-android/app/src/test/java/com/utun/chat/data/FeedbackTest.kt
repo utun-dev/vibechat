@@ -22,6 +22,16 @@ class FeedbackTest {
         assertTrue(parsed.pending); assertNull(parsed.poll); assertTrue(parsed.reactions.isEmpty())
     }
 
+    @Test fun nativeCommandStartsWithScopeBeforeTypedFields() {
+        val vote = JSONObject().put("choices", JSONArray().put(0)).put("cmd", "vote").put("ch", "other").put("custom", "Да, \"так\"")
+        val packet = feedbackRequestJson("group", vote)
+        assertTrue(packet.startsWith("{\"ch\":\"group\",\"cmd\":\"vote\","))
+        assertEquals(0, JSONObject(packet).getJSONArray("choices").getInt(0))
+        assertEquals("Да, \"так\"", JSONObject(packet).getString("custom"))
+        assertEquals("other", vote.getString("ch"))
+        assertEquals("{\"ch\":\"group\",\"cmd\":\"feedback\"}", feedbackRequestJson("group", JSONObject().put("cmd", "feedback")))
+    }
+
     @Test fun reactionAndMultiplePollPreserveCoreCountsAndOwnAnswerVersion() {
         val json = snapshot().put("poll", poll()).put("reactions", JSONArray().put(JSONObject()
             .put("id", 2).put("emoji", "❤️").put("count", 7).put("mine", true)))

@@ -528,7 +528,21 @@ static int parse_tcp_proxy_client(const char *key, const char *value, struct glo
         return parse_integer(value, 0, UINT16_MAX, &global->tcp_proxy_client_mtu);
     }
     if (strcmp(key, "via_node") == 0) {
-        return parse_node_address(value, global->tcp_proxy_client_via_ed, filename, line_num, key);
+        uint8_t x[32];
+        if (config_ini_hex(value, x, sizeof(x))) {
+            CONFIG_ERROR("%s:%d: via_node requires the exit node's my_public_key (64 X25519 hex digits, got %zu characters)",
+                         filename, line_num, strlen(value));
+            return -1;
+        }
+        sc_status_t rc = sc_identity_public_ed(key, x, global->tcp_proxy_client_via_ed);
+        if (rc != SC_OK) {
+            CONFIG_ERROR("%s:%d: via_node cannot resolve Ed25519 from X25519 (rc=%d). Use the exit node's my_public_key",
+                         filename, line_num, rc);
+            return -1;
+        }
+        DEBUG_DEBUG(DEBUG_CATEGORY_CONFIG, "%s:%d: via_node X25519=%s Ed25519=%s", filename, line_num, value,
+                    sc_public_key_hex(global->tcp_proxy_client_via_ed, (char[65]){0}));
+        return 0;
     }
     if (strcmp(key, "socks_enabled") == 0) {
         int enabled = parse_boolean(value); if (enabled < 0) return -1;

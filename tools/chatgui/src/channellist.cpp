@@ -429,16 +429,22 @@ ChannelList::ChannelList(DbManager* db, QWidget *parent)
         connect(this, &QObject::destroyed, &menu, &QMenu::close);
         if (m_db) connect(m_db, &QObject::destroyed, &menu, &QMenu::close);
         auto* action = menu.addAction(QCoreApplication::translate("ChatGui", dm ? "Delete conversation" : "Group files"));
+        auto* blockchain = dm ? nullptr : menu.addAction(QCoreApplication::translate("BlockchainWindow", "Group blockchain"));
+        if (blockchain) blockchain->setObjectName(QStringLiteral("groupBlockchainAction"));
+        QAction* leave = dm ? nullptr : menu.addAction(QCoreApplication::translate("ChatGui", "Leave group"));
         if (dm) {
             action->setObjectName(QStringLiteral("deleteDmAction"));
             action->setEnabled(generation && m_dmDeleting.value(conv) != generation);
         }
-        if (menu.exec(m_listView->viewport()->mapToGlobal(point)) != action || !guard) return;
+        auto* selected = menu.exec(m_listView->viewport()->mapToGlobal(point));
+        if (!guard || !selected || (selected != action && selected != leave && selected != blockchain)) return;
         for (int row = 0; row < m_model->rowCount(); row++) {
             auto* item = m_model->item(row);
             if (item->data(ChannelChannelIdRole).toString() != channel) continue;
             if (dm && (item->data(ChannelDmGenerationRole).toULongLong() != generation || m_dmDeleting.value(conv) == generation)) break;
             if (dm) emit dmDeleteRequested(conv, generation, name);
+            else if (selected == blockchain) emit groupBlockchainRequested(channel);
+            else if (selected == leave) emit leaveGroupRequested(channel);
             else emit filesRequested(channel);
             return;
         }
@@ -715,7 +721,11 @@ void ChannelList::applyNavigation(const NavigationSnapshot& snapshot, bool settl
         }
         return false;
     };
-    if (select(requested) || settled) m_selectAfterLoad.clear();
+    if (select(requested)) m_selectAfterLoad.clear();
+    else if (settled && !requested.isEmpty()) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT, "channel list: requested row missing from final snapshot ch=%s", qPrintable(requested));
+        m_selectAfterLoad.clear();
+    }
     if (!m_listView->currentIndex().isValid()) select(selectedCid);
     if (!m_listView->currentIndex().isValid()) {
         for (int row = 0; row < m_model->rowCount(); ++row) {

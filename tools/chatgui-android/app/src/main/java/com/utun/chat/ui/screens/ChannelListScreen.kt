@@ -9,6 +9,10 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -31,16 +35,19 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.utun.chat.ui.components.GroupAvatar
 import com.utun.chat.ui.components.UserAvatar
 import com.utun.chat.ui.components.GroupPropertiesDialog
+import com.utun.chat.ui.components.GroupLeaveDialog
 import com.utun.chat.ui.components.OwnStreamButton
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.utun.chat.data.Channel
+import com.utun.chat.data.ChannelInitialPolicy
 import com.utun.chat.data.DmConversation
 import com.utun.chat.data.LogManager
 
@@ -63,10 +70,12 @@ fun ChannelListScreen(
     deletingDm: Set<String> = emptySet(),
     dmDeleteFailed: Boolean = false,
     onDismissDmDeleteError: () -> Unit,
-    onCreateChannel: (String, String) -> Unit,
+    onCreateChannel: (String, String, ChannelInitialPolicy) -> Unit,
     onJoinChannel: () -> Unit,
     onInviteClick: (Channel) -> Unit,
+    onAddServer: (String, String) -> Int?,
     onDeleteChannel: (Channel) -> Unit,
+    onLeaveGroup: (Channel) -> Unit,
     onSettings: () -> Unit,
     onLogs: () -> Unit,
     onOwnStream: (String) -> Unit = {},
@@ -81,6 +90,10 @@ fun ChannelListScreen(
     var menuChannelId by remember { mutableStateOf<String?>(null) }
     var optionsChannel by remember { mutableStateOf<Channel?>(null) }
     var deleteConfirmChannel by remember { mutableStateOf<Channel?>(null) }
+    var leaveConfirmId by rememberSaveable { mutableStateOf<String?>(null) }
+    channels.firstOrNull { it.id == leaveConfirmId }?.let { group ->
+        GroupLeaveDialog(group.name, onConfirm = { leaveConfirmId = null; onLeaveGroup(group) }, onDismiss = { leaveConfirmId = null })
+    }
     var menuDmId by remember { mutableStateOf<String?>(null) }
     var deleteConfirmDm by remember { mutableStateOf<DmConversation?>(null) }
     var avatarChannelId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -100,6 +113,7 @@ fun ChannelListScreen(
     LaunchedEffect(channels, dmConversations, deletingDm) {
         if (channels.none { it.id == menuChannelId }) menuChannelId = null
         if (channels.none { it.id == avatarChannelId }) avatarChannelId = null
+        if (channels.none { it.id == leaveConfirmId }) leaveConfirmId = null
         optionsChannel?.let { selected -> optionsChannel = channels.firstOrNull { it.id == selected.id } }
         deleteConfirmChannel?.let { selected -> deleteConfirmChannel = channels.firstOrNull { it.id == selected.id } }
         if (dmConversations.none { it.convId == menuDmId && it.convId !in deletingDm }) menuDmId = null
@@ -195,10 +209,8 @@ fun ChannelListScreen(
                             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
                                 Box(Modifier.width(4.dp).fillMaxHeight().background(barColor))
                                 Row(Modifier.fillMaxWidth().padding(12.dp)) {
-                                    Box(Modifier.size(44.dp).combinedClickable(onLongClickLabel = optionsLabel,
-                                        onLongClick = { openMenu("avatar") }, onClick = { avatarChannelId = ch.id }),
-                                        contentAlignment = Alignment.Center) {
-                                        GroupAvatar(ch.id, ch.name)
+                                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                                        GroupAvatar(ch.id, ch.name, onClick = { avatarChannelId = ch.id }, onLongClick = { openMenu("avatar") })
                                         DropdownMenu(
                                             expanded = menuChannelId == ch.id,
                                             onDismissRequest = { menuChannelId = null }
@@ -216,6 +228,10 @@ fun ChannelListScreen(
                                                     LogManager.addLog("INFO", "UI", "Channel menu properties channel=${ch.id}")
                                                     menuChannelId = null; optionsChannel = ch
                                                 }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text(stringResource(R.string.group_leave)) },
+                                                onClick = { menuChannelId = null; leaveConfirmId = ch.id }
                                             )
                                             DropdownMenuItem(
                                                 text = { Text(stringResource(R.string.delete_channel), color = MaterialTheme.colorScheme.error) },
@@ -356,9 +372,9 @@ fun ChannelListScreen(
     if (showCreateDialog) {
         CreateChannelDialog(
             onDismiss = { showCreateDialog = false },
-            onCreate = { name, type ->
+            onCreate = { name, type, policy ->
                 showCreateDialog = false
-                onCreateChannel(name, type)
+                onCreateChannel(name, type, policy)
             }
         )
     }
@@ -366,6 +382,7 @@ fun ChannelListScreen(
     optionsChannel?.let { ch ->
         GroupPropertiesDialog(
             channel = ch,
+            onAddServer = onAddServer,
             onDismiss = { optionsChannel = null }
         )
     }
@@ -388,30 +405,50 @@ fun ChannelListScreen(
     }
 }
 
-/** Создаёт имя с обрезанными краями; генерацией ID и результатом создания владеет onCreate. */
+/** Передаёт имя с обрезанными краями, тип и начальные права; генерацией ID владеет onCreate. */
 @Composable
-fun CreateChannelDialog(onDismiss: () -> Unit, onCreate: (String, String) -> Unit) {
+fun CreateChannelDialog(onDismiss: () -> Unit, onCreate: (String, String, ChannelInitialPolicy) -> Unit) {
     var name by rememberSaveable { mutableStateOf("") }
     var kanban by rememberSaveable { mutableStateOf(false) }
+    var allowUnverifiedWrite by rememberSaveable { mutableStateOf(false) }
+    var allowVerifiedInvite by rememberSaveable { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.new_channel)) },
         text = {
-            Column {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text(stringResource(R.string.channel_name)) },
-                singleLine = true
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = kanban, onCheckedChange = { kanban = it })
-                Text(stringResource(R.string.kanban_board))
-            }
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text(stringResource(R.string.channel_name)) },
+                    singleLine = true
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = kanban, onCheckedChange = { kanban = it })
+                    Text(stringResource(R.string.kanban_board))
+                }
+                if (!kanban) {
+                    InitialPermissionChoice(
+                        stringResource(R.string.new_group_who_writes),
+                        stringResource(R.string.new_group_only_verified),
+                        stringResource(R.string.group_policy_all),
+                        allowUnverifiedWrite
+                    ) { allowUnverifiedWrite = it }
+                    Spacer(Modifier.height(12.dp))
+                    InitialPermissionChoice(
+                        stringResource(R.string.group_policy_invite),
+                        stringResource(R.string.new_group_moderators),
+                        stringResource(R.string.new_group_also_verified),
+                        allowVerifiedInvite
+                    ) { allowVerifiedInvite = it }
+                }
             }
         },
         confirmButton = {
-            Button(onClick = { if (name.isNotBlank()) onCreate(name.trim(), if (kanban) "kanban" else "chat") }, enabled = name.isNotBlank()) {
+            Button(onClick = {
+                val policy = if (kanban) ChannelInitialPolicy() else ChannelInitialPolicy(allowUnverifiedWrite, allowVerifiedInvite)
+                onCreate(name.trim(), if (kanban) "kanban" else "chat", policy)
+            }, enabled = name.isNotBlank()) {
                 Text(stringResource(R.string.create))
             }
         },
@@ -419,4 +456,25 @@ fun CreateChannelDialog(onDismiss: () -> Unit, onCreate: (String, String) -> Uni
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
         }
     )
+}
+
+@Composable
+private fun InitialPermissionChoice(
+    label: String, defaultLabel: String, alternateLabel: String, alternate: Boolean, onChoice: (Boolean) -> Unit
+) {
+    Column(Modifier.selectableGroup()) {
+        Text(label, style = MaterialTheme.typography.titleSmall)
+        listOf(defaultLabel, alternateLabel).forEachIndexed { index, option ->
+            val selected = alternate == (index == 1)
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .selectable(selected, role = Role.RadioButton, onClick = { onChoice(index == 1) }),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(selected, onClick = null)
+                Spacer(Modifier.width(8.dp))
+                Text(option)
+            }
+        }
+    }
 }

@@ -3,10 +3,16 @@
 #include "chat_core_priv.h"
 #include "group_policy.h"
 #include "chat_attachment.h"
+#include "chat_admin.h"
+#include "chat_admin_sync.h"
 #include "chat_log.h"
+#include "chat_sync.h"
 #include "../attachments/store.h"
+#include "../group/admin_state.h"
 #include "../group/member_log.h"
 #include "../routing_layer/topo_node_sqlite.h"
+#include "../routing_layer/topo_group.h"
+#include "../ntp_time.h"
 #include "../utun_instance.h"
 #include "../../lib/db_async.h"
 #include "../../lib/mem.h"
@@ -23,9 +29,9 @@ struct message_job {
     char json[DB_SYNC_MESSAGE_MAX + 1];
     char filename[256], attributes[1100];
     uint8_t crypto_id[16], content_hash[32];
-    int bind_attachment, history_changed;
+    int bind_attachment, history_changed, moderation, journal_changed;
     struct UTUN_INSTANCE* inst; /* Только guard/done, не используется work. */
-    uint64_t generation;
+    uint64_t generation, moderation_time;
     chat_message_done_fn done;
     void* arg;
     char text[];
@@ -41,6 +47,18 @@ static int message_live(struct message_job* job) {
 static int message_guard(void* data) {
     struct message_job* job = data;
     if (!message_live(job)) return 0;
+    if (chat_sync_join_admin_pending(job->inst, job->request.channel_id)) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "message blocked until JOIN confirmation ch=%s", job->request.channel_id);
+        return 0;
+    }
+    if (job->moderation) {
+        job->moderation_time = ntp_time_get_us(job->inst);
+        return 1;
+    }
+    if (db_sync_own_syncing(job->inst, job->request.channel_id)) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "message deferred by own journal check ch=%s", job->request.channel_id);
+        return 0;
+    }
     return db_sync_record_reserve(si_find(job->inst, job->request.channel_id), &job->scope, &job->record) == 0;
 }
 
@@ -50,9 +68,10 @@ static int message_encode(sqlite3* db, struct message_job* job) {
     static const uint8_t empty[32]; char reply[65] = "";
     int rc = SQLITE_OK;
     if (memcmp(req->reply_to, empty, 32)) {
-        char sql[192]; snprintf(sql, sizeof(sql), "SELECT 1 FROM history_%s WHERE message_id=?", job->scope.table);
-        rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
+        rc = sqlite3_prepare_v2(db, "SELECT 1 FROM chat_messages WHERE group_id="
+            "(SELECT ed25519_pubkey FROM channels WHERE channel_id=?2) AND message_id=?1 AND hidden=0", -1, &st, NULL);
         if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, req->reply_to, 32, SQLITE_STATIC);
+        if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 2, job->scope.channel, -1, SQLITE_STATIC);
         if (rc == SQLITE_OK) rc = sqlite3_step(st);
         int final = sqlite3_finalize(st); st = NULL;
         if (rc != SQLITE_ROW || final != SQLITE_OK) return rc == SQLITE_DONE ? SQLITE_NOTFOUND : rc == SQLITE_ROW ? final : rc;
@@ -85,8 +104,8 @@ static int message_edit(sqlite3* db, struct message_job* job) {
     snprintf(sql, sizeof(sql), "SELECT timestamp,accepted_key,nonce,ver,edited_at,"
         "json_extract(CAST(data AS TEXT),'$.ct'),json_extract(CAST(data AS TEXT),'$.d'),"
         "CASE WHEN ?3 THEN json_set(CAST(data AS TEXT),'$.ct','text/plain','$.d','','$.deleted',json('true'))"
-        " ELSE json_set(CAST(data AS TEXT),'$.d',?2) END,generation,archived,"
-        "json_extract(CAST(data AS TEXT),'$.deleted') FROM history_%s WHERE message_id=?1", job->scope.table);
+        " ELSE json_set(CAST(data AS TEXT),'$.d',?2) END,generation,"
+        "json_extract(CAST(data AS TEXT),'$.deleted') FROM chat_history WHERE group_id=x'%s' AND hidden=0 AND message_id=?1", job->scope.channel);
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, req->message_id, 32, SQLITE_STATIC);
     if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 2, job->text, req->data_len, SQLITE_STATIC);
@@ -96,10 +115,10 @@ static int message_edit(sqlite3* db, struct message_job* job) {
     if (rc != SQLITE_ROW) goto done;
     const void* author = sqlite3_column_blob(st, 1);
     if (!author && sqlite3_errcode(db) == SQLITE_NOMEM) { rc = SQLITE_NOMEM; goto done; }
-    if (sqlite3_column_int(st, 9) || !author || sqlite3_column_bytes(st, 1) != 32 ||
+    if (!author || sqlite3_column_bytes(st, 1) != 32 ||
         memcmp(author, r->author_ed, 32)) { rc = SQLITE_AUTH; goto done; }
     const char* ct = (const char*)sqlite3_column_text(st, 5);
-    if (sqlite3_column_int(st, 10)) { rc = SQLITE_AUTH; goto done; }
+    if (sqlite3_column_int(st, 9)) { rc = SQLITE_AUTH; goto done; }
     if (!ct || (!req->delete_message && strcmp(ct, "text") && strcmp(ct, "text/plain"))) { rc = SQLITE_MISMATCH; goto done; }
     uint64_t ver = (uint64_t)sqlite3_column_int64(st, 3);
     if (ver != req->expected_ver) { job->result.status = -2; rc = SQLITE_BUSY; goto done; }
@@ -133,6 +152,13 @@ done:
 
 static int message_work(sqlite3* db, void* data) {
     struct message_job* job = data; struct db_sync_record* r = &job->record;
+    if (job->moderation) {
+        int rc = chat_admin_message_write(db, &job->request, r->author_ed, job->private_key, job->moderation_time,
+            &job->journal_changed, &job->history_changed);
+        if (rc == SQLITE_BUSY) job->result.status = -2;
+        if (!rc) memcpy(r->message_id, job->request.message_id, 32);
+        return rc;
+    }
     static const uint8_t empty[16]; int attachment = memcmp(job->request.attachment_job, empty, 16) != 0;
     enum attachment_job_state state = 0;
     if (attachment) {
@@ -152,7 +178,14 @@ static int message_work(sqlite3* db, void* data) {
     if (active == TOPO_SQLITE_LOOKUP_MISSING) rc = SQLITE_AUTH;
     else if (active == TOPO_SQLITE_LOOKUP_ERROR) { if (rc == SQLITE_OK) rc = SQLITE_ERROR; }
     else {
-        int epoch = group_policy_key_generation(db, job->request.channel_id, r->author_ed, generation);
+        uint8_t group[32];
+        struct admin_member_state member;
+        rc = sc_hex_to_binary(job->request.channel_id, group, sizeof(group)) ? SQLITE_MISMATCH : admin_state_member(db, group, r->author_ed, &member);
+        if (!rc && (member.banned || (!member.active && memcmp(member.join, (const uint8_t[64]){0}, 64)))) {
+            DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "message refused after loss of membership ch=%s", job->request.channel_id);
+            rc = SQLITE_AUTH;
+        }
+        int epoch = rc || !attachment ? 0 : group_policy_key_generation(db, job->request.channel_id, r->author_ed, generation);
         if (epoch > 0) rc = SQLITE_AUTH;
         else if (epoch < 0) { rc = sqlite3_extended_errcode(db); if (rc == SQLITE_OK) rc = SQLITE_ERROR; }
     }
@@ -163,8 +196,8 @@ static int message_work(sqlite3* db, void* data) {
         strcpy(reference.space, job->scope.channel);
         memcpy(reference.message, r->message_id, 32); memcpy(reference.object, job->request.attachment_object, 16);
         rc = attachment_store_publish_write(db, job->request.attachment_job, &reference);
-        char sql[192]; sqlite3_stmt* st = NULL;
-        snprintf(sql, sizeof(sql), "SELECT timestamp,ver FROM history_%s WHERE message_id=?1 AND accepted_key=?2", job->scope.table);
+        char sql[256]; sqlite3_stmt* st = NULL;
+        snprintf(sql, sizeof(sql), "SELECT timestamp,ver FROM chat_history WHERE group_id=x'%s' AND hidden=0 AND message_id=?1 AND accepted_key=?2", job->scope.channel);
         if (!rc) rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
         if (!rc) rc = sqlite3_bind_blob(st, 1, r->message_id, 32, SQLITE_STATIC);
         if (!rc) rc = sqlite3_bind_blob(st, 2, r->author_ed, 32, SQLITE_STATIC);
@@ -189,8 +222,9 @@ static int message_work(sqlite3* db, void* data) {
     }
     if (rc == SQLITE_OK && job->request.expected_ver) rc = message_edit(db, job);
     else if (rc == SQLITE_OK) {
-        r->revision.ver = 1; memcpy(r->revision.generation, generation, 32);
-        rc = RAND_bytes(r->revision.nonce, 16) == 1 ? message_encode(db, job) : SQLITE_ERROR;
+        r->revision.ver = 1;
+        rc = admin_state_chat_grant(db, job->request.channel_id, r->author_ed, ADMIN_CHAT_WRITE, r->revision.generation);
+        if (!rc) rc = RAND_bytes(r->revision.nonce, 16) == 1 ? message_encode(db, job) : SQLITE_ERROR;
     }
     if (rc == SQLITE_OK && r->result != 1) {
         if (job->filename[0]) {
@@ -234,11 +268,18 @@ static void message_done(void* data, const struct db_async_result* outcome) {
         result->committed = 1; result->timestamp = job->record.timestamp; result->ver = job->record.revision.ver;
         memcpy(result->message_id, job->record.message_id, 32);
         result->status = message_live(job) ? 0 : -1;
-        if (!result->status)
-            chat_log_local_committed(job->inst, job->request.channel_id, job->record.result == 1 ? 0 : job->record.revision.ver, job->history_changed);
-        DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "message committed ch=%s ver=%llu published=%d changed=%d quote_bytes=%zu",
-            job->request.channel_id, (unsigned long long)result->ver, result->status == 0, job->record.changed,
-            strlen(job->request.reply_quote));
+        if (job->moderation) {
+            if (!result->status && job->journal_changed)
+                chat_admin_sync_changed(job->inst, topo_groups_channel_slot(job->inst->topo_groups, job->request.channel_id));
+            if (!result->status && job->history_changed && message_live(job)) chat_log_publish(job->inst, job->request.channel_id);
+            DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "moderation committed ch=%s id=%s delete=%d published=%d changed=%d", job->request.channel_id,
+                sc_public_key_hex(job->request.message_id, (char[65]){0}), job->request.delete_message, result->status == 0, job->journal_changed);
+        } else {
+            if (!result->status)
+                chat_log_local_committed(job->inst, job->request.channel_id, job->record.result == 1 ? 0 : job->record.revision.ver, job->history_changed);
+            DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "message committed ch=%s ver=%llu published=%d changed=%d quote_bytes=%zu",
+                job->request.channel_id, (unsigned long long)result->ver, result->status == 0, job->record.changed, strlen(job->request.reply_quote));
+        }
     } else {
         if (result->status != -2) result->status = -1;
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "message failed ch=%s status=%d rc=%d: %s", job->request.channel_id,
@@ -249,41 +290,14 @@ static void message_done(void* data, const struct db_async_result* outcome) {
 static void message_cleanup(void* data) {
     struct message_job* job = data; OPENSSL_cleanse(job->private_key, sizeof(job->private_key)); u_free(job);
 }
-static void message_submit(struct UTUN_INSTANCE* inst, const struct chat_msg_submit* req, const char* filename,
-    const uint8_t* crypto_id, const uint8_t* hash, chat_message_done_fn done, void* arg) {
-    struct chat_message_result refused = {.status=-1, .sqlite_code=SQLITE_MISUSE};
-    if (req && (!memchr(req->reply_quote, 0, sizeof(req->reply_quote)) ||
-        (req->reply_quote[0] && !memcmp(req->reply_to, (uint8_t[32]){0}, 32)))) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "quote rejected: missing reply ID or unterminated UTF-8 snapshot request=%llu capacity=%zu",
-            (unsigned long long)req->request_id, sizeof(req->reply_quote));
-        if (done) done(arg, &refused); return;
+static void message_run(void* data, int resume) {
+    struct message_job* job = data;
+    struct UTUN_INSTANCE* inst = job->inst;
+    if (!resume) {
+        message_done(job, &(struct db_async_result){.status=DB_ASYNC_CANCELLED,.sqlite_code=SQLITE_ABORT});
+        message_cleanup(job);
+        return;
     }
-    if (!inst || inst->destroying || !inst->chat_content_started || !chat_core_is_initialized(inst) || !req || (req->data_len && !req->data) ||
-        req->data_len > DB_SYNC_MESSAGE_MAX || !memchr(req->channel_id, 0, sizeof(req->channel_id)) ||
-        !chat_channel_valid(req->channel_id) || !memchr(req->content_type, 0, sizeof(req->content_type)) ||
-        (req->data_len && memchr(req->data, 0, req->data_len)) || !si_find(inst, req->channel_id) ||
-        (filename && (!filename[0] || strlen(filename) > 255 || req->expected_ver)) ||
-        (req->delete_message && (!req->expected_ver || req->data_len || filename)) ||
-        (!!crypto_id != !!hash) || (crypto_id && (!filename || strcmp(req->content_type, ENCRYPTED_ATTACHMENT_TYPE)))) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "message async rejected: invalid request/stopped channel");
-        if (done) done(arg, &refused); return;
-    }
-    struct message_job* job = u_calloc(1, sizeof(*job) + req->data_len + 1);
-    if (!job) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "message async request allocation failed ch=%s", req->channel_id);
-        refused.sqlite_code = SQLITE_NOMEM; if (done) done(arg, &refused); return;
-    }
-    job->inst = inst; job->generation = chat_core_generation(inst); job->request = *req;
-    if (req->reply_quote[0]) DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "quote queued ch=%s request=%llu quote_bytes=%zu",
-        req->channel_id, (unsigned long long)req->request_id, strlen(req->reply_quote));
-    if (req->data_len) memcpy(job->text, req->data, req->data_len);
-    job->request.data = (uint8_t*)job->text; job->result.status = -1;
-    job->record.author = inst->node_id; job->done = done; job->arg = arg;
-    memcpy(job->record.author_ed, inst->my_ed25519_pubkey, 32);
-    if (filename) memcpy(job->filename, filename, strlen(filename) + 1);
-    if (crypto_id) { job->bind_attachment = 1; memcpy(job->crypto_id, crypto_id, 16); memcpy(job->content_hash, hash, 32); }
-    db_sync_scope_snapshot(si_find(inst, req->channel_id), &job->scope);
-    memcpy(job->private_key, inst->my_ed25519_privkey, 32);
     if (db_async_can_write(inst->db_worker)) {
         struct db_async_task task = {.name="chat-message", .mode=DB_ASYNC_WRITE, .guard=message_guard,
             .work=message_work, .data=job, .done=message_done, .cleanup=message_cleanup};
@@ -313,6 +327,52 @@ static void message_submit(struct UTUN_INSTANCE* inst, const struct chat_msg_sub
         }
     }
     message_done(job, &outcome); message_cleanup(job);
+}
+
+static void message_submit(struct UTUN_INSTANCE* inst, const struct chat_msg_submit* req, const char* filename,
+    const uint8_t* crypto_id, const uint8_t* hash, chat_message_done_fn done, void* arg) {
+    struct chat_message_result refused = {.status=-1, .sqlite_code=SQLITE_MISUSE};
+    const uint8_t zero[32] = {0};
+    int moderation = req && memcmp(req->moderation_author, zero, sizeof(zero));
+    if (req && (!memchr(req->reply_quote, 0, sizeof(req->reply_quote)) ||
+        (req->reply_quote[0] && !memcmp(req->reply_to, (uint8_t[32]){0}, 32)))) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "quote rejected: missing reply ID or unterminated UTF-8 snapshot request=%llu capacity=%zu",
+            (unsigned long long)req->request_id, sizeof(req->reply_quote));
+        if (done) done(arg, &refused); return;
+    }
+    if (!inst || inst->destroying || !inst->chat_content_started || !chat_core_is_initialized(inst) || !req || (req->data_len && !req->data) ||
+        req->data_len > DB_SYNC_MESSAGE_MAX || !memchr(req->channel_id, 0, sizeof(req->channel_id)) ||
+        !chat_channel_valid(req->channel_id) || !memchr(req->content_type, 0, sizeof(req->content_type)) ||
+        (req->data_len && memchr(req->data, 0, req->data_len)) || !si_find(inst, req->channel_id) ||
+        (filename && (!filename[0] || strlen(filename) > 255 || req->expected_ver)) ||
+        (req->delete_message && ((!req->expected_ver && !moderation) || req->data_len || filename)) ||
+        (!moderation && memcmp(req->expected_revision, zero, sizeof(zero))) ||
+        (moderation && (req->expected_ver || filename || req->media_src[0] || memcmp(req->reply_to, zero, 32) ||
+            !memcmp(req->message_id, zero, 32) || !memcmp(req->expected_revision, zero, 32) ||
+            (!req->delete_message && !req->data_len) || memcmp(req->attachment_job, zero, sizeof(req->attachment_job)))) ||
+        (!!crypto_id != !!hash) || (crypto_id && (!filename || strcmp(req->content_type, ENCRYPTED_ATTACHMENT_TYPE)))) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "message async rejected: invalid request/stopped channel");
+        if (done) done(arg, &refused); return;
+    }
+    struct message_job* job = u_calloc(1, sizeof(*job) + req->data_len + 1);
+    if (!job) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "message async request allocation failed ch=%s", req->channel_id);
+        refused.sqlite_code = SQLITE_NOMEM; if (done) done(arg, &refused); return;
+    }
+    job->inst = inst; job->generation = chat_core_generation(inst); job->request = *req;
+    job->moderation = moderation;
+    if (req->reply_quote[0]) DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "quote queued ch=%s request=%llu quote_bytes=%zu",
+        req->channel_id, (unsigned long long)req->request_id, strlen(req->reply_quote));
+    if (req->data_len) memcpy(job->text, req->data, req->data_len);
+    job->request.data = (uint8_t*)job->text; job->result.status = -1;
+    job->record.author = inst->node_id; job->done = done; job->arg = arg;
+    memcpy(job->record.author_ed, inst->my_ed25519_pubkey, 32);
+    if (filename) memcpy(job->filename, filename, strlen(filename) + 1);
+    if (crypto_id) { job->bind_attachment = 1; memcpy(job->crypto_id, crypto_id, 16); memcpy(job->content_hash, hash, 32); }
+    db_sync_scope_snapshot(si_find(inst, req->channel_id), &job->scope);
+    memcpy(job->private_key, inst->my_ed25519_privkey, 32);
+    int deferred = job->moderation ? 0 : db_sync_own_defer(inst, req->channel_id, message_run, job);
+    if (deferred <= 0) message_run(job, deferred == 0);
 }
 
 void chat_core_submit_message_async(struct UTUN_INSTANCE* inst, const struct chat_msg_submit* req,

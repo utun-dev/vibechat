@@ -216,10 +216,11 @@ try {
         param([string]$Bash, [string]$Name, [string]$Command, [switch]$AllowFailure)
         $script:steps += [pscustomobject]@{ Name = $Name; Command = $Command; Directory = (Get-Location).Path }
         if ($Name -eq $script:failStep) { throw "Injected $Name failure" }
-        if ($script:networkFailure -and ($Command -like '*pacman*' -or $Command -eq 'bash tools/chatgui/install_deps_win.sh')) {
+        if ($script:networkFailure -and ($Command -like '*pacman*' -or
+            ($Command -like 'bash tools/install_deps_win.sh*' -and $Command -notlike '*--check'))) {
             throw "Network is unavailable: $Command"
         }
-        if ($Command -eq 'bash tools/chatgui/install_deps_win.sh --check') { return $script:dependencyStatus }
+        if ($Command -like 'bash tools/install_deps_win.sh* --check') { return $script:dependencyStatus }
         if ($Name -eq 'Updating MSYS2 core packages' -and $script:coreRestart) { return 1 }
         return 0
     }
@@ -236,12 +237,13 @@ try {
     $script:networkFailure = $true
     $beforeDownloads = $script:downloads
     $beforeInstallers = $script:installerCalls.Count
+    $env:ISCC = Join-Path $testRoot 'unused-compiler.exe'
     Invoke-WindowsBuild -Repository $repo -Jobs 3
     Check 'Windows bootstrap overrides legacy Python pipe encoding with UTF-8' `
         ($env:PYTHONUTF8 -eq '1' -and $env:PYTHONIOENCODING -eq 'utf-8:backslashreplace')
-    Check 'ready environment builds offline after one local package check' `
-        ($script:steps.Count -eq 2 -and $script:steps[0].Command -eq 'bash tools/chatgui/install_deps_win.sh --check' -and
-        $script:steps[-1].Command -eq 'bash build.sh --installer -j3 2>&1 | tee build_win.log')
+    Check 'ready core build uses only local core dependencies and ignores Inno Setup' `
+        ($script:steps.Count -eq 2 -and $script:steps[0].Command -eq 'bash tools/install_deps_win.sh --check' -and
+        $script:steps[-1].Command -eq 'bash build.sh -j3 2>&1 | tee build_win.log')
     Check 'ready environment performs no installer downloads or installations' `
         ($script:downloads -eq $beforeDownloads -and $script:installerCalls.Count -eq $beforeInstallers)
     Check 'all shells use repository and UCRT64 environment' `
@@ -249,20 +251,26 @@ try {
     $script:steps = @()
     Invoke-WindowsBuild -Repository $repo -Full -Jobs 2
     Check 'full rebuild also works offline without updating packages' `
-        ($script:steps.Count -eq 2 -and $script:steps[-1].Command -like '*--full --installer -j2*')
+        ($script:steps.Count -eq 2 -and $script:steps[-1].Command -eq 'bash build.sh --full -j2 2>&1 | tee build_full.log')
     $script:networkFailure = $false
     $script:steps = @()
     $script:coreRestart = $true
     Invoke-WindowsBuild -Repository $repo -Full -UpdateTools -Jobs 2
     Check 'runtime restart is followed by mandatory second upgrade and full build' `
         ($script:steps.Count -eq 5 -and $script:steps[2].Name -eq 'Completing MSYS2 system update' -and
-        $script:steps[-1].Command -like '*--full --installer -j2*')
+        $script:steps[-1].Command -eq 'bash build.sh --full -j2 2>&1 | tee build_full.log')
     $script:coreRestart = $false
     $script:networkFailure = $true
     $script:steps = @()
+    Expect-Failure 'GUI build requires Inno Setup' {
+        Invoke-WindowsBuild -Repository $repo -GuiOnly -Jobs 5
+    } 'ISCC does not point to an existing compiler'
+    $env:ISCC = $inno
+    $script:steps = @()
     Invoke-WindowsBuild -Repository $repo -GuiOnly -Jobs 5
     Check 'GUI build works offline with the existing GUI build script' `
-        ($script:steps.Count -eq 2 -and $script:steps[-1].Command -eq 'cd tools/chatgui && bash build.sh --installer -j5 2>&1 | tee build_chatgui.log')
+        ($script:steps.Count -eq 2 -and $script:steps[0].Command -eq 'bash tools/install_deps_win.sh --gui --check' -and
+        $script:steps[-1].Command -eq '(cd tools/chatgui && bash build.sh --installer -j5) 2>&1 | tee build_chatgui.log')
     $script:steps = @()
     Invoke-WindowsBuild -Repository $repo -PrepareOnly
     Check 'prepare-only checks a ready environment offline without building' ($script:steps.Count -eq 1)
@@ -279,7 +287,7 @@ try {
     Invoke-WindowsBuild -Repository $repo -PrepareOnly
     Check 'explicit preparation installs missing packages without building' `
         ($script:steps.Count -eq 4 -and $script:steps[1].Name -eq 'Updating MSYS2 core packages' -and
-        $script:steps[3].Command -eq 'bash tools/chatgui/install_deps_win.sh')
+        $script:steps[3].Command -eq 'bash tools/install_deps_win.sh')
     $script:steps = @()
     $env:MSYS2_ROOT = Join-Path $testRoot 'new-msys64'
     $beforeInstallers = $script:installerCalls.Count
@@ -303,7 +311,7 @@ try {
         Check 'setup failure is recorded before transcript closes' `
             ([IO.File]::ReadAllText((Join-Path $repo 'build_windows_setup.log')).Contains("[ERROR] Injected $failure failure"))
     }
-    $script:failStep = 'Building uTun and VibeChat installer'
+    $script:failStep = 'Building uTun'
     Expect-Failure 'build failure is propagated to launcher' { Invoke-WindowsBuild -Repository $repo } 'Injected'
     $script:failStep = ''
     $env:MSYS2_ROOT = Join-Path $testRoot 'unsupported path'

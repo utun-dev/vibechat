@@ -2,8 +2,10 @@
 
 #include "chat_join.h"
 #include "../db_changes.h"
+#include "../group/admin_state.h"
 #include "member_sync.h"
 #include "chat_event.h"
+#include "chat_admin_sync.h"
 #include "chat_sync.h"
 #include "group_policy.h"
 #include "invite_build.h"
@@ -213,15 +215,35 @@ static int join_validate_member(sqlite3* db, const char* channel, const struct j
 }
 
 /* Запись J уже доставлена сквозным каналом. Проверяем ключ транспорта, JOIN и профиль. */
-static int join_validate_request(sqlite3* db, const char* channel, const uint8_t guest[32],
-    const uint8_t* request, size_t size, struct join_member_data* member) {
+static int join_validate_request(sqlite3* db, const char* channel, const uint8_t inviter[32], const uint8_t guest[32],
+    const struct admin_join_consent* consent, const uint8_t* request, size_t size, struct join_member_data* member) {
     if (chat_join_parse_member(request, size, member) || memcmp(member->ed25519, guest, 32) ||
         sc_identity_check("JOIN guest record", member->x25519, guest) != SC_OK) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN guest record identity mismatch ch=%s guest=%s size=%zu",
             channel, sc_public_key_hex(guest, (char[65]){0}), size);
         return SQLITE_AUTH;
     }
-    int code = join_validate_member(db, channel, member, sc_derive_node_id_from_pubkey(member->x25519));
+    uint8_t group[32];
+    if (sc_hex_to_binary(channel, group, sizeof(group))) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "JOIN invalid group key ch=%s", channel);
+        return SQLITE_CORRUPT;
+    }
+    int code = admin_join_consent_verify(group, inviter, guest, consent);
+    struct admin_member_state author, prior;
+    if (!code) code = admin_state_member(db, group, inviter, &author);
+    if (!code) code = admin_state_member(db, group, guest, &prior);
+    if (code) return code;
+    if (author.banned || (!author.active && memcmp(author.join, (const uint8_t[64]){0}, 64))) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN inviter no longer admitted ch=%s inviter=%s",
+            channel, sc_public_key_hex(inviter, (char[65]){0}));
+        return SQLITE_AUTH;
+    }
+    if (prior.banned) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN refused after verified proof ch=%s guest=%s invalid_from=%llu",
+            channel, sc_public_key_hex(guest, (char[65]){0}), (unsigned long long)prior.invalid_from);
+        return SQLITE_AUTH;
+    }
+    code = join_validate_member(db, channel, member, sc_derive_node_id_from_pubkey(member->x25519));
     if (code == SQLITE_AUTH || code == SQLITE_MISMATCH)
         db_changes_warn(db, NULL, channel, "JOIN request", "member signature or profile", guest, member->join_sig, NULL);
     return code;
@@ -232,11 +254,94 @@ static int join_connect_status(int code) {
     return code == SQLITE_AUTH ? CHAT_CONNECT_AUTH : CHAT_CONNECT_ERROR;
 }
 
+static int join_write_journal(sqlite3* db, const char* channel, const uint8_t inviter[32], const uint8_t seed[32],
+    const uint8_t guest[32], const struct admin_join_consent* consent, uint64_t now, const uint8_t* wire, size_t size,
+    int* journal, int* changed) {
+    struct admin_log_head head;
+    uint8_t group[32];
+    if (sc_hex_to_binary(channel, group, sizeof(group))) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "JOIN journal invalid group ch=%s", channel);
+        return SQLITE_CORRUPT;
+    }
+    int rc = admin_log_head(db, group, &head);
+    if (rc || !head.seq) return rc;
+    *journal = 1;
+    rc = admin_state_join_write(db, group, inviter, seed, guest, consent, now, &head, changed);
+    if (rc || !*changed) return rc;
+    sqlite3_stmt* stmt = NULL;
+    rc = sqlite3_prepare_v2(db, "INSERT INTO chat_join_profiles VALUES(?1,?2,?3,?4)"
+        " ON CONFLICT(channel,guest) DO UPDATE SET receipt=excluded.receipt,wire=excluded.wire", -1, &stmt, NULL);
+    if (!rc) rc = sqlite3_bind_text(stmt, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(stmt, 2, guest, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(stmt, 3, head.signature, 64, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(stmt, 4, wire, (int)size, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(stmt);
+    int final = sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? final : rc;
+}
+
+static int join_store_member(sqlite3* db, struct member_sync_write_context* context, const char* channel,
+    const struct join_member_data* member, int* changed) {
+    uint8_t join_id[32], signature[64];
+    int rc = member_sync_join_id_read(db, channel, member->ed25519, member->x25519, join_id);
+    if (rc) return rc;
+    if (member_sync_sign_join(context->private_key, channel, context->public_key, member->x25519, member->ed25519,
+        join_id, member->join_ts, signature)) return SQLITE_ERROR;
+    struct ms_member_rec record = {.node_id=sc_derive_node_id_from_pubkey(member->x25519), .x25519=member->x25519, .ed25519=member->ed25519,
+        .join_sig=member->join_sig, .join_ts=member->join_ts, .update_sig=member->update_sig, .update_ts=member->update_ts,
+        .userinfo=member->userinfo, .signed_by=context->public_key, .signature=signature};
+    *changed = member_sync_record_write(db, context, channel, NULL, &record);
+    return *changed < 0 ? context->sqlite_code ? context->sqlite_code : SQLITE_ERROR : SQLITE_OK;
+}
+
+int chat_join_publish_write(sqlite3* db, struct member_sync_write_context* context, const char* channel, const uint8_t guest[32],
+    const uint8_t receipt[64], struct group_policy_update** admission, int* changed) {
+    uint8_t wire[JOIN_REQUEST_MAX_SIZE];
+    sqlite3_stmt* stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT receipt,wire FROM chat_join_profiles WHERE channel=?1 AND guest=?2", -1, &stmt, NULL);
+    if (!rc) rc = sqlite3_bind_text(stmt, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(stmt, 2, guest, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(stmt);
+    int found = rc == SQLITE_ROW, size = 0;
+    if (found) {
+        const void* saved = sqlite3_column_blob(stmt, 0);
+        const void* data = sqlite3_column_blob(stmt, 1);
+        size = sqlite3_column_bytes(stmt, 1);
+        if (!saved || sqlite3_column_bytes(stmt, 0) != 64 || memcmp(saved, receipt, 64)) rc = SQLITE_AUTH;
+        else if (!data || size < JOIN_MEMBER_FIXED_SIZE || size > (int)sizeof(wire)) rc = SQLITE_CORRUPT;
+        else { memcpy(wire, data, (size_t)size); rc = SQLITE_OK; }
+    } else if (rc == SQLITE_DONE) rc = SQLITE_OK;
+    int final = sqlite3_finalize(stmt);
+    if (!rc) rc = final;
+    if (rc) goto done;
+    if (!found) {
+        enum ms_author_status status = member_sync_verify_author(db, channel, guest, &rc);
+        return status == MS_AUTHOR_ACTIVE ? SQLITE_OK : status == MS_AUTHOR_ERROR ? rc : SQLITE_AUTH;
+    }
+    struct join_member_data member;
+    if (chat_join_parse_member(wire, (size_t)size, &member) || memcmp(member.ed25519, guest, 32)) { rc = SQLITE_CORRUPT; goto done; }
+    rc = join_store_member(db, context, channel, &member, changed);
+    if (rc) goto done;
+    stmt = NULL;
+    rc = sqlite3_prepare_v2(db, "DELETE FROM chat_join_profiles WHERE channel=?1 AND guest=?2", -1, &stmt, NULL);
+    if (!rc) rc = sqlite3_bind_text(stmt, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(stmt, 2, guest, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(stmt);
+    if (rc == SQLITE_DONE) rc = sqlite3_changes(db) == 1 ? SQLITE_OK : SQLITE_CORRUPT;
+    final = sqlite3_finalize(stmt);
+    if (!rc) rc = final;
+    if (!rc) rc = -group_policy_project(db, context->self, channel, admission);
+done:
+    if (rc) DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN profile publication failed ch=%s guest=%s rc=%d",
+        channel, sc_public_key_hex(guest, (char[65]){0}), rc);
+    return rc;
+}
+
 /* RAM/RO выполняет запрос синхронно и возвращает причину отказа для process_submit. */
 static int join_process_ram(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t guest[32], uint64_t key,
-    uint64_t attempt, const uint8_t* request, size_t request_len) {
+    const struct admin_join_consent* consent, const uint8_t* request, size_t request_len, int* journal) {
     if (!inst || inst->join_stopping || db_async_can_write(inst->db_worker) || !group || group > INT64_MAX ||
-        !guest || !key || !attempt || !request || request_len > JOIN_REQUEST_MAX_SIZE || request_len < JOIN_MEMBER_FIXED_SIZE) {
+        !guest || !key || !consent || !consent->attempt || !request || request_len > JOIN_REQUEST_MAX_SIZE || request_len < JOIN_MEMBER_FIXED_SIZE) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "E2E JOIN invalid/stopped/worker request bytes=%zu", request_len); return SQLITE_MISUSE;
     }
     const char* channel = topo_groups_channel(inst->topo_groups, group);
@@ -245,37 +350,55 @@ static int join_process_ram(struct UTUN_INSTANCE* inst, uint64_t group, const ui
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN access/key denied ch=%s guest=%s",
             channel, sc_public_key_hex(guest, (char[65]){0})); return SQLITE_AUTH;
     }
-    uint8_t signature[64]; struct join_member_data member;
+    struct join_member_data member;
     sqlite3* db = inst->topo_sqlite_db;
     struct db_changes_origin source = db_changes_source(db, guest, 0, "JOIN request");
-    int changed = 0;
-    int result = join_validate_request(db, channel, guest, request, request_len, &member);
+    int changed = 0, journal_changed = 0;
+    int result = join_validate_request(db, channel, inst->my_ed25519_pubkey, guest, consent, request, request_len, &member);
     db_changes_restore(db, source);
-    uint8_t join_id[32];
-    if (!result) result = member_sync_join_id_read(inst->topo_sqlite_db, channel, member.ed25519, member.x25519, join_id);
-    if (!result && member_sync_sign_join(inst->my_ed25519_privkey, channel, inst->my_ed25519_pubkey,
-            member.x25519, member.ed25519, join_id, member.join_ts, signature)) result = SQLITE_ERROR;
-    if (!result) {
-        struct ms_member_rec record = {.node_id=sc_derive_node_id_from_pubkey(member.x25519), .x25519=member.x25519,
-            .ed25519=member.ed25519, .join_sig=member.join_sig, .join_ts=member.join_ts, .update_sig=member.update_sig,
-            .update_ts=member.update_ts, .userinfo=member.userinfo, .signed_by=inst->my_ed25519_pubkey, .signature=signature};
-        changed = member_sync_apply_record(inst, channel, guest, &record);
-        if (changed < 0) result = SQLITE_ERROR;
+    if (result) return result;
+    struct group_policy_update* admission = NULL;
+    if (!sqlite3_get_autocommit(db)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "JOIN RAM requires its own write transaction ch=%s", channel);
+        return SQLITE_MISUSE;
     }
-    if (!result && (changed & MS_APPLY_CHANGED)) chat_sync_join_result(inst, 0, group, member.x25519, CHAT_JOIN_OK);
+    result = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+    struct member_sync_write_context context = {.self=inst->node_id,.now=ntp_time_get_us(inst)};
+    memcpy(context.public_key, inst->my_ed25519_pubkey, 32);
+    memcpy(context.private_key, inst->my_ed25519_privkey, 32);
+    if (!result) result = join_write_journal(db, channel, inst->my_ed25519_pubkey, inst->my_ed25519_privkey,
+        guest, consent, context.now, request, request_len, journal, &journal_changed);
+    if (!result && !*journal) result = join_store_member(db, &context, channel, &member, &changed);
+    if (!result && (journal_changed || (changed & MS_APPLY_CHANGED))) result = -group_policy_project(db, inst->node_id, channel, &admission);
+    OPENSSL_cleanse(context.private_key, sizeof(context.private_key));
+    if (!result) result = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+    if (result) {
+        group_policy_discard(admission);
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN write rolled back ch=%s rc=%d: %s", channel, result, sqlite3_errmsg(db));
+        if (!sqlite3_get_autocommit(db) && sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL)) utun_instance_stop(inst);
+        return result;
+    }
+    if (admission) group_policy_publish(inst, admission);
+    if (journal_changed) chat_admin_sync_changed(inst, group);
+    if (changed & MS_APPLY_CHANGED) {
+        member_sync_record_committed(inst, channel, guest, (unsigned)changed);
+        chat_sync_join_result(inst, 0, group, member.x25519, CHAT_JOIN_OK);
+    }
     return result;
 }
 
 int chat_join_process_request(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t guest[32], uint64_t key,
-    uint64_t attempt, const uint8_t* request, size_t request_len) {
-    return join_connect_status(join_process_ram(inst, group, guest, key, attempt, request, request_len));
+    const struct admin_join_consent* consent, const uint8_t* request, size_t request_len) {
+    int journal = 0;
+    return join_connect_status(join_process_ram(inst, group, guest, key, consent, request, request_len, &journal));
 }
 
 struct join_request_job {
-    uint64_t group, key, attempt; char channel[65];
+    uint64_t group, key; char channel[65];
     struct member_sync_write_context context; /* Frozen SQL/crypto inputs. */
+    struct admin_join_consent consent;
     uint8_t request[JOIN_REQUEST_MAX_SIZE]; size_t size;
-    int changed; struct group_policy_update* admission;
+    int changed, journal_changed; struct group_policy_update* admission;
     uint64_t peer_node;
     struct chat_join_request_result result; chat_join_done_fn done; void* arg;
     struct UTUN_INSTANCE* inst; uint64_t generation, common_generation, registration; /* Uasync only. */
@@ -300,29 +423,20 @@ static int join_request_write(sqlite3* db, void* data) {
     enum ms_author_status author = member_sync_verify_author(db, job->channel, job->context.public_key, &code);
     if (author == MS_AUTHOR_ERROR) return code ? code : SQLITE_ERROR;
     if (author != MS_AUTHOR_ACTIVE) return SQLITE_AUTH;
-    uint8_t signature[64]; struct join_member_data member;
+    struct join_member_data member;
     struct db_changes_origin source = db_changes_source(db, job->result.node, job->peer_node, "JOIN request");
-    code = join_validate_request(db, job->channel, job->result.node, job->request, job->size, &member);
+    code = join_validate_request(db, job->channel, job->context.public_key, job->result.node, &job->consent, job->request, job->size, &member);
     if (code) goto done;
-    uint8_t join_id[32];
-    code = member_sync_join_id_read(db, job->channel, member.ed25519, member.x25519, join_id);
+    code = join_write_journal(db, job->channel, job->context.public_key, job->context.private_key, job->result.node,
+        &job->consent, job->context.now, job->request, job->size, &job->result.journal, &job->journal_changed);
     if (code) goto done;
-    if (member_sync_sign_join(job->context.private_key, job->channel, job->context.public_key,
-            member.x25519, member.ed25519, join_id, member.join_ts, signature)) {
-        code = SQLITE_ERROR; goto done;
-    }
-    struct ms_member_rec record = {.node_id=sc_derive_node_id_from_pubkey(member.x25519), .x25519=member.x25519, .ed25519=member.ed25519,
-        .join_sig=member.join_sig, .join_ts=member.join_ts, .update_sig=member.update_sig, .update_ts=member.update_ts,
-        .userinfo=member.userinfo, .signed_by=job->context.public_key, .signature=signature};
-    job->changed = member_sync_record_write(db, &job->context, job->channel, NULL, &record);
-    if (job->changed < 0) { code = job->context.sqlite_code ? job->context.sqlite_code : SQLITE_ERROR; goto done; }
-    int projected = group_policy_project(db, job->context.self, job->channel, &job->admission);
-    if (projected) { code = -projected; goto done; }
-    job->result.status = 0;
+    if (!job->result.journal) code = join_store_member(db, &job->context, job->channel, &member, &job->changed);
+    if (!code && (!job->result.journal || job->journal_changed)) code = -group_policy_project(db, job->context.self, job->channel, &job->admission);
+    if (!code) job->result.status = 0;
 done:
     db_changes_restore(db, source);
     if (code) DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "JOIN worker rejected ch=%s guest=%s attempt=%016llx rc=%d",
-        job->channel, sc_public_key_hex(job->result.node, (char[65]){0}), (unsigned long long)job->attempt, code);
+        job->channel, sc_public_key_hex(job->result.node, (char[65]){0}), (unsigned long long)job->consent.attempt, code);
     return code;
 }
 static void join_request_done(void* data, const struct db_async_result* result) {
@@ -331,7 +445,8 @@ static void join_request_done(void* data, const struct db_async_result* result) 
     if (result->status) job->result.status = join_connect_status(result->sqlite_code ? result->sqlite_code : SQLITE_ERROR);
     else if (!current) { job->result.status = CHAT_CONNECT_ERROR; job->result.sqlite_code = SQLITE_ABORT; }
     if (!job->result.status) {
-        struct group_policy_update* update = job->admission; job->admission = NULL; group_policy_publish(job->inst, update);
+        if (job->admission) { struct group_policy_update* update = job->admission; job->admission = NULL; group_policy_publish(job->inst, update); }
+        if (join_request_current(job) && job->journal_changed) chat_admin_sync_changed(job->inst, job->group);
         if (join_request_current(job) && (job->changed & (MS_APPLY_CHANGED)))
             member_sync_record_committed(job->inst, job->channel, job->result.node, (unsigned)job->changed);
         if (join_request_current(job) && (job->changed & MS_APPLY_CHANGED)) {
@@ -341,7 +456,7 @@ static void join_request_done(void* data, const struct db_async_result* result) 
         }
         DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN committed ch=%s inviter=%s guest=%s attempt=%016llx changes=%d",
             job->channel, sc_public_key_hex(job->context.public_key, (char[65]){0}),
-            sc_public_key_hex(job->result.node, (char[65]){0}), (unsigned long long)job->attempt, job->changed);
+            sc_public_key_hex(job->result.node, (char[65]){0}), (unsigned long long)job->consent.attempt, job->changed);
     } else DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "E2E JOIN completion ch=%s status=%d rc=%d committed=%d: %s",
         job->channel, job->result.status, job->result.sqlite_code, job->result.committed, result->message);
     if (job->done) job->done(job->arg, &job->result);
@@ -349,22 +464,23 @@ static void join_request_done(void* data, const struct db_async_result* result) 
 static void join_request_free(void* data) {
     struct join_request_job* job = data; group_policy_discard(job->admission); OPENSSL_cleanse(job, sizeof(*job)); u_free(job);
 }
-void chat_join_process_submit(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t guest[32], uint64_t key, uint64_t attempt,
+void chat_join_process_submit(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t guest[32], uint64_t key,
+    const struct admin_join_consent* consent,
     const uint8_t* request, size_t size, chat_join_done_fn done, void* arg) {
     struct chat_join_request_result result = {.status=CHAT_CONNECT_ERROR, .sqlite_code=SQLITE_MISUSE};
     if (guest) memcpy(result.node, guest, 32);
     struct TOPO_GROUP* topology = inst && inst->topo_groups ? topo_groups_find(inst->topo_groups, group) : NULL;
     if (!inst || inst->destroying || !inst->group_started || inst->join_stopping || !chat_core_is_initialized(inst) ||
-        !topology || topology->stopping || topology->group_type != TOPO_GROUP_TYPE_CHAT || !key || !attempt || !guest ||
+        !topology || topology->stopping || topology->group_type != TOPO_GROUP_TYPE_CHAT || !key || !consent || !consent->attempt || !guest ||
         !request || size > JOIN_REQUEST_MAX_SIZE || size < JOIN_MEMBER_FIXED_SIZE) goto refused;
     if (!db_async_can_write(inst->db_worker)) {
-        result.sqlite_code = join_process_ram(inst, group, guest, key, attempt, request, size);
+        result.sqlite_code = join_process_ram(inst, group, guest, key, consent, request, size, &result.journal);
         result.status = join_connect_status(result.sqlite_code); result.committed = !result.status;
         if (done) done(arg, &result); return;
     }
     struct join_request_job* job = u_calloc(1, sizeof(*job));
     if (!job) { result.sqlite_code = SQLITE_NOMEM; goto refused; }
-    job->inst = inst; job->group = group; job->key = key; job->attempt = attempt;
+    job->inst = inst; job->group = group; job->key = key; job->consent = *consent;
     uint8_t x[32];
     if (sc_identity_public_x("JOIN guest", guest, x) == SC_OK) job->peer_node = sc_derive_node_id_from_pubkey(x);
     job->size = size; memcpy(job->request, request, size);
@@ -378,7 +494,8 @@ void chat_join_process_submit(struct UTUN_INSTANCE* inst, uint64_t group, const 
         .guard=join_request_guard, .work=join_request_write, .done=join_request_done, .cleanup=join_request_free, .data=job}); return;
 refused:
     DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "JOIN submission refused ch=%llu guest=%s attempt=%016llx rc=%d bytes=%zu",
-        (unsigned long long)group, sc_public_key_hex(guest, (char[65]){0}), (unsigned long long)attempt, result.sqlite_code, size);
+        (unsigned long long)group, sc_public_key_hex(guest, (char[65]){0}), (unsigned long long)(consent ? consent->attempt : 0),
+        result.sqlite_code, size);
     if (done) done(arg, &result);
 }
 void chat_join_revalidate_members(struct UTUN_INSTANCE* inst, uint64_t group) {

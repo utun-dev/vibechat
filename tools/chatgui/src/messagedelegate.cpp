@@ -180,7 +180,7 @@ bool MessageDelegate::editorEvent(QEvent *event, QAbstractItemModel *model,
     int reaction = -2;
     for (const auto& chip : L.reactionChips) if (chip.rect.contains(point)) { reaction = chip.id; break; }
     const bool onReaction = mouse->button() == Qt::LeftButton && reaction != -2;
-    const bool onAvatar=mouse->button()==Qt::LeftButton && !L.narrow && L.avatarRect.contains(mouse->pos()-option.rect.topLeft());
+    const bool onAvatar = !L.narrow && L.avatarRect.contains(point) && !index.data(MsgAvatarRole).value<QPixmap>().isNull();
     const bool onFooter = L.reactionChips.isEmpty() ? L.statusRect.contains(point)
         : point.y() >= L.reactionChips.first().rect.top();
     const bool onPoll = !onQuote && index.data(MsgContentTypeRole).toString() == "poll"
@@ -248,6 +248,7 @@ bool MessageDelegate::editorEvent(QEvent *event, QAbstractItemModel *model,
     if (activateReaction) { emit reactionRequested(index, reaction); return true; }
     if (hadReactionPress || onReaction) return true;
     if (activateAvatar) {
+        GUI_DEBUG("message avatar clicked: row=%d group=%s", index.row(), qPrintable(index.data(MsgChannelIdRole).toString()));
         emit avatarRequested(index.data(MsgChannelIdRole).toString(), index.data(MsgAuthorAddressRole).toByteArray());
         return true;
     }
@@ -1792,11 +1793,10 @@ void MessageDelegate::drawBubble(QPainter *p, const Layout &L, const QStyleOptio
 
     QPainterPath combined = body.united(tail);
 
-    QColor bubbleFill = dark ? opt.palette.window().color().lighter(135) : opt.palette.base().color();
-    if (L.isOutgoing && dark) {
-        bubbleFill.setRed(qMax(0, bubbleFill.red() - 10));
-        bubbleFill.setGreen(qMin(255, bubbleFill.green() + 5));
-        bubbleFill.setBlue(qMax(0, bubbleFill.blue() - 10));
+    QColor bubbleFill = opt.palette.base().color();
+    if (dark) {
+        const QColor incoming(24, 37, 51);
+        bubbleFill = L.isOutgoing ? incoming.lighter(120) : incoming;
     }
     p->setPen(dark ? QPen(Qt::NoPen) : QPen(opt.palette.mid().color(), 1));
     p->setBrush(bubbleFill);
@@ -1839,6 +1839,7 @@ void MessageDelegate::drawStatusBar(QPainter* p, const Layout& layout, const QMo
 void MessageDelegate::drawAvatar(QPainter *p, const Layout &L,
                                  const QModelIndex &index) const {
     QPixmap av = index.data(MsgAvatarRole).value<QPixmap>();
+    if (av.isNull()) av = index.data(MsgAvatarPlaceholderRole).value<QPixmap>();
     if (av.isNull()) return;
 
     p->save();

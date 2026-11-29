@@ -14,6 +14,7 @@
 #include "chat_core_priv.h"
 #include "../member_files/protocol.h"
 #include "../group/group_protocol.h"
+#include "../group/admin_state.h"
 #include "../db_schema.h"
 #include "group_policy.h"
 #include "chat_devgroup.h"
@@ -23,6 +24,9 @@
 #include "chat_attachment.h"
 #include "group_avatar.h"
 #include "chat_event.h"
+#include "chat_log.h"
+#include "chat_admin.h"
+#include "chat_admin_sync.h"
 #include "chat_setting.h"
 #include "chat_state.h"
 #include "chat_member.h"
@@ -60,9 +64,25 @@ void sanitize_ch_id(const char* ch_id, char* out, size_t out_sz) {
     out[i] = '\0';
 }
 
-void msg_table_name(const char* ch_id, char* buf, size_t sz) {
-    char san[65]; sanitize_ch_id(ch_id, san, sizeof(san));
-    snprintf(buf, sz, "history_msg_%s", san);
+void chat_history_select(const char* channel, char* out, size_t capacity) {
+    char key[65];
+    sanitize_ch_id(channel, key, sizeof(key));
+    snprintf(out, capacity, "(SELECT * FROM chat_history WHERE group_id=x'%s' AND hidden=0)", key);
+}
+const char* chat_history_window_sql(int around) {
+    if (!around) return "SELECT * FROM chat_history WHERE group_id= (SELECT ed25519_pubkey FROM channels WHERE channel_id=?3)"
+        " AND hidden=0 ORDER BY timestamp DESC,message_id DESC LIMIT ?1";
+    return "WITH history AS NOT MATERIALIZED (SELECT * FROM chat_history WHERE group_id="
+        "(SELECT ed25519_pubkey FROM channels WHERE channel_id=?3) AND hidden=0),"
+        " pivot AS (SELECT timestamp,message_id FROM history WHERE message_id=?2),"
+        " newer AS (SELECT * FROM history WHERE (timestamp,message_id)>(SELECT timestamp,message_id FROM pivot)"
+        " ORDER BY timestamp,message_id LIMIT ?1),"
+        " older AS (SELECT * FROM history WHERE (timestamp,message_id)<=(SELECT timestamp,message_id FROM pivot)"
+        " ORDER BY timestamp DESC,message_id DESC LIMIT ?1),"
+        " before_pivot AS (SELECT * FROM older LIMIT max(?1-?1/2,?1-(SELECT count(*) FROM newer))),"
+        " after_pivot AS (SELECT * FROM newer LIMIT ?1-(SELECT count(*) FROM before_pivot)),"
+        " latest AS (SELECT * FROM history WHERE NOT EXISTS(SELECT 1 FROM pivot) ORDER BY timestamp DESC,message_id DESC LIMIT ?1)"
+        " SELECT * FROM before_pivot UNION ALL SELECT * FROM after_pivot UNION ALL SELECT * FROM latest";
 }
 void peers_table_name(const char* ch_id, char* buf, size_t sz) {
     char san[65]; sanitize_ch_id(ch_id, san, sizeof(san));
@@ -424,31 +444,20 @@ int chat_json_strings(sqlite3* db, const char* text, size_t limit,
     return chat_json_strings_read(db, text, limit, visit, arg) == SQLITE_OK ? 0 : -1;
 }
 
-/* Сохранённый канал может ещё не иметь history-таблицы при отложенной runtime-подготовке. */
 static int json_message_count(sqlite3* db, const char* channel, sqlite3_int64* count) {
-    char table[80], sql[128]; msg_table_name(channel, table, sizeof(table)); sqlite3_stmt* st = NULL;
-    const char* stage = "history table lookup";
-    int rc = sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type IN('table','view') AND name=?", -1, &st, NULL);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC);
-    if (rc == SQLITE_OK) rc = sqlite3_step(st);
-    int found = rc == SQLITE_ROW;
-    if (rc != SQLITE_ROW && rc != SQLITE_DONE) goto error;
-    rc = sqlite3_finalize(st); st = NULL; if (rc != SQLITE_OK) goto error;
-    if (!found) {
-        *count = 0; DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "chat JSON: history not prepared ch=%s", channel); return 0;
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT count(*) FROM chat_messages WHERE group_id="
+        "(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND hidden=0", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        *count = sqlite3_column_int64(st, 0);
+        rc = SQLITE_OK;
     }
-    stage = "history count"; snprintf(sql, sizeof(sql), "SELECT count(*) FROM \"%s\"", table);
-    rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
-    if (rc == SQLITE_OK) rc = sqlite3_step(st);
-    if (rc != SQLITE_ROW) goto error;
-    sqlite3_int64 result = sqlite3_column_int64(st, 0);
-    rc = sqlite3_finalize(st); st = NULL; if (rc != SQLITE_OK) goto error;
-    *count = result; return 0;
-error:
-    DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "chat JSON: ch=%s stage=%s rc=%d: %s", channel, stage, rc, sqlite3_errmsg(db));
+    if (rc) DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "chat JSON: count ch=%s rc=%d: %s", channel, rc, sqlite3_errmsg(db));
     int finish = sqlite3_finalize(st);
     if (finish != SQLITE_OK) DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "chat JSON: count cleanup finalize rc=%d", finish);
-    return rc;
+    return rc ? rc : finish;
 }
 
 void chat_json_rows_free(struct chat_json_rows* rows) {
@@ -543,26 +552,32 @@ error:
     strbuf_free(&json); chat_json_rows_free(out); return rc;
 }
 
-int chat_json_messages_read(sqlite3* db, const char* ch_id, int count, int offset,
-                                 char* buf, size_t buf_size, size_t* out_len) {
+static int messages_read(sqlite3* db, const char* ch_id, int count, int offset, const uint8_t* before,
+                         char* buf, size_t buf_size, size_t* out_len) {
     if (out_len) *out_len = 0;
     if (buf && buf_size) buf[0] = 0;
     if (!db || !buf || buf_size < 3 || !out_len || !chat_channel_valid(ch_id) || offset < 0) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "messages JSON: invalid output/channel/offset=%d capacity=%zu", offset, buf_size);
         return SQLITE_MISUSE;
     }
-    char table[80], sql[1024]; msg_table_name(ch_id, table, sizeof(table));
+    char table[CHAT_HISTORY_SELECT_MAX], sql[1024]; chat_history_select(ch_id, table, sizeof(table));
+    const char* page = before ? " WHERE (m.timestamp,m.message_id)<(SELECT timestamp,message_id FROM chat_history"
+        " WHERE channel_id=?3 AND message_id=?2) ORDER BY m.timestamp DESC,m.message_id DESC LIMIT ?1" :
+        " ORDER BY m.timestamp DESC,m.message_id DESC LIMIT ?1 OFFSET ?2";
     snprintf(sql, sizeof(sql),
         "SELECT json_object('id',m.id,'message_id',lower(hex(m.message_id)),'ts',m.timestamp,"
         "'author_id',lower(hex(m.accepted_key)),'author_name',coalesce(n.name,''),"
         "'content_type',CASE WHEN json_valid(CAST(m.data AS TEXT)) THEN json_extract(CAST(m.data AS TEXT),'$.ct') ELSE 'text' END,"
-        "'data',coalesce(CAST(m.data AS TEXT),''),'local_attrs',coalesce(m.local_attrs,''),'ver',m.ver,'edited_at',m.edited_at,'archived',m.archived)"
-        " FROM \"%s\" m LEFT JOIN nodes n ON n.ed25519_pubkey=m.accepted_key"
-        " ORDER BY m.timestamp DESC,m.message_id DESC LIMIT ? OFFSET ?", table);
+        "'data',coalesce(CAST(m.data AS TEXT),''),'local_attrs',coalesce(m.local_attrs,''),'ver',m.ver,'edited_at',m.edited_at)"
+        " FROM %s m LEFT JOIN nodes n ON n.ed25519_pubkey=m.accepted_key%s", table, page);
     sqlite3_stmt* st = NULL; const char* stage = "prepare";
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
     if (rc == SQLITE_OK) { stage = "bind count"; rc = sqlite3_bind_int(st, 1, count > 0 ? count : 100); }
-    if (rc == SQLITE_OK) { stage = "bind offset"; rc = sqlite3_bind_int(st, 2, offset); }
+    if (rc == SQLITE_OK) {
+        stage = "bind page boundary";
+        rc = before ? sqlite3_bind_blob(st, 2, before, 32, SQLITE_STATIC) : sqlite3_bind_int(st, 2, offset);
+    }
+    if (!rc && before) rc = sqlite3_bind_text(st, 3, ch_id, -1, SQLITE_STATIC);
     if (rc != SQLITE_OK) goto error;
     size_t off = 1; buf[0] = '['; stage = "step";
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
@@ -583,6 +598,14 @@ error:
     int finish = sqlite3_finalize(st);
     if (finish != SQLITE_OK) DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "messages JSON: cleanup rc=%d", finish);
     buf[0] = 0; return rc;
+}
+
+int chat_json_messages_read(sqlite3* db, const char* channel, int count, int offset, char* buf, size_t capacity, size_t* length) {
+    return messages_read(db, channel, count, offset, NULL, buf, capacity, length);
+}
+
+int chat_json_messages_page(sqlite3* db, const char* channel, int count, const uint8_t* before, char* buf, size_t capacity, size_t* length) {
+    return messages_read(db, channel, count, 0, before, buf, capacity, length);
 }
 
 int chat_json_members_read(sqlite3* db, const char* ch_id, size_t capacity, struct chat_json_rows* out) {
@@ -946,7 +969,7 @@ static int tags_same_edit(struct chat_member_tags* edit, struct chat_member_tags
         struct chat_member_tags *a = pass ? current : edit, *b = pass ? edit : current;
         for (int i = 0; i < a->key_count; i++) {
             const char *key = a->keys[i].key, *value = a->keys[i].val, *other = chat_member_tags_get(b, key);
-            if (!strcmp(key, "ver") || !strcmp(key, "_kanban_seal") || !strcmp(key, "_chat_seal") || !strcmp(key, GROUP_MESSAGE_EPOCH_TAG)) continue;
+            if (!strcmp(key, "ver") || !strcmp(key, "_kanban_seal") || !strcmp(key, GROUP_MESSAGE_EPOCH_TAG)) continue;
             if (!other && tags_is_append_key(key)) other = "no";
             if (!other || strcmp(value, other)) return 0;
         }
@@ -971,15 +994,13 @@ static int tags_build_json(uint64_t seconds, struct chat_member_tags* edit,
     }
     for (int i = 0; i < edit->key_count; i++) {
         const char* key = edit->keys[i].key;
-        if (strcmp(key, "ver") && strcmp(key, GROUP_MESSAGE_EPOCH_TAG) && strcmp(key, "_kanban_seal") && strcmp(key, "_chat_seal") && !tags_is_append_key(key)
+        if (strcmp(key, "ver") && strcmp(key, GROUP_MESSAGE_EPOCH_TAG) && strcmp(key, "_kanban_seal") && !tags_is_append_key(key)
             && tags_json_pair(json, key, edit->keys[i].val)) return -1;
     }
     const char* epoch = chat_member_tags_get(current, GROUP_MESSAGE_EPOCH_TAG);
     if (epoch && tags_json_pair(json, GROUP_MESSAGE_EPOCH_TAG, epoch)) return -1;
     const char* seal = chat_member_tags_get(current, "_kanban_seal");
     if (seal && tags_json_pair(json, "_kanban_seal", seal)) return -1;
-    const char* chat_seal = chat_member_tags_get(current, "_chat_seal");
-    if (chat_seal && tags_json_pair(json, "_chat_seal", chat_seal)) return -1;
     const char* roles[] = {"admin", "moder"};
     for (size_t i = 0; i < 2; i++) {
         const char* desired = chat_member_tags_get(edit, roles[i]);
@@ -1023,6 +1044,13 @@ int chat_member_write_nickname(sqlite3* db, const char* channel, const uint8_t e
 }
 
 /* Caller WRITE: подпись, nick, seals, MEMBERS и admission — один атомарный SQL результат без runtime. */
+static int changed_member_flag(struct chat_member_tags* current, struct chat_member_tags* edit, const char* key) {
+    const char* old = chat_member_tags_get(current, key);
+    const char* new = chat_member_tags_get(edit, key);
+    int before = old && !strcmp(old, "yes"), after = new && !strcmp(new, "yes");
+    return before == after ? -1 : after;
+}
+
 static int member_tags_write(sqlite3* db, struct member_sync_write_context* context, struct chat_member_tags* t,
     const char* nickname, struct chat_member_tags** saved, struct group_policy_update** admission, int* changes) {
     *saved = NULL; *admission = NULL; *changes = 0;
@@ -1055,11 +1083,35 @@ static int member_tags_write(sqlite3* db, struct member_sync_write_context* cont
     int bytes = member_sync_build_owner_msg(t->ch_id, t->ed25519, json.buf, body, sizeof(body));
     int signed_ok = bytes >= 0 && !topo_node_sqlite_channel_get_priv(db, t->ch_id, private_key) &&
         sc_ed25519_sign(private_key, body, (size_t)bytes, current->signature) == SC_OK;
-    OPENSSL_cleanse(private_key, sizeof(private_key));
     if (!signed_ok) {
+        OPENSSL_cleanse(private_key, sizeof(private_key));
         rc = member_sql_failure(db, SQLITE_AUTH);
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "tags: channel signing failed ch=%s rc=%d", t->ch_id, rc); goto done;
     }
+    const char* old_admin = chat_member_tags_get(current, "admin");
+    const char* new_admin = chat_member_tags_get(t, "admin");
+    int was_admin = old_admin && !strcmp(old_admin, "yes"), is_admin = new_admin && !strcmp(new_admin, "yes");
+    if (was_admin != is_admin) {
+        uint8_t group[32];
+        int changed = 0;
+        rc = sc_hex_to_binary(t->ch_id, group, sizeof(group)) ? SQLITE_CORRUPT :
+            admin_state_invite_write(db, group, private_key, t->ed25519, context->now, is_admin, &changed);
+        context->journal_changed |= changed;
+    }
+    int verified = changed_member_flag(current, t, "verified");
+    int supernode = changed_member_flag(current, t, "supernode");
+    int storage = changed_member_flag(current, t, "storage");
+    if (!rc && (verified >= 0 || supernode >= 0 || storage >= 0)) {
+        uint8_t group[32];
+        int changed = 0, history = 0;
+        rc = sc_hex_to_binary(t->ch_id, group, sizeof(group)) ? SQLITE_CORRUPT : admin_state_chat_member_flags_write(
+            db, group, group, private_key, t->ed25519, context->now, verified, supernode, storage, &changed);
+        if (!rc && changed) rc = -chat_log_apply_admin(db, t->ch_id, &history);
+        context->journal_changed |= changed;
+        context->chat_history_changed |= history;
+    }
+    OPENSSL_cleanse(private_key, sizeof(private_key));
+    if (rc) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "tags: administrative write failed ch=%s rc=%d", t->ch_id, rc); goto done; }
     struct ms_member_rec record = {.node_id=t->node_id,.x25519=current->x25519,.ed25519=current->ed25519,
         .adm_tags=json.buf,.adm_tags_sig=current->signature};
     *changes = member_sync_record_write(db, context, t->ch_id, NULL, &record);
@@ -1118,6 +1170,8 @@ static int member_tags_commit(struct UTUN_INSTANCE* inst, struct chat_member_tag
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "tags: committed ch=%s peer=%s ver=%d keys=%d", channel,
         sc_public_key_hex(t->ed25519, (char[65]){0}), t->version, t->key_count);
     group_policy_publish(inst, admission);
+    if (context.journal_changed) chat_admin_sync_changed(inst, topo_groups_channel_slot(inst->topo_groups, channel));
+    if (context.chat_history_changed && !inst->destroying) chat_log_publish(inst, channel);
     member_sync_record_committed(inst, channel, t->ed25519, (unsigned)changes); return 0;
 done:
     group_policy_discard(admission);
@@ -1199,6 +1253,18 @@ int chat_core_save_member_write(sqlite3* db, struct member_sync_write_context* c
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member patch WRITE string size exceeds limit ch=%s", channel); return SQLITE_TOOBIG;
     }
     if (!owner_json || !owner_json[0]) return nickname ? chat_member_write_nickname(db, channel, ed, nickname) : SQLITE_OK;
+    char action[16];
+    if (!json_flat_get(owner_json, "admin_action", action, sizeof(action)))
+        return chat_admin_member_write(db, context, channel, ed, nickname, owner_json, action, admission);
+    char deleted[8];
+    if (!json_flat_get(owner_json, "deleted", deleted, sizeof(deleted))) {
+        struct chat_admin_member_view view;
+        int rc = chat_admin_member_read(db, channel, ed, &view);
+        if (rc != SQLITE_NOTFOUND) {
+            DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "member save: legacy deleted refused for CHAT ch=%s rc=%d", channel, rc);
+            return rc ? rc : SQLITE_AUTH;
+        }
+    }
     int rc; struct chat_member_tags* tags = member_tags_read(db, channel, ed, &rc);
     if (!tags) return rc == SQLITE_NOTFOUND ? SQLITE_BUSY : rc;
     char supplied[32], expected[32]; snprintf(expected, sizeof(expected), "%d", tags->version);
@@ -1234,6 +1300,9 @@ static void member_save_done(void* data, const struct db_async_result* result) {
         }
         if (member_save_current(job) && job->changes)
             member_sync_record_committed(job->inst, job->channel, job->ed, (unsigned)job->changes);
+        if (member_save_current(job) && job->context.journal_changed)
+            chat_admin_sync_changed(job->inst, topo_groups_channel_slot(job->inst->topo_groups, job->channel));
+        if (member_save_current(job) && job->context.chat_history_changed) chat_log_publish(job->inst, job->channel);
         if (member_save_current(job)) {
             uint8_t event[65]; size_t length = strlen(job->channel);
             event[0] = (uint8_t)length; memcpy(event + 1, job->channel, length);

@@ -28,7 +28,7 @@ class LinuxFullBuildTests(unittest.TestCase):
             self.env.pop(name, None)
         for name in ("bash", "dirname", "mktemp", "rm", "cat"):
             (self.bin / name).symlink_to(shutil.which(name))
-        for name in ("curl", "tar", "patch", "make", "g++", "autoreconf", "automake", "libtoolize", "pkg-config", "cmake"):
+        for name in ("curl", "tar", "patch", "make", "g++", "autoreconf", "automake", "libtoolize", "pkg-config"):
             self.tool(name, "exit 0\n")
         self.tool("uname", "echo Linux\n")
         self.tool("id", "echo 0\n")
@@ -52,16 +52,15 @@ class LinuxFullBuildTests(unittest.TestCase):
         return subprocess.run([shutil.which("bash"), str(self.root / "build_linux_full.sh"), *arguments],
                               cwd="/tmp", env={**self.env, **env}, text=True, capture_output=True)
 
-    def test_full_build_order_and_jobs(self):
+    def test_full_build_runs_only_core_without_cmake(self):
         result = self.run_build("-j3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.log.read_text().splitlines(), [
-            "core:--full --no-gui -j3", "gui:--full -j3"])
+        self.assertEqual(self.log.read_text().splitlines(), ["core:--full -j3"])
 
-    def test_core_only_skips_rlottie_and_gui(self):
+    def test_legacy_no_gui_flag_uses_default_job_count(self):
         result = self.run_build("--no-gui")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.log.read_text().splitlines(), ["core:--full --no-gui -j4"])
+        self.assertEqual(self.log.read_text().splitlines(), ["core:--full -j4"])
 
     def test_installed_openssl_is_selected_without_manual_flags(self):
         prefix = self.root / "openssl"
@@ -73,24 +72,23 @@ class LinuxFullBuildTests(unittest.TestCase):
         recipe = self.root / "tools/build_openssl.sh"
         recipe.write_text(recipe.read_text().replace("/opt/openssl-3.5", str(prefix)))
         self.write("build.sh", 'echo "$CPPFLAGS|$LDFLAGS|$OPENSSL_ROOT_DIR" >> "$TEST_LOG"\n')
-        result = self.run_build("--no-gui")
+        result = self.run_build()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"using OpenSSL from {prefix}", result.stdout)
         self.assertEqual(self.log.read_text().strip(), f"-I{prefix}/include|-L{prefix}/lib -Wl,-rpath,{prefix}/lib|{prefix}")
 
-    def test_openssl_paths_reach_core_and_gui_without_duplicates(self):
+    def test_openssl_paths_reach_core_without_duplicates(self):
         prefix = self.root / "openssl"
         (prefix / "include/openssl").mkdir(parents=True)
         (prefix / "include/openssl/hpke.h").touch()
         (prefix / "lib64").mkdir()
         (prefix / "lib64/libcrypto.a").touch()
         self.write("build.sh", '. tools/build_openssl.sh\necho "core:$CPPFLAGS|$LDFLAGS|$CMAKE_PREFIX_PATH" >> "$TEST_LOG"\n')
-        self.write("tools/chatgui/build_nix.sh", 'echo "gui:$CPPFLAGS|$LDFLAGS|$CMAKE_PREFIX_PATH" >> "$TEST_LOG"\n')
         result = self.run_build(OPENSSL_ROOT_DIR=str(prefix), CPPFLAGS="-DKEEP=1", LDFLAGS="-Wl,--as-needed",
                                 CMAKE_PREFIX_PATH="/custom")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         flags = f"-I{prefix}/include -DKEEP=1|-L{prefix}/lib64 -Wl,-rpath,{prefix}/lib64 -Wl,--as-needed|{prefix}:/custom"
-        self.assertEqual(self.log.read_text().splitlines(), ["core:" + flags, "gui:" + flags])
+        self.assertEqual(self.log.read_text().splitlines(), ["core:" + flags])
 
     def test_incomplete_openssl_stops_before_build(self):
         prefix = self.root / "incomplete-openssl"
@@ -124,7 +122,7 @@ class LinuxFullBuildTests(unittest.TestCase):
         self.assertIn("dependency download failed", result.stderr)
         self.assertFalse(self.log.exists())
 
-    def test_core_failure_stops_before_gui(self):
+    def test_core_failure_propagates(self):
         self.write("build.sh", 'echo "ERROR: core compile failed" >&2\nexit 17\n')
         result = self.run_build()
         self.assertEqual(result.returncode, 17)
@@ -132,12 +130,14 @@ class LinuxFullBuildTests(unittest.TestCase):
         self.assertFalse(self.log.exists())
 
     def test_gui_package_failure_is_explained_without_sudo_for_root(self):
-        shutil.copyfile(ROOT / "tools/chatgui/build_nix.sh", self.root / "tools/chatgui/build_nix.sh")
-        result = self.run_build()
+        gui_script = self.root / "tools/chatgui/build_nix.sh"
+        shutil.copyfile(ROOT / "tools/chatgui/build_nix.sh", gui_script)
+        result = subprocess.run([shutil.which("bash"), str(gui_script), "--full", "-j1"],
+                                cwd="/tmp", env=self.env, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("apt update failed", result.stderr)
         self.assertNotIn("sudo: command not found", result.stderr)
-        self.assertNotIn("build complete:", result.stdout)
+        self.assertEqual(self.log.read_text().splitlines(), ["apt:update"])
 
     def test_invalid_job_count_stops_before_any_action(self):
         result = self.run_build("-j0")

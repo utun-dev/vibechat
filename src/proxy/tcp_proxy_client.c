@@ -946,8 +946,18 @@ struct tcp_proxy_client* tcp_proxy_client_create(struct UTUN_INSTANCE* inst, str
         DEBUG_ERROR(DEBUG_CATEGORY_PROXY, "no proxy mode enabled"); return NULL;
     }
 
-    uint8_t x[32];
-    if ((inst || via_ed) && sc_identity_public_x("proxy exit", via_ed, x) != SC_OK) return NULL;
+    if (inst && (!via_ed || !memcmp(via_ed, (const uint8_t[32]){0}, 32))) {
+        DEBUG_ERROR(DEBUG_CATEGORY_PROXY, "[tcp_proxy_client] via_node requires the exit node's my_public_key (64 X25519 hex digits)");
+        return NULL;
+    }
+    if (via_ed) {
+        uint8_t x[32];
+        sc_status_t rc = sc_identity_public_x("proxy exit", via_ed, x);
+        if (rc != SC_OK) {
+            DEBUG_ERROR(DEBUG_CATEGORY_PROXY, "TCP proxy client exit address failed Ed25519 validation (rc=%d)", rc);
+            return NULL;
+        }
+    }
     struct tcp_proxy_client* p = u_calloc(1, sizeof(struct tcp_proxy_client));
     if (!p) { DEBUG_ERROR(DEBUG_CATEGORY_PROXY, "u_calloc failed"); return NULL; }
     p->inst = inst; p->ua = ua; p->next_stream_id = 1;

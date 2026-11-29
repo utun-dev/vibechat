@@ -1,6 +1,7 @@
 /* Реальные SQLite, подписи и Merkle-адаптер: версии, отмены, конфликты и rollback. */
 #include "../src/chat/chat_log_priv.h"
 #include "../src/db_schema.h"
+#include "../src/group/admin_state.h"
 #include "test_membership.h"
 #include "test_utils.h"
 #include "../lib/db_sql.h"
@@ -11,24 +12,16 @@ static const uint8_t owner_private[32] = {9};
 static char channel[65];
 static int events;
 
-enum sql_fault { F_NONE, F_BEGIN, F_PREPARE, F_BIND, F_STEP, F_CHANGES, F_FINALIZE, F_COMMIT };
+enum sql_fault { F_NONE, F_BEGIN, F_PREPARE, F_BIND, F_STEP, F_FINALIZE, F_COMMIT };
 enum sql_operation { F_GET, F_PUT, F_PAGE, F_HASH };
 static __thread enum sql_fault injected;
 static __thread enum sql_operation injected_operation;
-static __thread int injected_bind, failed_rollback, last_put;
+static __thread int injected_bind, failed_rollback;
 static pthread_t loop_thread;
 static int forbid_loop_sql;
 
 static int fault_statement(const char* sql) {
-    if (injected_operation == F_PAGE || injected_operation == F_HASH) {
-        char prefix[200]; snprintf(prefix, sizeof(prefix), "SELECT message_id,node_id,kind,ver,data,signature,record_key,bucket FROM feedback_%s WHERE bucket=?", channel);
-        return sql && !strncmp(sql, prefix, strlen(prefix)) &&
-               ((strstr(sql, " AND (?=0 OR record_key>?)") != NULL) == (injected_operation == F_PAGE));
-    }
-    char prefix[200];
-    const char* format = injected_operation == F_GET ? "SELECT message_id,author_ed,kind,ver,data,signature FROM feedback_%s "
-                                                     : "INSERT INTO feedback_%s(record_key,bucket,message_id,author_ed,kind,ver,data,signature)";
-    snprintf(prefix, sizeof(prefix), format, channel);
+        const char* prefix = injected_operation == F_GET ? "SELECT seq,emoji FROM chat_reactions" : "INSERT INTO chat_reactions";
     return sql && !strncmp(sql, prefix, strlen(prefix));
 }
 
@@ -80,14 +73,11 @@ int __wrap_sqlite3_bind_int(sqlite3_stmt* st, int index, int value) {
 extern int __real_sqlite3_step(sqlite3_stmt*);
 int __wrap_sqlite3_step(sqlite3_stmt* st) {
     const char* sql = sqlite3_sql(st);
-    char put[96]; snprintf(put, sizeof(put), "INSERT INTO feedback_%s(", channel);
-    last_put = !strncmp(sql, put, strlen(put));
     if (take_fault(F_STEP, sql, 0)) return SQLITE_IOERR;
     return __real_sqlite3_step(st);
 }
 extern int __real_sqlite3_changes(sqlite3*);
 int __wrap_sqlite3_changes(sqlite3* db) {
-    if (last_put && take_fault(F_CHANGES, NULL, 0)) return 0;
     return __real_sqlite3_changes(db);
 }
 extern int __real_sqlite3_finalize(sqlite3_stmt*);
@@ -124,10 +114,27 @@ static void setup(struct UTUN_INSTANCE* inst, struct UASYNC* ua) {
     assert(!test_group_signature(channel, "feedback", (const uint8_t[32]){1}, x, key, owner_private, sig));
     assert(!topo_node_sqlite_channel_put(inst->topo_sqlite_db, channel, "feedback", (const uint8_t[32]){1}, x, NULL, key, owner_private, sig));
     assert(!member_sync_init(inst) && !chat_feedback_init(inst));
-    char table[69]; snprintf(table, sizeof(table), "msg_%s", channel);
-    assert(!db_schema_history(inst->topo_sqlite_db, table));
     assert(test_member_seed(inst, channel, inst->my_keys.public_key, inst->my_ed25519_pubkey, inst->my_ed25519_privkey, owner_private, "{}", NULL,
                             NULL) >= 0);
+}
+static void seed_writer(struct UTUN_INSTANCE* inst) {
+    uint8_t group[32], group_x[32], private_x[32], proof[MEMBER_JOIN_MSG_SIZE], sig[64];
+    assert(!sc_identity_from_seed(owner_private, group_x, private_x, group));
+    assert(member_sync_build_join_msg(group_x, group, inst->my_ed25519_pubkey, inst->my_keys.public_key,
+        proof, sizeof(proof)) == MEMBER_JOIN_MSG_SIZE);
+    assert(!sc_ed25519_sign(inst->my_ed25519_privkey, proof, sizeof(proof), sig));
+    sql(inst->topo_sqlite_db, "BEGIN");
+    assert(!admin_state_create(inst->topo_sqlite_db, group, owner_private, inst->my_ed25519_pubkey, sig, 1, "{\"name\":\"feedback\"}", NULL));
+    sql(inst->topo_sqlite_db, "COMMIT");
+}
+static void seed_message(struct UTUN_INSTANCE* inst, const uint8_t message[32]) {
+    sqlite3* db = inst->topo_sqlite_db;
+    char* query = sqlite3_mprintf("INSERT INTO chat_messages VALUES(x'%s',x'%s',x'%s',1,0,1,zeroblob(32),"
+        "'{\"ct\":\"text/plain\",\"d\":\"fixture\"}',0)", channel, sc_public_key_hex(message, (char[65]){0}),
+        sc_public_key_hex(inst->my_ed25519_pubkey, (char[65]){0}));
+    assert(query);
+    sql(db, query);
+    sqlite3_free(query);
 }
 static void cleanup(struct UTUN_INSTANCE* inst) {
     char path[256];
@@ -148,24 +155,25 @@ int main(void) {
     assert(ua);
     struct UTUN_INSTANCE source;
     setup(&source, ua);
+    seed_writer(&source);
     uint8_t message[32] = {7}, reaction[] = {1, 0};
+    seed_message(&source, message);
     uint64_t ver;
     assert(chat_feedback_set(&source, channel, message, CHAT_FEEDBACK_REACTION, reaction, sizeof(reaction), &ver) == 1 && ver == 1);
     assert(chat_feedback_set(&source, channel, message, CHAT_FEEDBACK_REACTION, reaction, sizeof(reaction), &ver) == 0 && head(&source) == 1);
     uint8_t other[32] = {8};
+    seed_message(&source, other);
     assert(chat_feedback_set(&source, channel, other, CHAT_FEEDBACK_REACTION, reaction, sizeof(reaction), &ver) == 1 && ver == 2);
     assert(chat_feedback_set(&source, channel, message, CHAT_FEEDBACK_REACTION, NULL, 0, &ver) == 1 && ver == 3);
     struct chat_feedback_record r;
     assert(chat_feedback_get(source.topo_sqlite_db, channel, message, source.my_ed25519_pubkey, CHAT_FEEDBACK_REACTION, &r) == 1);
-    assert(!r.data_len && r.ver == 3 && chat_log_feedback_check(source.topo_sqlite_db, channel, &r) == 1);
-    r.signature[0] ^= 1;
-    assert(!chat_log_feedback_check(source.topo_sqlite_db, channel, &r));
+    assert(!r.data_len && r.ver == 3);
     /* Отказ производной записи откатывает и подписанный блок; повтор не пропускает номер. */
-    const enum sql_fault points[] = {F_PREPARE, F_BIND, F_STEP, F_CHANGES, F_FINALIZE, F_COMMIT};
+    const enum sql_fault points[] = {F_PREPARE, F_BIND, F_STEP, F_FINALIZE, F_COMMIT};
     for (unsigned i = 0; i < sizeof(points) / sizeof(points[0]); i++) {
         injected = points[i];
         injected_operation = F_PUT;
-        injected_bind = 1;
+        injected_bind = 2;
         uint64_t before = head(&source);
         assert(chat_feedback_set(&source, channel, message, CHAT_FEEDBACK_REACTION, reaction, sizeof(reaction), &ver) < 0);
         assert(injected == F_NONE && head(&source) == before && sqlite3_get_autocommit(source.topo_sqlite_db));

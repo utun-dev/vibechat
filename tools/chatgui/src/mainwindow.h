@@ -36,6 +36,7 @@ class CallAudioEngine;
 class MemberFileBrowser;
 class MessageNotification;
 class QMessageBox;
+class QDialog;
 struct MessageRow;
 
 struct AutoPlayItem {
@@ -71,6 +72,7 @@ private slots:
     void openVideo(const QString& filePath);
     void openImage(const QString& filePath);
     void showChannelSettings(const QString& channelId);
+    void confirmGroupLeave(const QString& channelId);
     // Дождаться конца/подготовки player, разрешить путь головы и запустить один voice.
     void autoPlayTimerTick();
 
@@ -115,7 +117,7 @@ public:
     void closeCallWindow(quint64 callId);
     // Передать START для CHAT-канала и peer с новым ненулевым ID.
     void onRadioCallRequested(const QString& channel, const QByteArray& peer, bool devices = false);
-    // Применить 27-байтный radio_call event, управлять диалогом/рингтоном и READY/ACCEPT.
+    // Применить CHAT_RADIO_CALL_EVENT_SIZE байт, управлять диалогом/рингтоном и READY/ACCEPT.
     void onRadioCallEvent(const uint8_t* data, int len);
 
     /* DM (p2p чат) */
@@ -137,6 +139,7 @@ public:
 
 private:
     void showOpenLinkDialog();
+    void execJoinDialog(const QString& link); // Открыть JOIN и после успеха перечитать список с выбором группы.
     void applyObjectLink(const QString& channel);
     void objectLinkUnavailable(const QString& reason);
     QString m_pendingObjectLink, m_objectLinkUrl;
@@ -205,6 +208,10 @@ private:
     quint64 m_dmStartSequence = 0, m_pendingDmStart = 0; // Только последний явный запрос открывает беседу.
     QHash<quint64, QPair<QString, quint64>> m_dmDeleteRequests; /* request_id → conv_id и удаляемое поколение */
     AudioRecorder    *m_recorder = nullptr; // Qt child, shutdown до остановки ядра.
+    QPointer<QDialog> m_ownReviewDialog;
+    QByteArray m_ownReviewPayload;
+    bool m_identityBlocked = false;
+    void showOwnReview(const uint8_t* data, int size);
     // Отдельные media windows; raw pointers обнуляются destroyed/closed callbacks, QPointer — автоматически.
     QPointer<VideoPlayerWindow> m_videoPlayer;
     QPointer<StreamPlayerWindow> m_streamPlayer;

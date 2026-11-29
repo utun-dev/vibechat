@@ -6,6 +6,7 @@
 #include "../transport/gui_bridge.h"
 #include <QPainter>
 #include <QPainterPath>
+#include <QLinearGradient>
 #include <QFont>
 #include <QColor>
 #include <QIcon>
@@ -36,6 +37,7 @@ static void applyPhoto(MemberListItem& item, const QString& channel) {
     const QColor statusColor = item.snapshot.online ? QColor("#4CAF50") : QColor("#9E9E9E");
     painter.setPen(QPen(statusColor, 1)); painter.setBrush(statusColor);
     painter.drawEllipse(QRect(size - 9, size - 9, 8, 8)); painter.end(); item.avatar = pixmap;
+    item.hasAvatar = true;
 }
 
 MemberListModel::MemberListModel(QObject* parent)
@@ -48,7 +50,8 @@ MemberListModel::MemberListModel(QObject* parent)
             for (int row = 0; row < m_members.size(); ++row) if (owner.size() == 32 && !memcmp(m_members[row].snapshot.ed25519, owner.constData(), 32)) {
                 uint8_t wire[CHAT_MEMBER_DISPLAY_SIZE]; chat_core_serialize_member(&m_members[row].snapshot, wire);
                 if (!deserialize_member(wire, m_members[row])) return;
-                applyPhoto(m_members[row], channel); emit dataChanged(index(row), index(row), {Qt::DecorationRole});
+                applyPhoto(m_members[row], channel);
+                emit dataChanged(index(row), index(row), {Qt::DecorationRole, HasAvatarRole});
             }
         });
     m_rttTimer->setInterval(2000);
@@ -70,11 +73,19 @@ QVariant MemberListModel::data(const QModelIndex& index, int role) const {
             .arg(item.snapshot.protocol_local).arg(item.snapshot.protocol_remote) : QString();
     if (role == Qt::DisplayRole) return item.name;
     if (role == Qt::DecorationRole) return QVariant::fromValue(QIcon(item.avatar));
+    if (role == HasAvatarRole) return item.hasAvatar;
     if (role == Qt::UserRole + 1) return routeText(item.snapshot, false);
-    if (role == Qt::ToolTipRole)
-        return QCoreApplication::translate("ChatGui", item.snapshot.online ? "online" : "offline") + " | 0x" +
+    if (role == DeviceTypeRole) return item.snapshot.client_type;
+    if (role == Qt::ToolTipRole || role == Qt::AccessibleDescriptionRole) {
+        QString device;
+        if (item.snapshot.client_type == CLIENT_TYPE_MOBILE) device = QCoreApplication::translate("ChatGui", "Phone");
+        if (item.snapshot.client_type == CLIENT_TYPE_DESKTOP) device = QCoreApplication::translate("ChatGui", "Desktop");
+        if (role == Qt::AccessibleDescriptionRole) return device;
+        return QCoreApplication::translate("ChatGui", item.snapshot.online ? "online" : "offline") +
+               (device.isEmpty() ? QString() : QStringLiteral(" · ") + device) + " | 0x" +
                QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(item.snapshot.ed25519), 32).toHex()) +
                ((item.snapshot.flags & CHAT_MEMBER_FLAG_RADIO) ? QCoreApplication::translate("ChatGui", " · Radio enabled") : QString());
+    }
     if (role == Qt::UserRole + 2) return item.snapshot.is_self;
     if (role == Qt::UserRole + 3) return item.snapshot.flags;
     if (role == Qt::UserRole + 4) return bool(item.snapshot.storage);
@@ -195,19 +206,24 @@ static bool deserialize_member(const uint8_t* src, MemberListItem& item) {
             const int storageSize = supernode ? size * 2 / 3 : size;
             FlagPainter::drawStorage(&p, size - storageSize, size - storageSize, storageSize);
         }
-        p.setPen(QPen(c, 1)); p.setBrush(c);
-        p.drawEllipse(QRect(size - 9, size - 9, 8, 8));
     } else {
-        p.setBrush(c);
+        const QRect circle = QRect(0, 0, size, size).adjusted(3, 3, -3, -3);
+        QLinearGradient gradient(circle.topLeft(), circle.bottomRight());
+        gradient.setColorAt(0, QColor("#E77F2A"));
+        gradient.setColorAt(1, QColor("#D76E21"));
+        p.setBrush(gradient);
         p.setPen(Qt::NoPen);
-        p.drawEllipse(0, 0, size, size);
+        p.drawEllipse(circle);
         p.setPen(Qt::white);
-        QFont f; f.setBold(true); f.setPixelSize(size / 2);
+        QFont f; f.setBold(true); f.setPixelSize(circle.width() / 2);
         p.setFont(f);
-        p.drawText(QRect(0, 0, size, size), Qt::AlignCenter, item.name.left(1));
+        p.drawText(circle, Qt::AlignCenter, item.name.left(1));
     }
+    p.setPen(QPen(c, 1)); p.setBrush(c);
+    p.drawEllipse(QRect(size - 9, size - 9, 8, 8));
     p.end();
     item.avatar = pm;
+    item.hasAvatar = false;
     return true;
 }
 
@@ -219,22 +235,36 @@ void MemberListModel::onMemberList(const QString& chId, int count, const uint8_t
     }
 
     QVector<MemberListItem> members;
+    QSet<QByteArray> keys;
     members.reserve(count);
     for (int i = 0; i < count; i++) {
         MemberListItem item;
         if (!deserialize_member(data + i * CHAT_MEMBER_DISPLAY_SIZE, item)) return;
-        applyPhoto(item, chId);
+        const QByteArray key(reinterpret_cast<const char*>(item.snapshot.ed25519), 32);
+        if (keys.contains(key)) {
+            DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member list: duplicate key ch=%s peer=%s", qPrintable(chId), key.toHex().constData());
+            return;
+        }
+        keys.insert(key);
         if ((item.snapshot.flags & CHAT_MEMBER_FLAG_DELETED) && !m_isOwner) continue;
+        applyPhoto(item, chId);
         members.append(item);
     }
-    beginResetModel();
-    m_members = std::move(members);
-    endResetModel();
+    const bool sameRows = members.size() == m_members.size() && std::equal(members.cbegin(), members.cend(), m_members.cbegin(),
+        [](const auto& a, const auto& b) { return memcmp(a.snapshot.ed25519, b.snapshot.ed25519, 32) == 0; });
+    if (sameRows) {
+        m_members = std::move(members);
+        if (!m_members.isEmpty()) emit dataChanged(index(0), index(rowCount() - 1));
+    } else {
+        beginResetModel();
+        m_members = std::move(members);
+        endResetModel();
+    }
     const int roleAvatars = std::count_if(m_members.begin(), m_members.end(), [](const MemberListItem& item) {
         return (item.snapshot.flags & CHAT_MEMBER_FLAG_SUPERNODE) || item.snapshot.storage;
     });
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "member list applied ch=%s count=%d visible=%d owner=%d role_avatars=%d",
-                qPrintable(chId), count, int(m_members.size()), m_isOwner, roleAvatars);
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "member list applied ch=%s count=%d visible=%d owner=%d role_avatars=%d reset=%d",
+                qPrintable(chId), count, int(m_members.size()), m_isOwner, roleAvatars, !sameRows);
     emit snapshotChanged({});
 }
 
@@ -332,21 +362,21 @@ void MemberListModel::onRadioTalk(const QString& groupId, const QByteArray& peer
 }
 
 static QByteArray memberGroup(const MemberListModel* source, int row) {
-    const auto member = source->member(source->index(row, 0).data(MemberListModel::AvatarEdRole).toByteArray());
+    const auto index = source->index(row);
     // Служебный ключ отличается по длине от любого 32-байтового devgroup.
-    if (member && (member->flags & CHAT_MEMBER_FLAG_DELETED)) return QByteArrayLiteral("deleted");
-    if (!member || !member->devgroup_name[0]) return {};
-    return QByteArray(reinterpret_cast<const char*>(member->devgroup), 32);
+    if (index.data(Qt::UserRole + 3).toInt() & CHAT_MEMBER_FLAG_DELETED) return QByteArrayLiteral("deleted");
+    return QByteArray::fromHex(index.data(MemberListModel::DevgroupRole).toString().toLatin1());
 }
 GroupedMemberModel::GroupedMemberModel(MemberListModel* source, QObject* parent) : QAbstractListModel(parent), m_source(source) {
-    connect(source, &QAbstractItemModel::modelReset, this, [this] { rebuild(true); });
+    connect(source, &QAbstractItemModel::modelReset, this, [this] { rebuild(); });
     connect(source, &QAbstractItemModel::rowsInserted, this, [this] { rebuild(); });
     connect(source, &QAbstractItemModel::rowsRemoved, this, [this] { rebuild(); });
     connect(source, &QAbstractItemModel::dataChanged, this, [this] { rebuild(); });
     rebuild();
 }
-void GroupedMemberModel::rebuild(bool forceReset) {
-    QVector<int> rows; QSet<QByteArray> seen;
+void GroupedMemberModel::rebuild() {
+    using Kind = MemberRowId::Kind;
+    QVector<Row> rows; QSet<QByteArray> seen;
     QVector<int> order; order.reserve(m_source->rowCount());
     for (int i = 0; i < m_source->rowCount(); ++i) order.append(i);
     std::stable_partition(order.begin(), order.end(), [this](int row) { return m_source->index(row).data(Qt::UserRole + 2).toBool(); });
@@ -355,34 +385,52 @@ void GroupedMemberModel::rebuild(bool forceReset) {
     });
     for (int i : order) {
         const auto group = memberGroup(m_source, i);
-        if (group.isEmpty()) { rows.append(i); continue; }
+        if (group.isEmpty()) { rows.append(Row{{Kind::Member, m_source->memberKeyAt(i)}, i}); continue; }
         if (seen.contains(group)) continue;
-        seen.insert(group); rows.append(-i-1);
+        seen.insert(group);
+        const MemberRowId header = group == QByteArrayLiteral("deleted") ? MemberRowId{Kind::Deleted, {}} : MemberRowId{Kind::DeviceGroup, group};
+        rows.append(Row{header, i});
         if (m_expanded.contains(group)) for (int j : order)
-            if (memberGroup(m_source, j) == group) rows.append(j);
+            if (memberGroup(m_source, j) == group) rows.append(Row{{Kind::Member, m_source->memberKeyAt(j)}, j});
     }
-    if (rows != m_rows) GUI_DEBUG("Member order: self_first=%d rows=%d first_peer=%s deleted=%d expanded=%d",
-        !order.isEmpty() && m_source->index(order[0]).data(Qt::UserRole + 2).toBool(), int(rows.size()),
-        m_source->memberKeyAt(order.value(0, -1)).toHex().constData(), int(order.end() - deleted),
-        m_expanded.contains(QByteArrayLiteral("deleted")));
-    if (forceReset || rows != m_rows) { beginResetModel(); m_rows = rows; endResetModel(); }
-    else if (!rows.isEmpty()) emit dataChanged(index(0), index(rows.size()-1));
+    const bool sameRows = rows.size() == m_rows.size() && std::equal(rows.cbegin(), rows.cend(), m_rows.cbegin(),
+        [](const Row& a, const Row& b) { return a.id == b.id; });
+    if (sameRows) {
+        m_rows = std::move(rows);
+        if (!m_rows.isEmpty()) emit dataChanged(index(0), index(rowCount() - 1));
+    } else {
+        GUI_DEBUG("Member order: rows=%d first_peer=%s deleted=%d", int(rows.size()),
+            m_source->memberKeyAt(order.value(0, -1)).toHex().constData(), int(order.end() - deleted));
+        beginResetModel(); m_rows = std::move(rows); endResetModel();
+    }
 }
 int GroupedMemberModel::rowCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : m_rows.size(); }
-int GroupedMemberModel::sourceRow(int row) const { return row >= 0 && row < m_rows.size() ? m_rows[row] : -1; }
+MemberRowId GroupedMemberModel::rowId(int row) const {
+    return row >= 0 && row < m_rows.size() ? m_rows[row].id : MemberRowId{};
+}
+QModelIndex GroupedMemberModel::indexForId(const MemberRowId& id) const {
+    for (int row = 0; row < m_rows.size(); ++row)
+        if (m_rows[row].id == id) return index(row);
+    return {};
+}
+int GroupedMemberModel::sourceRow(int row) const {
+    return rowId(row).kind == MemberRowId::Kind::Member ? m_rows[row].sourceRow : -1;
+}
 bool GroupedMemberModel::toggle(int row) {
-    if (row < 0 || row >= m_rows.size() || m_rows[row] >= 0) return false;
-    const auto group = memberGroup(m_source, -m_rows[row]-1);
+    const auto id = rowId(row);
+    if (id.kind != MemberRowId::Kind::DeviceGroup && id.kind != MemberRowId::Kind::Deleted) return false;
+    const auto group = id.kind == MemberRowId::Kind::Deleted ? QByteArrayLiteral("deleted") : id.key;
     if (!m_expanded.remove(group)) m_expanded.insert(group);
     GUI_DEBUG("Member group: toggled group=%s expanded=%d", group.toHex().constData(), m_expanded.contains(group));
     rebuild(); return true;
 }
 int GroupedMemberModel::avatarSourceRow(int row) const {
     if (row < 0 || row >= m_rows.size()) return -1;
-    if (m_rows[row] >= 0) return m_rows[row];
-    const int first = -m_rows[row]-1;
-    const auto group = memberGroup(m_source, first);
-    if (group == QByteArrayLiteral("deleted")) return -1;
+    const auto& entry = m_rows[row];
+    const int first = entry.sourceRow;
+    if (entry.id.kind == MemberRowId::Kind::Member) return first;
+    if (entry.id.kind == MemberRowId::Kind::Deleted) return -1;
+    const auto& group = entry.id.key;
     auto hasAvatar = [this](int i) {
         const auto member = m_source->member(m_source->index(i, 0).data(MemberListModel::AvatarEdRole).toByteArray());
         return member && member->avatar_file[0];
@@ -394,10 +442,11 @@ int GroupedMemberModel::avatarSourceRow(int row) const {
 }
 int GroupedMemberModel::actionSourceRow(int row) const {
     if (row < 0 || row >= m_rows.size()) return -1;
-    if (m_rows[row] >= 0) return m_rows[row];
-    const int first = -m_rows[row]-1;
-    const auto group = memberGroup(m_source, first);
-    if (group == QByteArrayLiteral("deleted")) return -1;
+    const auto& entry = m_rows[row];
+    const int first = entry.sourceRow;
+    if (entry.id.kind == MemberRowId::Kind::Member) return first;
+    if (entry.id.kind == MemberRowId::Kind::Deleted) return -1;
+    const auto& group = entry.id.key;
     if (m_source->isOnlineAt(first) && !(m_source->index(first).data(Qt::UserRole + 3).toInt() & MEMBER_FLAG_DELETED)) return first;
     for (int i = 0; i < m_source->rowCount(); ++i)
         if (memberGroup(m_source, i) == group && m_source->isOnlineAt(i) &&
@@ -406,8 +455,10 @@ int GroupedMemberModel::actionSourceRow(int row) const {
 }
 QVariant GroupedMemberModel::data(const QModelIndex& idx, int role) const {
     if (!idx.isValid() || idx.model() != this || idx.row() < 0 || idx.row() >= m_rows.size()) return {};
-    const int row = m_rows[idx.row()], target = actionSourceRow(idx.row());
-    const bool deletedHeader = row < 0 && memberGroup(m_source, -row-1) == QByteArrayLiteral("deleted");
+    const auto& entry = m_rows[idx.row()];
+    const int row = entry.sourceRow;
+    const bool header = entry.id.kind != MemberRowId::Kind::Member;
+    const bool deletedHeader = entry.id.kind == MemberRowId::Kind::Deleted;
     if (role == DeletedGroupRole) return deletedHeader;
     if (deletedHeader) {
         if (role == GroupHeaderRole) return true;
@@ -415,35 +466,36 @@ QVariant GroupedMemberModel::data(const QModelIndex& idx, int role) const {
         if (role == Qt::DisplayRole) return QCoreApplication::translate("ChatGui", "Deleted accounts");
         return {};
     }
+    if (role == GroupHeaderRole) return header;
     if (role == CallAvailableRole) {
-        if (row >= 0) return m_source->isOnlineAt(row) && !m_source->index(row).data(Qt::UserRole + 2).toBool();
-        const auto group = memberGroup(m_source, -row-1);
+        if (!header) return m_source->isOnlineAt(row) && !m_source->index(row).data(Qt::UserRole + 2).toBool();
+        const auto& group = entry.id.key;
         for (int i = 0; i < m_source->rowCount(); ++i)
             if (memberGroup(m_source, i) == group && m_source->isOnlineAt(i) &&
                 !m_source->index(i).data(Qt::UserRole + 2).toBool() &&
                 !(m_source->index(i).data(Qt::UserRole + 3).toInt() & MEMBER_FLAG_DELETED)) return true;
         return false;
     }
-    if (role == GroupHeaderRole) return row < 0;
     if (role == GroupBranchRole) {
-        const auto group = row < 0 ? QByteArray() : memberGroup(m_source, row);
+        const auto group = header ? QByteArray() : memberGroup(m_source, row);
         if (group.isEmpty()) return 0;
-        const int next = idx.row() + 1;
-        return next < m_rows.size() && m_rows[next] >= 0 && memberGroup(m_source, m_rows[next]) == group ? 1 : 2;
+        const int next = sourceRow(idx.row() + 1);
+        return next >= 0 && memberGroup(m_source, next) == group ? 1 : 2;
     }
+    const int target = actionSourceRow(idx.row());
     if (role == ActionPeerRole) return m_source->index(target).data(MemberListModel::AvatarEdRole);
     if (role == MemberListModel::Ed25519Role) return m_source->index(target).data(role);
-    if (row >= 0) return m_source->data(m_source->index(row), role);
-    const int avatar = avatarSourceRow(idx.row()), first = -row-1;
-    const auto group = memberGroup(m_source, first);
-    const auto member = m_source->member(m_source->index(first, 0).data(MemberListModel::AvatarEdRole).toByteArray()); if (!member) return {};
+    if (!header) return m_source->data(m_source->index(row), role);
+    const int avatar = avatarSourceRow(idx.row());
+    const auto& group = entry.id.key;
+    const auto member = m_source->member(m_source->memberKeyAt(row)); if (!member) return {};
     if (role == Qt::DecorationRole) DEBUG_TRACE(DEBUG_CATEGORY_CHAT_SYNC, "device group avatar: first=%s avatar=%s",
-        m_source->memberKeyAt(first).toHex().constData(), m_source->memberKeyAt(avatar).toHex().constData());
+        m_source->memberKeyAt(row).toHex().constData(), m_source->memberKeyAt(avatar).toHex().constData());
     if (role == GroupExpandedRole) return m_expanded.contains(group);
     if (role == Qt::DisplayRole) return QString::fromUtf8(member->devgroup_name);
-    if (role == Qt::DecorationRole) return m_source->data(m_source->index(avatar), role);
-    if (role == MemberListModel::AvatarEdRole || role == MemberListModel::DevgroupRole)
+    if (role == Qt::DecorationRole || role == MemberListModel::HasAvatarRole || role == MemberListModel::AvatarEdRole)
         return m_source->data(m_source->index(avatar), role);
+    if (role == MemberListModel::DevgroupRole) return QString::fromLatin1(group.toHex());
     if (role == MemberListModel::OnlineRole) return target >= 0;
     if (role == Qt::UserRole + 3) {
         const int shared = CHAT_MEMBER_FLAG_RADIO | CHAT_MEMBER_FLAG_PHONE_KNOWN | CHAT_MEMBER_FLAG_PHONE_BUSY;

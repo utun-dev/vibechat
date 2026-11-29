@@ -44,7 +44,7 @@ This file contains essential information for AI coding agents working in the uTu
 **Build System:** GNU Autotools (autoconf/automake)
 **Cryptography:** OpenSSL (AES-CCM, X25519, Ed25519, SHA256)
 
-Сборочные скрипты сами восстанавливают общие зависимости, desktop GUI — также rlottie.
+Корневые скрипты собирают ядро и восстанавливают его зависимости. Скрипты VibeChat в `tools/chatgui` готовят также rlottie.
 Wintun готовится отдельной группой `--only wintun` только для Windows, включая кросс-сборку; в `common` его нет.
 Android SDK/NDK и Android OpenSSL/ONNX Runtime готовятся только Android-скриптом.
 Скачиваемые исходники и библиотеки не коммитим; версии, SHA-256 и патчи — в
@@ -59,10 +59,11 @@ Android SDK/NDK и Android OpenSSL/ONNX Runtime готовятся только 
 
 ### Full Build (Windows/MSYS2)
 ```powershell
-.\build_full.bat               # устанавливает MSYS2/зависимости/Inno Setup и собирает ядро + GUI + установщик
+.\build_full.bat               # готовит MSYS2 и зависимости ядра, затем полностью пересобирает ядро
+.\tools\chatgui\build.bat      # готовит зависимости VibeChat и Inno Setup, собирает GUI и установщик
 ```
 Windows 10 (1809+) / 11 x64; интернет нужен при первичной подготовке и установке недостающих зависимостей.
-Все Windows `.bat` используют `tools/build_windows.ps1`; готовое окружение проверяется локально без обновлений.
+Windows-скрипты используют общий bootstrap `tools/build_windows.ps1`; готовое окружение проверяется локально без обновлений.
 `-UpdateTools` явно обновляет пакеты MSYS2; `-Full` сам по себе обновлений не запрашивает.
 В существующей MSYS2 недостающие зависимости не запускают обновление при обычной сборке: для установки нужен `-PrepareOnly`.
 Используется любой доступный Python 3.9+; MSYS-пакет `python` при работающем UCRT Python не обязателен. Libtool проекту не нужен.
@@ -86,14 +87,13 @@ Python 3 нужен для проверок скрипта сборки. SHA-256
 ### Incremental Build
 ```bash
 ./build.sh -j4                 # инкрементальная сборка, конфигурация и очистка при необходимости
-./build.sh --no-gui -j4        # только ядро, без тестов и отдельной сборки GUI
 ```
 ```powershell
 .\build.bat                    # Windows, логи подготовки и build_win.log
 ```
 
 Обычная и полная сборки не компилируют тесты: они собираются при `./check.sh`, `check.bat`, `make check`
-или явном запросе тестовой цели. Для сборки только ядра: `./build.sh --no-gui -j4`.
+или явном запросе тестовой цели.
 На Linux x86_64 `build.sh` и `build_linux_full.sh` автоматически выбирают OpenSSL из `/opt/openssl-3.5`,
 если он установлен; иной префикс можно задать переменной окружения `OPENSSL_ROOT_DIR`.
 
@@ -788,7 +788,7 @@ DEBUG_LEVEL_DISABLED полностью отключает категорию, �
 ## chatgui (GUI Chat Client)
 
 Chatgui (бинарник `vibechat`) — десктопный чат на Qt 6 (Qt 5 fallback), отдельная CMake-сборка общего ядра.
-Корневой `build.sh` дополнительно вызывает её, если уже существует `tools/chatgui/build/CMakeCache.txt`.
+На Linux и FreeBSD используйте `bash tools/chatgui/build_nix.sh`, на Windows — `tools\chatgui\build.bat`.
 
 GUI работает в Qt-потоке, ядро и чат — в uasync-потоке. Команды передаются через
 `gui_bridge_post_uasync()` / `uasync_post()`, события возвращаются через Qt-сигналы.
@@ -814,8 +814,12 @@ cmake .. && make -j4
 ./vibechat
 ```
 
-DEB-публикация: `./publish_deb.sh` из `tools/chatgui` собирает Release DEB, копирует его как
-`vibechat_<версия>.deb`, обновляет ссылку в `html/index.html` и отправляет DEB + HTML в `vc@vc:/home/vc/www/`.
+На Linux `build_nix.sh` по умолчанию собирает Release в `tools/chatgui/build`. Для Debug и ASAN
+используйте `--debug` и `--asan` с отдельными каталогами. `package_deb.sh` (`build_nix.sh --deb`)
+использует тот же Release и кладёт пакет в `build/installer`. `publish_deb.sh` берёт готовый DEB,
+сохраняет части с SHA-256 в имени в `html/file-parts/` и загружает их через curl по FTP с TLS.
+Учётные данные DEB-публикации берутся из локального `ftp.txt`, который игнорируется Git.
+Ссылка на главной обновляется после загрузки частей.
 
 ### Конфиг и логи чатгуи
 - **Конфиг:** `vibechat.cfg` рядом с бинарником (обычно `tools/chatgui/build/vibechat.cfg`, содержит приватные ключи)
@@ -890,7 +894,7 @@ DEB-публикация: `./publish_deb.sh` из `tools/chatgui` собирае
 | `call_video_encoder.h/cpp` | Кодер звонка: согласованный формат, смена битрейта с drain прежнего кодера и подтверждение настройки |
 | `call_video_decoder.h/cpp` | FFmpeg-декодер H.264/H.265 с выбором GPU/CPU и сохранением PTS при задержанном выходе |
 | `video_capture.h/cpp` | Асинхронный capture-процесс, каталог источников, watchdog и независимое от GUI закрытие |
-| `video_capture_worker.cpp` | Камера/экран/окно, преобразование в CPU RGB32 и диагностика этапов аппаратного закрытия |
+| `video_capture_worker.cpp` | Захват камеры и дисплея, преобразование в CPU RGB32 и диагностика этапов аппаратного закрытия |
 | `video_capture_source.h` | Контракт backend внутри worker и точка входа для тестовых источников |
 | `video_capture_protocol.h` | Поколения, FRAME/ACK, этапы/heartbeat и ограничения IPC видеозахвата |
 | `video_capture_buffer.h` | Однокадровый shared-memory буфер согласованной ёмкости до 4096×4096 RGB32 |

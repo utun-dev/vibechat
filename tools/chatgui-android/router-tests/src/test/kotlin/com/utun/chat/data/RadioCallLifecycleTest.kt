@@ -323,8 +323,17 @@ class RadioCallLifecycleTest {
 
     @Test fun repositoryFailureUsesFallbackNamesAndStillAcknowledgesTheCall() {
         ChatRepository.failRadioLookup = true; emit()
-        assertEquals(key(99), state?.peerName); assertEquals(key(7), state?.channelName)
-        assertEquals(2, calls.last().action); diagnostic("Call names unavailable")
+        assertNull(state?.peerName); assertNull(state?.channelName)
+        val notification = context.notificationManager?.active?.get(IncomingCallManager.NOTIF_ID)
+        assertEquals("${AppLanguage.text(R.string.radio_call_unknown_member)} · ${AppLanguage.text(R.string.radio_call_unknown_group)}", notification?.text)
+        assertEquals(2, calls.last().action); diagnostic("Call member lookup failed")
+    }
+
+    @Test fun outgoingCardUsesNicknameFromTheCalledGroup() {
+        context.members.byGroup[key(7)] = listOf(HostRadioMember(99, "Group nickname"))
+        context.members.byGroup[key(8)] = listOf(HostRadioMember(99, "Other nickname"))
+        outgoing()
+        assertEquals("Group nickname", state?.peerName)
     }
 
     @Test fun activityQueueFailureDoesNotSkipReadyOrLocalCleanup() {

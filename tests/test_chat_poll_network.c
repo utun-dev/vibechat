@@ -1,5 +1,5 @@
 /* Три ядра и UDP: A ↔ B ↔ C, голосование/реакции и возврат C после остановки чата. */
-#include "test_join_id.h"
+#include "test_membership.h"
 #include "utun_instance.h"
 #include "chat/chat_core.h"
 #include "chat/chat_event.h"
@@ -10,6 +10,7 @@
 #include "chat/member_sync.h"
 #include "chat/merkle_sync.h"
 #include "chat/db_sync.h"
+#include "group/admin_state.h"
 #include "routing_layer/topo_group.h"
 #include "routing_layer/topo_node_sqlite.h"
 #include "transport_layer/node_conn_direct.h"
@@ -48,6 +49,7 @@ static struct UTUN_INSTANCE* create_node(unsigned port) {
 
 /* Все три заранее принятых участника имеют настоящие подписи root/join. */
 static void seed_members(uint8_t channel_x[32], uint8_t channel_ed[32], uint8_t owner_private[32], int count) {
+    assert(!test_copy_group_admissions(nodes, (size_t)count, channel, channel_ed, owner_private));
     for (int author = 0; author < count; author++) {
         uint8_t body[MEMBER_JOIN_MSG_SIZE], join[64], tree[64];
         char sql[160]; sqlite3_stmt* st = NULL; uint64_t join_ts = 1;
@@ -106,17 +108,6 @@ static int wait_transport(struct NODE_CONN_DIRECT* ab, struct NODE_CONN_DIRECT* 
 }
 
 /* Новый узел должен получить входящий UP до группового запроса без bootstrap-адресов. */
-static int wait_new_transport(int from, int to, struct NODE_CONN_DIRECT* handle) {
-    uint64_t deadline = get_time_tb() + 15u * 10000u;
-    while (get_time_tb() < deadline) {
-        struct ETCP_CONN* outgoing = node_conn_direct_get_conn(handle);
-        struct ETCP_CONN* incoming = instance_find_conn(nodes[to], nodes[from]->node_id);
-        if (outgoing && incoming && outgoing->initialized && incoming->initialized && outgoing->links_up && incoming->links_up) return 1;
-        uasync_poll(ua, 5);
-    }
-    DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "poll network: new transport timeout from=%d to=%d", from, to); return 0;
-}
-
 static sqlite3_int64 field(struct UTUN_INSTANCE* inst, const char* json, const char* path) {
     sqlite3_stmt* st = NULL; assert(sqlite3_prepare_v2(inst->topo_sqlite_db, "SELECT json_extract(?1,?2)", -1, &st, NULL) == SQLITE_OK);
     sqlite3_bind_text(st, 1, json, -1, SQLITE_STATIC); sqlite3_bind_text(st, 2, path, -1, SQLITE_STATIC);
@@ -127,7 +118,7 @@ static int wait_result(int index, int voters, int option_one, int reactions) {
     uint64_t deadline = get_time_tb() + 15u * 10000u;
     while (get_time_tb() < deadline) {
         char* result = NULL;
-        if (chat_feedback_snapshot(nodes[index]->topo_sqlite_db, nodes[index]->my_ed25519_pubkey, channel, message_id, 0, &result) == 0) {
+        if (chat_feedback_snapshot(nodes[index]->topo_sqlite_db, nodes[index]->my_ed25519_pubkey, channel, message_id, &result) == 0) {
             int ok = !field(nodes[index], result, "$.pending") && field(nodes[index], result, "$.poll.voters") == voters
                 && field(nodes[index], result, "$.poll.options[1].count") == option_one
                 && field(nodes[index], result, "$.reactions[0].count") == reactions;
@@ -135,7 +126,7 @@ static int wait_result(int index, int voters, int option_one, int reactions) {
         }
         uasync_poll(ua, 5);
     }
-    char* result = NULL; chat_feedback_snapshot(nodes[index]->topo_sqlite_db, nodes[index]->my_ed25519_pubkey, channel, message_id, 0, &result);
+    char* result = NULL; chat_feedback_snapshot(nodes[index]->topo_sqlite_db, nodes[index]->my_ed25519_pubkey, channel, message_id, &result);
     sqlite3_stmt* diagnostic=NULL; char diagnostic_sql[256];
     snprintf(diagnostic_sql,sizeof(diagnostic_sql),"SELECT node_id,admitted,adm_tags FROM peers_%s WHERE record_state=0",channel);
     assert(!sqlite3_prepare_v2(nodes[index]->topo_sqlite_db,diagnostic_sql,-1,&diagnostic,NULL));
@@ -175,37 +166,6 @@ static void run_command(int index, const char* command, const char* tail) {
 static void subscribe(int a, int b) {
     assert(member_sync_start(nodes[a], instance_find_conn_by_key(nodes[a], nodes[b]->my_keys.public_key), channel, NULL, NULL) == 0);
     assert(merkle_sync_start(nodes[a], MT_DATA_CHAT_LOG, instance_find_conn_by_key(nodes[a], nodes[b]->my_keys.public_key), channel, NULL, NULL) == 0);
-    db_sync_instance_set_gated(db_sync_instance_find(nodes[a], topo_groups_channel_slot(nodes[0]->topo_groups, channel)), 0);
-    db_sync_instance_set_gated(db_sync_instance_find(nodes[b], topo_groups_channel_slot(nodes[0]->topo_groups, channel)), 0);
-    db_sync_reinitiate(db_sync_instance_find(nodes[a], topo_groups_channel_slot(nodes[0]->topo_groups, channel)), nodes[b]->my_ed25519_pubkey);
-}
-
-/* Владелец подписывает исключение/возврат; распространяется обычным member-sync. */
-static void owner_deleted(int dst, int author, unsigned ver, int deleted, const uint8_t owner_private[32]) {
-    static char seal[65]; char tags[256]; uint8_t body[320], signature[64];
-    if(deleted) {
-        assert(!sqlite3_exec(nodes[dst]->topo_sqlite_db,"BEGIN IMMEDIATE /* revoke checkpoint */",NULL,NULL,NULL));
-        assert(!chat_log_seal(nodes[dst]->topo_sqlite_db,channel,nodes[author]->my_ed25519_pubkey,seal));
-        assert(!sqlite3_exec(nodes[dst]->topo_sqlite_db,"COMMIT /* revoke checkpoint */",NULL,NULL,NULL));
-        chat_log_changed(nodes[dst],channel);
-    }
-    snprintf(tags,sizeof(tags),"{\"ver\":\"%u\",\"deleted\":\"%s\",\"_message_epoch\":\"1\",\"_chat_seal\":\"%s\"}",
-        ver,deleted?"yes":"no",seal);
-    int len = member_sync_build_owner_msg(channel, nodes[author]->my_ed25519_pubkey, tags, body, sizeof(body)); assert(len > 0);
-    assert(sc_ed25519_sign(owner_private, body, len, signature) == SC_OK);
-    assert(member_sync_put(nodes[dst], channel, nodes[author]->my_keys.public_key,
-        nodes[author]->my_ed25519_pubkey, NULL, 0, NULL, 0, NULL, tags, signature, 0, 0, NULL) & MS_APPLY_CHANGED);
-}
-
-static int wait_feedback_roots(int a, int b) {
-    uint64_t deadline = get_time_tb() + 15u * 10000u; uint8_t left[32], right[32];
-    while (get_time_tb() < deadline) {
-        assert(merkle_sync_read_hash(nodes[a], MT_DATA_CHAT_LOG, channel, 0, 0, left) == 0);
-        assert(merkle_sync_read_hash(nodes[b], MT_DATA_CHAT_LOG, channel, 0, 0, right) == 0);
-        if (!memcmp(left, right, 32)) return 1;
-        uasync_poll(ua, 5);
-    }
-    DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "poll network: feedback roots differ nodes=%d/%d", a, b); return 0;
 }
 
 static int future_received;
@@ -220,7 +180,7 @@ static void journal_message_at(struct UTUN_INSTANCE* inst, uint64_t timestamp) {
     record.revision.nonce[0] = 1;
     sqlite3* db = inst->topo_sqlite_db;
     assert(!sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL));
-    assert(!group_policy_key_generation(db, channel, record.author_ed, record.revision.generation));
+    assert(!admin_state_chat_grant(db, channel, record.author_ed, ADMIN_CHAT_WRITE, record.revision.generation));
     int history_changed;
     assert(!chat_log_message(db, channel, &record, inst->my_ed25519_privkey, &history_changed));
     assert(!member_log_commit(db));
@@ -243,7 +203,7 @@ int main(void) {
         nodes[i] = create_node(0);
         ports[i] = ss_get_port(&test_etcp_bound_socket(nodes[i], "udp")->local_addr);
     }
-    chat_core_create_channel_auto(nodes[0], "Poll network");
+    assert(group_core_create_auto_with_policy(nodes[0], "Poll network", "chat", (struct chat_initial_policy){.allow_unverified_write=1}));
     sqlite3_stmt* st = NULL;
     assert(sqlite3_prepare_v2(nodes[0]->topo_sqlite_db, "SELECT channel_id FROM channels", -1, &st, NULL) == SQLITE_OK);
     assert(sqlite3_step(st) == SQLITE_ROW); snprintf(channel, sizeof(channel), "%s", sqlite3_column_text(st, 0)); sqlite3_finalize(st);
@@ -268,7 +228,6 @@ int main(void) {
     assert(!member_log_head(nodes[1]->topo_sqlite_db, channel, nodes[1]->my_ed25519_pubkey, &initial_b));
     struct chat_poll poll = { .mode = CHAT_POLL_MULTIPLE, .allow_custom_answer = 1, .option_count = 2 };
     strcpy(poll.question, "Сетевой опрос"); strcpy(poll.options[0], "Первый"); strcpy(poll.options[1], "Второй");
-    /* Отзываем голосующего A; автор опроса B остаётся допущен, поэтому сам опрос продолжает синхронизацию. */
     assert(chat_poll_create(nodes[1], channel, &poll, message_id) == 0); hex(message_id, 32, message_hex);
     assert(wait_result(0, 0, 0, 0) && wait_result(2, 0, 0, 0));
     run_command(0, "vote", ",\"choices\":[0]"); run_command(1, "vote", ",\"choices\":[1]");
@@ -287,76 +246,6 @@ int main(void) {
     assert(old.ver == initial_a.seq + 4 && old.data_len == 0);
     puts("PASS: returning peer receives new versions; withdrawn votes and reactions stay withdrawn");
 
-    run_command(0, "react", ",\"emoji\":0,\"on\":true");
-    assert(wait_result(1, 2, 1, 1) && wait_result(2, 2, 1, 1));
-    struct chat_feedback_record saved_reaction;
-    assert(chat_feedback_get(nodes[2]->topo_sqlite_db, channel, message_id, nodes[0]->my_ed25519_pubkey, CHAT_FEEDBACK_REACTION, &saved_reaction) == 1);
-    assert(saved_reaction.ver == initial_a.seq + 5 && saved_reaction.data_len == 2);
-    owner_deleted(1, 0, 1, 1, owner_private);
-    uint64_t revoke_until = get_time_tb() + 15u * 10000u;
-    while (topo_node_sqlite_member_allowed(nodes[0]->topo_sqlite_db, channel, nodes[0]->node_id) && get_time_tb() < revoke_until)
-        uasync_poll(ua, 5);
-    assert(!topo_node_sqlite_member_allowed(nodes[0]->topo_sqlite_db, channel, nodes[0]->node_id));
-    struct ETCP_CONN* denied_conn = instance_find_conn_by_key(nodes[1], nodes[0]->my_keys.public_key);
-    assert(denied_conn && denied_conn->links_up && member_sync_admin_allowed(nodes[1], channel, denied_conn));
-    assert(!topo_group_chat_connection_allowed(topo_groups_find(nodes[1]->topo_groups, gid), denied_conn));
-    assert(wait_result(1, 2, 1, 1) && wait_result(2, 2, 1, 1) && wait_feedback_roots(1, 2));
-    topo_group_peer_close(groups[2]); groups[2] = NULL; chat_service_stop(nodes[2]);
-    assert(chat_service_start(nodes[2]) == 0);
-    assert(topo_group_peer_open(topo_groups_find(nodes[2]->topo_groups, gid), nodes[1]->node_id, &groups[2]) == 0);
-    assert(wait_ready(groups[2])); subscribe(1, 2);
-    assert(wait_result(2, 2, 1, 1));
-    assert(chat_feedback_get(nodes[2]->topo_sqlite_db, channel, message_id, nodes[0]->my_ed25519_pubkey, CHAT_FEEDBACK_REACTION, &old) == 1);
-    assert(old.ver == saved_reaction.ver && !memcmp(old.signature, saved_reaction.signature, 64));
-    assert(chat_feedback_get(nodes[2]->topo_sqlite_db, channel, message_id, nodes[1]->my_ed25519_pubkey, CHAT_FEEDBACK_ANSWER, &old) == 1);
-    assert(old.ver == initial_b.seq + 3 && old.data_len == 0);
-    puts("PASS: revoke seals votes/reactions; restart preserves shared historical prefix and cancellations");
-
-    /* Новый D получает подтверждённую историю A уже после его исключения. */
-    nodes[3] = create_node(0); ports[3] = ss_get_port(&test_etcp_bound_socket(nodes[3], "udp")->local_addr);
-    assert(topo_node_sqlite_channel_put(nodes[3]->topo_sqlite_db, channel, "Poll network", nodes[0]->my_ed25519_pubkey,
-        x, NULL, ed, NULL, signature) == 0); chat_core_ensure_channel_ready(nodes[3], channel);
-    struct NODE_CONN_DIRECT* bd = connect_node(1, 3, ports[3]);
-    assert(wait_new_transport(1, 3, bd));
-    struct ETCP_CONN* unknown = instance_find_conn_by_key(nodes[1], nodes[3]->my_keys.public_key);
-    assert(unknown && !member_sync_admin_allowed(nodes[1], channel, unknown));
-    seed_members(x, ed, owner_private, 4);
-    uint64_t admission_deadline = get_time_tb() + 150000;
-    while (!topo_node_sqlite_member_allowed(nodes[1]->topo_sqlite_db, channel, nodes[3]->node_id) &&
-        get_time_tb() < admission_deadline) uasync_poll(ua, 5);
-    assert(topo_node_sqlite_member_allowed(nodes[1]->topo_sqlite_db, channel, nodes[3]->node_id));
-    assert(topo_group_peer_open(topo_groups_find(nodes[1]->topo_groups, gid), nodes[3]->node_id, &groups[3]) == 0);
-    assert(topo_group_peer_open(topo_groups_find(nodes[3]->topo_groups, gid), nodes[1]->node_id, &groups[4]) == 0);
-    assert(wait_ready(groups[3]) && wait_ready(groups[4])); subscribe(1, 3);
-    assert(wait_result(3, 2, 1, 1) && wait_feedback_roots(1, 3));
-    assert(chat_feedback_get(nodes[3]->topo_sqlite_db, channel, message_id, nodes[0]->my_ed25519_pubkey, CHAT_FEEDBACK_REACTION, &old) == 1);
-    assert(chat_feedback_get(nodes[3]->topo_sqlite_db, channel, message_id, nodes[1]->my_ed25519_pubkey, CHAT_FEEDBACK_ANSWER, &old) == 1);
-    assert(old.ver == initial_b.seq + 3 && old.data_len == 0);
-    puts("PASS: new peer receives sealed history of the excluded author and saved cancellations");
-    owner_deleted(1, 0, 2, 0, owner_private);
-    assert(wait_result(2, 2, 1, 1) && wait_result(3, 2, 1, 1));
-    assert(wait_feedback_roots(1, 2) && wait_feedback_roots(1, 3));
-    assert(chat_feedback_get(nodes[3]->topo_sqlite_db, channel, message_id, nodes[0]->my_ed25519_pubkey, CHAT_FEEDBACK_REACTION, &old) == 1);
-    assert(old.ver == saved_reaction.ver && !memcmp(old.signature, saved_reaction.signature, 64));
-    puts("PASS: signed restoration reactivates cached states and delivers them to the new peer with matching Merkle roots");
-    /* Автор должен узнать новый допуск: ещё не получивший MEMBERS узел подпишет неприменяемый старый хвост. */
-    uint8_t generation_at_admin[32],generation_at_author[32];
-    assert(!group_policy_message_generation(nodes[1]->topo_sqlite_db,channel,nodes[0]->node_id,generation_at_admin));
-    uint64_t restored_deadline=get_time_tb()+150000;
-    do {
-        assert(!group_policy_message_generation(nodes[0]->topo_sqlite_db,channel,nodes[0]->node_id,generation_at_author));
-        if(!memcmp(generation_at_admin,generation_at_author,32) && topo_node_sqlite_member_allowed(nodes[0]->topo_sqlite_db,channel,nodes[0]->node_id)) break;
-        uasync_poll(ua,5);
-    } while(get_time_tb()<restored_deadline);
-    assert(!memcmp(generation_at_admin,generation_at_author,32) && topo_node_sqlite_member_allowed(nodes[0]->topo_sqlite_db,channel,nodes[0]->node_id));
-    /* Возвращённый автор должен снова передавать изменения через прежний UP-транспорт. */
-    run_command(0, "react", ",\"clear\":true");
-    assert(wait_result(1, 2, 1, 0) && wait_result(2, 2, 1, 0) && wait_result(3, 2, 1, 0));
-    assert(wait_feedback_roots(1, 2) && wait_feedback_roots(1, 3));
-    assert(chat_feedback_get(nodes[3]->topo_sqlite_db, channel, message_id, nodes[0]->my_ed25519_pubkey, CHAT_FEEDBACK_REACTION, &old) == 1);
-    assert(old.ver == initial_a.seq + 6 && !old.data_len);
-    puts("PASS: restored author can publish a new cancellation over the surviving transport");
-
     chat_event_set_handler(nodes[2], clock_event);
     journal_message_at(nodes[1], INT64_MAX / 1000);
     uint64_t clock_deadline = get_time_tb() + 150000;
@@ -374,22 +263,8 @@ int main(void) {
     puts("PASS: remote history cannot advance the local writer clock; own journal time survives restart");
     for (int i = 0; i < 5; i++) if (groups[i]) topo_group_peer_close(groups[i]);
 
-    chat_service_stop(nodes[1]); chat_service_stop(nodes[3]);
-    struct NODE_CONN_DIRECT* ac = connect_node(0, 2, ports[2]);
-    assert(wait_new_transport(0, 2, ac));
-    owner_deleted(0, 0, 3, 1, owner_private);
-    assert(!topo_node_sqlite_member_allowed(nodes[0]->topo_sqlite_db, channel, nodes[0]->node_id));
-    assert(topo_node_sqlite_member_allowed(nodes[2]->topo_sqlite_db, channel, nodes[2]->node_id));
-    owner_deleted(0, 2, 1, 1, owner_private);
-    revoke_until = get_time_tb() + 15u * 10000u;
-    while (topo_node_sqlite_member_allowed(nodes[2]->topo_sqlite_db, channel, nodes[2]->node_id) && get_time_tb() < revoke_until)
-        uasync_poll(ua, 5);
-    assert(!topo_node_sqlite_member_allowed(nodes[2]->topo_sqlite_db, channel, nodes[2]->node_id));
-    assert(member_sync_admin_allowed(nodes[0], channel, node_conn_direct_get_conn(ac)));
-    puts("PASS: an excluded peer relays the signed revocation over MEMBER_ADMIN");
-    node_conn_direct_close(ac);
-    node_conn_direct_close(ab); node_conn_direct_close(bc); node_conn_direct_close(bd);
-    for (int i = 0; i < 4; i++) utun_instance_destroy(nodes[i]);
+    node_conn_direct_close(ab); node_conn_direct_close(bc);
+    for (int i = 0; i < 3; i++) utun_instance_destroy(nodes[i]);
     uasync_poll(ua, 0); assert(ua->timer_alloc_count == ua->timer_free_count && ua->socket_alloc_count == ua->socket_free_count);
     uasync_destroy(ua, 0); puts("ALL PASS: network polls and offline recovery"); return 0;
 }

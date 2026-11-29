@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include "../src/db_schema.h"
 #include "../src/utun_instance.h"
 #include "../src/chat/group_policy.h"
 #include "../src/chat/member_sync.h"
@@ -78,6 +79,7 @@ static void poll_until(struct UASYNC* ua, int* flag) {
 
 static int seed(sqlite3* db, void* data) {
     (void)data;
+    if (db_schema_init(db)) return SQLITE_SCHEMA;
     return sqlite3_exec(db, "CREATE TABLE peers_" CH7 "(node_id INTEGER, x25519_pubkey BLOB, ed25519_pubkey BLOB,"
         " deleted INTEGER, admitted INTEGER, identity_verified INTEGER, source INTEGER, record_state INTEGER);"
         " WITH RECURSIVE ids(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<40)"

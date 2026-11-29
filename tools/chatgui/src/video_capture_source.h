@@ -11,7 +11,7 @@
 class VideoCaptureSource : public QObject {
     Q_OBJECT
 public:
-    /* Список: stream=false ограничивает камеры до Full HD; true добавляет камеры 4096, экраны и окна. */
+    /* Список: stream=false ограничивает камеры до Full HD; true добавляет камеры 4096 и дисплеи. */
     virtual VideoCaptureDevices devices(bool stream) = 0;
     /* Запрашивает точный device/размер и предел FPS выдачи; worker вызывает stop перед каждым start.
      * true — запуск принят, готовность наступает с frame; отказ/асинхронная ошибка сообщаются также сигналом error.

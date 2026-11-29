@@ -10,7 +10,6 @@
 #include <QTimer>
 #include <QScopeGuard>
 #include <QTransform>
-#include <QUuid>
 #include <mutex>
 #include <climits>
 #include <algorithm>
@@ -25,12 +24,10 @@
 #include <QMediaCaptureSession>
 #include <QVideoSink>
 #include <QScreenCapture>
-#include <QWindowCapture>
 #include <QScreen>
 #include <QPixmap>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QHash>
 #ifdef UTUN_STREAM_PORTAL
 #include "stream_portal_capture.h"
 #endif
@@ -44,15 +41,11 @@ using namespace VideoCaptureProtocol;
 class QtVideoCaptureSource : public VideoCaptureSource {
     std::unique_ptr<QCamera> camera;
     std::unique_ptr<QScreenCapture> screen;
-    std::unique_ptr<QWindowCapture> window;
     std::unique_ptr<QMediaCaptureSession> session;
     std::unique_ptr<QVideoSink> sink;
     QMediaDevices devicesMonitor;
     QTimer grabTimer;
     QPointer<QScreen> selectedScreen;
-    QHash<QByteArray, QCapturableWindow> windows;
-    quint64 nextWindow = 0;
-    const QByteArray windowPrefix = QUuid::createUuid().toByteArray(QUuid::Id128) + '-';
     CallCameraRate rate;
 #ifdef UTUN_STREAM_PORTAL
     std::unique_ptr<StreamPortalCapture> portal;
@@ -108,15 +101,6 @@ public:
             for (auto* item : QGuiApplication::screens())
                 result.append({item->name(), screenId(item), {}, VideoCaptureKind::Screen, item->size() * item->devicePixelRatio()});
         }
-        QHash<QByteArray, QCapturableWindow> current;
-        for (const auto& item : QWindowCapture::capturableWindows()) {
-            QByteArray id;
-            for (auto it = windows.cbegin(); it != windows.cend(); ++it) if (it.value() == item) { id = it.key(); break; }
-            if (id.isEmpty()) id = windowPrefix + QByteArray::number(++nextWindow);
-            current.insert(id, item);
-            result.append({item.description(), id, {}, VideoCaptureKind::Window, {}});
-        }
-        windows = std::move(current);
         return result;
     }
     bool start(const VideoCaptureConfig& config) override {
@@ -142,7 +126,7 @@ public:
             });
             connect(camera.get(), &QCamera::errorOccurred, this, [this](QCamera::Error, const QString& message) { fail(message); });
             emit stage(QStringLiteral("camera.start")); camera->start();
-        } else if (config.kind == VideoCaptureKind::Screen) {
+        } else {
 #ifdef UTUN_STREAM_PORTAL
             if (config.device == "portal") {
                 portal = std::make_unique<StreamPortalCapture>();
@@ -182,17 +166,6 @@ public:
                     [this](bool active) { if (!active) fail(QStringLiteral("Screen capture stopped unexpectedly")); });
                 emit stage(QStringLiteral("screen.start")); screen->start();
             }
-        } else {
-            if (!windows.contains(config.device) || !windows.value(config.device).isValid()) {
-                fail(QStringLiteral("Selected window is unavailable")); return false;
-            }
-            window = std::make_unique<QWindowCapture>(); window->setWindow(windows.value(config.device));
-            session->setWindowCapture(window.get());
-            connect(window.get(), &QWindowCapture::errorOccurred, this,
-                [this](QWindowCapture::Error, const QString& message) { fail(message); });
-            connect(window.get(), &QWindowCapture::activeChanged, this,
-                [this](bool active) { if (!active) fail(QStringLiteral("Window capture stopped unexpectedly")); });
-            emit stage(QStringLiteral("window.start")); window->start();
         }
         DEBUG_INFO(DEBUG_CATEGORY_VIDEO, "capture started kind=%u source=%s size=%dx%d fps=%d cursor=%d",
             unsigned(config.kind), config.device.constData(), config.width, config.height, config.fps, config.cursor);
@@ -210,7 +183,7 @@ public:
         return true;
     }
     void stop() override {
-        if (!session && !sink && !camera && !screen && !window) return;
+        if (!session && !sink && !camera && !screen) return;
         grabTimer.stop(); disconnect(&grabTimer, nullptr, this, nullptr);
         if (sink) disconnect(sink.get(), nullptr, this, nullptr);
 #ifdef UTUN_STREAM_PORTAL
@@ -218,12 +191,10 @@ public:
 #endif
         if (camera) { disconnect(camera.get(), nullptr, this, nullptr); emit stage(QStringLiteral("camera.stop")); camera->stop(); }
         if (screen) { disconnect(screen.get(), nullptr, this, nullptr); emit stage(QStringLiteral("screen.stop")); screen->stop(); }
-        if (window) { disconnect(window.get(), nullptr, this, nullptr); emit stage(QStringLiteral("window.stop")); window->stop(); }
         if (camera) { emit stage(QStringLiteral("camera-rate.restore")); rate.restore(); }
         if (session) { emit stage(QStringLiteral("session.destroy")); session.reset(); }
         if (camera) { emit stage(QStringLiteral("camera.destroy")); camera.reset(); }
         if (screen) { emit stage(QStringLiteral("screen.destroy")); screen.reset(); }
-        if (window) { emit stage(QStringLiteral("window.destroy")); window.reset(); }
         if (sink) { emit stage(QStringLiteral("sink.destroy")); sink.reset(); }
 #if defined(UTUN_STREAM_X11_CURSOR) || defined(UTUN_STREAM_WIN_CURSOR)
         cursor.reset();
@@ -305,8 +276,9 @@ class VideoCaptureWorker : public QObject {
         stage(QStringLiteral("convert"));
         image = raw.toImage();
         if (image.isNull()) {
-            DEBUG_ERROR(DEBUG_CATEGORY_VIDEO, "camera frame conversion failed");
-            send(packet(Error, generation, [](QDataStream& out) { out << QStringLiteral("Camera frame conversion failed"); })); return;
+            DEBUG_ERROR(DEBUG_CATEGORY_VIDEO, "video frame conversion failed kind=%u raw=%dx%d",
+                unsigned(config.kind), raw.width(), raw.height());
+            send(packet(Error, generation, [](QDataStream& out) { out << QStringLiteral("Video frame conversion failed"); })); return;
         }
         if (!source->prepareImage(image)) return;
         if (config.kind == VideoCaptureKind::Camera && image.size() != QSize(width, height)) {
@@ -321,7 +293,7 @@ class VideoCaptureWorker : public QObject {
         if (raw.rotationAngle()) image = image.transformed(QTransform().rotate(raw.rotationAngle()));
 #endif
         }
-        if (stream && config.kind != VideoCaptureKind::Camera) {
+        if (config.kind == VideoCaptureKind::Screen) {
             const QSize size = stream_video_screen_size(image.size());
             if (size.isEmpty()) { send(packet(Error, generation, [](QDataStream& out) { out << QStringLiteral("Invalid screen size"); })); return; }
             if (image.size() != size) image = image.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
@@ -365,7 +337,7 @@ class VideoCaptureWorker : public QObject {
             bool enabled = false, cursor = false; QByteArray device; qint32 w = 0, h = 0, rate = 0; quint8 kind = 0;
             in >> enabled >> device >> w >> h >> rate >> kind >> cursor;
             if (in.status() != QDataStream::Ok || !(stream ? validStreamSize(w, h) : validSize(w, h))
-                || rate < 1 || rate > 60 || !pixels || kind > quint8(VideoCaptureKind::Window)
+                || rate < 1 || rate > 60 || !pixels || kind > quint8(VideoCaptureKind::Screen)
                 || (!stream && kind != quint8(VideoCaptureKind::Camera))) return false;
             generation = revision; stop(); width = w; height = h; fps = rate;
             config = {enabled, device, w, h, rate, VideoCaptureKind(kind), cursor};

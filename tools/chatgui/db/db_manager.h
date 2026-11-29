@@ -48,9 +48,11 @@ struct MessageRow {
     qint64     editedAt = 0;
     QByteArray signature;
     QByteArray messageId;               // общий ID подписанного сообщения, 32 байта
+    QByteArray revision;                // хеш видимой редакции с учётом модерации
     QByteArray replyTo;                 // общий ID оригинала в этом канале, либо пусто
     QString replyQuote;                 // Полный снимок выбранного фрагмента; пусто для обычного ответа.
     QByteArray localAttrs; // Локальный JSON загрузки/пути, вне подписанного тела.
+    QByteArray feedback;   // Сводка реакций и результатов, прочитанная вместе со страницей.
     bool       isOutgoing = false; // Автор совпал с локальной идентичностью.
 };
 
@@ -162,6 +164,7 @@ public:
 
     /* ── Узлы ── */
     QByteArray localEd25519() const;
+    QString getNodeName(const QByteArray& ed25519) const; // Имя из nodes по 32-байтному Ed25519; пусто при отсутствии имени или ошибке.
 
     /* ── Аккаунты ── */
     QList<AccountRow> getAccounts(bool contactsOnly = false) const;
@@ -177,7 +180,7 @@ public:
     static QString    colText(sqlite3_stmt* stmt, int col);
     static QByteArray colBlob(sqlite3_stmt* stmt, int col);
 
-    QString msgTableName(const QString& chId) const;
+    QString historySelection(const QString& chId) const;
     QString peersTableName(const QString& chId) const;
     static QString sanitizeTableName(const QString& chId);
 

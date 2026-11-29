@@ -10,6 +10,7 @@
 #include <QPointer>
 #include <QHash>
 #include <QThread>
+#include <QtEndian>
 #include <cstring>
 #include <mutex>
 #include <atomic>
@@ -37,6 +38,7 @@ extern "C" {
 #include "../../../src/chat/chat_clipboard.h"
 #include "../../../src/chat/chat_network_stats.h"
 #include "../../../src/chat/chat_sync.h"
+#include "../../../src/chat/chat_join.h"
 #include "../../../src/chat/chat_join_port.h"
 #include "../../../src/dm/dm_core.h"
 #include "../../../src/call/call.h"
@@ -109,6 +111,9 @@ static gui_dm_messages_fn g_avatar_result_cb = nullptr;
 static gui_dm_messages_fn g_group_avatar_result_cb = nullptr;
 static gui_dm_messages_fn g_group_policy_result_cb = nullptr;
 static gui_dm_messages_fn g_group_info_result_cb = nullptr;
+static gui_dm_messages_fn g_group_leave_cb = nullptr;
+static gui_dm_messages_fn g_own_review_cb = nullptr;
+static gui_channel_updated_fn g_post_access_cb = nullptr;
 static gui_dm_messages_fn g_kanban_cb = nullptr;
 static gui_dm_messages_fn g_feedback_changed_cb = nullptr;
 static gui_dm_messages_fn g_attachment_keys_cb = nullptr;
@@ -513,6 +518,15 @@ void GuiBridgeReceiver::processPost(int eventType, QByteArray data) {
     case CHAT_EVT_GROUP_INFO_RESULT:
         if (g_group_info_result_cb) g_group_info_result_cb(d, dlen);
         break;
+    case CHAT_EVT_GROUP_LEAVE:
+        if (g_group_leave_cb) g_group_leave_cb(d, dlen);
+        break;
+    case CHAT_EVT_OWN_REVIEW:
+        if (g_own_review_cb) g_own_review_cb(d, dlen);
+        break;
+    case CHAT_EVT_POST_ACCESS_CHANGED:
+        if (g_post_access_cb && dlen == 64) g_post_access_cb(reinterpret_cast<const char*>(d), dlen);
+        break;
     case CHAT_EVT_AVATAR_RESULT:
         if (g_avatar_result_cb) g_avatar_result_cb(d, dlen);
         break;
@@ -692,21 +706,27 @@ void GuiBridgeReceiver::processPost(int eventType, QByteArray data) {
             } else DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "gui_bridge: truncated ADMIN_KEY_RECEIVED bytes=%d channel_bytes=%u", dlen, chLen);
         } else DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "gui_bridge: missing ADMIN_KEY_RECEIVED header bytes=%d", dlen);
         break;
-    case GUI_EVT_INVITE_LINK_READY:
-        if (dlen >= 11) {
-            uint8_t chLen = d[0];
-            if (dlen < 1 + chLen + 10) {
-                DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "gui_bridge: truncated INVITE_LINK_READY bytes=%d channel_bytes=%u", dlen, chLen);
-                break;
-            }
-            uint64_t requestId; memcpy(&requestId, d + 1 + chLen, 8);
-            uint16_t linkLen; memcpy(&linkLen, d + 1 + chLen + 8, 2);
-            if (dlen >= 1 + chLen + 10 + linkLen) {
-                QByteArray link((const char*)d + 1 + chLen + 10, linkLen);
-                if (g_invite_link_ready_cb) g_invite_link_ready_cb((const char*)d + 1, chLen, requestId, link.constData());
-            } else DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "gui_bridge: truncated INVITE_LINK_READY bytes=%d link_bytes=%u", dlen, linkLen);
-        } else DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "gui_bridge: missing INVITE_LINK_READY header bytes=%d", dlen);
+    case GUI_EVT_INVITE_LINK_READY: {
+        const int chLen = dlen > 0 ? d[0] : 0;
+        const int header = 1 + chLen + CHAT_INVITE_LINK_RESULT_HEADER_SIZE;
+        if (!chLen || chLen > 64 || dlen < header) {
+            DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "gui_bridge: invalid INVITE_LINK_READY header bytes=%d channel_bytes=%d", dlen, chLen);
+            break;
+        }
+        const uint8_t* payload = d + 1 + chLen;
+        const quint64 requestId = qFromLittleEndian<quint64>(payload);
+        const qint32 result = qFromLittleEndian<qint32>(payload + 8);
+        const quint16 linkLen = qFromLittleEndian<quint16>(payload + 12);
+        if (!requestId || dlen != header + linkLen || (result == CHAT_JOIN_OK) != (linkLen != 0)) {
+            DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "gui_bridge: invalid INVITE_LINK_READY request=%llu result=%d bytes=%d link_bytes=%u",
+                (unsigned long long)requestId, result, dlen, linkLen);
+            break;
+        }
+        const QByteArray link(reinterpret_cast<const char*>(d + header), linkLen);
+        if (g_invite_link_ready_cb) g_invite_link_ready_cb(reinterpret_cast<const char*>(d + 1), chLen, requestId, result,
+            linkLen ? link.constData() : nullptr);
         break;
+    }
     case GUI_EVT_INVITE_CANDIDATES:
         if (dlen >= 2) {
             uint8_t chLen = d[0];
@@ -1493,6 +1513,9 @@ void gui_bridge_set_avatar_result_cb(gui_dm_messages_fn cb) { g_avatar_result_cb
 void gui_bridge_set_group_avatar_result_cb(gui_dm_messages_fn cb) { g_group_avatar_result_cb = cb; }
 void gui_bridge_set_group_policy_result_cb(gui_dm_messages_fn cb) { g_group_policy_result_cb = cb; }
 void gui_bridge_set_group_info_result_cb(gui_dm_messages_fn cb) { g_group_info_result_cb = cb; }
+void gui_bridge_set_group_leave_cb(gui_dm_messages_fn cb) { g_group_leave_cb = cb; }
+void gui_bridge_set_own_review_cb(gui_dm_messages_fn cb) { g_own_review_cb = cb; }
+void gui_bridge_set_post_access_cb(gui_channel_updated_fn cb) { g_post_access_cb = cb; }
 void gui_bridge_set_feedback_changed_cb(gui_dm_messages_fn cb) { g_feedback_changed_cb = cb; }
 void gui_bridge_set_attachment_keys_cb(gui_dm_messages_fn cb) { g_attachment_keys_cb = cb; }
 void gui_bridge_set_feedback_result_cb(gui_dm_messages_fn cb) { g_feedback_result_cb = cb; }

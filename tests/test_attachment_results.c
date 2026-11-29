@@ -251,6 +251,7 @@ static void setup(struct fixture* f) {
     struct SC_MYKEYS peer; uint8_t seed[32], owner_seed[32];
     assert(sc_identity_generate(peer.public_key, peer.private_key, f->peer_ed, seed) == SC_OK);
     assert(!topo_node_sqlite_channel_get_priv(f->inst->topo_sqlite_db, f->channel, owner_seed));
+    assert(!test_admin_admit_member(f->inst->topo_sqlite_db, f->channel, owner_seed, f->peer_ed, seed, 1));
     assert(test_member_seed(f->inst, f->channel, peer.public_key, f->peer_ed, seed, owner_seed, "{}", NULL, NULL) >= 0);
     f->message[0] = 1; f->id[0] = 2; f->hash[0] = 3;
     assert(sqlite3_prepare_v2(f->inst->topo_sqlite_db, "INSERT INTO attachment_keys(channel,crypto_id,message_id,author,cipher_hash,cipher_path,plain_path)"

@@ -42,10 +42,11 @@ probe_step 'Link' "$probe_cc" -v "$probe_dir/probe.o" -o "$probe_dir/probe.exe" 
 probe_step 'Run' "$probe_dir/probe.exe" || exit $?
 printf '\n[SUCCESS] Compile, link and run completed.\n'
 
-probe_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || {
-    printf '[ERROR] Cannot locate the repository directory.\n'
+probe_gui=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || {
+    printf '[ERROR] Cannot locate the ChatGUI source directory.\n'
     exit 1
 }
+probe_root=$(cd -- "$probe_gui/../.." && pwd) || { printf '[ERROR] Cannot locate the repository directory.\n'; exit 1; }
 probe_opus="$probe_root/lib/libopus"
 probe_includes=()
 for probe_include in '' include celt silk silk/float silk/fixed src; do
@@ -57,7 +58,7 @@ for probe_source in laplace bands; do
         -c "$probe_opus/celt/$probe_source.c" -o "$probe_dir/$probe_source.o" || exit $?
 done
 
-probe_build="$probe_root/tools/chatgui/build"
+probe_build="$probe_gui/build"
 if [ ! -f "$probe_build/CMakeCache.txt" ]; then
     printf '[ERROR] Existing ChatGUI build cache not found: %s/CMakeCache.txt\n' "$probe_build"
     exit 1
@@ -125,7 +126,7 @@ if [ "${MSYSTEM:-}" = UCRT64 ]; then
     }
     printf '\n[INFO] cc1 DLL imports:\n'
     sed -n '/DLL Name:/p' "$probe_dir/cc1-imports.txt" || { printf '[ERROR] Cannot read cc1 imports.\n'; exit 1; }
-    source "$probe_root/tools/chatgui/compiler_runtime.sh"
+    source "$probe_gui/compiler_runtime.sh"
     for probe_dll in "$probe_build/"*.dll; do
         [ -f "$probe_dll" ] || continue
         chatgui_is_compiler_runtime_dll "${probe_dll##*/}" || continue

@@ -80,6 +80,9 @@ sc_status_t sc_identity_generate_config(uint8_t public_x[32], uint8_t seed[32]);
 sc_status_t sc_identity_load(const char* public_hex, const char* seed_hex, struct SC_MYKEYS* keys, uint8_t ed[32], uint8_t seed[32]);
 /* Получить X25519 из канонического Ed25519. При SC_ERR_* выход x сохраняется. scope задаёт контекст лога. */
 sc_status_t sc_identity_public_x(const char* scope, const uint8_t ed[32], uint8_t x[32]);
+/* Получить канонический Ed25519 устройства из его публичного X25519 и проверить связь ключей.
+ * scope задаёт контекст лога. При SC_ERR_* выход ed сохраняется. */
+sc_status_t sc_identity_public_ed(const char* scope, const uint8_t x[32], uint8_t ed[32]);
 /* По публичным данным проверить канонический Ed25519 и соответствие X25519.
  * scope — контекст диагностики. SC_ERR_AUTH_FAILED означает недействительную привязку. */
 sc_status_t sc_identity_check(const char* scope, const uint8_t x[32], const uint8_t ed[32]);

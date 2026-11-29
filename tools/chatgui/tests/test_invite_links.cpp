@@ -22,6 +22,40 @@ extern "C" {
 class InviteLinksTest : public QObject {
     Q_OBJECT
 private slots:
+    void messageAvatarClickRequiresLoadedPreview() {
+        QStandardItemModel model;
+        auto* message = new QStandardItem;
+        const QString group(64, 'a');
+        const QByteArray owner(32, 'b');
+        QPixmap preview(MessageDelegate::kAvatar, MessageDelegate::kAvatar); preview.fill(Qt::blue);
+        message->setData(preview, MsgAvatarPlaceholderRole);
+        message->setData("Short message", MsgTextRole);
+        message->setData(group, MsgChannelIdRole);
+        message->setData(owner, MsgAuthorAddressRole);
+        model.appendRow(message);
+
+        ChatView view; MessageDelegate delegate;
+        view.setModel(&model); view.setItemDelegate(&delegate);
+        view.resize(600, 180); view.show();
+        const QRect row = view.visualRect(model.index(0, 0));
+        QVERIFY(row.isValid());
+        const QPoint avatar(row.left() + MessageDelegate::kAvatar / 2, row.bottom() - MessageDelegate::kAvatar / 2);
+        QSignalSpy galleries(&delegate, &MessageDelegate::avatarRequested);
+
+        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, avatar);
+        QCOMPARE(galleries.count(), 0);
+        message->setData(preview, MsgAvatarRole);
+        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, avatar);
+        QCOMPARE(galleries.count(), 1);
+        QCOMPARE(galleries.at(0).at(0).toString(), group);
+        QCOMPARE(galleries.at(0).at(1).toByteArray(), owner);
+        QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, avatar);
+        message->setData(QPixmap(), MsgAvatarRole);
+        QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier, avatar);
+        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, avatar);
+        QCOMPARE(galleries.count(), 1);
+    }
+
     void formattedMessageSelection_data() {
         QTest::addColumn<bool>("outgoing"); QTest::addColumn<int>("width"); QTest::addColumn<bool>("dark");
         for (bool outgoing : {false, true}) for (int width : {280, 700}) for (bool dark : {false, true}) {
@@ -816,6 +850,13 @@ private slots:
         const QRect row = view.visualRect(model.index(0, 0));
         const QPoint radio(action == 0 ? row.left() + GroupedMemberModel::DisclosureWidth + 21 :
             row.right() - (action == 1 ? 82 : action == 2 ? 50 : 18), row.center().y());
+        if (action == 0) {
+            QSignalSpy pressed(&view, &QListView::pressed);
+            QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, radio);
+            QCOMPARE(activated.count(), 0);
+            QCOMPARE(pressed.count(), 1);
+            peer->setData(true, MemberListModel::HasAvatarRole);
+        }
         QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, radio);
         for (QPoint point : {radio + QPoint(-15, 0), radio}) {
             QMouseEvent move(QEvent::MouseMove, point, view.viewport()->mapToGlobal(point), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);

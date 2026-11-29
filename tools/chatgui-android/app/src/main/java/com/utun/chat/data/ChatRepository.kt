@@ -15,6 +15,19 @@ const val EVT_CONN_METRICS = 21
 data class Channel(val id: String, val name: String, val lastMsgAt: Long = 0, val lastMsg: String = "",
                    val peersOnline: Int = 0, val lastMsgEncrypted: Boolean = false, val groupType: String = "chat", val groupEd: String = "")
 
+data class ChannelInitialPolicy(val allowUnverifiedWrite: Boolean = false, val allowVerifiedInvite: Boolean = false)
+
+/** Значения соответствуют enum chat_post_access; неизвестный ответ отключает ввод. */
+enum class ChatPostAccess(val code: Int) {
+    Unavailable(0), Allowed(1), VerifiedOnly(2), NotMember(3), Joining(4), Review(5), Denied(6);
+
+    companion object {
+        fun fromNative(code: Int) = entries.firstOrNull { it.code == code } ?: Unavailable
+    }
+}
+
+data class ChannelPostAccess(val channel: String, val access: ChatPostAccess)
+
 data class DmConversation(val convId: String, val peerName: String = "",
                           val lastTs: Long = 0, val online: Boolean = false, val generation: Long = 1,
                           val mode: Int = 0, val closed: Boolean = false, val peerEd25519: String = "") {
@@ -30,10 +43,12 @@ data class Message(val id: Long, val author: String, val text: String, val ts: L
                    val deliveryStatusRes: Int = 0, val inviteGroupName: String? = null,
                    val messageId: String = "", val feedback: FeedbackState? = null, val replyTo: String = "",
                    val encryptionState: String = "", val version: Long = 1, val editedAt: Long = 0,
-                   val caption: String = "", val replyQuote: String = "", val authorAddress: String = "") { /* Подпись вложения отдельно от отображаемого имени файла. */
+                   val caption: String = "", val replyQuote: String = "", val authorAddress: String = "", val revision: String = "") {
     val isEncrypted: Boolean get() = encryptionState.isNotEmpty()
     val isLocked: Boolean get() = isEncrypted && encryptionState != "ready"
 }
+
+enum class MemberDeviceType { DESKTOP, PHONE }
 
 data class ChatMember(val name: String, val online: Boolean = false,
                       val isAdmin: Boolean = false, val isSuper: Boolean = false,
@@ -50,7 +65,8 @@ data class ChatMember(val name: String, val online: Boolean = false,
                       val bgpNodes: Int = 0, val connecting: Boolean = false,
                       val avatarServer: String = "", val avatarFile: String = "", val storageRole: Boolean = false,
                       val devgroup: String = "", val devgroupName: String = "",
-                      val protocolState: Int = 0, val protocolLocal: Int = 0, val protocolRemote: Int = 0, val ed25519: String = "") {
+                      val protocolState: Int = 0, val protocolLocal: Int = 0, val protocolRemote: Int = 0, val ed25519: String = "",
+                      val deviceType: MemberDeviceType? = null) {
     val canLinkAsMyDevice: Boolean get() = ed25519.length == 64 && !isSelf && !isDeleted && online && bgpUp && devgroup.isEmpty()
     val flags: Int get() = (if (isSuper) 1 else 0) or (if (isAdmin) 2 else 0) or (if (isModer) 4 else 0)
 }
@@ -166,7 +182,7 @@ fun parseConnList(data: ByteArray): List<ConnInfo> {
 }
 
 /* Размер общего снимка из chat_member.h; одинаковый для desktop и Android. */
-const val MEMBER_WIRE_SIZE = 313
+const val MEMBER_WIRE_SIZE = 314
 data class MemberWire(
     val online: Int, val isSelf: Boolean,
     val flags: Int, val rtt: Int, val natType: Int,
@@ -175,7 +191,8 @@ data class MemberWire(
     val verified: Boolean = false, val nodeType: Int = 0,
     val presence: Int = 0, val up: Int = 0, val intermediaries: Int = 0,
     val devgroup: String = "", val devgroupName: String = "",
-    val protocolState: Int = 0, val protocolLocal: Int = 0, val protocolRemote: Int = 0, val ed25519: String = ""
+    val protocolState: Int = 0, val protocolLocal: Int = 0, val protocolRemote: Int = 0, val ed25519: String = "",
+    val deviceType: MemberDeviceType? = null
 )
 
 fun parseMemberWire(data: ByteArray, offset: Int = 0): MemberWire? {
@@ -205,17 +222,23 @@ fun parseMemberWire(data: ByteArray, offset: Int = 0): MemberWire? {
     val protocolState = buf.get().toInt() and 0xff
     val protocolLocal = buf.short.toInt() and 0xffff
     val protocolRemote = buf.short.toInt() and 0xffff
+    val deviceType = when (buf.get().toInt()) { // CLIENT_TYPE_* из topo_node.h
+        1 -> MemberDeviceType.DESKTOP
+        2 -> MemberDeviceType.PHONE
+        else -> null
+    }
     val address = ByteArray(32).also { buf.get(it) }
     if (address.all { it == 0.toByte() }) return null
     val ed25519 = address.toHexString()
     return MemberWire(online, isSelf, flags, rtt, natType, storage, name, avatarServer, avatarFile,
-        storageRole, verified, nodeType, presence, up, intermediaries, devgroup, devgroupName, protocolState, protocolLocal, protocolRemote, ed25519)
+        storageRole, verified, nodeType, presence, up, intermediaries, devgroup, devgroupName,
+        protocolState, protocolLocal, protocolRemote, ed25519, deviceType)
 }
 
 /* Полный снимок заменяет все свойства; connecting — локальное состояние запроса GUI. */
 fun MemberWire.toChatMember(previous: ChatMember = ChatMember(name)): ChatMember = previous.copy(
     protocolState = protocolState, protocolLocal = protocolLocal, protocolRemote = protocolRemote, ed25519 = ed25519,
-    name = name, online = online != 0, devgroup = devgroup, devgroupName = devgroupName,
+    name = name, online = online != 0, devgroup = devgroup, devgroupName = devgroupName, deviceType = deviceType,
     isAdmin = (flags and 2) != 0, isSuper = (flags and 1) != 0,
     isModer = (flags and 4) != 0, isStorage = storage,
     isDeleted = (flags and 8) != 0, radioActive = (flags and 0x10) != 0, radioMuted = (flags and 0x20) != 0,
@@ -366,13 +389,14 @@ class ChatRepository(private val reportFailure: (String) -> Unit = { LogManager.
                 list.add(Message(
                     id = obj.getLong("id"),
                     messageId = obj.optString("messageId"),
+                    feedback = obj.optJSONObject("feedback")?.let(::parseFeedback),
                     version = obj.optLong("ver", 1), editedAt = obj.optLong("editedAt"),
                     replyTo = obj.optString("replyTo").takeIf(::validMessageId).orEmpty(),
                     replyQuote = (obj.opt("replyQuote") as? String).orEmpty().takeIf {
                         validMessageId(obj.optString("replyTo"))
                     }.orEmpty(),
                     author = obj.getString("author"),
-                    authorAddress = obj.optString("authorAddress"),
+                    authorAddress = obj.optString("authorAddress"), revision = obj.optString("revision"),
                     text = displayText,
                     ts = obj.getLong("ts"),
                     isOutgoing = obj.optBoolean("isOutgoing", false),
@@ -401,7 +425,8 @@ class ChatRepository(private val reportFailure: (String) -> Unit = { LogManager.
     fun sendAttachment(channelId: String, filePath: String) = NativeLib.attachmentSend(channelId, filePath)
     fun sendVideo(channelId: String, filePath: String, durationMs: Int, width: Int, height: Int) =
         NativeLib.videoSend(channelId, filePath, durationMs, width, height)
-    fun createChannel(name: String, channelId: String, groupType: String = "chat") = NativeLib.createChannel(name, channelId, groupType)
+    fun createChannel(name: String, channelId: String, groupType: String, policy: ChannelInitialPolicy) =
+        NativeLib.createChannel(name, channelId, groupType, policy)
     fun connectNode(address: String, port: Int, pubkeyHex: String) = NativeLib.connectNode(address, port, pubkeyHex)
     fun joinChannel(link: String, request: Long): Int = NativeLib.joinChannel(link, request)
     fun connectChannel(channelId: String) = NativeLib.connectChannel(channelId)

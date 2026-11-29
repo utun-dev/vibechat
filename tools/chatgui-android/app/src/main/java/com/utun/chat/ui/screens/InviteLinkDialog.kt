@@ -46,6 +46,7 @@ fun InviteLinkDialog(
     candidates: List<InviteCandidate>,
     link: String?,
     pending: Boolean,
+    errorRes: Int,
     onSelectNode: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -121,7 +122,7 @@ fun InviteLinkDialog(
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.fillMaxWidth().padding(8.dp))
                     }
-                    else -> Text(stringResource(R.string.invite_build_failed), fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                    else -> Text(stringResource(errorRes), color = MaterialTheme.colorScheme.error)
                 }
                 if (copyFailed) Text(stringResource(R.string.invite_copy_failed), color = MaterialTheme.colorScheme.error)
                 if (devices.isNotEmpty()) {

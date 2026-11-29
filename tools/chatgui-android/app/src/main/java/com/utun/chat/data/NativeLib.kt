@@ -18,7 +18,7 @@ object NativeLib {
     external fun nativeClipboardSend(request: Long, type: Int, data: ByteArray, group: ByteArray?, peer: ByteArray?): Boolean
     external fun nativeClipboardApplied(header: ByteArray, success: Boolean): Boolean
     /** Preview без token; применение с token снимка и JSON-массивом decimal ID для переподписи. Результат — событие74. */
-    external fun nativeGroupPolicy(id: Long, group: String, all: Boolean, token: String?, keep: String): Boolean
+    external fun nativeGroupPolicy(id: Long, group: String, all: Boolean, chatFlags: Int, token: String?, keep: String): Boolean
     /** Очередь команды; commit/отказ возвращает событие76 с тем же id/group. name=null — снимок. */
     external fun nativeGroupInfo(id: Long, group: String, name: String?, token: String?, clipboardMembers: Int): Boolean
     @Volatile private var coreStopping = false
@@ -194,7 +194,13 @@ object NativeLib {
 
     fun editMessage(channelId: String, id: String, version: Long, text: String, requestId: Long): Boolean =
         nativeEditMessage(channelId, messageIdBytes(id), version, text.toByteArray(Charsets.UTF_8), requestId)
-    fun createChannel(name: String, channelId: String, groupType: String = "chat") { nativeCreateChannel(name, channelId, groupType) }
+    fun moderationRights(channelId: String): Int = nativeModerationRights(channelId)
+    fun postAccess(channelId: String): ChatPostAccess = ChatPostAccess.fromNative(nativePostAccess(channelId))
+    fun moderateMessage(channelId: String, id: String, author: String, revision: String, text: String?, requestId: Long): Boolean =
+        nativeModerateMessage(channelId, messageIdBytes(id), messageIdBytes(author), messageIdBytes(revision), text?.toByteArray(Charsets.UTF_8), requestId)
+    fun createChannel(name: String, channelId: String, groupType: String, policy: ChannelInitialPolicy) {
+        nativeCreateChannel(name, channelId, groupType, policy.allowUnverifiedWrite, policy.allowVerifiedInvite)
+    }
     fun kanbanRequest(group: String, request: Long, json: String): Boolean = nativeKanbanRequest(group, request, json)
 
     /** Подтверждение локального commit через MSG_SUBMITTED, как у общего composer. */
@@ -284,12 +290,18 @@ object NativeLib {
     fun toggleMemberRadioMute(channelId: String, address: String): Boolean =
         MemberFilesProtocol.validAddress(address) && nativeToggleMemberRadioMute(channelId, address)
     fun isChannelOwner(channelId: String): Boolean = nativeIsChannelOwner(channelId)
+    fun adminMember(channelId: String, ed: String): String? = nativeAdminMember(channelId, ed)
+    fun saveAdminMember(channelId: String, ed: String, nick: String?, json: String?): Boolean =
+        nativeSaveAdminMember(channelId, ed, nick, json)
     fun setMemberFlags(channelId: String, ed: String, admin: Boolean, supernode: Boolean, moder: Boolean, storage: Boolean,
                        verified: Boolean, deleted: Boolean) {
         nativeSetMemberFlags(channelId, ed, admin, supernode, moder, storage, verified, deleted)
     }
     fun transferAdmin(channelId: String, ed25519: String) { nativeTransferAdmin(channelId, ed25519) }
     fun deleteChannel(channelId: String) { nativeDeleteChannel(channelId) }
+    fun leaveGroup(channelId: String): Boolean = nativeLeaveGroup(channelId)
+    fun ownJournalReview(action: Int, channelId: String? = null, first: Long = 0, last: Long = 0): Boolean =
+        nativeOwnJournalReview(action, channelId, first, last)
     fun getMemberLinks(peer: String): String = checkNotNull(nativeGetMemberLinks(peer)) { "Member links unavailable peer=$peer" }
     /** Свежие BLE-соседи; синхронный запрос worker, вызывать на IO. Адрес обновляется каждым объявлением. */
     fun getBluetoothPeers(): String = checkNotNull(nativeGetBluetoothPeers()) { "Bluetooth devices snapshot unavailable" }
@@ -533,7 +545,12 @@ object NativeLib {
     private external fun nativeDestroy(): Boolean
     private external fun nativeSendMessage(channelId: String, text: ByteArray, replyTo: ByteArray, requestId: Long, replyQuote: ByteArray): Boolean
     private external fun nativeEditMessage(channelId: String, messageId: ByteArray, version: Long, text: ByteArray, requestId: Long): Boolean
-    private external fun nativeCreateChannel(name: String, channelId: String, groupType: String)
+    private external fun nativeModerationRights(channelId: String): Int
+    private external fun nativePostAccess(channelId: String): Int
+    private external fun nativeModerateMessage(channelId: String, messageId: ByteArray, author: ByteArray, revision: ByteArray, text: ByteArray?, requestId: Long): Boolean
+    private external fun nativeCreateChannel(
+        name: String, channelId: String, groupType: String, allowUnverifiedWrite: Boolean, allowVerifiedInvite: Boolean
+    )
     private external fun nativeKanbanRequest(group: String, request: Long, json: String): Boolean
     private external fun nativeKanbanMessageSend(group: String, request: Long, json: String): Boolean
     private external fun nativeKanbanAttachmentSend(group: String, card: String, path: String, type: String,
@@ -586,10 +603,14 @@ object NativeLib {
     private external fun nativeSetMemberNick(channelId: String, ed: String, nick: String)
     private external fun nativeToggleMemberRadioMute(channelId: String, address: String): Boolean
     private external fun nativeIsChannelOwner(channelId: String): Boolean
+    private external fun nativeAdminMember(channelId: String, ed: String): String?
+    private external fun nativeSaveAdminMember(channelId: String, ed: String, nick: String?, json: String?): Boolean
     private external fun nativeSetMemberFlags(channelId: String, ed: String, admin: Boolean, supernode: Boolean, moder: Boolean, storage: Boolean,
                                               verified: Boolean, deleted: Boolean)
     private external fun nativeTransferAdmin(channelId: String, ed25519: String)
     private external fun nativeDeleteChannel(channelId: String)
+    private external fun nativeLeaveGroup(channelId: String): Boolean
+    private external fun nativeOwnJournalReview(action: Int, channelId: String?, first: Long, last: Long): Boolean
     private external fun nativeGetMemberLinks(peer: String): String?
 
     /* ── Local sockets JNI ── */

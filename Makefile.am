@@ -19,7 +19,8 @@ EXTRA_DIST = readme.md \
 	proxy.sh.example \
 	tools/build_windows.ps1 \
 	tools/chatgui/build.bat \
-	tools/chatgui/install_deps_win.sh \
+	tools/chatgui/build_windows.ps1 \
+	tools/install_deps_win.sh \
 	tests/test_windows_bootstrap.ps1 \
 	doc/dependencies.txt \
 	tools/prepare_dependencies.py \

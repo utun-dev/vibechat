@@ -1,4 +1,5 @@
 #include "member_log.h"
+#include "admin_log.h"
 #include "../db_changes.h"
 #include "../routing_layer/topo_node_sqlite.h"
 #include "../transport_layer/secure_channel.h"
@@ -107,20 +108,48 @@ int member_log_head(sqlite3* db, const char* channel, const uint8_t member[32], 
     if (!db || !channel || !*channel || strnlen(channel, 65) == 65 || !member || !out) return failure(db, "head arguments");
 
     sqlite3_stmt* st = NULL; int rc = sqlite3_prepare_v2(db,
-        "SELECT head_seq,head_hash FROM member_chains WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND member_id=?2", -1, &st, NULL);
+        "SELECT h.head_seq,h.head_hash,l.time_us FROM member_chains h LEFT JOIN member_log l"
+        " ON l.group_id=h.group_id AND l.member_id=h.member_id AND l.seq=h.head_seq"
+        " WHERE h.group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1) AND h.member_id=?2", -1, &st, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
     if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 2, member, 32, SQLITE_STATIC);
     if (rc == SQLITE_OK) rc = sqlite3_step(st);
-    int good = rc == SQLITE_DONE || (rc == SQLITE_ROW && sqlite3_column_int64(st, 0) > 0 && sqlite3_column_bytes(st, 1) == 32);
+    int good = rc == SQLITE_DONE || (rc == SQLITE_ROW && sqlite3_column_int64(st, 0) > 0 && sqlite3_column_bytes(st, 1) == 32 &&
+        sqlite3_column_int64(st, 2) > 0);
     if (good && rc == SQLITE_ROW) {
         out->seq = (uint64_t)sqlite3_column_int64(st, 0); memcpy(out->hash, sqlite3_column_blob(st, 1), 32);
-
+        out->time_us = (uint64_t)sqlite3_column_int64(st, 2);
     }
     int final = sqlite3_finalize(st);
     if (!good || final != SQLITE_OK) { memset(out, 0, sizeof(*out)); return failure(db, "read head"); }
     uint64_t fault=0;
     if(member_log_fault(db,channel,member,&fault,NULL,NULL,NULL,NULL)<0) return -1;
     out->blocked=fault!=0;
+    return 0;
+}
+
+int member_log_valid_head(sqlite3* db, const char* channel, const uint8_t member[32], struct member_log_head* out, uint64_t* fault) {
+    if (member_log_head(db, channel, member, out)) return -SQLITE_ERROR;
+    uint64_t first = 0;
+    if (out->blocked && member_log_fault(db, channel, member, &first, NULL, NULL, NULL, NULL) < 0) return -SQLITE_ERROR;
+    if (fault) *fault = first;
+    if (first && out->seq >= first) {
+        out->seq = first - 1;
+        out->time_us = 0;
+        memset(out->hash, 0, sizeof(out->hash));
+        if (out->seq) {
+            uint8_t wire[MEMBER_LOG_WIRE_MAX];
+            size_t size = sizeof(wire);
+            struct member_log_record record;
+            if (member_log_get(db, channel, member, out->seq, wire, &size) != 1 || member_log_decode(wire, size, member, &record)) {
+                DEBUG_ERROR(DEBUG_CATEGORY_GROUP, "member log verified prefix missing ch=%s author=%s seq=%llu", channel,
+                    sc_public_key_hex(member, (char[65]){0}), (unsigned long long)out->seq);
+                return -SQLITE_CORRUPT;
+            }
+            memcpy(out->hash, record.hash, sizeof(out->hash));
+            out->time_us = record.time_us;
+        }
+    }
     return 0;
 }
 
@@ -163,9 +192,8 @@ int member_log_make(sqlite3* db, const char* channel, const uint8_t member[32], 
     memcpy(r.previous, head.hash, 32); memcpy(r.scope, scope, 32); memcpy(r.grant, grant, 32);
     /* Поправка NTP не делает новую запись старше предыдущей при LWW. */
     if (head.seq) {
-        uint64_t previous;
-        if (member_log_head_time(db, channel, member, &previous) || !previous || previous >= INT64_MAX - 1) return failure(db, "make previous time");
-        if (r.time_us <= previous) r.time_us = previous + 1;
+        if (head.time_us >= INT64_MAX - 1) return failure(db, "make previous time");
+        if (r.time_us <= head.time_us) r.time_us = head.time_us + 1;
     }
     uint8_t wire[MEMBER_LOG_WIRE_MAX]; size_t size = sizeof(wire);
     if (frame(&r, wire, &size) || EVP_Digest(wire, size - 64, r.hash, NULL, EVP_sha256(), NULL) != 1 ||
@@ -357,27 +385,50 @@ struct fork_block {
     const uint8_t* hash;
 };
 
+static int proof_kind(const struct member_log_record* a, const struct member_log_record* b, uint64_t* seq) {
+    if (a->seq == b->seq && !memcmp(a->previous, b->previous, 32) && memcmp(a->hash, b->hash, 32)) {
+        *seq = a->seq;
+        return ADMIN_LOG_PROOF_FORK;
+    }
+    const struct member_log_record* parent = a->seq < b->seq ? a : b;
+    const struct member_log_record* child = parent == a ? b : a;
+    if (child->seq == parent->seq + 1 && !memcmp(child->previous, parent->hash, 32) && child->time_us <= parent->time_us) {
+        *seq = child->seq;
+        return ADMIN_LOG_PROOF_TIME;
+    }
+    return 0;
+}
+
 static int decode_fault(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t seq,
     uint8_t wire[2][MEMBER_LOG_WIRE_MAX], const size_t size[2], struct member_log_record records[2]) {
     if (member_log_decode_group(db, channel, wire[0], size[0], member, &records[0]) ||
         member_log_decode_group(db, channel, wire[1], size[1], member, &records[1]) ||
-        records[0].seq != seq || records[1].seq != seq || memcmp(records[0].hash, records[1].hash, 32) >= 0)
-        return failure(db, "stored fork proof");
-    return 0;
+        memcmp(records[0].hash, records[1].hash, 32) >= 0) return failure(db, "stored proof signatures/order");
+    uint64_t invalid = 0;
+    int kind = proof_kind(&records[0], &records[1], &invalid);
+    if (!kind || invalid != seq) return failure(db, "stored proof linkage");
+    return kind;
 }
 
-int member_log_fault_hashes(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t* seq, uint8_t hashes[64]) {
+int member_log_fault_info(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t* seq, uint8_t hashes[64], int* kind) {
     if (!seq || !hashes) return failure(db, "fault hashes arguments");
     uint8_t wire[2][MEMBER_LOG_WIRE_MAX];
     size_t size[2] = {sizeof(wire[0]), sizeof(wire[1])};
     struct member_log_record records[2];
     memset(hashes, 0, 64);
+    if (kind) *kind = 0;
     int found = member_log_fault(db, channel, member, seq, wire[0], &size[0], wire[1], &size[1]);
     if (found <= 0) return found;
-    if (decode_fault(db, channel, member, *seq, wire, size, records)) return -1;
+    int type = decode_fault(db, channel, member, *seq, wire, size, records);
+    if (type < 0) return -1;
+    if (kind) *kind = type;
     memcpy(hashes, records[0].hash, 32);
     memcpy(hashes + 32, records[1].hash, 32);
     return 1;
+}
+
+int member_log_fault_hashes(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t* seq, uint8_t hashes[64]) {
+    return member_log_fault_info(db, channel, member, seq, hashes, NULL);
 }
 
 static void choose_fork_block(struct fork_block best[2], struct fork_block candidate) {
@@ -390,8 +441,28 @@ static void choose_fork_block(struct fork_block best[2], struct fork_block candi
     }
 }
 
-/* Все кандидаты подписаны одним автором. Для заданного номера сохраняем два минимальных разных хеша. */
-static int merge_fault(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t seq,
+static int save_fault(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t seq, uint64_t previous,
+    int kind, const struct fork_block pair[2]) {
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "INSERT INTO member_faults VALUES((SELECT ed25519_pubkey FROM channels WHERE channel_id=?1),?2,?3,?4,?5)"
+        " ON CONFLICT(group_id,member_id) DO UPDATE SET seq=excluded.seq,first_wire=excluded.first_wire,second_wire=excluded.second_wire", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 2, member, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_int64(st, 3, (sqlite3_int64)seq);
+    if (!rc) rc = sqlite3_bind_blob(st, 4, pair[0].wire, (int)pair[0].size, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 5, pair[1].wire, (int)pair[1].size, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(st);
+    int final = sqlite3_finalize(st);
+    if (rc != SQLITE_DONE || final) return failure(db, "persist member proof");
+    DEBUG_WARN(DEBUG_CATEGORY_GROUP, "member proof staged group=%s member=%s kind=%d seq=%llu previous=%llu first=%s second=%s",
+        channel, sc_public_key_hex(member, (char[65]){0}), kind, (unsigned long long)seq, (unsigned long long)previous,
+        sc_public_key_hex(pair[0].hash, (char[65]){0}), sc_public_key_hex(pair[1].hash, (char[65]){0}));
+    return 1;
+}
+
+/* Кандидаты для развилки относятся только к одному общему родителю. */
+static int merge_fault(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t seq, const uint8_t parent[32],
     const struct fork_block* incoming, unsigned count) {
     uint8_t saved[2][MEMBER_LOG_WIRE_MAX], local_wire[MEMBER_LOG_WIRE_MAX];
     size_t size[2] = {sizeof(saved[0]), sizeof(saved[1])}, local_size = sizeof(local_wire);
@@ -402,42 +473,53 @@ static int merge_fault(sqlite3* db, const char* channel, const uint8_t member[32
     struct member_log_record prior[2], local;
     struct fork_block best[2] = {{0}};
     if (found && prior_seq == seq) {
-        if (decode_fault(db, channel, member, seq, saved, size, prior)) return -1;
+        int kind = decode_fault(db, channel, member, seq, saved, size, prior);
+        if (kind < 0) return -1;
+        if (kind != ADMIN_LOG_PROOF_FORK || memcmp(prior[0].previous, parent, 32)) return 0;
         for (unsigned i = 0; i < 2; i++) choose_fork_block(best, (struct fork_block){saved[i], size[i], prior[i].hash});
+    } else {
+        int checkpoint = member_log_checkpoint(db, channel, member, seq - 1, parent);
+        if (checkpoint <= 0) return checkpoint < 0 ? -1 : MEMBER_LOG_DEFERRED;
+        if (seq > 1 && (member_log_get(db, channel, member, seq - 1, local_wire, &local_size) != 1 ||
+            member_log_decode(local_wire, local_size, member, &local) || memcmp(local.hash, parent, 32)))
+            return failure(db, "verify shared parent for fork evidence");
     }
     for (unsigned i = 0; i < count; i++) choose_fork_block(best, incoming[i]);
+    local_size = sizeof(local_wire);
     int has_local = member_log_get(db, channel, member, seq, local_wire, &local_size);
     if (has_local < 0 || (has_local && member_log_decode_group(db, channel, local_wire, local_size, member, &local))) return -1;
-    if (has_local) choose_fork_block(best, (struct fork_block){local_wire, local_size, local.hash});
+    if (has_local && !memcmp(local.previous, parent, 32)) choose_fork_block(best, (struct fork_block){local_wire, local_size, local.hash});
     if (!best[1].hash) return failure(db, "fork proof missing second block");
     if (prior_seq == seq && !memcmp(best[0].hash, prior[0].hash, 32) && !memcmp(best[1].hash, prior[1].hash, 32)) return 0;
+    return save_fault(db, channel, member, seq, prior_seq, ADMIN_LOG_PROOF_FORK, best);
+}
 
-    sqlite3_stmt* st = NULL;
-    int rc = sqlite3_prepare_v2(db,
-        "INSERT INTO member_faults VALUES((SELECT ed25519_pubkey FROM channels WHERE channel_id=?1),?2,?3,?4,?5)"
-        " ON CONFLICT(group_id,member_id) DO UPDATE SET seq=excluded.seq,first_wire=excluded.first_wire,second_wire=excluded.second_wire", -1, &st, NULL);
-    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_blob(st, 2, member, 32, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_int64(st, 3, (sqlite3_int64)seq);
-    if (!rc) rc = sqlite3_bind_blob(st, 4, best[0].wire, (int)best[0].size, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_blob(st, 5, best[1].wire, (int)best[1].size, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_step(st);
-    int final = sqlite3_finalize(st);
-    if (rc != SQLITE_DONE || final) return failure(db, "persist fork proof");
-    DEBUG_WARN(DEBUG_CATEGORY_GROUP, "member fork proof staged group=%s member=%s seq=%llu previous=%llu first=%s second=%s",
-        channel, sc_public_key_hex(member, (char[65]){0}), (unsigned long long)seq, (unsigned long long)prior_seq,
-        sc_public_key_hex(best[0].hash, (char[65]){0}), sc_public_key_hex(best[1].hash, (char[65]){0}));
-    return 1;
+static int merge_time_fault(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t seq, const struct fork_block pair[2]) {
+    uint64_t previous;
+    uint8_t hashes[64];
+    int kind;
+    int found = member_log_fault_info(db, channel, member, &previous, hashes, &kind);
+    if (found < 0) return -1;
+    if (found && previous < seq) return 0;
+    if (found && previous == seq && kind == ADMIN_LOG_PROOF_TIME) {
+        int order = memcmp(pair[0].hash, hashes, 32);
+        if (order > 0 || (!order && memcmp(pair[1].hash, hashes + 32, 32) >= 0)) return 0;
+    }
+    return save_fault(db, channel, member, seq, previous, ADMIN_LOG_PROOF_TIME, pair);
 }
 
 int member_log_prove(sqlite3* db, const char* channel, const uint8_t key[32],
     const uint8_t* first, size_t first_size, const uint8_t* second, size_t second_size) {
     struct member_log_record a, b;
     if (!db || sqlite3_get_autocommit(db) || member_log_decode_group(db, channel, first, first_size, key, &a) ||
-        member_log_decode_group(db, channel, second, second_size, key, &b) || a.seq != b.seq || !memcmp(a.hash, b.hash, 32))
-        return failure(db, "invalid fork proof");
+        member_log_decode_group(db, channel, second, second_size, key, &b)) return failure(db, "invalid member proof");
+    uint64_t seq = 0;
+    int kind = proof_kind(&a, &b, &seq);
+    if (!kind) return failure(db, "member proof lacks a shared parent or time violation");
     struct fork_block blocks[2] = {{first, first_size, a.hash}, {second, second_size, b.hash}};
-    return merge_fault(db, channel, key, a.seq, blocks, 2);
+    if (kind == ADMIN_LOG_PROOF_FORK) return merge_fault(db, channel, key, seq, a.previous, blocks, 2);
+    if (memcmp(a.hash, b.hash, 32) > 0) { const struct fork_block swap = blocks[0]; blocks[0] = blocks[1]; blocks[1] = swap; }
+    return merge_time_fault(db, channel, key, seq, blocks);
 }
 
 /* Сравнить два подтверждённых блока одного номера. Идентичность подписи не заменяет
@@ -448,13 +530,14 @@ static int compare_record(sqlite3* db, const struct member_log_record* remote, c
     if (member_log_get(db, remote->channel, remote->member, remote->seq, local_wire, &local_size) != 1 ||
         member_log_decode(local_wire, local_size, key, &local)) return failure(db, "verify local conflict evidence");
     if (!memcmp(local.hash, remote->hash, 32)) return 0;
+    if (memcmp(local.previous, remote->previous, 32)) return MEMBER_LOG_DIVERGED;
     struct fork_block blocks[2] = {{local_wire, local_size, local.hash}, {wire, size, remote->hash}};
-    return merge_fault(db, remote->channel, key, remote->seq, blocks, 2) < 0 ? -1 : MEMBER_LOG_BLOCKED;
+    return merge_fault(db, remote->channel, key, remote->seq, remote->previous, blocks, 2) < 0 ? -1 : MEMBER_LOG_BLOCKED;
 }
 
 /* Единственный путь записи после криптографической проверки входа. */
 static int accept_checked(sqlite3* db, const struct member_log_record* r, const uint8_t* wire, size_t size,
-    const uint8_t key[32], member_log_apply_fn apply, void* context) {
+    const uint8_t key[32], member_log_apply_fn validate, member_log_apply_fn apply, void* context) {
     struct member_log_head head;
     if (member_log_head(db, r->channel, r->member, &head)) return -1;
     if (head.blocked) {
@@ -462,7 +545,7 @@ static int accept_checked(sqlite3* db, const struct member_log_record* r, const 
         if (member_log_fault(db, r->channel, r->member, &fault, NULL, NULL, NULL, NULL) != 1) return failure(db, "blocked head missing proof");
         if (r->seq >= fault) {
             struct fork_block block = {wire, size, r->hash};
-            if (r->seq == fault && merge_fault(db, r->channel, key, r->seq, &block, 1) < 0) return -1;
+            if (r->seq == fault && merge_fault(db, r->channel, key, r->seq, r->previous, &block, 1) < 0) return -1;
             return MEMBER_LOG_BLOCKED;
         }
     }
@@ -490,6 +573,17 @@ static int accept_checked(sqlite3* db, const struct member_log_record* r, const 
             sc_public_key_hex(head.hash, (char[65]){0}), sc_public_key_hex(r->previous, (char[65]){0}));
         return MEMBER_LOG_DIVERGED;
     }
+    if (head.seq && r->time_us <= head.time_us) {
+        uint8_t parent[MEMBER_LOG_WIRE_MAX];
+        size_t bytes = sizeof(parent);
+        if (member_log_get(db, r->channel, r->member, head.seq, parent, &bytes) != 1 ||
+            member_log_prove(db, r->channel, key, parent, bytes, wire, size) < 0) return failure(db, "persist timestamp proof");
+        return MEMBER_LOG_BLOCKED;
+    }
+    if (validate) {
+        int checked = validate(context, r);
+        if (checked) return checked;
+    }
     const char* channel = r->channel; const uint8_t* member = r->member; sqlite3_stmt* st = NULL;
     int rc = sqlite3_prepare_v2(db, "INSERT INTO member_log(group_id,member_id,seq,prev_hash,block_hash,time_us,scope_id,grant_id,body,signature,applied)"
         " VALUES((SELECT ed25519_pubkey FROM channels WHERE channel_id=?1),?2,?3,?4,?5,?6,?7,?8,?9,?10,0)", -1, &st, NULL);
@@ -506,7 +600,7 @@ static int accept_checked(sqlite3* db, const struct member_log_record* r, const 
     if (rc == SQLITE_OK) rc = sqlite3_step(st);
     int final = sqlite3_finalize(st);
     if (rc != SQLITE_DONE || final != SQLITE_OK) return failure(db, "insert record");
-    int applied = apply(context, r);
+    int applied = apply ? apply(context, r) : 0;
     if (applied < 0) {
         DEBUG_WARN(DEBUG_CATEGORY_GROUP, "member log application deferred/failed group=%s member=%s seq=%llu result=%d; rollback required",
             r->channel, sc_public_key_hex(r->member, (char[65]){0}), (unsigned long long)r->seq, applied);
@@ -540,7 +634,7 @@ int member_log_accept(sqlite3* db, const struct member_log_record* r, const uint
     uint8_t wire[MEMBER_LOG_WIRE_MAX]; size_t size = sizeof(wire); struct member_log_record verified;
     if (frame(r, wire, &size) || member_log_decode_group(db, r->channel, wire, size, key, &verified) || memcmp(r->hash, verified.hash, 32))
         return failure(db, "accept changed record/hash");
-    return accept_checked(db, r, wire, size, key, apply, context);
+    return accept_checked(db, r, wire, size, key, NULL, apply, context);
 }
 
 int member_log_accept_wire(sqlite3* db, const char* channel, const uint8_t member[32], const uint8_t* wire, size_t size,
@@ -549,7 +643,14 @@ int member_log_accept_wire(sqlite3* db, const char* channel, const uint8_t membe
     struct member_log_record r;
     if (member_log_decode_group(db, channel, wire, size, key, &r) || memcmp(r.member, member, 32))
         return failure(db, "accept wire identity/signature");
-    return accept_checked(db, &r, wire, size, key, apply, context);
+    return accept_checked(db, &r, wire, size, key, NULL, apply, context);
+}
+
+int member_log_receive_verified(sqlite3* db, const struct member_log_record* r, const uint8_t* wire, size_t size,
+    member_log_apply_fn validate, void* context) {
+    if (!db || sqlite3_get_autocommit(db) || !valid(r) || !wire || size != MEMBER_LOG_HEADER_SIZE + r->body_size + 64 || !validate)
+        return failure(db, "verified input arguments");
+    return accept_checked(db, r, wire, size, r->member, validate, NULL, context);
 }
 
 int member_log_probe_begin(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t peer_seq, struct member_log_probe* out) {
@@ -566,16 +667,23 @@ int member_log_probe_reply(sqlite3* db, struct member_log_probe* p, const uint8_
     struct member_log_record r;
     if (member_log_decode_group(db, p->channel, wire, size, key, &r) || memcmp(r.member, p->member, 32) || r.seq != p->query)
         return failure(db, "probe reply identity/sequence/signature");
-    int rc = compare_record(db, &r, key, wire, size); if (rc < 0) return -1;
+    int match = member_log_checkpoint(db, p->channel, p->member, r.seq, r.hash);
+    if (match < 0) return -1;
     struct member_log_probe next = *p;
-    if (!rc) {
+    if (match) {
         next.same = next.query;
         if (!next.mismatch) { next.query = 0; *p = next; return 0; }
     } else { next.different = next.query; next.mismatch = 1; }
     DEBUG_DEBUG(DEBUG_CATEGORY_GROUP, "member log binary compare group=%s member=%s same=%llu different=%llu",
         p->channel, sc_public_key_hex(p->member, (char[65]){0}),
         (unsigned long long)next.same, (unsigned long long)next.different);
-    if (next.different - next.same == 1) { next.query = 0; *p = next; return MEMBER_LOG_BLOCKED; }
+    if (next.different - next.same == 1) {
+        if (!match) {
+            if (compare_record(db, &r, key, wire, size) != MEMBER_LOG_BLOCKED) return failure(db, "first divergent block lacks common parent");
+            next.query = 0; *p = next; return MEMBER_LOG_BLOCKED;
+        }
+        next.query = next.different; *p = next; return 1;
+    }
     next.query = next.same + (next.different - next.same) / 2; *p = next; return 1;
 }
 

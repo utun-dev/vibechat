@@ -43,8 +43,8 @@ fun RadioCallDialog(state: RadioCallState) {
                 PortableRadioIcon(stringResource(R.string.radio_call))
                 Text(stringResource(if (state.incoming) R.string.radio_call_incoming else R.string.radio_call))
                 Spacer(Modifier.height(16.dp))
-                Text(state.peerName, style = MaterialTheme.typography.titleLarge)
-                Text(stringResource(R.string.radio_call_channel, state.channelName))
+                Text(state.peerName ?: stringResource(R.string.radio_call_unknown_member), style = MaterialTheme.typography.titleLarge)
+                Text(stringResource(R.string.radio_call_channel, state.channelName ?: stringResource(R.string.radio_call_unknown_group)))
                 Spacer(Modifier.height(12.dp))
                 Text(stringResource(when (state.phase) {
                     RadioCallPhase.OUTGOING -> R.string.radio_call_checking

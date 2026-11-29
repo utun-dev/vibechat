@@ -231,11 +231,16 @@ object IncomingCallManager {
                 },
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT).also { pendingIntents[it] = call }
 
+            val subtitle = if (radio) {
+                val caller = RadioCallController.state.value?.takeIf { it.id == callId }
+                val name = caller?.peerName ?: AppLanguage.text(R.string.radio_call_unknown_member)
+                val groupName = caller?.channelName ?: AppLanguage.text(R.string.radio_call_unknown_group)
+                "$name · $groupName"
+            } else peer
             val builder = NotificationCompat.Builder(ctx, CHANNEL_CALL)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(AppLanguage.text(if (radio) R.string.radio_call_incoming else R.string.incoming_call))
-                .setContentText(if (radio) RadioCallController.state.value?.let { "${it.peerName} · ${it.channelName}" }
-                    ?: channelId else peer)
+                .setContentText(subtitle)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setOngoing(true)

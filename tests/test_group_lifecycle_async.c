@@ -10,6 +10,7 @@
 #include "../src/chat/member_sync.h"
 #include "../src/chat/chat_devgroup.h"
 #include "../src/chat/chat_event.h"
+#include "../src/group/admin_state.h"
 #include "../src/kanban/kanban.h"
 #include "../src/routing_layer/topo_group.h"
 #include "../src/routing_layer/topo_node_sqlite.h"
@@ -157,7 +158,8 @@ static int read_join_keys(sqlite3* db, void* data) {
     struct join_keys* keys = data;
     return topo_node_sqlite_channel_get(db, keys->channel, NULL, 0, NULL, keys->x, keys->ed, NULL) ? SQLITE_ERROR : SQLITE_OK;
 }
-static uint64_t make_join(struct UTUN_INSTANCE* inst, uint64_t group, uint8_t request[JOIN_REQUEST_MAX_SIZE], size_t* size) {
+static uint64_t make_join(struct UTUN_INSTANCE* inst, uint64_t group, uint8_t request[JOIN_REQUEST_MAX_SIZE], size_t* size,
+    struct admin_join_consent* consent) {
     struct join_keys channel = {0}; strcpy(channel.channel, topo_groups_channel(inst->topo_groups, group));
     db_async_submit(inst->db_worker, "join-read-keys", DB_ASYNC_READ, read_join_keys, &channel, inspected);
     while (db_async_pending(inst->db_worker)) uasync_poll(inst->ua, 1);
@@ -168,33 +170,66 @@ static uint64_t make_join(struct UTUN_INSTANCE* inst, uint64_t group, uint8_t re
         .x25519=subject.my_keys.public_key, .ed25519=subject.my_ed25519_pubkey, .join_ts=1, .join_sig=signature};
     int length = member_sync_build_join_msg(channel.x, channel.ed, member.ed25519, member.x25519, body, sizeof(body));
     assert(length > 0 && sc_ed25519_sign(subject.my_ed25519_privkey, body, (size_t)length, signature) == SC_OK);
+    consent->attempt = 1;
+    assert(admin_join_consent_sign(channel.ed, inst->my_ed25519_pubkey, member.ed25519, subject.my_ed25519_privkey, consent) == SQLITE_OK);
     assert(!chat_join_serialize_member(&member, request, JOIN_REQUEST_MAX_SIZE, size));
     return subject.node_id;
 }
+
+struct confirm_join_job {
+    char channel[65];
+    uint8_t group[32], guest[32];
+    uint64_t attempt;
+    struct member_sync_write_context writer;
+    struct group_policy_update* admission;
+    int changed;
+};
+
+static int confirm_join_write(sqlite3* db, void* data) {
+    struct confirm_join_job* job = data;
+    struct admin_log_head receipt;
+    int rc = admin_state_join_read(db, job->group, job->writer.public_key, job->guest, job->attempt, &receipt);
+    if (rc) return rc;
+    return chat_join_publish_write(db, &job->writer, job->channel, job->guest, receipt.signature, &job->admission, &job->changed);
+}
+
 static void check_join(struct UTUN_INSTANCE* inst, uint64_t group) {
     const uint64_t key = 0x12345678; assert(!chat_join_store_local_key(inst, group, key));
-    uint8_t request[JOIN_REQUEST_MAX_SIZE]; size_t size; uint64_t node = make_join(inst, group, request, &size);
+    uint8_t request[JOIN_REQUEST_MAX_SIZE]; size_t size;
+    struct admin_join_consent consent;
+    uint64_t node = make_join(inst, group, request, &size, &consent);
     struct join_reply reply = {0}; fail_commit = 1;
-    chat_join_process_submit(inst, group, request + 32, key, 1, request, size, join_done, &reply); wait_join(inst, &reply);
+    chat_join_process_submit(inst, group, request + 32, key, &consent, request, size, join_done, &reply); wait_join(inst, &reply);
     assert(reply.result.status && !reply.result.committed && reply.result.sqlite_code == SQLITE_BUSY && !fail_commit);
     struct join_keys channel = {0}; strcpy(channel.channel, topo_groups_channel(inst->topo_groups, group));
     assert(!group_policy_member_access(inst, channel.channel, node, 0));
-    reply = (struct join_reply){0}; chat_join_process_submit(inst, group, request + 32, key, 1, request, size, join_done, &reply);
+    reply = (struct join_reply){0}; chat_join_process_submit(inst, group, request + 32, key, &consent, request, size, join_done, &reply);
     uint8_t subject_ed[32]; memcpy(subject_ed, request + 32, sizeof(subject_ed));
     memset(request, 0, sizeof(request)); wait_join(inst, &reply);
-    assert(!reply.result.status && reply.result.committed && !memcmp(reply.result.node, subject_ed, 32));
+    assert(!reply.result.status && reply.result.committed && reply.result.journal && !memcmp(reply.result.node, subject_ed, 32));
+    assert(!group_policy_member_access(inst, channel.channel, node, 0));
+    struct confirm_join_job confirm = {.attempt=consent.attempt,.writer={.self=inst->node_id,.now=1000000}};
+    strcpy(confirm.channel, channel.channel);
+    assert(!sc_hex_to_binary(confirm.channel, confirm.group, 32));
+    memcpy(confirm.guest, subject_ed, 32);
+    memcpy(confirm.writer.public_key, inst->my_ed25519_pubkey, 32);
+    memcpy(confirm.writer.private_key, inst->my_ed25519_privkey, 32);
+    db_async_submit(inst->db_worker, "confirm test JOIN", DB_ASYNC_WRITE, confirm_join_write, &confirm, inspected);
+    while (db_async_pending(inst->db_worker)) uasync_poll(inst->ua, 1);
+    assert(confirm.admission && confirm.changed);
+    group_policy_publish(inst, confirm.admission);
     assert(group_policy_member_access(inst, channel.channel, node, 0));
-    node = make_join(inst, group, request, &size);
+    node = make_join(inst, group, request, &size, &consent);
     request[64] ^= 1; reply = (struct join_reply){0};
-    chat_join_process_submit(inst, group, request + 32, key, 1, request, size, join_done, &reply); wait_join(inst, &reply);
+    chat_join_process_submit(inst, group, request + 32, key, &consent, request, size, join_done, &reply); wait_join(inst, &reply);
     assert(reply.result.status == CHAT_CONNECT_AUTH && reply.result.sqlite_code == SQLITE_AUTH && !reply.result.committed);
     assert(!group_policy_member_access(inst, channel.channel, node, 0));
     fail_join_alloc = 1; reply = (struct join_reply){0};
-    chat_join_process_submit(inst, group, request + 32, key, 1, request, size, join_done, &reply);
+    chat_join_process_submit(inst, group, request + 32, key, &consent, request, size, join_done, &reply);
     assert(reply.calls == 1 && reply.result.status && reply.result.sqlite_code == SQLITE_NOMEM && !fail_join_alloc);
-    node = make_join(inst, group, request, &size); reply = (struct join_reply){0};
+    node = make_join(inst, group, request, &size, &consent); reply = (struct join_reply){0};
     pthread_mutex_lock(&lock); pause_join = 1; entered = release_create = 0; pthread_mutex_unlock(&lock);
-    chat_join_process_submit(inst, group, request + 32, key, 1, request, size, join_done, &reply);
+    chat_join_process_submit(inst, group, request + 32, key, &consent, request, size, join_done, &reply);
     uint64_t until = get_time_us() + 5000000; int observed = 0;
     while (!observed && get_time_us() < until) {
         uasync_poll(inst->ua, 1); pthread_mutex_lock(&lock); observed = entered; pthread_mutex_unlock(&lock);
@@ -204,7 +239,7 @@ static void check_join(struct UTUN_INSTANCE* inst, uint64_t group) {
     wait_join(inst, &reply); assert(reply.result.status && reply.result.committed && reply.result.sqlite_code == SQLITE_ABORT);
     inst->group_started = 1; pause_join = 0; assert(!group_policy_member_access(inst, channel.channel, node, 0));
     struct reply refreshed = {0}; chat_channel_prepare_submit(inst, channel.channel, done, &refreshed); wait_reply(inst, &refreshed);
-    assert(!refreshed.result.status && group_policy_member_access(inst, channel.channel, node, 0));
+    assert(!refreshed.result.status && !group_policy_member_access(inst, channel.channel, node, 0));
 }
 static void edit_policy(struct UTUN_INSTANCE* inst, uint64_t group, int all, const char* token, int success) {
     struct group_policy_request* request = u_calloc(1, sizeof(*request) + 3); assert(request);

@@ -601,7 +601,7 @@ static void test_worker_revocation(void) {
     snprintf(query, sizeof(query), "UPDATE peers_%s SET admitted=0 WHERE node_id=%lld", f.channel, (long long)f.inst->node_id);
     sql(f.inst->topo_sqlite_db, query); assert(!test_member_publish_access(f.inst, f.channel)); block_presence = 0; tick(&f);
     assert(f.events == 1 && !f.success && !ATTACHMENTS(f.inst)->attachment_files && !ATTACHMENTS(f.inst)->attachment_file_count);
-    snprintf(query, sizeof(query), "SELECT count(*) FROM msg_%s", f.channel);
+    snprintf(query, sizeof(query), "SELECT count(*) FROM chat_history WHERE group_id=x'%s'", f.channel);
     sqlite3_stmt* st = NULL;
     assert(sqlite3_prepare_v2(f.reader, query, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
     assert(sqlite3_column_int(st, 0) == 0 && sqlite3_finalize(st) == SQLITE_OK);
@@ -618,7 +618,7 @@ static void channel_state(struct fixture* f, int deleted) {
     sqlite3_stmt* st = NULL;
     assert(sqlite3_prepare_v2(f->reader, "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?1),"
         "EXISTS(SELECT 1 FROM attachment_keys WHERE channel=?1),EXISTS(SELECT 1 FROM attachment_key_requests WHERE channel=?1),"
-        "EXISTS(SELECT 1 FROM attachment_key_outbox WHERE channel=?1),EXISTS(SELECT 1 FROM sqlite_master WHERE name='msg_'||?1),"
+        "EXISTS(SELECT 1 FROM attachment_key_outbox WHERE channel=?1),EXISTS(SELECT 1 FROM chat_messages WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?1)),"
         "EXISTS(SELECT 1 FROM merkle_tree_hash WHERE namespace='audit:'||?1)",
         -1, &st, NULL) == SQLITE_OK);
     assert(sqlite3_bind_text(st, 1, f->channel, -1, SQLITE_STATIC) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
@@ -811,7 +811,7 @@ static void local_equal(struct fixture* f, const struct local_snapshot* expected
 static void local_event(struct fixture* f) { local_equal(f, &local_expected); f->key_events++; }
 
 static char* manifest_copy(struct fixture* f, struct local_snapshot* owner) {
-    *owner = local_read(f); char query[160]; snprintf(query, sizeof(query), "SELECT data FROM msg_%s WHERE message_id=?", f->channel);
+    *owner = local_read(f); char query[160]; snprintf(query, sizeof(query), "SELECT data FROM chat_history WHERE group_id=x'%s' AND message_id=?", f->channel);
     sqlite3_stmt* st = NULL; assert(sqlite3_prepare_v2(f->reader, query, -1, &st, NULL) == SQLITE_OK);
     assert(sqlite3_bind_blob(st, 1, owner->message, 32, SQLITE_STATIC) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
     int length = sqlite3_column_bytes(st, 0); assert(length > 0 && length <= 65536);
@@ -832,7 +832,7 @@ static void test_recovery_transaction(void) {
     struct local_snapshot owner = local_read(&f); char query[160];
     assert(!chat_attachment_downloaded(f.inst, f.channel, owner.message, 0)); owner = local_read(&f);
     assert(ma_file_size(owner.cipher) > 0 && ma_file_size(owner.plain) == sizeof(content));
-    snprintf(query, sizeof(query), "BEGIN IMMEDIATE; DELETE FROM msg_%s", f.channel); sql(f.inst->topo_sqlite_db, query);
+    snprintf(query, sizeof(query), "BEGIN IMMEDIATE; DELETE FROM chat_messages WHERE group_id=x'%s'", f.channel); sql(f.inst->topo_sqlite_db, query);
     void* timer = ATTACHMENTS(f.inst)->attachment_timer;
     assert(chat_attachment_init(f.inst) == -1 && ATTACHMENTS(f.inst)->attachment_timer == timer && !ATTACHMENTS(f.inst)->attachment_closing);
     chat_attachment_destroy(f.inst);
@@ -1089,7 +1089,7 @@ static void test_plain_media(void) {
         for (unsigned poll = 0; poll < 2000 && f.events == previous; poll++) uasync_poll(f.ua, 10);
         assert(f.events == previous + 1 && f.success == 1 && ma_file_size(request.media_dest) == 2396276);
         char query[192]; snprintf(query, sizeof(query),
-            "SELECT id,json_extract(CAST(data AS TEXT),'$.d') FROM msg_%s ORDER BY id DESC LIMIT 1", f.channel);
+            "SELECT id,json_extract(CAST(data AS TEXT),'$.d') FROM chat_history WHERE group_id=x'%s' ORDER BY id DESC LIMIT 1", f.channel);
         sqlite3_stmt* st = NULL;
         assert(sqlite3_prepare_v2(f.reader, query, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
         int64_t id = sqlite3_column_int64(st, 0); struct media_index_result result;
@@ -1172,7 +1172,7 @@ static void test_long_manual_manifest(void) {
     struct chat_msg_submit request={.data=(uint8_t*)body,.data_len=offset};
     snprintf(request.channel_id,sizeof(request.channel_id),"%s",f.channel); strcpy(request.content_type,"application/octet-stream");
     assert(!chat_core_submit_message(f.inst,&request)); uint8_t message[32]; memcpy(message,request.message_id,32);
-    char query[160]; snprintf(query, sizeof(query), "SELECT id FROM msg_%s WHERE message_id=?", f.channel); sqlite3_stmt* st = NULL;
+    char query[160]; snprintf(query, sizeof(query), "SELECT id FROM chat_history WHERE group_id=x'%s' AND message_id=?", f.channel); sqlite3_stmt* st = NULL;
     assert(sqlite3_prepare_v2(f.reader, query, -1, &st, NULL) == SQLITE_OK);
     assert(sqlite3_bind_blob(st, 1, message, 32, SQLITE_STATIC) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
     int64_t id = sqlite3_column_int64(st, 0); assert(sqlite3_finalize(st) == SQLITE_OK);

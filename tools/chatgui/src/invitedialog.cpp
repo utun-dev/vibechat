@@ -20,6 +20,7 @@
 
 extern "C" {
 #include "../../../src/chat/invite_build.h"
+#include "../../../src/chat/chat_join.h"
 #include "../../../src/chat/chat_local.h"
 #include "../../../lib/mem.h"
 }
@@ -47,6 +48,7 @@ ShareInviteDialog::ShareInviteDialog(const QString& channelId, DbManager* db, QW
     nodeLabel->setStyleSheet("font-size: 12px; color: palette(window-text);");
 
     m_nodeCombo = new QComboBox(this);
+    m_nodeCombo->setObjectName(QStringLiteral("inviteConnectionNode"));
     m_nodeCombo->setStyleSheet(
         "QComboBox { border: 1px solid palette(mid); border-radius: 4px;"
         " padding: 6px 10px; font-size: 13px; background: palette(base); }");
@@ -62,8 +64,10 @@ ShareInviteDialog::ShareInviteDialog(const QString& channelId, DbManager* db, QW
     m_linkEdit->setPlaceholderText(QCoreApplication::translate("ChatGui", "Generating link..."));
     m_linkEdit->setStyleSheet("padding: 6px; font-family: monospace;");
 
-    auto *copyBtn = new QPushButton(QCoreApplication::translate("ChatGui", "Copy"), this);
-    connect(copyBtn, &QPushButton::clicked, this, [this]() {
+    m_copyLink = new QPushButton(QCoreApplication::translate("ChatGui", "Copy"), this);
+    m_copyLink->setObjectName(QStringLiteral("copyInviteLink"));
+    m_copyLink->setEnabled(false);
+    connect(m_copyLink, &QPushButton::clicked, this, [this]() {
         QClipboard* cb = QApplication::clipboard();
         cb->setText(m_linkEdit->text(), QClipboard::Clipboard);
         if (cb->supportsSelection())
@@ -74,8 +78,12 @@ ShareInviteDialog::ShareInviteDialog(const QString& channelId, DbManager* db, QW
     auto *linkRow = new QHBoxLayout();
     linkRow->setSpacing(8);
     linkRow->addWidget(m_linkEdit, 1);
-    linkRow->addWidget(copyBtn);
+    linkRow->addWidget(m_copyLink);
     layout->addLayout(linkRow);
+    m_linkError = new QLabel(this);
+    m_linkError->setObjectName(QStringLiteral("inviteLinkError"));
+    m_linkError->setWordWrap(true);
+    layout->addWidget(m_linkError); m_linkError->hide();
 
     m_localRow = new QWidget(this);
     auto* localLayout = new QVBoxLayout(m_localRow);
@@ -117,9 +125,9 @@ ShareInviteDialog::ShareInviteDialog(const QString& channelId, DbManager* db, QW
             this, &ShareInviteDialog::onNodeSelected);
 
     /* колбэки результатов (по образцу JoinDialog) */
-    gui_bridge_set_invite_link_ready_cb([](const char* chId, int chIdLen, uint64_t requestId, const char* link) {
+    gui_bridge_set_invite_link_ready_cb([](const char* chId, int chIdLen, uint64_t requestId, int result, const char* link) {
         ShareInviteDialog* dlg = s_shareInviteDialog;
-        if (dlg) dlg->onLinkReady(chId, chIdLen, requestId, link);
+        if (dlg) dlg->onLinkReady(chId, chIdLen, requestId, result, link);
     });
     gui_bridge_set_invite_candidates_cb([](const char* chId, int chIdLen, const uint8_t* data, int len) {
         ShareInviteDialog* dlg = s_shareInviteDialog;
@@ -168,10 +176,9 @@ void ShareInviteDialog::requestLink(const QByteArray& target) {
         return;
     }
     m_requestId = requestId;
-    m_linkEdit->setText(QString());
-    updateLocalSend();
+    m_linkError->hide();
+    setLink(QString());
     m_linkEdit->setPlaceholderText(QCoreApplication::translate("ChatGui", "Generating link..."));
-    m_qrLabel->clear();
 }
 
 void ShareInviteDialog::revokeLink() {
@@ -189,11 +196,23 @@ void ShareInviteDialog::revokeLink() {
 
 void ShareInviteDialog::setLink(const QString& link) {
     m_linkEdit->setText(link);
+    m_copyLink->setEnabled(!link.isEmpty());
     updateLocalSend();
+    m_qrLabel->clear();
+    if (link.isEmpty()) return;
+    m_linkError->hide();
     QImage qrImage = generateQRCode(link);
     if (!qrImage.isNull())
         m_qrLabel->setPixmap(QPixmap::fromImage(qrImage).scaled(
             180, 180, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    adjustSize();
+}
+
+void ShareInviteDialog::setLinkError(const QString& error) {
+    setLink(QString());
+    m_linkEdit->setPlaceholderText(QString());
+    m_linkError->setText(error);
+    m_linkError->show();
     adjustSize();
 }
 
@@ -205,8 +224,7 @@ void ShareInviteDialog::onCandidates(const char* chId, int chIdLen, const uint8_
     }
     const QByteArray automatic(reinterpret_cast<const char*>(data), 32);
     if (automatic == QByteArray(32, '\0')) {
-        m_linkEdit->clear();
-        m_linkEdit->setPlaceholderText(QCoreApplication::translate("ChatGui", "Failed to identify the node (see log)"));
+        setLinkError(QCoreApplication::translate("ChatGui", "Failed to identify the node (see log)"));
         return;
     }
     const auto label = [this](const QByteArray& ed) {
@@ -226,15 +244,15 @@ void ShareInviteDialog::onCandidates(const char* chId, int chIdLen, const uint8_
     requestLink(automatic);
 }
 
-void ShareInviteDialog::onLinkReady(const char* chId, int chIdLen, uint64_t requestId, const char* link) {
+void ShareInviteDialog::onLinkReady(const char* chId, int chIdLen, uint64_t requestId, int result, const char* link) {
     if (m_finished || !m_requestId || requestId != m_requestId) return;
     QString cid = QString::fromUtf8(chId, chIdLen);
     if (cid != m_channelId) return;
-    if (!link || link[0] == '\0') {
-        m_linkEdit->setText(QString());
-        updateLocalSend();
-        m_linkEdit->setPlaceholderText(QCoreApplication::translate("ChatGui", "Failed to build the link (see log)"));
-        m_qrLabel->clear();
+    if (result != CHAT_JOIN_OK || !link || !*link) {
+        GUI_ERROR("invite: link unavailable channel=%s request=%llu result=%d", qUtf8Printable(cid), (unsigned long long)requestId, result);
+        setLinkError(result == CHAT_INVITE_LOCAL_SOCKETS_HIDDEN
+            ? QCoreApplication::translate("ChatGui", "Could not create a link through this node. “Hide my sockets” is enabled in Network settings.")
+            : QCoreApplication::translate("ChatGui", "Failed to build the link (see log)"));
         return;
     }
     setLink(QString::fromUtf8(link));

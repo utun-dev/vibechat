@@ -54,6 +54,24 @@ static int read_query(unsigned query, struct UTUN_INSTANCE* inst, uint64_t chann
     else rc = collect_node_addrs_from_db(CC(inst)->db, inst->my_ed25519_pubkey, addresses, INVITE_ADDR_MAX, 0, &reality);
     return rc;
 }
+static void check_missing_endpoints(struct UASYNC* ua, int hidden) {
+    active = utun_instance_create_from_str(ua, hidden ?
+        "[global]\nauto_sockets=no\nhide_my_sockets=yes\n[server: udp]\naddr=127.0.0.1:0\ntype=public\n"
+        "[ntp]\nenabled=no\n[chatserver]\ngroup_autoconnect=0\nstorage_autoload=0\n" :
+        "[global]\nauto_sockets=no\n[ntp]\nenabled=no\n[chatserver]\ngroup_autoconnect=0\nstorage_autoload=0\n");
+    assert(active && !utun_core_start(active) && !chat_service_start(active));
+    expected_channel = chat_core_create_channel_auto(active, "Missing invite endpoints"); assert(expected_channel);
+    assert(read_query(2, active, expected_channel) == 0);
+    const unsigned before = calls;
+    struct chat_invite_build* pending = chat_invite_build_link(active, expected_channel, NULL, ready, NULL);
+    assert(calls == before);
+    if (hidden) {
+        assert(pending);
+        for (unsigned i = 0; i < 100 && calls == before; i++) uasync_poll(ua, 1);
+        assert(calls == before + 1 && last_result == CHAT_INVITE_LOCAL_SOCKETS_HIDDEN);
+    } else assert(!pending);
+    utun_instance_destroy(active); active = NULL; uasync_poll(ua, 0);
+}
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN); debug_set_category_level(DEBUG_CATEGORY_CHAT_SYNC, DEBUG_LEVEL_DEBUG);
     size_t baseline = u_get_allocated_count(); utun_instance_set_tun_init_enabled(0);
@@ -83,7 +101,10 @@ int main(void) {
     assert(!chat_invite_build_link(active, expected_channel, (const uint8_t[32]){42}, ready, NULL));
     memcpy(selected, sentinel, 32); assert(chat_invite_best_node(NULL, expected_channel, selected) < 0 && !memcmp(selected, sentinel, 32));
     assert(chat_invite_best_node(active, 0, selected) < 0 && !memcmp(selected, sentinel, 32));
-    utun_instance_destroy(active); active = NULL; uasync_poll(ua, 0); uasync_destroy(ua, 0);
+    utun_instance_destroy(active); active = NULL; uasync_poll(ua, 0);
+    check_missing_endpoints(ua, 0);
+    check_missing_endpoints(ua, 1);
+    uasync_destroy(ua, 0);
     assert(u_get_allocated_count() == baseline);
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "PASS invite:%u SQL fault/retries,atomic outputs,shared address projection,self ACK/cancel,invalid target", cases);
     return 0;

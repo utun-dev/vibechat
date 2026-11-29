@@ -3,6 +3,8 @@ package com.utun.chat.ui.components
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -13,6 +15,7 @@ import androidx.compose.ui.unit.dp
 import com.utun.chat.ChatApplication
 import com.utun.chat.R
 import com.utun.chat.data.*
+import com.utun.chat.ui.screens.OpenLinkDialog
 
 /** Свойства CHAT-группы: отдельный аватар группы и локальный звук уведомлений.
  * При открытии обновляет снимок; canEdit показывает кнопки публикации, окончательный допуск проверяет core.
@@ -20,9 +23,10 @@ import com.utun.chat.data.*
  * Account/group фиксируются до picker, изменения применяются сразу и продолжаются после закрытия диалога.
  */
 @Composable
-fun GroupPropertiesDialog(channel: Channel, onDismiss: () -> Unit) {
+fun GroupPropertiesDialog(channel: Channel, onAddServer: ((String, String) -> Int?)? = null, onDismiss: () -> Unit) {
     var showPolicy by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
+    var showServerLink by rememberSaveable(channel.id) { mutableStateOf(false) }
     if (showPolicy) GroupPolicyDialog(channel.id) { showPolicy = false }
     if (showRename) GroupRenameDialog(channel.id) { showRename = false }
     val repository = ChatApplication.instance.avatars
@@ -42,15 +46,19 @@ fun GroupPropertiesDialog(channel: Channel, onDismiss: () -> Unit) {
         if (uri != null) repository.editGroup(pickedGroup, uri, pickedAccount)
     }
     LaunchedEffect(channel.id) { repository.ensureGroup(channel.id, true) }
+    val addServer = onAddServer?.takeIf { channel.groupType == "chat" }
     AlertDialog(onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.group_properties)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = { showPolicy = true }) { Text(stringResource(R.string.group_policy_title)) }
                 TextButton(onClick = { showRename = true }) { Text(stringResource(R.string.group_name_clipboard)) }
+                if (addServer != null) TextButton(onClick = { showServerLink = true }) {
+                    Text(stringResource(R.string.server_add_channel))
+                }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     GroupAvatar(channel.id, channel.name, size = 64.dp)
-                    Column { Text(channel.name, style = MaterialTheme.typography.titleMedium); Text(channel.id) }
+                    Text(channel.name, style = MaterialTheme.typography.titleMedium)
                 }
                 if (state?.loading == true || working) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (state?.error == true) {
@@ -87,6 +95,15 @@ fun GroupPropertiesDialog(channel: Channel, onDismiss: () -> Unit) {
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) } })
+    if (showServerLink && addServer != null) {
+        OpenLinkDialog(
+            onOpen = { link -> addServer(link, channel.id).also { if (it == null) showServerLink = false } },
+            onDismiss = { showServerLink = false },
+            title = R.string.server_add_channel,
+            action = R.string.connect,
+            fieldLabel = R.string.server_add_link
+        )
+    }
 }
 
 /** Настройки локального профиля: выбор подписанного хранителя, crop-редактор и снятие аватара.

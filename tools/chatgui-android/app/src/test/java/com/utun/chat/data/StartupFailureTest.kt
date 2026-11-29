@@ -22,13 +22,16 @@ class StartupFailureTest {
         assertFalse(requireNotNull(StartupFailure.decode(packet(1, "", "schema differs"))).canRecreate)
     }
 
-    @Test fun onlyInvalidKeysOfferReplacement() {
+    @Test fun invalidAndCompromisedKeysOfferReplacement() {
         val key = requireNotNull(StartupFailure.decode(packet(2, "/profile", "invalid key")))
         assertEquals(StartupIssue.INVALID_KEY, key.issue)
-        assertFalse(key.canRecreate)
+        assertTrue(key.canReplaceKey); assertFalse(key.canRecreate)
+        val blocked = requireNotNull(StartupFailure.decode(packet(4, "/profile", "compromised key")))
+        assertEquals(StartupIssue.COMPROMISED_KEY, blocked.issue)
+        assertTrue(blocked.canReplaceKey); assertFalse(blocked.canRecreate)
         val readError = requireNotNull(StartupFailure.decode(packet(3, "/profile", "read failed")))
         assertEquals(StartupIssue.KEY_ACCESS, readError.issue)
-        assertFalse(readError.canRecreate)
+        assertFalse(readError.canRecreate); assertFalse(readError.canReplaceKey)
     }
 
     @Test fun pendingConfirmationSurvivesNewUiAndCannotBeSubmittedTwice() {
@@ -56,7 +59,8 @@ class StartupFailureTest {
 
     @Test fun malformedPayloadCannotAuthorizeDeletion() {
         for (data in listOf(null, byteArrayOf(1, 0), byteArrayOf(1, 255.toByte(), 127, 1),
-            packet(4, "/profile", "failure"), packet(2, "", "invalid key"), packet(1, "/profile\u0000/wrong", "failure"), packet(1, "/profile", "")))
+            packet(5, "/profile", "failure"), packet(4, "", "compromised key"), packet(2, "", "invalid key"),
+            packet(1, "/profile\u0000/wrong", "failure"), packet(1, "/profile", "")))
             assertNull(StartupFailure.decode(data))
     }
 }

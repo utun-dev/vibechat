@@ -7,7 +7,7 @@ trap 'echo "ERROR: ChatGUI build failed at line $LINENO" >&2' ERR
 # ============================================================================
 # build_nix.sh — ChatGUI build (Linux / FreeBSD)
 #
-#   ./build_nix.sh            quick (incremental) build
+#   ./build_nix.sh            incremental build (Release on Linux)
 #   ./build_nix.sh --full     "под ключ": deps + clean + configure + build
 #   ./build_nix.sh -jN        parallel jobs
 #   ./build_nix.sh --asan     build with AddressSanitizer
@@ -21,17 +21,19 @@ fi
 BUILD_DIR="$SRC_DIR/build"
 
 FULL=0
+DEBUG=0
 ASAN=0
 BUILD_DEB=0
 BUILD_USER=0
 JOBS=""
 
 usage() {
-    echo "Usage: $0 [--full] [-jN] [--asan] [--deb|--installer|--user-archive]"
+    echo "Usage: $0 [--full] [-jN] [--debug|--asan|--deb|--installer|--user-archive]"
     echo "  --full   install deps + clean rebuild (all-in-one)"
     echo "  -jN      parallel build jobs (default: CPU count)"
-    echo "  --asan   build with AddressSanitizer"
-    echo "  --deb    build a Release DEB in build-deb/installer (Linux only)"
+    echo "  --debug  build Debug in build-debug"
+    echo "  --asan   build with AddressSanitizer in build-asan"
+    echo "  --deb    package the shared Linux Release build in build/installer"
     echo "  --installer  alias for --deb"
     echo "  --user-archive  Ubuntu 26.04 x64 archive with system libraries"
     exit 0
@@ -40,6 +42,7 @@ usage() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --full) FULL=1 ;;
+        --debug) DEBUG=1 ;;
         --asan) ASAN=1 ;;
         --deb|--installer) BUILD_DEB=1 ;;
         --user-archive) BUILD_USER=1 ;;
@@ -60,13 +63,15 @@ case "$OS_NAME" in
     FreeBSD) OS_ID=bsd;   ;;
     *) echo "Unsupported OS: $OS_NAME (supported: Linux, FreeBSD)" >&2; exit 1 ;;
 esac
-if [[ "$BUILD_DEB" = 1 ]]; then
-    [[ "$OS_ID" = linux && "$ASAN" = 0 ]] || { echo "ERROR: --deb requires Linux without --asan" >&2; exit 1; }
-    BUILD_DIR="$SRC_DIR/build-deb"
-fi
+(( DEBUG + ASAN + BUILD_DEB + BUILD_USER <= 1 )) || {
+    echo "ERROR: --debug, --asan, --deb and --user-archive cannot be combined" >&2; exit 1;
+}
+[[ "$BUILD_DEB" = 0 || "$OS_ID" = linux ]] || { echo "ERROR: --deb requires Linux" >&2; exit 1; }
+if [[ "$DEBUG" = 1 ]]; then BUILD_DIR="$SRC_DIR/build-debug"; fi
+if [[ "$ASAN" = 1 ]]; then BUILD_DIR="$SRC_DIR/build-asan"; fi
 
 if [[ "$BUILD_USER" = 1 ]]; then
-    [[ "$OS_ID" = linux && "$ASAN" = 0 && "$BUILD_DEB" = 0 ]] || { echo "ERROR: --user-archive requires Linux without --asan/--deb" >&2; exit 1; }
+    [[ "$OS_ID" = linux ]] || { echo "ERROR: --user-archive requires Linux" >&2; exit 1; }
     BUILD_DIR="$SRC_DIR/build-user"
     source /etc/os-release
     [[ "$ID" = ubuntu && "$VERSION_ID" = 26.04 && $(uname -m) = x86_64 ]] || {
@@ -96,7 +101,7 @@ install_deps() {
             exit 1
         }
         "${privilege[@]}" apt-get update || { echo "ERROR: apt update failed; check network access and package-manager permissions" >&2; exit 1; }
-        "${privilege[@]}" apt-get install -y build-essential cmake pkg-config python3 curl tar patch dpkg-dev file binutils appstream \
+        "${privilege[@]}" apt-get install -y build-essential cmake pkg-config python3 curl tar patch dpkg-dev file binutils appstream util-linux \
             qt6-base-dev qt6-multimedia-dev qt6-image-formats-plugins qt6-tools-dev-tools qt6-translations-l10n \
             librlottie-dev zlib1g-dev libssl-dev libx11-dev libxss-dev libpipewire-0.3-dev dbus-daemon \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libkf6syntaxhighlighting-dev libfuse3-dev fuse3 || {
@@ -118,28 +123,39 @@ else
 fi
 
 SAN_FLAGS="-fsanitize=address -fno-omit-frame-pointer -g"
+CMAKE_ARGS=()
+BUILD_TYPE=""
+if [[ "$OS_ID" = linux ]]; then BUILD_TYPE=Release; fi
+if (( DEBUG || ASAN )); then BUILD_TYPE=Debug; fi
+DEB_MODE=OFF
+USER_MODE=OFF
+if (( BUILD_DEB )); then DEB_MODE=ON; fi
+if (( BUILD_USER )); then USER_MODE=ON; fi
 if [ "$ASAN" -eq 1 ]; then
     echo "[build] ASAN ENABLED"
-    CMAKE_ARGS=(-DCMAKE_C_FLAGS="$SAN_FLAGS" -DCMAKE_CXX_FLAGS="$SAN_FLAGS" -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address)
-else
-    CMAKE_ARGS=()
-fi
-if [[ "$BUILD_DEB" = 1 ]]; then
-    CMAKE_ARGS+=(-DCMAKE_BUILD_TYPE=Release -DCHATGUI_BUILD_DEB=ON)
+    CMAKE_ARGS+=(-DCMAKE_C_FLAGS="$SAN_FLAGS" -DCMAKE_CXX_FLAGS="$SAN_FLAGS" -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address)
 fi
 
 if [[ "$BUILD_USER" = 1 ]]; then
-    CMAKE_ARGS+=(-DCMAKE_BUILD_TYPE=Release -DCHATGUI_BUILD_USER_ARCHIVE=ON -DCMAKE_PREFIX_PATH=/usr
+    CMAKE_ARGS+=(-DCMAKE_PREFIX_PATH=/usr
         -DCMAKE_C_FLAGS= -DCMAKE_CXX_FLAGS= -DCMAKE_EXE_LINKER_FLAGS=)
 fi
+if [[ -n "$BUILD_TYPE" ]]; then CMAKE_ARGS+=(-DCMAKE_BUILD_TYPE="$BUILD_TYPE"); fi
+CMAKE_ARGS+=(-DCHATGUI_BUILD_DEB="$DEB_MODE" -DCHATGUI_BUILD_USER_ARCHIVE="$USER_MODE")
 
-if [ "$FULL" -eq 1 ]; then
-    install_deps
-    echo "[build] clean rebuild..."
-    rm -rf "$BUILD_DIR"
-fi
+if (( FULL )); then install_deps; fi
 if [[ "$BUILD_DEB" = 1 ]]; then
-    bash "$SRC_DIR/package_deb.sh" --check
+    source "$SRC_DIR/package_deb.sh"
+    package_deb_check
+fi
+if [[ "$OS_ID" = linux ]]; then
+    command -v flock >/dev/null || { echo "ERROR: flock is required for the Linux build (util-linux)" >&2; exit 1; }
+    mkdir -p -- "$BUILD_DIR"
+    exec 9<"$BUILD_DIR"
+    flock 9
+fi
+if [[ "$OS_ID" = linux && "$BUILD_USER" = 0 && $(uname -m) = x86_64 ]]; then
+    source "$SRC_DIR/../build_openssl.sh"
 fi
 
 command -v python3 >/dev/null || { echo "ERROR: Python 3.9+ is required; run $0 --full to install build tools" >&2; exit 1; }
@@ -152,18 +168,37 @@ if [[ "$BUILD_USER" = 0 ]]; then
     }
 fi
 
-if [ ! -f "$BUILD_DIR/CMakeCache.txt" ] || [ "$ASAN" -eq 1 ] || [ "$BUILD_DEB" -eq 1 ] || [ "$BUILD_USER" -eq 1 ]; then
+cache="$BUILD_DIR/CMakeCache.txt"
+cache_value() { sed -n "s/^$1:[^=]*=//p" "$cache"; }
+
+legacy_asan=0
+if [[ -f "$cache" && "$BUILD_DIR" = "$SRC_DIR/build" && "$BUILD_TYPE" = Release ]]; then
+    # Старый --asan записывал свои флаги в общий каталог. Снимаем только значения старого скрипта.
+    if [[ $(cache_value CMAKE_C_FLAGS) = "$SAN_FLAGS" && $(cache_value CMAKE_CXX_FLAGS) = "$SAN_FLAGS" &&
+          $(cache_value CMAKE_EXE_LINKER_FLAGS) = -fsanitize=address ]]; then
+        echo "INFO: moving legacy ASAN configuration out of the shared Release build"
+        CMAKE_ARGS+=(-DCMAKE_C_FLAGS= -DCMAKE_CXX_FLAGS= -DCMAKE_EXE_LINKER_FLAGS=)
+        legacy_asan=1
+    fi
+fi
+if [[ ! -f "$cache" || "$FULL" = 1 || $(cache_value CHATGUI_BUILD_DEB) != "$DEB_MODE" ||
+      $(cache_value CHATGUI_BUILD_USER_ARCHIVE) != "$USER_MODE" ||
+      ( -n "$BUILD_TYPE" && $(cache_value CMAKE_BUILD_TYPE) != "$BUILD_TYPE" ) || "$legacy_asan" = 1 ]]; then
+    echo "INFO: configuring $BUILD_DIR profile=${BUILD_TYPE:-default} deb=$DEB_MODE"
     cmake -S "$SRC_DIR" -B "$BUILD_DIR" "${CMAKE_ARGS[@]}"
 fi
 
+BUILD_ARGS=(--parallel "$JOBS")
+if [[ -n "$BUILD_TYPE" ]]; then BUILD_ARGS+=(--config "$BUILD_TYPE"); fi
+if (( FULL )); then BUILD_ARGS+=(--clean-first); fi
 if [[ "$BUILD_DEB" = 1 ]]; then
-    cmake --build "$BUILD_DIR" --target vibechat -j"$JOBS"
-    bash "$SRC_DIR/package_deb.sh"
+    cmake --build "$BUILD_DIR" "${BUILD_ARGS[@]}" --target vibechat chatgui_icon_png
+    package_deb_create "$BUILD_DIR"
 elif [[ "$BUILD_USER" = 1 ]]; then
-    cmake --build "$BUILD_DIR" --target vibechat -j"$JOBS"
+    cmake --build "$BUILD_DIR" "${BUILD_ARGS[@]}" --target vibechat
     python3 "$SRC_DIR/installer/package_user.py" "$BUILD_DIR"
 else
-    cmake --build "$BUILD_DIR" -j"$JOBS"
+    cmake --build "$BUILD_DIR" "${BUILD_ARGS[@]}"
 fi
 
 echo ""

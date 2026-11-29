@@ -56,11 +56,22 @@ if [ "$publish" = yes ]; then
     scp -o BatchMode=yes -o ConnectTimeout=15 "$output" "$remote:$remote_temporary" || fail 'Source archive upload failed; pages were not published'
     ssh -o BatchMode=yes -o ConnectTimeout=15 "$remote" "mv -f -- $remote_temporary $site_dir/$site_archive" ||
         fail 'Cannot publish the uploaded source archive; pages were not published'
-    for page in "$root"/html/*.html; do
-        if grep -Fq "href=\"$site_archive\"" "$page"; then
-            printf 'INFO: Publishing source download page: %s\n' "$(basename -- "$page")"
-            scp -o BatchMode=yes -o ConnectTimeout=15 "$page" "$remote:$site_dir/" || fail "Cannot publish page: $page"
+    docs_ready=no
+    for page in "$root"/html/*.html "$root"/html/docs/*.html; do
+        [ -f "$page" ] || continue
+        relative=${page#"$root/html/"}
+        destination=$site_dir
+        archive_href=$site_archive
+        case "$relative" in
+            docs/*) destination=$site_dir/docs; archive_href=../$site_archive ;;
+        esac
+        grep -Fq "href=\"$archive_href\"" "$page" || continue
+        if [ "$destination" = "$site_dir/docs" ] && [ "$docs_ready" = no ]; then
+            ssh -o BatchMode=yes -o ConnectTimeout=15 "$remote" "mkdir -p -- $site_dir/docs" || fail 'Cannot create the documentation directory'
+            docs_ready=yes
         fi
+        printf 'INFO: Publishing source download page: %s\n' "$relative"
+        scp -o BatchMode=yes -o ConnectTimeout=15 "$page" "$remote:$destination/" || fail "Cannot publish page: $page"
     done
     printf 'INFO: Source archive and download pages published: %s:%s/%s\n' "$remote" "$site_dir" "$site_archive"
 fi

@@ -7,6 +7,14 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.CodingErrorAction
 
+/* До SQL-валидации ядро извлекает ch и cmd из начальных строковых полей запроса. */
+internal fun feedbackRequestJson(channel: String, command: JSONObject): String {
+    val keys = command.keys().asSequence().filter { it != "ch" && it != "cmd" }.toList()
+    val prefix = "{\"ch\":${JSONObject.quote(channel)},\"cmd\":${JSONObject.quote(command.getString("cmd"))}"
+    if (keys.isEmpty()) return "$prefix}"
+    return "$prefix,${JSONObject(command, keys.toTypedArray()).toString().substring(1)}"
+}
+
 /* Модели снимка chat_feedback_snapshot, бинарные события 53/54 и подготовка форм опроса для core API.
  * Сетевой формат/подписи/подсчёт голосов остаются в C; ошибки декодирования логирует вызывающий обработчик UI. */
 
@@ -22,7 +30,7 @@ data class PollResponse(val authorId: String, val choices: List<Int>, val custom
  * myChoices/myCustom — сохранённый выбор текущего узла; answers не содержит отменённых/недопущенных ответов. */
 data class PollState(val question: String, val multiple: Boolean, val allowCustom: Boolean,
                      val options: List<PollOption>, val voters: Int, val ver: Long,
-                     val myChoices: List<Int>, val myCustom: String, val answers: List<PollResponse>)
+                     val myChoices: List<Int>, val myCustom: String, val answers: List<PollResponse>, val nextAnswer: String = "")
 /** messageId — 64 lowercase hex; pending означает отсутствие исходного сообщения у core, не ожидающую команду UI.
  * poll=null допустимо для обычного сообщения или ещё отсутствующего исходного опроса. */
 data class FeedbackState(val messageId: String, val pending: Boolean, val reactions: List<ReactionState>, val poll: PollState?)
@@ -134,7 +142,8 @@ fun parseFeedback(json: JSONObject): FeedbackState {
             } }
         }
         PollState(value.getString("question"), mode == "multiple", value.getBoolean("allow_custom_answer"),
-            options, value.getInt("voters"), value.getLong("ver"), mine.optJSONArray("choices").choices(), mine.optString("custom"), answers)
+            options, value.getInt("voters"), value.getLong("ver"), mine.optJSONArray("choices").choices(), mine.optString("custom"), answers,
+            value.optString("answers_next"))
     }
     return FeedbackState(id, json.optBoolean("pending"), reactions, poll)
 }

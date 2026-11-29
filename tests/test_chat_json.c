@@ -138,9 +138,9 @@ static void boundaries(struct UTUN_INSTANCE* inst, const char* channel) {
 }
 
 static void faults(struct UTUN_INSTANCE* inst, const char* channel) {
-    const char* queries[] = {"SELECT c.channel_id", "SELECT 1 FROM sqlite_master WHERE type IN('table','view') AND name=", "SELECT count(*) FROM \"history_msg_",
+    const char* queries[] = {"SELECT c.channel_id", "SELECT count(*) FROM chat_messages WHERE group_id=",
         "SELECT ed25519_pubkey FROM \"peers_", "SELECT n.x25519_pubkey,n.name", "SELECT family,protocol,address", "SELECT json_object('id',m.id"};
-    const unsigned kinds[] = {0, 0, 0, 0, 1, 1, 2}; const int bindings[] = {0, 1, 0, 0, 0, 1, 2}; unsigned cases = 0;
+    const unsigned kinds[] = {0, 0, 0, 1, 1, 2}; const int bindings[] = {0, 1, 0, 0, 1, 2}; unsigned cases = 0;
     for (unsigned q = 0; q < sizeof(kinds) / sizeof(kinds[0]); q++) {
         target = queries[q];
         for (enum fault point = F_PREPARE; point <= F_FINALIZE; point++) {
@@ -150,7 +150,7 @@ static void faults(struct UTUN_INSTANCE* inst, const char* channel) {
             }
         }
     }
-    const unsigned outer[] = {0, 4, 6};
+    const unsigned outer[] = {0, 3, 5};
     for (unsigned i = 0; i < 3; i++) {
         target = queries[outer[i]]; step_number = 2; fault = F_STEP; rejected(inst, channel, i); retry(inst, channel, i); cases++;
         int columns[] = {i == 0 ? 0 : i == 1 ? 1 : 0, i == 0 ? 1 : 4, 3};

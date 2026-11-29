@@ -6,6 +6,7 @@
 
 #include "chat_core_priv.h"
 #include "chat_channel.h"
+#include "../group/admin_state.h"
 #include "../group/group_protocol.h"
 #include "../kanban/kanban_sql.h"
 #include "chat_attachment.h"
@@ -141,6 +142,24 @@ static int channel_creation_keys(const struct chat_channel_create* req) {
     return rc && rc != SC_ERR_AUTH_FAILED ? SQLITE_ERROR : SQLITE_AUTH;
 }
 
+static int channel_admin_create(sqlite3* db, const struct chat_channel_create* req, const uint8_t founder[32],
+    const uint8_t join[64], uint64_t now, const char* description) {
+    const int chat = !req->group_type[0] || !strcmp(req->group_type, "chat");
+    const struct chat_initial_policy policy = req->initial_policy;
+    if (policy.allow_unverified_write > 1 || policy.allow_verified_invite > 1 ||
+        (!chat && (policy.allow_unverified_write || policy.allow_verified_invite))) {
+        DEBUG_WARN(DEBUG_CATEGORY_GROUP, "channel create invalid initial policy ch=%s type=%s write_all=%u invite_verified=%u",
+            req->channel_id, req->group_type, policy.allow_unverified_write, policy.allow_verified_invite);
+        return SQLITE_MISMATCH;
+    }
+    unsigned flags = ADMIN_POLICY_EDIT_OWN | ADMIN_POLICY_DELETE_OWN;
+    if (!policy.allow_unverified_write) flags |= ADMIN_POLICY_VERIFIED_WRITE;
+    if (policy.allow_verified_invite) flags |= ADMIN_POLICY_VERIFIED_INVITE;
+    int rc = admin_state_create(db, req->ed25519_pubkey, req->ed25519_privkey, founder, join, now, description, chat ? &flags : NULL);
+    if (!rc && chat) DEBUG_DEBUG(DEBUG_CATEGORY_GROUP, "CHAT genesis policy staged ch=%s flags=%u", req->channel_id, flags);
+    return rc;
+}
+
 int chat_core_create_channel(struct UTUN_INSTANCE* inst, const struct chat_channel_create* req) {
     struct chat_core_ctx* cc = inst ? CC(inst) : NULL;
     if (!cc || !cc->initialized || !cc->db || db_async_can_write(inst->db_worker) || !inst->topo_groups || !req || memcmp(req->owner_node_id, inst->my_ed25519_pubkey, 32) ||
@@ -205,6 +224,9 @@ int chat_core_create_channel(struct UTUN_INSTANCE* inst, const struct chat_chann
     int changes = member_sync_put(inst, req->channel_id, inst->my_keys.public_key, inst->my_ed25519_pubkey,
         join, timestamp, update, timestamp, profile, NULL, NULL, 0, 0, root);
     if (changes < 0 || !(changes & MS_APPLY_CHANGED)) { rc = SQLITE_ERROR; goto error; }
+    stage = "create administrative journal";
+    rc = channel_admin_create(cc->db, req, inst->my_ed25519_pubkey, join, ntp_time_get_us(inst), initial);
+    if (rc) goto error;
     stage = "verify root trust";
     if (group_policy_project(cc->db, inst->node_id, req->channel_id, &admission)) { rc = SQLITE_ERROR; goto error; }
     stage = "verify stored root";
@@ -255,7 +277,7 @@ void chat_core_create_channel_trampoline(void* arg) {
 void chat_core_create_channel_auto_trampoline(void* arg) {
     struct chat_create_auto_arg* a = (struct chat_create_auto_arg*)arg;
     if (!a) return;
-    chat_channel_create_auto_submit(a->inst, a->name, a->group_type[0] ? a->group_type : "chat", NULL, NULL);
+    chat_channel_create_auto_with_policy_submit(a->inst, a->name, a->group_type[0] ? a->group_type : "chat", a->initial_policy, NULL, NULL);
     u_free(arg);
 }
 
@@ -271,6 +293,10 @@ uint64_t chat_core_create_channel_auto(struct UTUN_INSTANCE* inst, const char* n
 }
 
 uint64_t group_core_create_auto(struct UTUN_INSTANCE* inst, const char* name, const char* type) {
+    return group_core_create_auto_with_policy(inst, name, type, (struct chat_initial_policy){0});
+}
+
+uint64_t group_core_create_auto_with_policy(struct UTUN_INSTANCE* inst, const char* name, const char* type, struct chat_initial_policy policy) {
     struct chat_core_ctx* cc = inst ? CC(inst) : NULL;
     if (!type || (strcmp(type, "chat") && strcmp(type, "kanban")) ||
         !cc || !cc->initialized || !cc->db || !inst->topo_groups || !name || strnlen(name, 128) == 128) {
@@ -279,7 +305,7 @@ uint64_t group_core_create_auto(struct UTUN_INSTANCE* inst, const char* name, co
     if (!sqlite3_get_autocommit(cc->db)) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "channel auto create: external transaction rejected before key generation"); return 0;
     }
-    struct chat_channel_create req = {.inst = inst};
+    struct chat_channel_create req = {.inst = inst, .initial_policy = policy};
     memcpy(req.owner_node_id, inst->my_ed25519_pubkey, 32);
     strcpy(req.group_type, type);
     uint8_t description[CHAT_CHANNEL_DESCRIPTION_MAX]; uint64_t group_id = 0; int result = -1;
@@ -635,6 +661,8 @@ static int channel_create_write(sqlite3* db, struct channel_job* job) {
         .join_sig=join, .join_ts=timestamp, .update_sig=update, .update_ts=timestamp, .userinfo=job->profile, .signature=tree};
     job->changes = member_sync_record_write(db, &job->writer, req->channel_id, NULL, &member);
     if (job->changes < 0) return job->writer.sqlite_code ? job->writer.sqlite_code : SQLITE_AUTH;
+    rc = channel_admin_create(db, req, job->writer.public_key, join, job->writer.now, initial);
+    if (rc) return rc;
     rc = group_policy_project(db, job->writer.self, req->channel_id, &job->admission);
     return rc < 0 ? -rc : rc;
 }
@@ -723,7 +751,12 @@ void chat_channel_prepare_submit(struct UTUN_INSTANCE* inst, const char* channel
     snprintf(job->request.channel_id, sizeof(job->request.channel_id), "%s", channel); channel_dispatch(job);
 }
 void chat_channel_create_auto_submit(struct UTUN_INSTANCE* inst, const char* name, const char* type, chat_channel_done_fn done, void* arg) {
-    struct chat_channel_create req = {.inst=inst};
+    chat_channel_create_auto_with_policy_submit(inst, name, type, (struct chat_initial_policy){0}, done, arg);
+}
+
+void chat_channel_create_auto_with_policy_submit(struct UTUN_INSTANCE* inst, const char* name, const char* type,
+    struct chat_initial_policy policy, chat_channel_done_fn done, void* arg) {
+    struct chat_channel_create req = {.inst=inst, .initial_policy=policy};
     if (inst) memcpy(req.owner_node_id, inst->my_ed25519_pubkey, 32);
     struct chat_channel_result failed = {.status=-1, .sqlite_code=SQLITE_MISUSE};
     if (!name || strnlen(name, sizeof(req.name)) == sizeof(req.name) || !type || (strcmp(type, "chat") && strcmp(type, "kanban"))) {

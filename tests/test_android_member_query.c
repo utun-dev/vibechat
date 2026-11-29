@@ -95,17 +95,18 @@ static void check_legacy_fallback(struct UTUN_INSTANCE* inst, struct chat_core_c
     assert(!sqlite3_close(db)); inst->topo_sqlite_db = cc->db = NULL; allow_loop_sql = 0;
 }
 static int seed_json(sqlite3* db, void* arg) {
-    (void)arg; assert(!db_schema_init(db) && !db_schema_table(db, "peers_" GROUP_KEY "", "peers") && !db_schema_history(db, "msg_" GROUP_KEY ""));
+    (void)arg; assert(!db_schema_init(db) && !db_schema_table(db, "peers_" GROUP_KEY "", "peers"));
     return sqlite3_exec(db, "INSERT INTO channels(channel_id,description_json,owner_node_id,x25519_pubkey,ed25519_pubkey,signature,last_msg_at)"
         " VALUES('" GROUP_KEY "','{\"name\":\"Worker\",\"group_type\":\"chat\"}',CAST(zeroblob(31)||x'01' AS BLOB),zeroblob(32),x'" GROUP_KEY "',zeroblob(64),100);"
         "INSERT INTO nodes(node_id,name,x25519_pubkey) VALUES(42,'Author',zeroblob(32)),(43,'Peer',x'000000000000000000000000000000000000000000000000000000000000002b');"
         "UPDATE nodes SET rtt=123,ed25519_pubkey=CAST(zeroblob(31)||x'01' AS BLOB) WHERE node_id=42;"
         "INSERT INTO peers_" GROUP_KEY "(node_id,x25519_pubkey,ed25519_pubkey,join_sig,join_ts,admitted,signed_by,signature,local_nick)"
         " VALUES(42,zeroblob(32),CAST(zeroblob(31)||x'01' AS BLOB),zeroblob(64),1,1,CAST(zeroblob(31)||x'2b' AS BLOB),zeroblob(64),'Local'),"
-        " (43,zeroblob(32),CAST(zeroblob(31)||x'2b' AS BLOB),zeroblob(64),1,1,NULL,zeroblob(64),'');"
-        "INSERT INTO msg_" GROUP_KEY "(timestamp,id,data,author_signature,message_id,bucket,nonce,ver,edited_at,generation,accepted_key)"
-        " VALUES(100,1,CAST('{\"ct\":\"text/plain\",\"d\":\"payload\"}' AS BLOB),zeroblob(64),"
-        " CAST(zeroblob(31)||x'01' AS BLOB),0,zeroblob(16),2,101,zeroblob(32),CAST(zeroblob(31)||x'01' AS BLOB));"
+        " (43,zeroblob(32),CAST(zeroblob(31)||x'2b' AS BLOB),zeroblob(64),1,1,NULL,zeroblob(64),'Radio nickname');"
+        "INSERT INTO member_chains VALUES(x'" GROUP_KEY "',CAST(zeroblob(31)||x'01' AS BLOB),2,zeroblob(32));"
+        "INSERT INTO member_log VALUES(x'" GROUP_KEY "',CAST(zeroblob(31)||x'01' AS BLOB),2,zeroblob(32),zeroblob(32),1,CAST(zeroblob(31)||x'01' AS BLOB),zeroblob(32),x'01',zeroblob(64),1);"
+        "INSERT INTO chat_messages VALUES(x'" GROUP_KEY "',CAST(zeroblob(31)||x'01' AS BLOB),CAST(zeroblob(31)||x'01' AS BLOB),100,101,2,zeroblob(32),'{\"ct\":\"text/plain\",\"d\":\"payload\"}',0);"
+        "INSERT INTO chat_message_local(group_id,message_id) VALUES(x'" GROUP_KEY "',CAST(zeroblob(31)||x'01' AS BLOB));"
         "INSERT INTO node_addresses(node_x,family,protocol,address,port,socket_id,addr_type) VALUES(zeroblob(32),4,1,x'c23f8e8c',1333,5,0)",
         NULL, NULL, NULL);
 }
@@ -138,7 +139,10 @@ static void check_json_queries(struct UTUN_INSTANCE* inst, const char* root) {
     assert(strstr(json.json, "payload") && strstr(json.json, "00000001\"")); u_free(json.json);
     request = (struct utun_bridge_json_query){.kind=UTUN_BRIDGE_JSON_MEMBERS, .channel=GROUP_KEY};
     json = (struct json_reply){0}; utun_bridge_json_read(inst, &request, json_done, &json); drain(inst->ua, inst->db_worker);
-    assert(json.result.calls == 1 && !json.result.status && strstr(json.json, "Local") && strstr(json.json, "\"is\":1") && strstr(json.json, "\"rt\":123")); u_free(json.json);
+    assert(json.result.calls == 1 && !json.result.status && strstr(json.json, "Local") && strstr(json.json, "\"is\":1") && strstr(json.json, "\"rt\":123"));
+    const char* radio_member = strstr(json.json, "\"n\":\"Radio nickname\"");
+    assert(radio_member && strstr(radio_member, "\"ed\":\"000000000000000000000000000000000000000000000000000000000000002b\""));
+    u_free(json.json);
     uint8_t peer[32] = {[31]=1};
     request = (struct utun_bridge_json_query){.kind=UTUN_BRIDGE_JSON_DETAIL, .channel=GROUP_KEY, .peer=peer};
     json = (struct json_reply){0}; utun_bridge_json_read(inst, &request, json_done, &json); drain(inst->ua, inst->db_worker);

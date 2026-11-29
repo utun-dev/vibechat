@@ -21,7 +21,9 @@ class StreamPublishWindow : public QWidget {
     Q_OBJECT
 public:
     // engine обязателен; group используется при start, действующий actor остаётся в своей группе. settings восстанавливаются только до start.
-    StreamPublishWindow(StreamPublishEngine* engine, const QString& group, QWidget* parent = nullptr, const QString& settings = {});
+    // muteForRadio задаёт начальный mute новой трансляции, не сохраняя этот выбор в общих настройках.
+    StreamPublishWindow(StreamPublishEngine* engine, const QString& group, QWidget* parent = nullptr, const QString& settings = {},
+        bool muteForRadio = false);
     ~StreamPublishWindow() override; // Снимает запрос локального превью; активная публикация продолжает работать.
 signals:
     void settingsChanged(const QString& settings); // Новый компактный JSON, только при изменении выбора; runtime handles не сохраняются.
@@ -34,7 +36,7 @@ protected:
 private:
     StreamPublishEngine* m_engine; // Заимствован; QWidget-дерево владеет только дочерними controls.
     QString m_group; // Группа для следующего запуска из этого окна.
-    QList<StreamVideoSource> m_sources; // Текущие camera/screen; data пунктов m_source содержит индекс источника.
+    QList<StreamVideoSource> m_sources; // Камеры и дисплеи текущего worker; data пунктов содержит индекс.
     QList<StreamVideoMode> m_modes; // Допустимые пары resolution/FPS выбранного источника.
     QMenuBar* m_menuBar; // Верхний ряд: Qt переключает раскрытые меню одним кликом, повторный клик закрывает меню.
     QMenu *m_source, *m_resolution, *m_fps, *m_codec, *m_bitrate, *m_rotation; // Выбор хранится в checked QAction/data.
@@ -48,16 +50,18 @@ private:
     StreamBufferIndicator* m_buffer; // Диапазоны получателей по истории source: oldest → live; tooltip содержит peer/subflows.
     QWidget* m_preview; // VideoRenderWidget с CPU QImage при HAVE_STREAM_CAPTURE, иначе текст о недоступности capture.
     bool m_updating = false; // Защита от применения/сохранения промежуточного состояния при перестроении controls.
-    bool m_audioMuted = false; // Сохранённый mute для следующего запуска; во время трансляции синхронизируется с engine.
-    QJsonObject m_settings; // Последний сохранённый выбор; source id в base64, окно по имени, режим/codec/audio/cursor/QP отдельно.
+    bool m_sourcesRefreshPending = false; // Пока открыто меню, обновление его пунктов ждёт завершения выбора.
+    bool m_audioMuted = false; // Mute для следующего запуска; во время трансляции синхронизируется с engine.
+    bool m_preferredMuted = false; // Общая настройка mute, обновляется при явном переключении кнопки.
+    QJsonObject m_settings; // Последний выбор; source id в base64, режим/codec/audio/cursor/QP отдельно.
     StreamPublishConfig selection() const; // Снимок controls: auto bitrate рассчитан, screen nativeSize и допустимость QP учтены.
-    void refreshSources(); // Сохраняет выбранный handle; пропавший active-source не подменяется другим, до start возможен первый доступный.
+    void refreshSources(); // Применяет последний каталог после закрытия меню, сохраняя выбранный handle, если он доступен.
     // Режимы camera/screen; выбирает близкий previous либо native screen.
     void refreshModes(const StreamPublishConfig& previous, bool maximum = false);
     void updateMenuButtons(); // Обновляет иконки со значениями и подсказки верхнего ряда после выбора/синхронизации.
     void refreshCodecs(); // Перечитывает engine.codecs(), сохраняет текущий/saved codec, недоступный заменяет первым.
     void refreshMicrophones(); // Перечитывает устройства и общий с рацией выбор; «Без звука» относится только к трансляции.
-    void synchronize(); // Читает engine config/state без apply; настраивает controls и ограничения изменения audio/cursor/QP.
+    void synchronize(bool preview = true); // Настраивает controls; preview=false оставляет текущий запрос камеры.
     void updatePreview(); // Передаёт видимость и выбор камеры; экран/окно не захватываются до явного start.
     void apply(); // Для выбранного режима: reconfigure только active-engine, затем сохранение выбора; не во время m_updating.
     void restoreSettings(); // До start восстанавливает доступные значения JSON; некорректные/отсутствующие диагностируются и заменяются.

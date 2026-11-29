@@ -120,7 +120,8 @@ allow=all
 #http_proxy_enabled=yes
 #http_proxy_addr=127.0.0.1:8080  # адрес для HTTP CONNECT сервера (bind)
 
-#via_node=dd9d33df43dfd02381612a908ff3e1296e4862b7121d590a12edefbae7d73d28 # укажите публичный Ed25519 exit-узла (общий для всех режимов)
+# via_node — значение [global] my_public_key из конфига exit-узла (X25519, 64 HEX), общее для всех режимов.
+#via_node=7eed321823c7cb73564d958d516c37d7cb4b2455b6222cd5a0aab5b6bdcacb5d
 
 # --- TCP Proxy Server (удаленный exit node) ---
 # Принимает CONNECT-запросы от других нод и открывает OS сокеты к адресатам.

@@ -25,6 +25,8 @@
 #include "invite_build.h"
 #include "member_sync.h"
 #include "chat_event.h"
+#include "../group/admin_state.h"
+#include "group_info.h"
 #include "../routing_layer/topo_node_sqlite.h"
 #include "../routing_layer/topo_group.h"
 #include "../routing_layer/topo_node.h"
@@ -336,10 +338,34 @@ static int wait_join_result(struct UTUN_INSTANCE* inst, int max_iter) {
 
 /* ── настройка канала и мемберов ── */
 
+static void seed_admin_chain(struct UTUN_INSTANCE* inst) {
+    sqlite3* db = inst->topo_sqlite_db;
+    struct group_info_record description;
+    uint8_t message[MEMBER_JOIN_MSG_SIZE], signature[64];
+    assert(member_sync_build_join_msg(g_sh.ch_x_pub, g_sh.ch_ed_pub, g_sh.ed_pub[IDX_A], g_sh.x_pub[IDX_A], message, sizeof(message))
+        == sizeof(message));
+    assert(!sc_ed25519_sign(g_sh.seed[IDX_A], message, sizeof(message), signature));
+    assert(!group_info_get(db, g_sh.ch_id, &description));
+    assert(!sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL));
+    assert(!admin_state_create(db, g_sh.ch_ed_pub, g_sh.ch_ed_priv, g_sh.ed_pub[IDX_A], signature, 1, description.json, NULL));
+    const int members[] = {IDX_B, IDX_C};
+    for (unsigned n = 0; !g_sh.degraded && n < sizeof(members) / sizeof(members[0]); n++) {
+        int i = members[n];
+        struct admin_join_consent consent = {.attempt=1};
+        struct admin_log_head head;
+        int changed;
+        assert(!admin_join_consent_sign(g_sh.ch_ed_pub, g_sh.ch_ed_pub, g_sh.ed_pub[i], g_sh.seed[i], &consent));
+        assert(!admin_state_join_write(db, g_sh.ch_ed_pub, g_sh.ch_ed_pub, g_sh.ch_ed_priv, g_sh.ed_pub[i],
+            &consent, n + 2, &head, &changed) && changed);
+    }
+    assert(!sqlite3_exec(db, "COMMIT", NULL, NULL, NULL));
+}
+
 static void channel_put_shared(struct UTUN_INSTANCE* inst, int has_priv) {
     topo_node_sqlite_channel_put(inst->topo_sqlite_db, g_sh.ch_id, CH_NAME, g_sh.ed_pub[IDX_A],
         g_sh.ch_x_pub, has_priv ? g_sh.ch_x_priv : NULL,
         g_sh.ch_ed_pub, has_priv ? g_sh.ch_ed_priv : NULL, g_sh.ch_sig);
+    seed_admin_chain(inst);
     chat_core_ensure_channel_ready(inst, g_sh.ch_id);
 }
 
@@ -357,6 +383,11 @@ static void member_put_self(struct UTUN_INSTANCE* inst, const char* name) {
         TEST_JOIN_ID(g_sh.ch_x_pub, g_sh.ch_ed_pub, inst->my_ed25519_pubkey, inst->my_keys.public_key), join_ts, userinfo, update));
     member_sync_put(inst, g_sh.ch_id, inst->my_keys.public_key, inst->my_ed25519_pubkey,
                     join_sig, join_ts, update, join_ts, userinfo, NULL, NULL, 0, 0, root_sig);
+}
+
+static void assert_journal_join(struct UTUN_INSTANCE* inst) {
+    struct admin_member_state self;
+    assert(admin_state_member(inst->topo_sqlite_db, g_sh.ch_ed_pub, inst->my_ed25519_pubkey, &self) == SQLITE_OK && self.active);
 }
 
 static void member_put_fixture(struct UTUN_INSTANCE* inst, int idx, const char* name) {
@@ -383,13 +414,14 @@ static int gui_results, gui_result_valid;
 static void gui_invite_event(struct UTUN_INSTANCE* inst, int type, const uint8_t* data, int len) {
     if (type != CHAT_EVT_INVITE_LINK_READY) return;
     gui_results++;
-    if (len < 11 || len < 1 + data[0] + 10) return;
-    uint64_t request_id; uint16_t link_len;
-    memcpy(&request_id, data + 1 + data[0], 8);
-    memcpy(&link_len, data + 1 + data[0] + 8, 2);
-    if (len != 1 + data[0] + 10 + link_len || request_id != 102 || !link_len) return;
+    if (len < 1 || len < 1 + data[0] + CHAT_INVITE_LINK_RESULT_HEADER_SIZE) return;
+    const uint8_t* payload = data + 1 + data[0];
+    uint64_t request_id; memcpy(&request_id, payload, 8); request_id = le64toh(request_id);
+    uint16_t link_len = (uint16_t)(payload[12] | payload[13] << 8);
+    if (len != 1 + data[0] + CHAT_INVITE_LINK_RESULT_HEADER_SIZE + link_len || request_id != 102 ||
+        payload[8] || payload[9] || payload[10] || payload[11] || !link_len) return;
     struct InviteData invite; char error[128];
-    gui_result_valid = invite_link_decode((const char*)data + 1 + data[0] + 10, link_len, &invite, error, sizeof(error)) == 0
+    gui_result_valid = invite_link_decode((const char*)payload + CHAT_INVITE_LINK_RESULT_HEADER_SIZE, link_len, &invite, error, sizeof(error)) == 0
         && !memcmp(invite.inviter_pubkey, inst->my_ed25519_pubkey, 32)
         && chat_join_key_matches(inst, chat_join_key_group(inst, invite.join_key), invite.join_key, inst->my_ed25519_pubkey);
 }
@@ -576,6 +608,8 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
         const uint8_t* target = g_sh.ed_pub[g_sh.degraded ? IDX_A : IDX_C];
         struct invite_result result = {0};
         struct chat_invite_build* pending = NULL;
+        int hide_sockets = inst->config->global.hide_my_sockets;
+        if (!g_sh.degraded) inst->config->global.hide_my_sockets = 1;
         /* conn_presence может отставать от paths; повторяем только ошибку запуска. */
         for (int a = 0; a < 1000 && !pending; a++) {
             pending = chat_invite_build_link(inst, topo_groups_channel_slot(inst->topo_groups, g_sh.ch_id), target, invite_ready, &result);
@@ -584,11 +618,13 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
         uint64_t deadline = get_time_tb() + 60000;
         while (pending && !result.calls && get_time_tb() < deadline) poll_checked(inst);
         if (!result.calls && pending) chat_invite_build_cancel(pending);
+        inst->config->global.hide_my_sockets = hide_sockets;
         if (result.calls != 1 || result.result != CHAT_JOIN_OK || !result.link[0]) {
             fprintf(stderr, "A: invite build failed calls=%d result=%d\n", result.calls, result.result); goto out;
         }
         struct InviteData built;
         if (invite_link_decode(result.link, strlen(result.link), &built, NULL, 0) ||
+            memcmp(built.pubkey, g_sh.x_pub[g_sh.degraded ? IDX_A : IDX_C], 32) ||
             chat_join_key_group(inst, built.join_key) != topo_groups_channel_slot(inst->topo_groups, g_sh.ch_id)) goto out;
         if (g_sh.lose_ready) {
             chat_join_revoke_window_key(inst, 0);
@@ -606,14 +642,19 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
                 fprintf(stderr, "A: J unexpectedly became member\n"); goto out;
             }
         } else {
-            if (!wait_signed(inst, IDX_J, g_sh.ed_pub[IDX_A], 8000)) {
-                fprintf(stderr, "A: J not signed by me\n"); goto out;
-            }
             if (g_sh.lose_ready) {
+                struct admin_member_state guest = {0};
+                for (unsigned i = 0; i < 8000 && !guest.active; i++) {
+                    poll_checked(inst);
+                    assert(admin_state_member(inst->topo_sqlite_db, g_sh.ch_ed_pub, g_sh.ed_pub[IDX_J], &guest) == SQLITE_OK);
+                }
+                assert(guest.active && !topo_node_sqlite_member_allowed(inst->topo_sqlite_db, g_sh.ch_id, g_sh.nid[IDX_J]));
                 chat_join_revoke_window_key(inst, 123);
                 assert(!chat_join_key_group(inst, built.join_key));
                 char revoked[512]; snprintf(revoked, sizeof(revoked), "%s/revoked", dir);
                 if (wf(revoked, "revoked")) goto out;
+            } else if (!wait_signed(inst, IDX_J, g_sh.ed_pub[IDX_A], 8000)) {
+                fprintf(stderr, "A: J not signed by me\n"); goto out;
             }
         }
         rc = 0;
@@ -657,6 +698,7 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
         for (unsigned i = 0; i < 8000; i++) {
             uint64_t group = topo_groups_channel_slot(inst->topo_groups, g_sh.ch_id);
             if (topo_group_chat_key_allowed(inst, group, inst->my_ed25519_pubkey)) {
+                assert_journal_join(inst);
                 char ready[512]; snprintf(ready, sizeof(ready), "%s/group_ready", dir);
                 rc = wf(ready, "ready") != 0;
                 goto out;
@@ -707,6 +749,7 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
             if (!wait_join_result(inst, 8000)) {
                 fprintf(stderr, "J: local admission was not published\n"); goto out;
             }
+            assert_journal_join(inst);
             char ready[512]; snprintf(ready, sizeof(ready), "%s/join_ready", dir);
             wf(ready, "ready");
             uint64_t connection_node = g_sh.nid[g_sh.degraded ? IDX_A : IDX_C];

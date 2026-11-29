@@ -150,6 +150,7 @@ static void setup(struct fixture* f) {
             assert(size > 0 && !sc_ed25519_sign(seed, body, (size_t)size, profile));
             struct group_policy_update* update = NULL;
             assert(sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK);
+            assert(!test_admin_admit_member(db, f->channel[ch], group_seed, ed, seed, 1));
             struct member_sync_write_context writer = {.self=f->inst->node_id};
             struct ms_member_rec member = {.node_id=conn->peer_node_id,.x25519=keys.public_key,.ed25519=ed,.join_sig=join,
                 .join_ts=1,.signature=invitation,.update_sig=profile,.update_ts=1,.userinfo=userinfo};

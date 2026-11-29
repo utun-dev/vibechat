@@ -139,6 +139,8 @@ struct member_sync_write_context {
     uint64_t now; /* Согласованное Unix-время в микросекундах; копируется до dispatch. */
     uint8_t public_key[32], private_key[32]; /* Собственная идентичность подписанта. */
     int sqlite_code; /* Выход: положительная SQLite-причина при MT_ERR_IO, иначе SQLITE_OK. */
+    int journal_changed; /* Выход редактора прав: объявить новый административный журнал после COMMIT. */
+    int chat_history_changed; /* Выход редактора прав: перечитать историю и результаты голосов после COMMIT. */
 };
 /* SQL/worker в открытой WRITE caller: проверить/обновить одну запись, derived rows и MEMBERS-индекс.
  * source_ed указывает на Ed25519 отправителя сетевой записи. NULL передаёт только локальный писатель.

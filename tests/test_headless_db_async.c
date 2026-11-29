@@ -119,7 +119,7 @@ static void collect(struct headless_control* hc) {
 /* Настоящая общая схема и history-view; создание также выполняется только worker. */
 static int fixture(sqlite3* db, void* unused) {
     (void)unused;
-    if (db_schema_init(db) || db_schema_table(db, "peers_" GROUP_KEY "", "peers") || db_schema_history(db, "msg_" GROUP_KEY "")) return SQLITE_ERROR;
+    if (db_schema_init(db) || db_schema_table(db, "peers_" GROUP_KEY "", "peers")) return SQLITE_ERROR;
     return sqlite3_exec(db,
         "INSERT INTO nodes(node_id,name,x25519_pubkey,ed25519_pubkey) VALUES"
         "(1,'Имя'||char(10)||'\"',zeroblob(32),CAST(zeroblob(31)||x'01' AS BLOB)),(2,'Другой',x'0000000000000000000000000000000000000000000000000000000000000002',CAST(zeroblob(31)||x'02' AS BLOB));"
@@ -128,8 +128,10 @@ static int fixture(sqlite3* db, void* unused) {
         "INSERT INTO peers_" GROUP_KEY "(node_id,x25519_pubkey,ed25519_pubkey,join_sig,join_ts,admitted,adm_tags)"
         " VALUES(1,zeroblob(32),CAST(zeroblob(31)||x'01' AS BLOB),zeroblob(64),1,1,'{}'),(2,zeroblob(32),CAST(zeroblob(31)||x'02' AS BLOB),zeroblob(64),1,1,'{}');"
         "INSERT INTO node_addresses(node_x,family,protocol,address,port,rtt) VALUES(zeroblob(32),4,1,x'7f000001',4321,5);"
-        "INSERT INTO msg_" GROUP_KEY "(timestamp,id,data,author_signature,message_id,bucket,nonce,ver,edited_at,generation,accepted_key)"
-        " VALUES(1,1,'{\"ct\":\"text\",\"text\":\"Привет\"}',zeroblob(64),zeroblob(32),0,zeroblob(16),1,0,zeroblob(32),CAST(zeroblob(31)||x'01' AS BLOB))",
+        "INSERT INTO member_chains VALUES(x'" GROUP_KEY "',CAST(zeroblob(31)||x'01' AS BLOB),1,zeroblob(32));"
+        "INSERT INTO member_log VALUES(x'" GROUP_KEY "',CAST(zeroblob(31)||x'01' AS BLOB),1,zeroblob(32),zeroblob(32),1,zeroblob(32),zeroblob(32),x'01',zeroblob(64),1);"
+        "INSERT INTO chat_messages VALUES(x'" GROUP_KEY "',zeroblob(32),CAST(zeroblob(31)||x'01' AS BLOB),1,0,1,zeroblob(32),'{\"ct\":\"text\",\"text\":\"Привет\"}',0);"
+        "INSERT INTO chat_message_local(group_id,message_id) VALUES(x'" GROUP_KEY "',zeroblob(32))",
         NULL, NULL, NULL);
 }
 

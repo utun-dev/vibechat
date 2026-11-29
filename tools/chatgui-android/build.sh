@@ -39,7 +39,9 @@ fi
 command -v python3 >/dev/null || { echo "ERROR: Python 3 is required; run ./prepare_build.sh first." >&2; exit 1; }
 echo "Preparing Android SDK and native dependencies..."
 bash ./prepare_build.sh --if-needed || {
-    echo "ERROR: Android preparation failed; APK build not started." >&2; exit 1;
+    status=$?
+    if [[ "$status" != 130 ]]; then echo "ERROR: Android preparation failed; APK build not started." >&2; fi
+    exit "$status"
 }
 # local.properties — тот же источник SDK, который использует Gradle; не подставляем путь разработчика.
 SDK_PATH=$(PYTHONPATH="$PWD/.." python3 -c '
@@ -56,16 +58,20 @@ if [[ "$NOINSTALL" == 0 ]] && ! command -v adb >/dev/null; then
 fi
 VARIANT="${BUILD_TYPE,,}"
 APK="app/build/outputs/apk/$VARIANT/app-$VARIANT.apk"
+BUILD_LOG="$PWD/build_android_$VARIANT.log"
 trap 'echo "ERROR: Android build/install failed at line $LINENO." >&2' ERR
 
-echo "Building $BUILD_TYPE APK..."
-TMP=$(mktemp)
-trap 'rm -f "$TMP"' EXIT
-if ! ./gradlew clean ":app:assemble$BUILD_TYPE" > "$TMP" 2>&1; then
-    cat "$TMP"
-    echo "ERROR: Gradle $BUILD_TYPE build failed." >&2
-    exit 1
-fi
+echo "Building $BUILD_TYPE APK (log: $BUILD_LOG)..."
+./gradlew --console=plain clean ":app:assemble$BUILD_TYPE" > "$BUILD_LOG" 2>&1 || {
+    status=$?
+    if [[ "$status" == 130 ]]; then
+        echo "Android $BUILD_TYPE build interrupted. Full log: $BUILD_LOG" >&2
+    else
+        tail -n 40 "$BUILD_LOG" >&2
+        echo "ERROR: Gradle $BUILD_TYPE build failed. Full log: $BUILD_LOG" >&2
+    fi
+    exit "$status"
+}
 if [[ ! -f "$APK" ]]; then
     echo "ERROR: Gradle succeeded but APK not found: $APK" >&2
     exit 1
@@ -74,6 +80,8 @@ echo "Build OK: $PWD/$APK"
 
 [[ "$NOINSTALL" == 1 ]] && exit 0
 
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
 if [[ -n "$DEVICE" ]]; then
     if ! device_state=$(adb -s "$DEVICE" get-state); then
         echo "ERROR: Cannot access Android device: $DEVICE" >&2; exit 1

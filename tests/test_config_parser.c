@@ -45,6 +45,10 @@ static void test_values(void) {
     assert(cfg->global.chatserver_storage_total_size == UINT64_MAX);
     assert(cfg->global.chatserver_storage_unit_size == UINT64_C(17179869183) * 1024 * 1024 * 1024);
     assert(!cfg->global.tcp_proxy_client_enabled); free_config(cfg);
+    cfg = parse("[tcp_proxy_client]\nvia_node=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b6274f\n");
+    uint8_t exit_ed[32];
+    assert(!sc_hex_to_binary("e6a1785a9fa59bf5278e4d14c716dbe9782343092f301e02e8a6554998f13d64", exit_ed, sizeof(exit_ed)));
+    assert(cfg && !memcmp(cfg->global.tcp_proxy_client_via_ed, exit_ed, sizeof(exit_ed))); free_config(cfg);
     cfg = parse("[routing]\nmy_subnet=::1\n[server:v6]\naddr=temporary_ipv6:65535\naddr=[::1]:0\n"
         "[control]\nip=::1\nport=65535\n[reality]\nversion=0.255.1\n");
     assert(cfg && cfg->my_subnets->netmask == 128 && !cfg->servers->ipv6_mode);
@@ -74,6 +78,9 @@ static void test_rejections(void) {
     const char* bad[] = {
         "[global]\nmy_node_id=1234\n", "[nat]\nnat_via=0x1234\n", "[tcp_proxy_client]\nvia_node=1234\n",
         "[tcp_proxy_client]\nvia_node=0000000000000000000000000000000000000000000000000000000000000000\n",
+        "[tcp_proxy_client]\nvia_node=0100000000000000000000000000000000000000000000000000000000000000\n",
+        "[tcp_proxy_client]\nvia_node=ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f\n",
+        "[tcp_proxy_client]\nvia_node=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b627cf\n",
         "[chatserver]\nallowed_groups=1234\n", "[tcp_proxy_server]\nallowed_group=42\n",
         "[tcp_proxy_server]\nmax_flows=0\n", "[tcp_proxy_server]\nmax_flows_per_node=-1\n",
         "[tcp_proxy_server]\nmax_flows=2147483648\n",

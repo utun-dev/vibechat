@@ -289,13 +289,13 @@ static FILE* open_logfile(const char *logfile) {
 
 // Main function
 
-static volatile sig_atomic_t g_shutdown = 0;
+static volatile sig_atomic_t g_shutdown_signal = 0;
 static volatile sig_atomic_t g_reload = 0;
 struct UASYNC* main_ua = NULL;
 
 static void signal_handler(int sig) {
     if (sig == SIGINT || sig == SIGTERM) {
-        g_shutdown = 1;
+        g_shutdown_signal = sig;
     } 
 #ifndef _WIN32
     else if (sig == SIGHUP) {
@@ -491,13 +491,16 @@ int main(int argc, char *argv[]) {
     DEBUG_INFO(DEBUG_CATEGORY_SYS, "Run mainloop");
     DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "Run mainloop");
 
+    int shutdown_signal = 0;
     while (instance && instance->running) {
         uasync_poll(ua, 100);
-        
-        if (g_shutdown) {
+
+        shutdown_signal = g_shutdown_signal;
+        if (shutdown_signal) {
             instance->running = 0;
             break;
         }
+        if (!instance->running) break;
         
         if (g_reload) {
             instance = utun_instance_reload(instance, ua, args.config_file);
@@ -511,7 +514,12 @@ int main(int argc, char *argv[]) {
     }
 
     // Cleanup
-    DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "Shutdown");
+    if (shutdown_signal) {
+        DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "Shutdown reason=signal signal=%s number=%d",
+                    shutdown_signal == SIGINT ? "SIGINT" : "SIGTERM", shutdown_signal);
+    } else {
+        DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "Shutdown reason=%s", !instance || instance->reload_failed ? "reload_failed" : "internal_stop");
+    }
     if (instance) {
         utun_instance_destroy(instance);
     }

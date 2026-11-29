@@ -59,7 +59,7 @@ make install_sw
 echo "INFO: OpenSSL installed; build files retained in $workdir"
 cat <<'EOF'
 Run from the uTun repository directory:
-./build.sh --no-gui -j4
+./build.sh -j4
 
 build.sh selects /opt/openssl-3.5 automatically. Tests are built when you run ./check.sh.
 

@@ -1,7 +1,9 @@
 #include "group_policy.h"
+#include "chat_admin_sync.h"
 #include "chat_log.h"
 #include "group_info.h"
 #include "../group/group_protocol.h"
+#include "../group/admin_state.h"
 #include "../kanban/kanban.h"
 #include "../kanban/kanban_sql.h"
 #include "../db_schema.h"
@@ -180,6 +182,7 @@ struct gp_access_member {
     uint8_t transport, admitted, verified, roles, deleted, pending; /* roles — биты group_member_role. */
     uint8_t can_invite; /* Подтверждённая capability из того же SQL-снимка owner/policy/owner tags. */
     uint8_t recovery; /* Полный проверенный JOIN допускает только локальный receive-only MEMBERS. */
+    uint8_t journal_closed; /* Подтверждённая цепочка закрыла допуск независимо от профиля. */
     uint64_t profile_version;
     char* userinfo; /* Собственная копия подписанного профиля; NULL — профиль ещё не готов. */
 };
@@ -191,6 +194,7 @@ struct group_policy_cache {
     int clipboard_members;
     uint8_t group_ed[32]; /* Ed25519 из подтверждённого описания; нули до получения. */
     uint8_t admin_root[MT_HASH_SIZE]; /* Корень административных записей из той же транзакции. */
+    uint8_t chat_head[64]; /* Подпись головы административного журнала CHAT. */
     struct gp_access_member members[]; /* Упорядочены по X25519. */
 };
 
@@ -252,6 +256,7 @@ int group_policy_member_access(struct UTUN_INSTANCE* inst, const char* channel, 
     if (!inst || !gp_access_channel(channel) || !node || (transport != 0 && transport != 1)) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "member access: invalid instance/channel/node/mode"); return 0;
     }
+    if (chat_sync_join_admin_pending(inst, channel)) return 0;
     struct group_policy_cache* c = gp_cache(inst, channel);
     if (!c) {
         sqlite3* ram = gp_ram_database(inst);
@@ -286,7 +291,7 @@ int group_policy_member_keys(struct UTUN_INSTANCE* inst, const char* channel, ui
 
 int group_policy_member_key_allowed(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t key[32], const uint8_t ed[32], int transport) {
     if (!key || (transport && !ed)) { DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "member key snapshot: missing peer key"); return 0; }
-    if (!gp_access_channel(channel)) return 0;
+    if (!gp_access_channel(channel) || chat_sync_join_admin_pending(inst, channel)) return 0;
     struct group_policy_cache* cache = gp_cache(inst, channel);
     if (!cache) {
         sqlite3* db = gp_ram_database(inst);
@@ -294,6 +299,11 @@ int group_policy_member_key_allowed(struct UTUN_INSTANCE* inst, const char* chan
     }
     const struct gp_access_member* member = gp_access_lookup_key(cache, key, ed);
     return member && (transport ? member->transport : member->verified && member->admitted);
+}
+
+int group_policy_journal_closed(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t x[32], const uint8_t ed[32]) {
+    const struct gp_access_member* member = gp_access_lookup_key(gp_cache(inst, channel), x, ed);
+    return member && member->journal_closed;
 }
 
 int group_policy_member_ed_by_x(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t x[32], uint8_t ed[32]) {
@@ -564,18 +574,58 @@ done:
     return rc;
 }
 
+/* Профиль ожидал подтверждения только для той записи, которую узел всё ещё считает текущей. */
+static int gp_pending_join(sqlite3* db, const char* channel, const uint8_t ed[32], const uint8_t receipt[64], uint8_t* pending) {
+    sqlite3_stmt* stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT 1 FROM chat_join_profiles WHERE channel=?1 AND guest=?2 AND receipt=?3", -1, &stmt, NULL);
+    if (!rc) rc = sqlite3_bind_text(stmt, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(stmt, 2, ed, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(stmt, 3, receipt, 64, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(stmt);
+    *pending = rc == SQLITE_ROW;
+    if (rc == SQLITE_ROW || rc == SQLITE_DONE) rc = SQLITE_OK;
+    int final = sqlite3_finalize(stmt);
+    if (!rc) rc = final;
+    if (rc) DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "pending JOIN read failed ch=%s rc=%d", channel, rc);
+    return rc;
+}
+
+/* После genesis право принимать участников CHAT задаёт главный журнал. */
+static int gp_chat_journal(sqlite3* db, const char* channel, uint8_t key[32], struct admin_log_head* head) {
+    memset(head, 0, sizeof(*head));
+    if (sc_hex_to_binary(channel, key, 32)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "CHAT admission journal has invalid channel=%s", channel);
+        return SQLITE_MISMATCH;
+    }
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT 1 FROM channels WHERE channel_id=?1 AND ed25519_pubkey=?2 AND group_type='chat'", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 2, key, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(st);
+    int chat = rc == SQLITE_ROW;
+    if (chat || rc == SQLITE_DONE) rc = SQLITE_OK;
+    int final = sqlite3_finalize(st);
+    if (!rc) rc = final;
+    if (!rc && chat) rc = admin_log_head(db, key, head);
+    if (rc) DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "CHAT admission journal ch=%s rc=%d: %s", channel, rc, sqlite3_errmsg(db));
+    return rc;
+}
+
 int group_policy_snapshot_read(sqlite3* db, const char* channel, struct group_policy_cache** out) {
     if (out) *out = NULL;
     if (!db || !gp_access_channel(channel) || !out) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "member snapshot read: invalid database/channel/output"); return SQLITE_MISUSE;
     }
-    char sql[320]; sqlite3_stmt* st = NULL; struct group_policy_cache* c = NULL;
+    char sql[512]; sqlite3_stmt* st = NULL; struct group_policy_cache* c = NULL;
     const char* stage = "prepare";
     uint8_t invite_owner[32]; int invite_all;
     int rc = gp_invite_settings_read(db, channel, invite_owner, &invite_all); if (rc) return rc;
     snprintf(sql, sizeof(sql), "SELECT node_id,x25519_pubkey,ed25519_pubkey,deleted,admitted,identity_verified,adm_tags,"
-        "source,update_ts,userinfo,update_sig FROM peers_%s WHERE record_state=0", channel);
+        "source,update_ts,userinfo,update_sig,"
+        "EXISTS(SELECT 1 FROM chat_join_profiles j WHERE j.channel=?1 AND j.guest=p.ed25519_pubkey)"
+        " FROM peers_%s p WHERE record_state=0", channel);
     rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL); size_t capacity = 0, count = 0;
+    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
     if (rc != SQLITE_OK) goto done;
     stage = "allocate header";
     c = u_calloc(1, sizeof(*c));
@@ -605,6 +655,7 @@ int group_policy_snapshot_read(sqlite3* db, const char* channel, struct group_po
         row->deleted = (uint8_t)deleted; row->pending = sqlite3_column_int64(st, 7) != 0;
         row->transport = !deleted && !row->pending; row->admitted = admitted && row->transport;
         row->verified = verified && !row->pending;
+        row->journal_closed = (uint8_t)sqlite3_column_int(st, 11);
         stage = "verified key sizes";
         const void* x = sqlite3_column_blob(st, 1); const void* ed = sqlite3_column_blob(st, 2);
         if (x && ed && sqlite3_column_bytes(st, 1) == 32 && sqlite3_column_bytes(st, 2) == 32) {
@@ -639,7 +690,31 @@ done:
         if (rc) { group_policy_snapshot_free(c); return rc; }
         c->members[i].recovery = (uint8_t)valid;
     }
-    rc = member_sync_signer(invite_owner) ? gp_invite_capabilities(db, c, invite_owner, invite_all) : SQLITE_OK;
+    if (member_sync_signer(invite_owner)) {
+        struct admin_log_head chat_head;
+        uint8_t group[32];
+        rc = gp_chat_journal(db, channel, group, &chat_head);
+        struct admin_log_head head = chat_head;
+        if (!rc) memcpy(c->chat_head, chat_head.signature, sizeof(c->chat_head));
+        if (!rc && !head.seq) rc = admin_log_head(db, c->group_ed, &head);
+        if (!rc && !chat_head.seq) rc = gp_invite_capabilities(db, c, invite_owner, invite_all);
+        for (size_t i = 0; !rc && head.seq && i < count; i++) {
+            struct gp_access_member* row = &c->members[i];
+            struct admin_member_state member;
+            rc = admin_state_member(db, c->group_ed, row->ed, &member);
+            if (!rc && row->journal_closed) rc = gp_pending_join(db, channel, row->ed, member.join, &row->journal_closed);
+            if (rc) break;
+            if (chat_head.seq) row->roles = (member.supernode ? GROUP_MEMBER_SUPERNODE : 0) | (member.storage ? GROUP_MEMBER_STORAGE : 0);
+            row->journal_closed |= member.banned || (!member.active && (chat_head.seq || memcmp(member.join, (const uint8_t[64]){0}, 64)));
+            if (row->journal_closed) row->transport = row->admitted = row->recovery = row->can_invite = 0;
+            else if (chat_head.seq || row->can_invite) {
+                int allowed = admin_state_invite_read(db, c->group_ed, row->ed);
+                if (allowed == SQLITE_AUTH) row->can_invite = 0;
+                else if (!allowed) row->can_invite = 1;
+                else rc = allowed;
+            }
+        }
+    }
     if (rc) { group_policy_snapshot_free(c); return rc; }
     *out = c; return SQLITE_OK;
 }
@@ -648,9 +723,16 @@ void group_policy_snapshot_publish(struct UTUN_INSTANCE* inst, struct group_poli
     if (!inst || !cache) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "member snapshot publish: missing instance/snapshot"); group_policy_snapshot_free(cache); return;
     }
+    const struct group_policy_cache* old = gp_cache(inst, cache->channel);
+    const struct gp_access_member* before = gp_access_lookup_key(old, inst->my_keys.public_key, inst->my_ed25519_pubkey);
+    const struct gp_access_member* after = gp_access_lookup_key(cache, inst->my_keys.public_key, inst->my_ed25519_pubkey);
+    const int post_access_changed = !old || memcmp(old->chat_head, cache->chat_head, sizeof(cache->chat_head)) ||
+        (before && before->pending) != (after && after->pending) ||
+        (before && before->admitted) != (after && after->admitted) || (before && before->recovery) != (after && after->recovery);
     group_policy_forget(inst, cache->channel);
     cache->next = inst->group_access; inst->group_access = cache;
     DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC, "member snapshot committed ch=%s members=%zu", cache->channel, cache->count);
+    if (post_access_changed) chat_event_post_access_changed(inst, cache->channel);
 }
 
 void group_policy_snapshot_free(struct group_policy_cache* cache) {
@@ -1013,6 +1095,9 @@ int group_policy_seal_revocations_write(sqlite3* db, struct member_sync_write_co
     if (!db || !context || !chat_channel_valid(channel) || sqlite3_get_autocommit(db)) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "message epoch seal requires caller transaction"); return -1;
     }
+    struct admin_log_head journal;
+    uint8_t group_key[32];
+    if (gp_chat_journal(db, channel, group_key, &journal)) return -1;
     struct gp_member* members = NULL; size_t count = 0; struct group_policy policy; uint8_t owner[32];
     uint8_t key[32] = {0}; int result = -1; sqlite3_stmt* st = NULL;
     if (group_policy_get(db, channel, &policy) || topo_node_sqlite_channel_get(db, channel, NULL, 0, owner, NULL, NULL, NULL)
@@ -1020,7 +1105,7 @@ int group_policy_seal_revocations_write(sqlite3* db, struct member_sync_write_co
     int have_key = 0;
     for (size_t i = 0; i < count; i++) {
         struct gp_member* m = &members[i];
-        if (!m->previous || m->allowed) continue;
+        if (!m->previous || m->allowed || (journal.seq && !m->deleted)) continue;
         if (!have_key && topo_node_sqlite_channel_get_priv(db, channel, key)) goto done;
         have_key = 1;
         uint8_t signature[64], body[MS_OWNER_MSG_MAX]; char token[32], sql[384], tags[MS_ADM_TAGS_MAX + 1];
@@ -1035,8 +1120,7 @@ int group_policy_seal_revocations_write(sqlite3* db, struct member_sync_write_co
         if (version < 0 || version == INT_MAX) goto done;
         snprintf(tags, sizeof(tags), "%s", previous && previous[0] ? previous : "{}");
         if (sqlite3_finalize(st) != SQLITE_OK) { st = NULL; goto done; } st = NULL;
-        char seal[65] = {0}, chat_seal[65] = {0};
-        if (group_protocol_type(db, channel) == GROUP_PROTOCOL_CHAT && chat_log_seal(db, channel, m->ed, chat_seal)) goto done;
+        char seal[65] = {0};
         if (group_protocol_type(db, channel) == 2) {
             uint8_t generation[32];
             if (group_policy_key_generation(db, channel, m->ed, generation)) goto done;
@@ -1046,14 +1130,12 @@ int group_policy_seal_revocations_write(sqlite3* db, struct member_sync_write_co
             OPENSSL_cleanse(&writer, sizeof(writer));
             if (sealed) goto done;
         }
-        if (sqlite3_prepare_v2(db, "SELECT CASE WHEN ?5<>'' THEN json_set(?1,'$.ver',?2,'$._message_epoch',?3,'$._chat_seal',?5)"
-            " WHEN ?4='' THEN json_set(?1,'$.ver',?2,'$._message_epoch',?3)"
+        if (sqlite3_prepare_v2(db, "SELECT CASE WHEN ?4='' THEN json_set(?1,'$.ver',?2,'$._message_epoch',?3)"
             " ELSE json_set(?1,'$.ver',?2,'$._message_epoch',?3,'$._kanban_seal',?4) END", -1, &st, NULL) != SQLITE_OK
             || sqlite3_bind_text(st, 1, tags, -1, SQLITE_TRANSIENT) != SQLITE_OK) goto done;
         char version_text[32]; snprintf(version_text, sizeof(version_text), "%d", version + 1);
         if (sqlite3_bind_text(st, 2, version_text, -1, SQLITE_STATIC) != SQLITE_OK
             || sqlite3_bind_text(st, 4, seal, -1, SQLITE_STATIC) != SQLITE_OK
-            || sqlite3_bind_text(st, 5, chat_seal, -1, SQLITE_STATIC) != SQLITE_OK
             || sqlite3_bind_text(st, 3, token, -1, SQLITE_STATIC) != SQLITE_OK || sqlite3_step(st) != SQLITE_ROW) goto done;
         const char* encoded = (const char*)sqlite3_column_text(st, 0); int bytes = sqlite3_column_bytes(st, 0);
         if (!encoded || bytes <= 0 || bytes > MS_ADM_TAGS_MAX) goto done;
@@ -1087,7 +1169,6 @@ struct group_policy_update {
     struct group_policy_cache* cache;
     size_t count;
     int changes;
-    int archived;
 };
 
 void group_policy_discard(struct group_policy_update* update) {
@@ -1116,11 +1197,25 @@ int group_policy_project(sqlite3* db, uint64_t self, const char* channel, struct
         gp_load(db, channel, &update->members, &update->count, 1) ||
         gp_evaluate(update->members, update->count, 1, NULL)) goto error;
     struct gp_member* m = update->members;
-    for (size_t i = 0; i < update->count; i++) {
-        m[i].verified = m[i].allowed;
-        if (m[i].deleted) m[i].valid = 0;
+    struct admin_log_head head;
+    uint8_t key[32];
+    stage = "confirmed CHAT journal"; code = gp_chat_journal(db, channel, key, &head);
+    if (code) goto error;
+    if (head.seq) {
+        for (size_t i = 0; i < update->count; i++) {
+            struct admin_member_state member;
+            code = admin_state_member(db, key, m[i].ed, &member);
+            if (code) goto error;
+            m[i].verified = m[i].valid;
+            m[i].allowed = m[i].valid && !m[i].deleted && member.active && !member.banned;
+        }
+    } else {
+        for (size_t i = 0; i < update->count; i++) {
+            m[i].verified = m[i].allowed;
+            if (m[i].deleted) m[i].valid = 0;
+        }
+        if (gp_evaluate(m, update->count, update->policy.all_members, owner)) goto error;
     }
-    if (gp_evaluate(m, update->count, update->policy.all_members, owner)) goto error;
     snprintf(sql, sizeof(sql), "UPDATE peers_%s SET admitted=?1,identity_verified=?3,signed_by=?4,signature=?5,join_ts=?6"
         " WHERE id=?2 AND record_state=0", channel);
     stage = "prepare trust update"; code = sqlite3_prepare_v2(db, sql, -1, &st, NULL); if (code != SQLITE_OK) goto error;
@@ -1155,14 +1250,11 @@ int group_policy_project(sqlite3* db, uint64_t self, const char* channel, struct
         update->changes++;
     }
     stage = "finalize trust update"; code = sqlite3_finalize(st); st = NULL; if (code != SQLITE_OK) goto error;
-    update->archived = group_protocol_archive(db, self, channel);
-    if (update->archived < 0) { code = -update->archived; stage = "history archive"; goto error; }
-    if (update->archived && !update->changes) update->changes = 1;
     /* Один конструктор для READ и WRITE: снимок отражает эту транзакцию и готов до commit. */
     stage = "prepare access snapshot"; code = group_policy_snapshot_read(db, channel, &update->cache);
     if (code != SQLITE_OK) goto error;
-    DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC, "group admission staged ch=%s members=%zu changes=%d archived=%d; commit pending",
-        channel, update->count, update->changes, update->archived);
+    DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC, "group admission staged ch=%s members=%zu changes=%d; commit pending",
+        channel, update->count, update->changes);
     *out = update; return 0;
 error:
     if (code == SQLITE_OK || code == SQLITE_ROW || code == SQLITE_DONE) code = SQLITE_ERROR;
@@ -1197,7 +1289,6 @@ void group_policy_publish_changes(struct UTUN_INSTANCE* inst, struct group_polic
     for (size_t i = 0; i < count; i++) proof_changed |= m[i].previous_verified != m[i].verified;
     if (admin_changed || proof_changed) chat_sync_admission_changed(inst, channel, admin_changed);
     struct group_policy policy = update->policy;
-    if (update->archived) group_protocol_archived(inst, channel);
     if (!gp_publication_current(inst, channel, generation, registration)) goto done;
     struct TOPO_GROUP* group = topo_groups_find_channel(inst->topo_groups, channel);
     if (group) topo_group_revalidate_members(group);
@@ -1269,6 +1360,10 @@ int group_policy_refresh(struct UTUN_INSTANCE* inst, const char* channel) {
 }
 
 static int gp_can_invite_ram(sqlite3* db, const char* channel, const uint8_t inviter[32]) {
+    struct admin_log_head head;
+    uint8_t key[32];
+    if (gp_chat_journal(db, channel, key, &head)) return -1;
+    if (head.seq) return group_policy_can_invite_read(db, channel, inviter);
     struct group_policy policy; struct gp_member* m = NULL; size_t count = 0; uint8_t owner[32];
     /* Проверяем подписи и всю цепочку заново: обмен профилями не блокирует действующего приглашающего. */
     if (!db || !chat_channel_valid(channel) || group_policy_get(db, channel, &policy) ||
@@ -1352,7 +1447,9 @@ struct gp_preview {
     struct group_policy policy;
     struct gp_member* members;
     size_t count;
-    int can_edit;
+    int can_edit, journal, joining;
+    unsigned chat_flags;
+    uint8_t group[32];
     char token[65];
 };
 
@@ -1362,23 +1459,50 @@ static int gp_preview_read(sqlite3* db, const char* channel, int all, const char
     }
     int rc = group_policy_get(db, channel, &preview->policy);
     if (rc) return -rc;
-    sqlite3_stmt* st = NULL; uint8_t owner[32] = {0}; const char* stage = "channel metadata";
+    sqlite3_stmt* st = NULL; uint8_t owner[32] = {0}, local_ed[32] = {0}; const char* stage = "channel metadata";
     rc = sqlite3_prepare_v2(db, "SELECT owner_node_id,CASE WHEN ed25519_privkey IS NULL THEN 0"
         " WHEN typeof(ed25519_privkey)='blob' AND length(ed25519_privkey)=32 THEN 1 ELSE -1 END"
+        ", EXISTS(SELECT 1 FROM chat_join_recovery j WHERE j.channel=?1 AND j.admin_confirmed=0)"
+        ", (SELECT ed25519_pubkey FROM local_identity WHERE id=1)"
         " FROM channels WHERE channel_id=?1", -1, &st, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
     if (rc == SQLITE_OK) rc = sqlite3_step(st);
     if (rc == SQLITE_DONE) rc = SQLITE_NOTFOUND;
     else if (rc == SQLITE_ROW) {
         rc = topo_node_sqlite_read_optional_key(st, 0, owner);
+        if (!rc) rc = topo_node_sqlite_read_optional_key(st, 3, local_ed);
         if (!rc) {
             int key = sqlite3_column_int(st, 1);
             if (key < 0) DEBUG_WARN(DEBUG_CATEGORY_MEMBER_SYNC, "group policy malformed private key disables editing ch=%s", channel);
-            preview->can_edit = key == 1; rc = SQLITE_OK;
+            preview->can_edit = key == 1;
+            preview->joining = sqlite3_column_int(st, 2);
+            rc = SQLITE_OK;
         }
     }
     { int final = sqlite3_finalize(st); if (rc == SQLITE_OK) { rc = final; stage = "channel metadata finalize"; } }
     if (rc != SQLITE_OK) goto done;
+    struct admin_log_head head;
+    stage = "CHAT administration";
+    rc = gp_chat_journal(db, channel, preview->group, &head);
+    if (rc) goto done;
+    if (head.seq) {
+        unsigned flags;
+        rc = admin_state_policy(db, preview->group, &flags);
+        if (!rc && preview->can_edit) {
+            struct admin_member_state self;
+            rc = admin_state_member(db, preview->group, local_ed, &self);
+            preview->can_edit = !rc && !preview->joining && self.active && !self.banned;
+        }
+        if (!rc) rc = -gp_select(db, NULL, 0, keep);
+        if (!rc) {
+            preview->journal = 1;
+            preview->policy.version = head.seq;
+            preview->policy.all_members = (flags & ADMIN_POLICY_VERIFIED_INVITE) != 0;
+            preview->chat_flags = flags & ADMIN_POLICY_CONTENT;
+            sc_public_key_hex(head.signature, preview->token);
+        }
+        goto done;
+    }
     uint8_t hash[32]; char ns[70]; snprintf(ns, sizeof(ns), "%u:%s", MT_DATA_MEMBERS, channel);
     stage = "Merkle root"; rc = -merkle_tree_get(db, ns, 0, 0, hash); if (rc != SQLITE_OK) goto done;
     for (int i = 0; i < 32; i++) snprintf(preview->token + i * 2, 3, "%02x", hash[i]);
@@ -1394,9 +1518,11 @@ done:
 
 /* Один формат ответа для предварительного READ и legacy-транзакции; память резервируется до commit. */
 static int gp_response(const struct gp_preview* preview, int applied, int all, struct strbuf* json) {
-    if (strbuf_addf(json, "{\"ok\":true,\"applied\":%s,\"all_members\":%s,\"can_edit\":%s,\"token\":\"%s\",\"affected\":[",
+    if (strbuf_addf(json, "{\"ok\":true,\"applied\":%s,\"all_members\":%s,\"can_edit\":%s,\"token\":\"%s\"",
         applied ? "true" : "false", (applied ? all : preview->policy.all_members) ? "true" : "false",
         preview->can_edit ? "true" : "false", preview->token) < 0) goto fail;
+    if (preview->journal && strbuf_addf(json, ",\"journal\":true,\"chat_flags\":%u", preview->chat_flags) < 0) goto fail;
+    if (strbuf_addf(json, ",\"affected\":[") < 0) goto fail;
     int separator = 0;
     for (size_t i = 0; i < preview->count; i++) {
         const struct gp_member* member = &preview->members[i];
@@ -1426,7 +1552,8 @@ int group_policy_preview_read(sqlite3* db, const char* channel, int all, const c
 
 int group_policy_command_write(sqlite3* db, struct group_policy_mutation* query) {
     if (!db || !query || !query->context || !query->token || strlen(query->token) != 64 ||
-        !chat_channel_valid(query->channel) || (query->all_members != 0 && query->all_members != 1) || sqlite3_get_autocommit(db)) {
+        !chat_channel_valid(query->channel) || (query->all_members != 0 && query->all_members != 1) ||
+        (query->change_chat_flags && (query->chat_flags & ~ADMIN_POLICY_CONTENT)) || sqlite3_get_autocommit(db)) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "group policy WRITE requires frozen inputs and caller transaction"); return SQLITE_MISUSE;
     }
     const char* channel = query->channel; uint8_t key[32] = {0}; struct gp_preview preview = {0};
@@ -1434,11 +1561,38 @@ int group_policy_command_write(sqlite3* db, struct group_policy_mutation* query)
     int code = gp_preview_read(db, channel, query->all_members, query->keep, &preview);
     if (code == SQLITE_MISMATCH || code == SQLITE_CONSTRAINT) { error = "invalid_selection"; code = SQLITE_OK; goto done; }
     if (code) goto done;
-    if (!preview.can_edit) { error = "forbidden"; goto done; }
+    if (!preview.can_edit) { error = preview.journal && preview.joining ? "sync_pending" : "forbidden"; goto done; }
+    if (!preview.journal && query->change_chat_flags) { error = "invalid_selection"; goto done; }
     if (strcmp(query->token, preview.token)) { error = "conflict"; query->status = -2; goto done; }
     if (preview.policy.version == INT64_MAX) { error = "version_exhausted"; goto done; }
-    code = gp_response(&preview, 1, query->all_members, &json); if (code) goto done;
     code = gp_key_read(db, channel, 1, key); if (code) goto done;
+    if (preview.journal) {
+        struct admin_member_state self;
+        code = admin_state_member(db, preview.group, query->context->public_key, &self);
+        if (code) goto done;
+        if (!self.active || self.banned) { error = "forbidden"; goto done; }
+        if (query->change_chat_flags) preview.chat_flags = query->chat_flags;
+        unsigned flags = preview.chat_flags | (query->all_members ? ADMIN_POLICY_VERIFIED_INVITE : 0);
+        int changed = 0;
+        code = admin_state_policy_write(db, preview.group, key, query->context->now, flags, &changed);
+        struct admin_log_head head;
+        if (!code) code = admin_log_head(db, preview.group, &head);
+        if (!code && changed) code = -chat_log_apply_admin(db, channel, &query->context->chat_history_changed);
+        if (!code && changed) code = -group_policy_project(db, query->context->self, channel, &query->admission);
+        if (!code) {
+            sc_public_key_hex(head.signature, preview.token);
+            code = gp_response(&preview, 1, query->all_members, &json);
+        }
+        if (!code) {
+            query->context->journal_changed |= changed;
+            query->version = head.seq;
+            query->status = 0; query->json = strbuf_detach(&json);
+            DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC, "CHAT policy staged ch=%s flags=%u seq=%llu changed=%d history_changed=%d",
+                channel, flags, (unsigned long long)query->version, changed, query->context->chat_history_changed);
+        }
+        goto done;
+    }
+    code = gp_response(&preview, 1, query->all_members, &json); if (code) goto done;
     for (size_t i = 0; i < preview.count; i++) {
         struct gp_member* member = &preview.members[i]; if (!member->keep || !member_sync_signer(member->signer)) continue;
         uint8_t signature[64];
@@ -1472,7 +1626,8 @@ done:
     OPENSSL_cleanse(key, sizeof(key)); gp_members_free(preview.members, preview.count); strbuf_free(&json); return code;
 }
 
-int group_policy_command(struct UTUN_INSTANCE* inst, const char* channel, int all, const char* token, const char* keep, char** output) {
+int group_policy_command_options(struct UTUN_INSTANCE* inst, const char* channel, int all, const char* token, const char* keep,
+    const unsigned* chat_flags, char** output) {
     if (output) *output = NULL;
     sqlite3* db = inst ? inst->topo_sqlite_db : NULL; uint8_t key[32] = {0}; struct gp_preview preview = {0};
     struct strbuf json = strbuf_new(); int result = -1, transaction = 0;
@@ -1483,6 +1638,25 @@ int group_policy_command(struct UTUN_INSTANCE* inst, const char* channel, int al
     int rc = gp_preview_read(db, channel, all, keep, &preview);
     if (rc != SQLITE_OK) {
         if (rc == SQLITE_MISMATCH || rc == SQLITE_CONSTRAINT) error = "invalid_selection";
+        goto done;
+    }
+    if (token && (preview.journal || chat_flags)) {
+        struct member_sync_write_context context = {.self=inst->node_id,.now=ntp_time_get_us(inst)};
+        memcpy(context.public_key, inst->my_ed25519_pubkey, 32);
+        struct group_policy_mutation mutation = {.channel=channel,.token=token,.keep=keep,.all_members=all,.context=&context};
+        if (chat_flags) { mutation.change_chat_flags = 1; mutation.chat_flags = *chat_flags; }
+        rc = sqlite3_exec(db, "BEGIN IMMEDIATE /* group policy */", NULL, NULL, NULL);
+        transaction = rc == SQLITE_OK;
+        if (!rc) rc = group_policy_command_write(db, &mutation);
+        if (!rc && !mutation.status) rc = sqlite3_exec(db, "COMMIT /* group policy */", NULL, NULL, NULL);
+        if (!rc) {
+            if (!mutation.status) {
+                transaction = 0;
+                group_policy_command_committed(inst, &mutation);
+            }
+            *output = mutation.json; result = mutation.status;
+        } else u_free(mutation.json);
+        group_policy_discard(mutation.admission);
         goto done;
     }
     struct gp_member* m = preview.members; size_t count = preview.count; struct group_policy policy = preview.policy;
@@ -1521,7 +1695,26 @@ done:
     }
     if (result < 0) {
         DEBUG_WARN(DEBUG_CATEGORY_MEMBER_SYNC, "group policy command failed ch=%s reason=%s", channel ? channel : "-", error);
-        if (output) { char text[96]; snprintf(text, sizeof(text), "{\"ok\":false,\"error\":\"%s\"}", error); *output = u_strdup(text); }
+        if (output && !*output) { char text[96]; snprintf(text, sizeof(text), "{\"ok\":false,\"error\":\"%s\"}", error); *output = u_strdup(text); }
     }
     return result;
+}
+
+int group_policy_command(struct UTUN_INSTANCE* inst, const char* channel, int all, const char* token, const char* keep, char** output) {
+    return group_policy_command_options(inst, channel, all, token, keep, NULL, output);
+}
+
+void group_policy_command_committed(struct UTUN_INSTANCE* inst, struct group_policy_mutation* mutation) {
+    struct TOPO_GROUP* group = topo_groups_find_channel(inst->topo_groups, mutation->channel);
+    uint64_t generation = inst->group_generation, registration = group ? group->generation : 0;
+    struct group_policy_update* update = mutation->admission;
+    int notify_members = update && !mutation->context->journal_changed;
+    mutation->admission = NULL;
+    group_policy_publish(inst, update);
+    if (!gp_publication_current(inst, mutation->channel, generation, registration)) return;
+    if (mutation->context->journal_changed)
+        chat_admin_sync_changed(inst, topo_groups_channel_slot(inst->topo_groups, mutation->channel));
+    else if (notify_members) merkle_sync_changed(inst, MT_DATA_MEMBERS, mutation->channel);
+    if (mutation->context->chat_history_changed && gp_publication_current(inst, mutation->channel, generation, registration))
+        chat_log_publish(inst, mutation->channel);
 }

@@ -75,9 +75,10 @@ void chat_core_serialize_member(const struct chat_member_display* src, uint8_t* 
     dst[276] = src->protocol_state;
     dst[277] = (uint8_t)src->protocol_local; dst[278] = (uint8_t)(src->protocol_local >> 8);
     dst[279] = (uint8_t)src->protocol_remote; dst[280] = (uint8_t)(src->protocol_remote >> 8);
+    dst[CHAT_MEMBER_CLIENT_TYPE_OFF] = src->client_type;
     memcpy(dst + CHAT_MEMBER_ED_OFF, src->ed25519, sizeof(src->ed25519));
-    DEBUG_TRACE(DEBUG_CATEGORY_CHAT_SYNC, "member snapshot: serialized peer=%s name_bytes=%zu zero_padded=1",
-                sc_public_key_hex(src->ed25519, (char[65]){0}), strlen((const char*)dst + 7));
+    DEBUG_TRACE(DEBUG_CATEGORY_CHAT_SYNC, "member snapshot: serialized peer=%s name_bytes=%zu client_type=%u",
+                sc_public_key_hex(src->ed25519, (char[65]){0}), strlen((const char*)dst + 7), src->client_type);
 }
 
 int chat_core_deserialize_member(const uint8_t* src, struct chat_member_display* dst) {
@@ -89,6 +90,7 @@ int chat_core_deserialize_member(const uint8_t* src, struct chat_member_display*
     dst->protocol_state = src[276];
     dst->protocol_local = (uint16_t)src[277] | ((uint16_t)src[278] << 8);
     dst->protocol_remote = (uint16_t)src[279] | ((uint16_t)src[280] << 8);
+    dst->client_type = src[CHAT_MEMBER_CLIENT_TYPE_OFF];
     dst->online   = src[0];
     dst->is_self  = src[1];
     dst->flags    = src[2];
@@ -129,7 +131,7 @@ int chat_member_apply_live(struct UTUN_INSTANCE* inst, const char* ch_id, struct
             m->online = 1;
         }
     }
-    if (m->is_self) m->online = 1;
+    if (m->is_self) { m->online = 1; m->client_type = inst->client_type; }
     if (m->flags & CHAT_MEMBER_FLAG_DELETED) m->online = 0;
     if (!m->online) m->flags &= ~(CHAT_MEMBER_FLAG_PHONE_KNOWN | CHAT_MEMBER_FLAG_PHONE_BUSY);
     return 0;

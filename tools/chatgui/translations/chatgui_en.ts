@@ -3,6 +3,69 @@
 <TS version="2.1" language="en_US" sourcelanguage="en_US">
 <context>
     <name>ChatGui</name>
+    <message><source>Only verified members can post.</source><translation>Only verified members can post.</translation></message>
+    <message><source>You are not a member of this group.</source><translation>You are not a member of this group.</translation></message>
+    <message><source>Waiting for membership confirmation…</source><translation>Waiting for membership confirmation…</translation></message>
+    <message><source>Confirm your recovered actions to post.</source><translation>Confirm your recovered actions to post.</translation></message>
+    <message><source>You do not have permission to post in this group.</source><translation>You do not have permission to post in this group.</translation></message>
+    <message><source>Write permission is unavailable.</source><translation>Write permission is unavailable.</translation></message>
+    <message><source>Checking write permission…</source><translation>Checking write permission…</translation></message>
+    <message><source>Who may post, react and vote</source><translation>Who may post, react and vote</translation></message>
+    <message><source>Verified members only</source><translation>Verified members only</translation></message>
+    <message><source>Owner and moderators with invitation permission</source><translation>Owner and moderators with invitation permission</translation></message>
+    <message><source>Also verified members</source><translation>Also verified members</translation></message>
+    <message><source>Edit as moderator</source><translation>Edit as moderator</translation></message>
+    <message><source>Editing as moderator</source><translation>Editing as moderator</translation></message>
+    <message><source>Delete as moderator</source><translation>Delete as moderator</translation></message>
+    <message><source>Delete this message for everyone in the group?</source><translation>Delete this message for everyone in the group?</translation></message>
+    <message><source>Could not delete message. It may have changed.</source><translation>Could not delete message. It may have changed.</translation></message>
+    <message><source>Group permissions</source><translation>Group permissions</translation></message>
+    <message><source>Only verified members can post, react and vote</source><translation>Only verified members can post, react and vote</translation></message>
+    <message><source>Allow members to edit their own messages</source><translation>Allow members to edit their own messages</translation></message>
+    <message><source>Allow members to delete their own messages</source><translation>Allow members to delete their own messages</translation></message>
+    <message><source>The group changed. Review the refreshed permissions and apply again.</source><translation>The group changed. Review the refreshed permissions and apply again.</translation></message>
+    <message><source>Group permissions saved.</source><translation>Group permissions saved.</translation></message>
+    <message><source>Could not save group permissions.</source><translation>Could not save group permissions.</translation></message>
+    <message>
+        <source>Invite members</source>
+        <translation>Invite members</translation>
+    </message>
+    <message>
+        <source>Exclude members</source>
+        <translation>Exclude members</translation>
+    </message>
+    <message>
+        <source>Verify members</source>
+        <translation>Verify members</translation>
+    </message>
+    <message>
+        <source>Manage infrastructure roles</source>
+        <translation>Manage infrastructure roles</translation>
+    </message>
+    <message>
+        <source>Grant admin rights</source>
+        <translation>Grant admin rights</translation>
+    </message>
+    <message>
+        <source>Revoke admin rights</source>
+        <translation>Revoke admin rights</translation>
+    </message>
+    <message>
+        <source>Edit others’ messages</source>
+        <translation>Edit others’ messages</translation>
+    </message>
+    <message>
+        <source>Delete others’ messages</source>
+        <translation>Delete others’ messages</translation>
+    </message>
+    <message>
+        <source>Exclude from group</source>
+        <translation>Exclude from group</translation>
+    </message>
+    <message>
+        <source>Exclude %1 from the group? They will need a new invitation to return.</source>
+        <translation>Exclude %1 from the group? They will need a new invitation to return.</translation>
+    </message>
     <message><source>Cannot access the profile folder. Check its permissions and retry.</source><translation>Cannot access the profile folder. Check its permissions and retry.</translation></message>
     <message><source>Check access to the profile file and available disk space.
 %1</source><translation>Check access to the profile file and available disk space.
@@ -129,6 +192,8 @@ Type: %2</translation></message>
     <message><source>Who may invite members</source><translation>Who may invite members</translation></message>
     <message><source>Owner and administrators only</source><translation>Owner and administrators only</translation></message>
     <message><source>All group members</source><translation>All group members</translation></message>
+    <message><source>Administrators and verified members</source><translation>Administrators and verified members</translation></message>
+    <message><source>These permissions apply to new joins.</source><translation>These permissions apply to new joins.</translation></message>
     <message><source>When permissions are restricted, members whose invitation chain no longer qualifies leave the group at the next synchronization. Select members below to re-sign with the group key and keep them.</source><translation>When permissions are restricted, members whose invitation chain no longer qualifies leave the group at the next synchronization. Select members below to re-sign with the group key and keep them.</translation></message>
     <message><source>The request timed out. Reopen settings to check the result.</source><translation>The request timed out. Reopen settings to check the result.</translation></message>
     <message><source>Membership changed. Review the refreshed list and apply again.</source><translation>Membership changed. Review the refreshed list and apply again.</translation></message>
@@ -277,10 +342,14 @@ Type: %2</translation></message>
     <message><source>Subscriber is on a phone call</source><translation>Subscriber is on a phone call</translation></message>
     <message><source>Call anyway</source><translation>Call anyway</translation></message>
     <message><source>Phone status unknown</source><translation>Phone status unknown</translation></message>
+    <message><source>Phone</source><translation>Phone</translation></message>
+    <message><source>Desktop</source><translation>Desktop</translation></message>
     <message><source>Busy on a call</source><translation>Busy on a call</translation></message>
     <message><source>Phone is free</source><translation>Phone is free</translation></message>
     <message><source>Call by radio</source><translation>Call by radio</translation></message>
     <message><source>Radio call</source><translation>Radio call</translation></message>
+    <message><source>Unknown member</source><translation>Unknown member</translation></message>
+    <message><source>Unknown group</source><translation>Unknown group</translation></message>
     <message><source>Radio call declined</source><translation>Radio call declined</translation></message>
     <message><source>Subscriber is busy</source><translation>Subscriber is busy</translation></message>
     <message><source>Subscriber is unavailable</source><translation>Subscriber is unavailable</translation></message>
@@ -451,7 +520,6 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Automatic</source><translation>Automatic</translation></message>
     <message><source>Camera</source><translation>Camera</translation></message>
     <message><source>Screen</source><translation>Screen</translation></message>
-    <message><source>Window</source><translation>Window</translation></message>
     <message><source>Screen (system selection)</source><translation>Screen (system selection)</translation></message>
     <message><source>Rotation</source><translation>Rotation</translation></message>
     <message><source>The red edge marks the top for viewers</source><translation>The red edge marks the top for viewers</translation></message>
@@ -515,6 +583,11 @@ ACK, all connections, last second: %4</translation></message>
     <message><source>Stream video conversion failed</source><translation>Stream video conversion failed</translation></message>
     <message><source>Options</source><translation>Options</translation></message>
     <message><source>Group files</source><translation>Group files</translation></message>
+    <message><source>Leave group</source><translation>Leave group</translation></message>
+    <message><source>Leave this group? A new invitation will be required to rejoin. Local history will be kept.</source><translation>Leave this group? A new invitation will be required to rejoin. Local history will be kept.</translation></message>
+    <message><source>Waiting for a group member to confirm your departure.</source><translation>Waiting for a group member to confirm your departure.</translation></message>
+    <message><source>You left the group.</source><translation>You left the group.</translation></message>
+    <message><source>Could not leave the group.</source><translation>Could not leave the group.</translation></message>
     <message><source>My files</source><translation>My files</translation></message>
     <message><source>Invite by node link</source><translation>Invite by node link</translation></message>
     <message>
@@ -1442,6 +1515,7 @@ Buffer drops: %7 · Underruns: %8</translation>
         <source>Failed to apply radio settings. Check that the core and configuration file are available; see the radio log for details.</source>
         <translation>Failed to apply radio settings. Check that the core and configuration file are available; see the radio log for details.</translation>
     </message>
+    <message><source>Could not create a link through this node. “Hide my sockets” is enabled in Network settings.</source><translation>Could not create a link through this node. “Hide my sockets” is enabled in Network settings.</translation></message>
     <message>
         <location filename="../src/invitedialog.cpp" line="+157"/>
         <source>Failed to build the link (see log)</source>
@@ -2815,6 +2889,7 @@ Directories: %5</translation>
     <message><source>Your answer</source><translation>Your answer</translation></message>
     <message><source>Vote / results</source><translation>Vote / results</translation></message>
     <message><source>Withdraw vote</source><translation>Withdraw vote</translation></message>
+    <message><source>More answers</source><translation>More answers</translation></message>
     <message><source>Participants</source><translation>Participants</translation></message>
     <message><source>React</source><translation>React</translation></message>
     <message><source>Clear reactions</source><translation>Clear reactions</translation></message>
@@ -3396,6 +3471,74 @@ See log:
         <source>No video frames were recorded</source>
         <translation>No video frames were recorded</translation>
     </message>
+    <message>
+        <source>This key was blocked because you did not recognize recovered actions.</source>
+        <translation>This key was blocked because you did not recognize recovered actions.</translation>
+    </message>
+    <message>
+        <source>Recovered actions</source>
+        <translation>Recovered actions</translation>
+    </message>
+    <message>
+        <source>Could not save your decision. Try again.</source>
+        <translation>Could not save your decision. Try again.</translation>
+    </message>
+    <message>
+        <source>Your key is blocked. Restart the app to create a new key.</source>
+        <translation>Your key is blocked. Restart the app to create a new key.</translation>
+    </message>
+    <message>
+        <source>Actions from your key were recovered in %1. This can happen after restoring an older copy of the database. Are these your actions?</source>
+        <translation>Actions from your key were recovered in %1. This can happen after restoring an older copy of the database. Are these your actions?</translation>
+    </message>
+    <message>
+        <source>Sent a message</source>
+        <translation>Sent a message</translation>
+    </message>
+    <message>
+        <source>Sent an attachment</source>
+        <translation>Sent an attachment</translation>
+    </message>
+    <message>
+        <source>Edited a message</source>
+        <translation>Edited a message</translation>
+    </message>
+    <message>
+        <source>Deleted a message</source>
+        <translation>Deleted a message</translation>
+    </message>
+    <message>
+        <source>Created a poll</source>
+        <translation>Created a poll</translation>
+    </message>
+    <message>
+        <source>Voted in a poll</source>
+        <translation>Voted in a poll</translation>
+    </message>
+    <message>
+        <source>Removed a vote</source>
+        <translation>Removed a vote</translation>
+    </message>
+    <message>
+        <source>Reacted to a message</source>
+        <translation>Reacted to a message</translation>
+    </message>
+    <message>
+        <source>Removed a reaction</source>
+        <translation>Removed a reaction</translation>
+    </message>
+    <message>
+        <source>Recorded a group invitation</source>
+        <translation>Recorded a group invitation</translation>
+    </message>
+    <message>
+        <source>These are my actions</source>
+        <translation>These are my actions</translation>
+    </message>
+    <message>
+        <source>Block this key</source>
+        <translation>Block this key</translation>
+    </message>
 </context>
 <context>
     <name>DevgroupDialog</name>
@@ -3435,5 +3578,80 @@ See log:
     <message><source>Accepting will end stream playback and open the radio channel.</source><translation>Accepting will end stream playback and open the radio channel.</translation></message>
     <message><source>Your broadcast will continue.</source><translation>Your broadcast will continue.</translation></message>
     <message><source>At least %1 s behind live. Waiting to catch up.</source><translation>At least %1 s behind live. Waiting to catch up.</translation></message>
+</context>
+<context>
+    <name>BlockchainWindow</name>
+    <message><source>Group blockchain</source><translation>Group blockchain</translation></message>
+    <message><source>Member blockchain</source><translation>Member blockchain</translation></message>
+    <message><source>Group key</source><translation>Group key</translation></message>
+    <message><source>Group created</source><translation>Group created</translation></message>
+    <message><source>Transaction started</source><translation>Transaction started</translation></message>
+    <message><source>Transaction ended</source><translation>Transaction ended</translation></message>
+    <message><source>Member joined</source><translation>Member joined</translation></message>
+    <message><source>Member left</source><translation>Member left</translation></message>
+    <message><source>Member removed</source><translation>Member removed</translation></message>
+    <message><source>Violation recorded</source><translation>Violation recorded</translation></message>
+    <message><source>Member properties changed</source><translation>Member properties changed</translation></message>
+    <message><source>Admin rights changed</source><translation>Admin rights changed</translation></message>
+    <message><source>Group policy changed</source><translation>Group policy changed</translation></message>
+    <message><source>Group details changed</source><translation>Group details changed</translation></message>
+    <message><source>Group avatar changed</source><translation>Group avatar changed</translation></message>
+    <message><source>Message edited by admin</source><translation>Message edited by admin</translation></message>
+    <message><source>Message removed by admin</source><translation>Message removed by admin</translation></message>
+    <message><source>Member rights boundary set</source><translation>Member rights boundary set</translation></message>
+    <message><source>Action carried over</source><translation>Action carried over</translation></message>
+    <message><source>Unknown action</source><translation>Unknown action</translation></message>
+    <message><source>Transaction #%1</source><translation>Transaction #%1</translation></message>
+    <message><source>Transaction boundaries</source><translation>Transaction boundaries</translation></message>
+    <message><source>Signed time (µs)</source><translation>Signed time (µs)</translation></message>
+    <message><source>Signer</source><translation>Signer</translation></message>
+    <message><source>Subject</source><translation>Subject</translation></message>
+    <message><source>Previous record and signature</source><translation>Previous record and signature</translation></message>
+    <message><source>Member chain boundary</source><translation>Member chain boundary</translation></message>
+    <message><source>Proof</source><translation>Proof</translation></message>
+    <message><source>%1 · first invalid record #%2</source><translation>%1 · first invalid record #%2</translation></message>
+    <message><source>Signature</source><translation>Signature</translation></message>
+    <message><source>Original record</source><translation>Original record</translation></message>
+    <message><source>Original predecessor</source><translation>Original predecessor</translation></message>
+    <message><source>Original signed JSON</source><translation>Original signed JSON</translation></message>
+    <message><source>Signed JSON</source><translation>Signed JSON</translation></message>
+    <message><source>Invitation recorded</source><translation>Invitation recorded</translation></message>
+    <message><source>Inviter: %1</source><translation>Inviter: %1</translation></message>
+    <message><source>Reaction set</source><translation>Reaction set</translation></message>
+    <message><source>Reaction removed</source><translation>Reaction removed</translation></message>
+    <message><source>Vote cast</source><translation>Vote cast</translation></message>
+    <message><source>Vote withdrawn</source><translation>Vote withdrawn</translation></message>
+    <message><source>Message deleted</source><translation>Message deleted</translation></message>
+    <message><source>Poll created</source><translation>Poll created</translation></message>
+    <message><source>Message edited</source><translation>Message edited</translation></message>
+    <message><source>Message sent</source><translation>Message sent</translation></message>
+    <message><source>Attachment sent</source><translation>Attachment sent</translation></message>
+    <message><source>Outside valid prefix</source><translation>Outside valid prefix</translation></message>
+    <message><source>Block hash</source><translation>Block hash</translation></message>
+    <message><source>Previous block hash</source><translation>Previous block hash</translation></message>
+    <message><source>Object ID</source><translation>Object ID</translation></message>
+    <message><source>Permission grant</source><translation>Permission grant</translation></message>
+    <message><source>Signed payload (hex)</source><translation>Signed payload (hex)</translation></message>
+    <message><source>Fork</source><translation>Fork</translation></message>
+    <message><source>Timestamp violation</source><translation>Timestamp violation</translation></message>
+    <message><source>Proof in group blockchain</source><translation>Proof in group blockchain</translation></message>
+    <message><source>Unknown proof</source><translation>Unknown proof</translation></message>
+    <message><source>Time</source><translation>Time</translation></message>
+    <message><source>Action</source><translation>Action</translation></message>
+    <message><source>Summary</source><translation>Summary</translation></message>
+    <message><source>Go to record</source><translation>Go to record</translation></message>
+    <message><source>Open member blockchain</source><translation>Open member blockchain</translation></message>
+    <message><source>Refresh</source><translation>Refresh</translation></message>
+    <message><source>Record number</source><translation>Record number</translation></message>
+    <message><source>Select a record to see its details.</source><translation>Select a record to see its details.</translation></message>
+    <message><source>Loading records…</source><translation>Loading records…</translation></message>
+    <message><source>Showing local history through #%1</source><translation>Showing local history through #%1</translation></message>
+    <message><source>No records saved locally.</source><translation>No records saved locally.</translation></message>
+    <message><source>Loading record…</source><translation>Loading record…</translation></message>
+    <message><source>Could not read the record.</source><translation>Could not read the record.</translation></message>
+    <message><source>Enter a record number from 1 to %1.</source><translation>Enter a record number from 1 to %1.</translation></message>
+    <message><source>Refresh to continue.</source><translation>Refresh to continue.</translation></message>
+    <message><source>Blockchain changed. Refresh to continue.</source><translation>Blockchain changed. Refresh to continue.</translation></message>
+    <message><source>Could not read the blockchain.</source><translation>Could not read the blockchain.</translation></message>
 </context>
 </TS>

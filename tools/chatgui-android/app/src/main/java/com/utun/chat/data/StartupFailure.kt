@@ -1,7 +1,7 @@
 package com.utun.chat.data
 
 /** Код native-отказа. KEY_SAVED используется локально после подтверждённой замены файла. */
-enum class StartupIssue { ERROR, DATABASE, INVALID_KEY, KEY_ACCESS, KEY_SAVED }
+enum class StartupIssue { ERROR, DATABASE, INVALID_KEY, KEY_ACCESS, KEY_SAVED, COMPROMISED_KEY }
 
 data class StartupFailure(
     val message: String,
@@ -13,6 +13,7 @@ data class StartupFailure(
     val fromSettings: Boolean = false,
 ) {
     val canRecreate get() = issue == StartupIssue.DATABASE && directory.isNotBlank()
+    val canReplaceKey get() = issue == StartupIssue.INVALID_KEY || issue == StartupIssue.COMPROMISED_KEY
 
     companion object {
         /** Main: резервировать одну операцию для диалога/настроек до первой точки приостановки. */
@@ -30,13 +31,15 @@ data class StartupFailure(
                 1 -> StartupIssue.DATABASE
                 2 -> StartupIssue.INVALID_KEY
                 3 -> StartupIssue.KEY_ACCESS
+                4 -> StartupIssue.COMPROMISED_KEY
                 else -> return null
             }
             val size = (data[1].toInt() and 255) or ((data[2].toInt() and 255) shl 8)
             if (size > data.size - 4) return null
             val directory = data.decodeToString(3, 3 + size)
             val message = data.decodeToString(3 + size, data.size)
-            if ('\u0000' in directory || message.isBlank() || (kind == StartupIssue.INVALID_KEY && directory.isBlank())) return null
+            if ('\u0000' in directory || message.isBlank() ||
+                ((kind == StartupIssue.INVALID_KEY || kind == StartupIssue.COMPROMISED_KEY) && directory.isBlank())) return null
             return StartupFailure(message, directory, kind)
         }
     }

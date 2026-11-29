@@ -61,7 +61,7 @@ void* __wrap_uasync_set_timeout(struct UASYNC* ua, int delay, void* arg, timeout
 static enum operation operation(const char* query) {
     if (!query) return NO_OPERATION;
     static const char* prefixes[] = {NULL, "SELECT crypto_id,cipher_hash,key FROM attachment_keys WHERE",
-        "SELECT 1 FROM msg_",
+        "SELECT 1 FROM chat_messages",
         "SELECT incoming,state FROM attachment_key_requests WHERE", "INSERT INTO attachment_key_requests(",
         "INSERT INTO attachment_key_outbox(", "SELECT channel,message_id,crypto_id,author,key,cipher_hash,cipher_path,plain_path",
         "SELECT 1 FROM attachment_keys a WHERE", "SELECT channel,message_id,peer,command FROM attachment_key_outbox",
@@ -300,6 +300,7 @@ static void setup(struct fixture* f) {
 
     assert(topo_node_sqlite_channel_get(f->inst->topo_sqlite_db, f->channel, NULL, 0, NULL, x, ed, NULL) == 0);
     assert(topo_node_sqlite_channel_get_priv(f->inst->topo_sqlite_db, f->channel, private_key) == 0);
+    assert(!test_admin_admit_member(f->inst->topo_sqlite_db, f->channel, private_key, peer_ed, seed, 1));
     assert(member_sync_build_join_msg(x, ed, peer_ed, peer.public_key, body, sizeof(body)) == MEMBER_JOIN_MSG_SIZE);
     assert(sc_ed25519_sign(seed, body, sizeof(body), join) == SC_OK);
     assert(member_sync_sign_join(private_key, f->channel, NULL, peer.public_key, peer_ed, TEST_JOIN_ID(x, ed, peer_ed, peer.public_key), 1, certificate) == 0);

@@ -23,7 +23,7 @@ const char* db_schema_last_error(void);
 int db_schema_is_incompatible(void);
 void db_schema_clear_error(void);
 /* Создать отсутствующую таблицу либо проверить существующую; 0/-1.
- * name — имя из каталога или peers_/msg_/archive_msg_/feedback_ с числовым ID.
+ * name — имя из каталога или peers_ с числовым ID.
  * Для автономных тестовых моделей type задаёт шаблон: peers, messages, feedback;
  * NULL выбирает описание по name. Внешняя транзакция принадлежит вызывающему. */
 int db_schema_table(sqlite3* db, const char* name, const char* type);
@@ -36,7 +36,6 @@ int db_schema_table_ex(sqlite3* db, const char* name, const char* type);
 int db_schema_exists(sqlite3* db, const char* name);
 /* Атомарно проверить/создать сетевую историю, локальный архив и представление GUI.
  * table — имя истории; 0/-1, без переноса или удаления существующих записей. */
-int db_schema_history(sqlite3* db, const char* table);
 /* Создать/проверить каталог объектов/ссылок и обе сетевые views. released сохраняет свидетельство прежней публикации.
  * Вызывать в SQL-owner после media_files; 0/-1 с диагностикой, транзакция принадлежит caller. */
 int db_schema_attachment_views(sqlite3* db);

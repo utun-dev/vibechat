@@ -45,7 +45,7 @@ static __thread struct fixture* active;
 
 static enum operation operation(const char* query) {
     if (!query) return NO_OPERATION;
-    static const char* prefixes[] = {NULL, "SELECT 1 FROM msg_", "UPDATE attachment_key_requests SET state=?",
+    static const char* prefixes[] = {NULL, "SELECT 1 FROM chat_messages", "UPDATE attachment_key_requests SET state=?",
         "INSERT INTO attachment_key_outbox("};
     for (enum operation op = AUTHOR; op <= OUTBOX; op++)
         if (!strncmp(query, prefixes[op], strlen(prefixes[op]))) return op;
@@ -208,6 +208,7 @@ static void setup(struct fixture* f) {
 
     assert(topo_node_sqlite_channel_get(f->inst->topo_sqlite_db, f->channel, NULL, 0, NULL, channel_x, channel_ed, NULL) == 0);
     assert(topo_node_sqlite_channel_get_priv(f->inst->topo_sqlite_db, f->channel, channel_priv) == 0);
+    assert(!test_admin_admit_member(f->inst->topo_sqlite_db, f->channel, channel_priv, peer_ed, peer_seed, 1));
     assert(member_sync_build_join_msg(channel_x, channel_ed, peer_ed, peer.public_key, body, sizeof(body)) == MEMBER_JOIN_MSG_SIZE);
     assert(sc_ed25519_sign(peer_seed, body, sizeof(body), join) == SC_OK);
     assert(member_sync_sign_join(channel_priv, f->channel, NULL, peer.public_key, peer_ed,

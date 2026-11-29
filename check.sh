@@ -12,7 +12,7 @@ TMO=$(( LAST + 30 ))
 
 TMP=$(mktemp)
 echo "[INFO] building the core and test programs before running tests"
-bash ./build.sh --no-gui -j4 check-build > "$TMP" 2>&1 || {
+bash ./build.sh -j4 check-build > "$TMP" 2>&1 || {
     tail -40 "$TMP"; rm -f "$TMP"
     echo "ERROR: test preparation failed; tests were not started" >&2
     exit 1

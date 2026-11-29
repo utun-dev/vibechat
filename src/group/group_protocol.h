@@ -1,7 +1,7 @@
 /* Общая группа выбирает протокол по неизменяемым подписанным опциям.
  * Подготовка группы, MEMBERS/JOIN и роли не зависят от наличия истории чата.
  * Runtime-вызовы только в uasync; функция с sqlite3 допускает DB worker.
- * Методы freeze/archive работают в транзакции caller;
+ * Методы seal работают в транзакции caller;
  * committed/peer_ready вызываются после commit, callbacks могут удалить группу.
  * inst заимствован, group — публичный Ed25519 группы в строчном HEX. В БД тип остаётся текстом chat/kanban;
  * enum нужен только для выбора обработчика в памяти. */
@@ -37,11 +37,6 @@ int group_protocol_schema(struct UTUN_INSTANCE* inst, const char* group);
 /* После commit подготовить runtime и запомнить подтверждённый протокол в TOPO_GROUP; 0/-1.
  * UNKNOWN может стать CHAT/KANBAN; уже известный тип не меняется. Повтор допустим. */
 int group_protocol_prepare(struct UTUN_INSTANCE* inst, const char* group);
-/* SQL/worker в транзакции MEMBERS: пересчитать допустимый контент CHAT по журналу и срезам.
- * self — локальный ID;1=есть проекции,0=пусто,отрицательный SQLite-код требует rollback. */
-int group_protocol_archive(struct sqlite3* db, uint64_t self, const char* group);
-/* После commit пересчёта уведомить модели/интерфейсы; SQL не выполняется. */
-void group_protocol_archived(struct UTUN_INSTANCE* inst, const char* group);
 /* После commit MEMBERS обновить производные данные/обмен соответствующего протокола; ошибки логируются. */
 void group_protocol_members_changed(struct UTUN_INSTANCE* inst, const char* group);
 /* READY существующей группы: начать обмен содержимым с peer по подготовленному типу, без SQL выбора типа. */

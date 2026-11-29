@@ -24,7 +24,7 @@ void* __wrap_u_malloc_impl(uint32_t size, const char* location) {
 
 static int query_matches(const char* sql) {
     const char* prefix[] = {"SELECT json_valid(?1)", "SELECT json_type(?1,?2),json_extract(?1,?2)",
-        "SELECT CASE WHEN json_valid", "SELECT author_ed,kind,ver,data FROM feedback_",
+        "SELECT json_extract(data,'$.ct')", "SELECT kind,option,count FROM chat_totals",
         "SELECT type,value FROM json_each(?1,?2)", "SELECT type,value FROM json_each(?1,'$.options')"};
     return !strncmp(sql, prefix[query], strlen(prefix[query]));
 }
@@ -97,7 +97,7 @@ static char* command(struct UTUN_INSTANCE* inst, const char* text, int expected)
 }
 
 static int message_count(struct UTUN_INSTANCE* inst, const char* channel) {
-    char sql[128]; snprintf(sql, sizeof(sql), "SELECT count(*) FROM msg_%s", channel); sqlite3_stmt* st = NULL;
+    char sql[128]; snprintf(sql, sizeof(sql), "SELECT count(*) FROM chat_messages WHERE group_id=x'%s'", channel); sqlite3_stmt* st = NULL;
     assert(sqlite3_prepare_v2(inst->topo_sqlite_db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
     int count = sqlite3_column_int(st, 0); assert(sqlite3_finalize(st) == SQLITE_OK); return count;
 }
@@ -124,14 +124,14 @@ static void sql_faults(struct UTUN_INSTANCE* inst, const char* channel, const ch
                     fault_bind = bind; fault = point; char* result = NULL;
                     const char* request = operation == P_CHOICES ? vote : operation == P_OPTIONS ? create : react;
                     if (operation == P_SNAPSHOT) {
-                        assert(chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message, 0, &result) < 0 && !result);
+                        assert(chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message, &result) < 0 && !result);
                     } else { result = command(inst, request, -1); u_free(result); }
                     assert(fault == P_NONE && !fault_statement && changed_events == events && message_count(inst, channel) == messages);
                     assert(!merkle_sync_read_hash(inst, MT_DATA_CHAT_LOG, channel, 0, 0, after) && !memcmp(before, after, 32));
                     assert(chat_feedback_get(inst->topo_sqlite_db, channel, message, inst->my_ed25519_pubkey, CHAT_FEEDBACK_REACTION, &actual) == 1);
                     assert(actual.ver == saved.ver && actual.data_len == saved.data_len && !memcmp(actual.data, saved.data, saved.data_len));
                     assert(!memcmp(actual.signature, saved.signature, 64));
-                    if (operation == P_SNAPSHOT) assert(!chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message, 0, &result) && result);
+                    if (operation == P_SNAPSHOT) assert(!chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message, &result) && result);
                     else result = command(inst, request, 0);
                     u_free(result); cases++;
                 }
@@ -275,9 +275,9 @@ int main(void) {
     assert(json_number(db, result, "$.poll.options[0].percent") == 100 && json_number(db, result, "$.poll.options[1].percent") == 100);
     u_free(result);
     /* Исходное сообщение временно отсутствует: ответ остаётся в Merkle, но не считается. */
-    char sql[512]; snprintf(sql, sizeof(sql), "CREATE TEMP TABLE poll_backup AS SELECT * FROM msg_%s", channel);
+    char sql[512]; snprintf(sql, sizeof(sql), "CREATE TEMP TABLE poll_backup AS SELECT * FROM chat_messages WHERE group_id=x'%s'", channel);
     assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
-    snprintf(sql, sizeof(sql), "DELETE FROM msg_%s WHERE message_id=?", channel);
+    snprintf(sql, sizeof(sql), "DELETE FROM chat_messages WHERE group_id=x'%s' AND message_id=?", channel);
     assert(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK);
     sqlite3_bind_blob(st, 1, message_id, 32, SQLITE_STATIC); assert(sqlite3_step(st) == SQLITE_DONE); sqlite3_finalize(st);
     struct chat_feedback_record answer;
@@ -289,15 +289,21 @@ int main(void) {
     assert(!sqlite3_exec(db,"COMMIT /* poll journal fixture */",NULL,NULL,NULL));
     assert(chat_log_feedback_check(db,channel,&answer)==1);
     /* Replay знает исходный блок; удаляем только cache для проверки UI pending, затем восстанавливаем его. */
-    snprintf(sql,sizeof(sql),"DELETE FROM msg_%s WHERE message_id=?",channel);
+    snprintf(sql,sizeof(sql),"DELETE FROM chat_messages WHERE group_id=x'%s' AND message_id=?",channel);
     assert(!sqlite3_prepare_v2(db,sql,-1,&st,NULL)); sqlite3_bind_blob(st,1,message_id,32,SQLITE_STATIC);
     assert(sqlite3_step(st)==SQLITE_DONE && !sqlite3_finalize(st));
-    assert(chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message_id, 0, &result) == 0 && json_number(db, result, "$.pending") == 1);
+    assert(chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message_id, &result) == 0 && json_number(db, result, "$.pending") == 1);
     u_free(result);
-    snprintf(sql, sizeof(sql), "INSERT OR IGNORE INTO msg_%s SELECT * FROM poll_backup", channel);
-    assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK); chat_feedback_check_message(inst, channel, message_id);
-    assert(chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message_id, 0, &result) == 0 && json_number(db, result, "$.pending") == 0);
-    assert(json_number(db, result, "$.poll.voters") == 1 && json_number(db, result, "$.poll.ver") == (sqlite3_int64)answer.ver); u_free(result);
+    strcpy(sql, "INSERT OR IGNORE INTO chat_messages SELECT * FROM poll_backup");
+    assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+    assert(chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message_id, &result) == 0 && json_number(db, result, "$.pending") == 0);
+    assert(json_number(db, result, "$.poll.voters") == 1 && json_number(db, result, "$.poll.ver") < (sqlite3_int64)answer.ver); u_free(result);
+    assert(!sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL));
+    assert(!chat_log_rebuild(db, channel));
+    assert(!sqlite3_exec(db, "COMMIT", NULL, NULL, NULL));
+    assert(!chat_feedback_snapshot(db, inst->my_ed25519_pubkey, channel, message_id, &result));
+    assert(json_number(db, result, "$.poll.ver") == (sqlite3_int64)answer.ver);
+    u_free(result);
     /* Неверный подписанный ответ синхронизируется, но исключается из результатов. */
     struct chat_poll_answer wrong = { .count = 1, .choices = {7} };
     answer.data_len = chat_answer_encode(&wrong, answer.data, sizeof(answer.data)); answer.ver++;
@@ -305,7 +311,7 @@ int main(void) {
     assert(!chat_log_feedback(db,&witness,channel,&answer,NULL));
     assert(!sqlite3_exec(db,"COMMIT /* poll journal fixture */",NULL,NULL,NULL));
     assert(chat_log_feedback_check(db,channel,&answer)==1);
-    assert(chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message_id, 0, &result) == 0 && json_number(db, result, "$.poll.voters") == 0);
+    assert(chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, message_id, &result) == 0 && json_number(db, result, "$.poll.voters") == 1);
     u_free(result);
     char listing[16384]; size_t len;
     assert(chat_core_get_messages_json(inst, channel, 20, 0, listing, sizeof(listing), &len) == 0 && strstr(listing, id));

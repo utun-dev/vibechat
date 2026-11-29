@@ -19,6 +19,7 @@
 #include <cstring>
 extern "C" {
 #include "chat/group_policy.h"
+#include "group/admin_state.h"
 #include "chat/group_info.h"
 #include "member_files/protocol.h"
 #include "mem.h"
@@ -26,6 +27,8 @@ extern "C" {
 }
 
 static QString text(const char* s) { return QCoreApplication::translate("ChatGui", s); }
+static const char* legacyExplanation =
+    "When permissions are restricted, members whose invitation chain no longer qualifies leave the group at the next synchronization. Select members below to re-sign with the group key and keep them.";
 class GroupPolicyDialog;
 static QHash<quint64, QPointer<GroupPolicyDialog>> requests;
 static quint64 sequence = 0;
@@ -33,20 +36,30 @@ static quint64 sequence = 0;
 class GroupPolicyDialog : public QDialog {
 public:
     GroupPolicyDialog(const QString& channel, QWidget* parent) : QDialog(parent), channel(channel) {
-        setWindowTitle(text("Who may invite members")); resize(530, 440);
+        setWindowTitle(text("Group permissions")); resize(530, 440);
         auto* layout = new QVBoxLayout(this);
+        layout->addWidget(new QLabel(text("Who may invite members"), this));
         mode = new QComboBox(this);
         mode->addItem(text("Owner and administrators only"), 0); mode->addItem(text("All group members"), 1);
         layout->addWidget(mode);
-        auto* explanation = new QLabel(text("When permissions are restricted, members whose invitation chain no longer qualifies leave the group at the next synchronization. Select members below to re-sign with the group key and keep them."), this);
+        explanation = new QLabel(text(legacyExplanation), this);
         explanation->setWordWrap(true); layout->addWidget(explanation);
+        verifiedWrite = new QCheckBox(text("Only verified members can post, react and vote"), this);
+        editOwn = new QCheckBox(text("Allow members to edit their own messages"), this);
+        deleteOwn = new QCheckBox(text("Allow members to delete their own messages"), this);
+        for (auto* option : {verifiedWrite, editOwn, deleteOwn}) {
+            option->hide(); layout->addWidget(option);
+            connect(option, &QCheckBox::toggled, this, [this] { if (loaded) setBusy(pending != 0); });
+        }
         members = new QListWidget(this); layout->addWidget(members, 1);
         status = new QLabel(this); status->setWordWrap(true); status->setTextFormat(Qt::PlainText); layout->addWidget(status);
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Close, this);
         apply = buttons->button(QDialogButtonBox::Apply); layout->addWidget(buttons);
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
         connect(apply, &QPushButton::clicked, this, [this] { request(true); });
-        connect(mode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { if (loaded) request(false); });
+        connect(mode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+            if (loaded) { if (journal) setBusy(pending != 0); else request(false); }
+        });
         timer.setSingleShot(true); timer.setInterval(15000);
         connect(&timer, &QTimer::timeout, this, [this] {
             requests.remove(pending); pending = 0; token.clear(); setBusy(false);
@@ -64,17 +77,28 @@ public:
         if (error.error != QJsonParseError::NoError || !data.value("ok").toBool()) {
             token.clear(); setBusy(false);
             const auto reason = data.value("error").toString();
-            status->setText(reason == "conflict" ? text("Membership changed. Review the refreshed list and apply again.") :
-                reason == "sync_pending" ? text("Membership is synchronizing. Try again after synchronization.") : text("Could not change invitation permissions."));
+            status->setText(reason == "conflict" ? text("The group changed. Review the refreshed permissions and apply again.") :
+                reason == "sync_pending" ? text("Membership is synchronizing. Try again after synchronization.") : text("Could not save group permissions."));
             if (reason == "conflict") { conflict = true; request(false); }
             return;
         }
         canEdit = data.value("can_edit").toBool(); current = data.value("all_members").toBool();
-        if (!loaded || data.value("applied").toBool()) {
-            loaded = false; mode->setCurrentIndex(current ? 1 : 0); loaded = true;
+        journal = data.value("journal").toBool();
+        currentFlags = unsigned(data.value("chat_flags").toInt());
+        mode->setItemText(1, text(journal ? "Administrators and verified members" : "All group members"));
+        explanation->setText(text(journal ? "These permissions apply to new joins." : legacyExplanation));
+        members->setVisible(!journal);
+        for (auto* option : {verifiedWrite, editOwn, deleteOwn}) option->setVisible(journal);
+        if (!loaded || data.value("applied").toBool() || (conflict && journal)) {
+            loaded = false;
+            mode->setCurrentIndex(current ? 1 : 0);
+            verifiedWrite->setChecked(currentFlags & ADMIN_POLICY_VERIFIED_WRITE);
+            editOwn->setChecked(currentFlags & ADMIN_POLICY_EDIT_OWN);
+            deleteOwn->setChecked(currentFlags & ADMIN_POLICY_DELETE_OWN);
+            loaded = true;
         }
         token = data.value("token").toString(); members->clear();
-        if (mode->currentIndex() != int(current) && !mode->currentIndex()) {
+        if (!journal && mode->currentIndex() != int(current) && !mode->currentIndex()) {
             for (const auto& value : data.value("affected").toArray()) {
                 const auto member = value.toObject(); const auto node = member.value("node").toString();
                 auto* item = new QListWidgetItem(member.value("name").toString() + " (" + node + ")", members);
@@ -82,15 +106,21 @@ public:
                 item->setToolTip(text("Invited by: %1").arg(member.value("inviter").toString()));
             }
         }
-        status->setText(data.value("applied").toBool() ? text("Invitation permissions saved.") : conflict ?
-            text("Membership changed. Review the refreshed list and apply again.") : canEdit ?
-            text("Members affected: %1").arg(members->count()) : text("Only a superadministrator can change this setting."));
+        status->setText(data.value("applied").toBool() ? text("Group permissions saved.") : conflict ?
+            text("The group changed. Review the refreshed permissions and apply again.") : canEdit ?
+            (journal ? QString() : text("Members affected: %1").arg(members->count())) : text("Only a superadministrator can change this setting."));
         conflict = false; setBusy(false);
     }
 private:
+    unsigned chatFlags() const {
+        return (verifiedWrite->isChecked() ? ADMIN_POLICY_VERIFIED_WRITE : 0) |
+            (editOwn->isChecked() ? ADMIN_POLICY_EDIT_OWN : 0) | (deleteOwn->isChecked() ? ADMIN_POLICY_DELETE_OWN : 0);
+    }
     void setBusy(bool busy) {
         mode->setEnabled(!busy && canEdit); members->setEnabled(!busy && canEdit);
-        apply->setEnabled(!busy && canEdit && !token.isEmpty() && mode->currentIndex() != int(current));
+        for (auto* option : {verifiedWrite, editOwn, deleteOwn}) option->setEnabled(!busy && canEdit);
+        const bool changed = mode->currentIndex() != int(current) || (journal && chatFlags() != currentFlags);
+        apply->setEnabled(!busy && canEdit && token.size() == 64 && changed);
     }
     void request(bool save) {
         if (pending) return;
@@ -99,9 +129,10 @@ private:
             if (members->item(i)->checkState() == Qt::Checked) keep.append(members->item(i)->data(Qt::UserRole).toString());
         const QByteArray selection = QJsonDocument(keep).toJson(QJsonDocument::Compact);
         auto* q = static_cast<group_policy_request*>(u_calloc(1, sizeof(group_policy_request) + size_t(selection.size()) + 1));
-        if (!q) { status->setText(text("Could not change invitation permissions.")); return; }
+        if (!q) { status->setText(text("Could not save group permissions.")); return; }
         q->id = ++sequence; qstrncpy(q->group, channel.toLatin1().constData(), sizeof(q->group)); q->all_members = mode->currentIndex();
         if (save) { const auto t = token.toLatin1(); snprintf(q->token, sizeof(q->token), "%s", t.constData()); }
+        if (save && journal) { q->change_chat_flags = 1; q->chat_flags = chatFlags(); }
         memcpy(q->keep, selection.constData(), size_t(selection.size()));
         pending = q->id; requests.insert(pending, this); setBusy(true);
         if (gui_bridge_post_bound_fn(group_policy_gui_command, q, &q->inst)) {
@@ -111,8 +142,10 @@ private:
         timer.start();
     }
     QString channel, token;
-    QComboBox* mode; QListWidget* members; QLabel* status; QPushButton* apply;
-    QTimer timer; quint64 pending = 0; bool loaded = false, current = false, canEdit = false, conflict = false;
+    QComboBox* mode; QListWidget* members; QLabel *explanation, *status; QPushButton* apply;
+    QCheckBox *verifiedWrite, *editOwn, *deleteOwn;
+    unsigned currentFlags = 0;
+    QTimer timer; quint64 pending = 0; bool loaded = false, current = false, canEdit = false, conflict = false, journal = false;
 };
 
 void openGroupPolicyDialog(const QString& channel, QWidget* parent) {

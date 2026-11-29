@@ -75,7 +75,7 @@ private slots:
         QCOMPARE(ed25519, QByteArray(reinterpret_cast<const char*>(inst->my_ed25519_pubkey), 32));
         const auto reply = send("Answer", original); QCOMPARE(reply.size(), 32);
         QCOMPARE(db.getMessageByKey(channel, reply).replyTo, original);
-        const auto sql = QString("SELECT timestamp,data,author_signature,nonce,ver,edited_at,generation FROM msg_%1 WHERE message_id=?")
+        const auto sql = QString("SELECT timestamp,data,author_signature,nonce,ver,edited_at,generation FROM chat_history WHERE group_id=x'%1' AND message_id=?")
             .arg(channel).toUtf8();
         sqlite3_stmt* statement = nullptr;
         QCOMPARE(sqlite3_prepare_v2(inst->topo_sqlite_db, sql.constData(), -1, &statement, nullptr), SQLITE_OK);
@@ -182,11 +182,11 @@ private slots:
         const auto window = db.getMessages(channel, 200, original); QCOMPARE(window.size(), 200);
         bool found = false; for (const auto& row : window) found |= row.messageId == original; QVERIFY(found);
         const auto answer = send("Answer to old message", original); QCOMPARE(answer.size(), 32);
-        const auto sql = QString("CREATE TEMP TABLE saved_original AS SELECT * FROM msg_%1 WHERE message_id=x'%2';"
-                                "DELETE FROM msg_%1 WHERE message_id=x'%2'").arg(channel, QString::fromLatin1(original.toHex())).toUtf8();
+        const auto sql = QString("CREATE TEMP TABLE saved_original AS SELECT * FROM chat_messages WHERE group_id=x'%1' AND message_id=x'%2';"
+                                "DELETE FROM chat_messages WHERE group_id=x'%1' AND message_id=x'%2'").arg(channel, QString::fromLatin1(original.toHex())).toUtf8();
         QCOMPARE(sqlite3_exec(inst->topo_sqlite_db, sql.constData(), nullptr, nullptr, nullptr), SQLITE_OK);
         QCOMPARE(db.getMessageByKey(channel, answer).replyTo, original); QVERIFY(db.getMessageByKey(channel, original).messageId.isEmpty());
-        const auto restore = QString("INSERT INTO msg_%1 SELECT * FROM saved_original").arg(channel).toUtf8();
+        const auto restore = QByteArray("INSERT INTO chat_messages SELECT * FROM saved_original");
         QCOMPARE(sqlite3_exec(inst->topo_sqlite_db, restore.constData(), nullptr, nullptr, nullptr), SQLITE_OK);
         QCOMPARE(db.getMessageByKey(channel, original).messageId, original);
     }

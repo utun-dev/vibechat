@@ -98,6 +98,8 @@ int group_policy_member_keys(struct UTUN_INSTANCE* inst, const char* channel, ui
 /* Проверить допуск точной пары X25519/Ed25519; transport=1 разрешает старт MEMBERS для неудалённой строки.
  * При transport=0 требуется допуск. ed=NULL допустим только для поиска транспорта по X25519. 1/0, uasync. */
 int group_policy_member_key_allowed(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t key[32], const uint8_t ed[32], int transport);
+/* 1 после исключения или запрета, подтверждённого административным журналом. */
+int group_policy_journal_closed(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t x[32], const uint8_t ed[32]);
 /* Uasync: подписанная идентичность по Ed25519, независимо от текущего допуска. 1=подтверждена, 0=отсутствует. */
 /* Найти Ed25519 допущенного участника по полному X25519 в готовом снимке. 0 — найдено, иначе LOOKUP_MISSING/ERROR. */
 int group_policy_member_ed_by_x(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t x[32], uint8_t ed[32]);
@@ -172,6 +174,7 @@ int group_policy_preview_read(struct sqlite3* db, const char* channel, int all_m
 struct group_policy_mutation {
     const char *channel, *token, *keep; /* Frozen строки caller; token64 из preview, keep JSON. */
     int all_members; struct member_sync_write_context* context; /* Полная frozen идентичность/время автора WRITE. */
+    unsigned chat_flags; int change_chat_flags; /* ADMIN_POLICY_CONTENT. При change=0 права записи, правки и удаления сохраняются. */
     int status; uint64_t version; /* 0=успех,-1=семантический отказ,-2=устарел preview; staged версия. */
     char* json; struct group_policy_update* admission; /* Owned outputs: publish после commit, иначе discard/free. */
 };
@@ -179,12 +182,17 @@ struct group_policy_mutation {
  * SQLITE_OK/положительная SQL-ошибка; status/json описывают семантический отказ без записей.
  * На SQL/COMMIT отказе json успеха не публиковать; память и admission всегда освобождает caller. */
 int group_policy_command_write(struct sqlite3* db, struct group_policy_mutation* mutation);
+/* Uasync после COMMIT успешной команды: публикует снимок и объявляет новый журнал. Забирает admission. */
+void group_policy_command_committed(struct UTUN_INSTANCE* inst, struct group_policy_mutation* mutation);
 /* Предпросмотр/применение: token=NULL — preview; иначе проверка Merkle token и commit.
  * keep_json — массив Ed25519 в строках по 64 HEX, NULL означает []. all_members=0/1.
  * Результат JSON принадлежит caller (u_free), включая ошибку/conflict. 0/-1/-2(conflict).
  * Чужая транзакция запрещена. Переподписывает только текущих проверенных участников. */
 int group_policy_command(struct UTUN_INSTANCE* inst, const char* channel, int all_members,
     const char* token, const char* keep_json, char** result);
+/* Та же команда для RAM. chat_flags=NULL сохраняет действующие права на личные действия. */
+int group_policy_command_options(struct UTUN_INSTANCE* inst, const char* channel, int all_members,
+    const char* token, const char* keep_json, const unsigned* chat_flags, char** result);
 
 /* Один u_calloc-блок, включая NUL-terminated keep[]; пустой token означает preview.
  * UI получает CHAT_EVT_GROUP_POLICY_RESULT: request:8LE, group Ed25519:32 + JSON. */
@@ -193,6 +201,7 @@ struct group_policy_request {
     uint64_t id; /* Корреляция команды интерфейса. */
     char group[65]; /* Публичный Ed25519 группы в HEX. */
     int all_members; /* Предлагаемый режим 0/1. */
+    unsigned chat_flags; int change_chat_flags; /* Новые права CHAT либо change=0 для запроса старого формата. */
     char token[65]; /* Merkle root из preview; пусто для чтения. */
     char keep[]; /* JSON-массив строковых node ID. */
 };

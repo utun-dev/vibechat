@@ -10,6 +10,7 @@
 #include <QString>
 #include <QPointer>
 #include <stdint.h>
+#include "../../../src/chat/chat_admin.h"
 
 class DbManager;
 class QLabel;
@@ -25,11 +26,13 @@ public:
 
 private slots:
     void onSave(); // Снимок формы передаётся ядру один раз до результата; private key в запрос не включается.
+    void onExclude(); // Подтверждение привязано к текущей записи JOIN.
     void onTransferAdmin(); // После Yes ставит собственный запрос ядру, не подтверждает получение ключа адресатом.
 
 private:
     void setSaving(bool saving); // Блокирует редактирование/повторную передачу ключа, оставляя возможность закрыть форму.
     void finishSave(int result); // Успех закрывает форму; ошибка восстанавливает ввод и показывает отказ.
+    void save(const QByteArray& json);
     QByteArray m_ed25519; // Ключ участника на момент открытия формы.
     QPointer<DbManager> m_db; // Заимствованная read-only проекция; не передаётся в worker.
     QString    m_channelId; // Собственный ID канала.
@@ -51,4 +54,9 @@ private:
     QLabel* m_errorLabel; // Ошибка без технических подробностей; причина остаётся в логе.
     QObject* m_saveContext = nullptr; // Собственный context запроса; уничтожение снимает callback в мосте.
     bool m_loaded = false; // Начальный SQL-снимок прочитан; иначе Save заблокирован.
+    bool m_signedChat = false;
+    bool m_adminLoaded = false;
+    chat_admin_member_view m_adminView{};
+    QCheckBox* m_rights[8]{};
+    QPushButton* m_excludeBtn = nullptr;
 };

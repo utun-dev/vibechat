@@ -47,7 +47,7 @@ private:
     int assignment(const QModelIndex& index) const; // Заголовки devgroup не являются отдельным исполнителем.
     int visibleActionCount(const QStyleOptionViewItem& option, const QModelIndex& index) const; // 0..3, учитывает значки ролей перед ником.
     static QRect actionRect(const QRect& row, Action action);
-    static Action actionAt(const QPoint& position, const QRect& row, int actionCount, bool assignment = false); // Скрытые действия не участвуют в hit test.
+    Action actionAt(const QPoint& position, const QStyleOptionViewItem& option, const QModelIndex& index) const;
     QPersistentModelIndex m_pressedIndex; /* строка, на которой начался клик */
     QPoint m_pressedPosition; // координаты viewport при press
     QByteArray m_pressedPeer; // смена online-устройства между press/release отменяет действие

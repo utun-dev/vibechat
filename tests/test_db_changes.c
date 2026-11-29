@@ -11,7 +11,7 @@
 #include <string.h>
 
 #define GROUP "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-#define MSG "msg_" GROUP
+#define MSG "chat_messages"
 #define PEERS "peers_" GROUP
 #define GROUP_ROW "INSERT INTO channels(channel_id,description_json,x25519_pubkey,ed25519_pubkey,signature)" \
     " VALUES('" GROUP "','{\"name\":\"Audit\",\"ver\":1}',zeroblob(32),x'" GROUP "',zeroblob(64))"
@@ -19,9 +19,9 @@
     " VALUES(7,zeroblob(32),x'" GROUP "',zeroblob(64),1)"
 #define INVITE_ROW "INSERT INTO member_invitations VALUES('" GROUP "',x'" GROUP "',zeroblob(32),1," \
     "x'" GROUP GROUP "')"
-#define MESSAGE_ROW "INSERT INTO " MSG "(timestamp,id,data,author_signature,message_id,bucket,nonce,ver,edited_at,generation,accepted_key)" \
-    " VALUES(1,1,CAST(json_object('ct','text/plain','d',replace(printf('%100s',''),' ','🧪')||'HIDDEN_SUFFIX') AS BLOB)," \
-    "x'" GROUP GROUP "',zeroblob(32),0,zeroblob(16),1,0,zeroblob(32),x'" GROUP "')"
+#define MESSAGE_ROW "INSERT INTO " MSG " VALUES(x'" GROUP "',zeroblob(32),x'" GROUP "',1,0,1,zeroblob(32)," \
+    "json_object('ct','text/plain','d',replace(printf('%100s',''),' ','🧪')||'HIDDEN_SUFFIX'),0)"
+
 
 static const uint8_t local[32] = {1}, remote[32] = {2};
 static char logs[65536];
@@ -48,7 +48,6 @@ static void check_sync(void) {
     assert(!sqlite3_open(":memory:", &db) && !db_schema_init(db));
     assert(!db_schema_table(db, PEERS, "peers"));
     assert(!db_changes_open(db, ua, &db, local, 11));
-    assert(!db_schema_history(db, MSG));
     assert(!db_schema_check(db));
     exec(db, "PRAGMA foreign_keys=ON;" GROUP_ROW);
     uasync_poll(ua, 100);
@@ -72,20 +71,19 @@ static void check_sync(void) {
     char preview[405];
     for (size_t i = 0; i < 100; ++i) memcpy(preview + i * 4, "🧪", 4);
     memcpy(preview + 400, "…\"", 5);
-    assert(contains("Chat message added to history") && contains(GROUP GROUP) && contains(preview) && !contains("HIDDEN_SUFFIX"));
+    assert(contains("Chat message added to history") && contains(GROUP) && contains(preview) && !contains("HIDDEN_SUFFIX"));
     reset();
     exec(db, "BEGIN; CREATE TEMP TABLE saved AS SELECT * FROM " MSG ";DELETE FROM " MSG ";"
         "INSERT INTO " MSG " SELECT * FROM saved;DROP TABLE saved;COMMIT;"
         "UPDATE " PEERS " SET userinfo=userinfo");
     db_changes_flush(db);
     assert(!length);
-    exec(db, "UPDATE " MSG " SET delivered_peers=1,flags=1");
+    exec(db, "INSERT INTO chat_message_local(group_id,message_id) VALUES(x'" GROUP "',zeroblob(32))");
+    db_changes_flush(db);
+    reset();
+    exec(db, "UPDATE chat_message_local SET delivered_peers=1,flags=1");
     db_changes_flush(db);
     assert(contains("Chat message delivery confirmed") && contains("delivered_peers=0->1"));
-    reset();
-    exec(db, "BEGIN;INSERT INTO archive_" MSG " SELECT * FROM " MSG ";DELETE FROM " MSG ";COMMIT");
-    db_changes_flush(db);
-    assert(contains("Chat message archived"));
     reset();
     exec(db, "BEGIN;UPDATE " PEERS " SET local_nick='full rollback';ROLLBACK;"
         "CREATE TABLE deferred_test(g TEXT REFERENCES channels(channel_id) DEFERRABLE INITIALLY DEFERRED);"
@@ -106,7 +104,7 @@ static void check_sync(void) {
     debug_set_category_level(DEBUG_CATEGORY_DB_CHANGES, DEBUG_LEVEL_INFO);
     assert(!topo_node_sqlite_channel_delete(db, GROUP));
     db_changes_flush(db);
-    assert(contains("Member removed") && contains("Archived message removed") && contains("Invitation removed") && contains("Group removed"));
+    assert(contains("Member removed") && contains("Chat message removed from history") && contains("Invitation removed") && contains("Group removed"));
     db_changes_close(db); assert(!sqlite3_close(db)); uasync_destroy(ua, 0);
 }
 

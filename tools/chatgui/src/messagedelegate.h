@@ -20,7 +20,7 @@ enum MessageDataRole {
     MsgTextRole         = Qt::UserRole + 2,
     MsgTimeRole         = Qt::UserRole + 3,
     MsgEditedRole       = Qt::UserRole + 4,
-    MsgAvatarRole       = Qt::UserRole + 5,
+    MsgAvatarRole       = Qt::UserRole + 5, /* Загруженное превью аватара. */
     MsgHasQuoteRole     = Qt::UserRole + 6,
     MsgQuoteAuthorRole  = Qt::UserRole + 7,
     MsgQuoteTextRole    = Qt::UserRole + 8,
@@ -62,6 +62,8 @@ enum MessageDataRole {
     MsgImageErrorRole      = Qt::UserRole + 45, /* Ошибка подготовки локального медиа; не повторять до изменения исходника/загрузки. */
     MsgAuthorAddressRole  = Qt::UserRole + 47, /* Ed25519 автора. */
     MsgReplyQuoteRole      = Qt::UserRole + 46, /* Неизменяемый полный фрагмент, пусто для обычного ответа. */
+    MsgAvatarPlaceholderRole = Qt::UserRole + 48, /* Инициалы до появления превью. */
+    MsgRevisionRole          = Qt::UserRole + 49,
 };
 
 class MessageDelegate : public QStyledItemDelegate, public ChatSelectionDelegate {

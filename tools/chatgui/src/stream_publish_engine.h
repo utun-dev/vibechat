@@ -21,12 +21,13 @@
 #include "../../../src/stream/stream_publisher.h"
 
 struct StreamVideoSource {
-    enum Kind { Camera, Screen, Window }; // Соответствует VideoCaptureKind; native handles остаются в worker.
+    enum Kind { Camera, Screen }; // Соответствует VideoCaptureKind; native handles остаются в worker.
     Kind kind = Camera; // Backend захвата.
     QString name; // Отображаемое имя; не часть идентичности источника.
     QByteArray id; // Camera device-id, дескриптор screen либо "portal" для системного выбора Wayland.
     QSize size; // Физический размер screen; может быть неизвестен до первого кадра portal.
     QList<StreamVideoMode> modes; // Режимы камеры из объявленных возможностей; screen-режимы строятся отдельно.
+    bool operator==(const StreamVideoSource&) const = default; // Сравнение снимков каталога, включая имя, размер и режимы.
     bool sameSource(const StreamVideoSource& other) const { // Сравнивает backend/handles, без имени, разрешения и списка режимов.
         return kind == other.kind && id == other.id;
     }
@@ -71,7 +72,8 @@ public:
     void answerSoftwareEncoding(uint64_t generation, bool allow);
 signals:
     void codecsChanged(); // Сигнал перечня codec; текущая реализация определяет список один раз в конструкторе.
-    void sourcesChanged(); // Камеры/мониторы изменились либо уточнён размер захваченного screen; GUI перечитывает sources/config.
+    void sourcesChanged(); // Изменился каталог или уточнён размер экрана; GUI перечитывает sources/config.
+    void sourceCatalogStopped(); // Worker вышел после stop; видимое окно может возобновить опрос устройств.
     void stateChanged(const QString& state); // Пользовательский текст запуска, Live, применения, остановки или ожидания CPU/portal.
     void configurationChanged(); // Настройки подтверждены либо изменилось состояние start/stop/mute; перечитать config/active/running.
     void previewVideoChanged(const QVariant& frame); // CPU QImage до ~30fps; пустой QVariant очищает preview при closeSource.
@@ -90,7 +92,7 @@ private:
     QTimer m_previewTimer; // GUI 33мс: отправляет только изменившийся previewFrame.
     bool openSource(const StreamPublishConfig& config); // Команда отдельному capture-процессу; ошибки приходят асинхронно.
     void updatePreviewSource(); // Без публикации открывает выбранную камеру либо освобождает её; повтор не переоткрывает источник.
-    void closeSource(); // Меняет sourceGeneration, очищает кадры, отключает callbacks и закрывает backend.
+    void closeSource(); // Очищает кадры и освобождает backend.
     bool openMicrophone(); // true — открыт вход; нормализует каналы и подключает captureAudio.
     // Только текущее поколение: rollback к good либо stop; cameraError добавляет пояснение об ошибке подключения камеры.
     void sourceFailed(uint64_t generation, const QString& error, bool cameraError = false);

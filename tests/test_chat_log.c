@@ -2,6 +2,7 @@
 #include "../src/chat/chat_log_priv.h"
 #include "../src/chat/chat_log_sync.c"
 #include "../src/group/group_protocol.h"
+#include "../src/group/admin_state.h"
 #include "../src/db_schema.h"
 #include "../src/chat/group_info.h"
 #include "../src/attachments/manifest.h"
@@ -45,8 +46,6 @@ static void setup_channel(struct UTUN_INSTANCE* inst, struct UASYNC* ua, const c
     assert(!topo_node_sqlite_channel_put(inst->topo_sqlite_db, channel, "journal", ed, x, NULL, ed, group_private, signature));
     assert(!member_sync_init(inst));
     assert(!chat_feedback_init(inst));
-    char table[96]; snprintf(table, sizeof(table), "msg_%s", channel);
-    assert(!db_schema_history(inst->topo_sqlite_db, table));
 }
 static void setup(struct UTUN_INSTANCE* inst, struct UASYNC* ua) { setup_channel(inst, ua, TEST_CHANNEL); }
 static void dispose(struct UTUN_INSTANCE* inst) {
@@ -59,6 +58,26 @@ static void dispose(struct UTUN_INSTANCE* inst) {
 static void seed(struct UTUN_INSTANCE* dst, struct UTUN_INSTANCE* author) {
     assert(test_member_seed(dst, TEST_CHANNEL, author->my_keys.public_key, author->my_ed25519_pubkey, author->my_ed25519_privkey, group_private, "{}", NULL,
                             NULL) >= 0);
+    char key[65], group[65];
+    sc_public_key_hex(author->my_ed25519_pubkey, key);
+    uint8_t ed[32]; public_key(group_private, ed);
+    sc_public_key_hex(ed, group);
+    sqlite3* db = dst->topo_sqlite_db;
+    char* query = sqlite3_mprintf("BEGIN; INSERT OR IGNORE INTO group_admin_state VALUES(x'%s',1,x'%s',"
+        "json_array(printf('%%0128d',0),1,1,0,0,0,0,0,0,0));", group, key);
+    sql(db, query);
+    sqlite3_free(query);
+    for (unsigned right = ADMIN_CHAT_WRITE; right <= ADMIN_CHAT_DELETE; right <<= 1) {
+        uint8_t input[33], grant[32];
+        memcpy(input, author->my_ed25519_pubkey, 32);
+        input[32] = right;
+        assert(EVP_Digest(input, sizeof(input), grant, NULL, EVP_sha256(), NULL) == 1);
+        query = sqlite3_mprintf("INSERT OR IGNORE INTO chat_grants(group_id,member_id,right,grant_id,opened,from_seq,from_hash)"
+            " VALUES(x'%s',x'%s',%u,x'%s',1,0,zeroblob(32));", group, key, right, sc_public_key_hex(grant, (char[65]){0}));
+        sql(db, query);
+        sqlite3_free(query);
+    }
+    sql(db, "COMMIT");
 }
 static sqlite3_int64 number(sqlite3* db, const char* query) {
     sqlite3_stmt* st = NULL;
@@ -77,7 +96,8 @@ static int trace_journal(unsigned event, void* arg, void* statement, void* expan
     trace->replay += !strncmp(query, "SELECT DISTINCT scope_id FROM member_log", sizeof("SELECT DISTINCT scope_id FROM member_log") - 1);
     trace->clear_inventory += !strncmp(query, "DELETE FROM chat_heads", sizeof("DELETE FROM chat_heads") - 1);
     trace->heads += !strncmp(query, "INSERT INTO chat_heads", sizeof("INSERT INTO chat_heads") - 1);
-    trace->scopes += !strncmp(query, "SELECT id,ver,local_attrs,data,flags", sizeof("SELECT id,ver,local_attrs,data,flags") - 1);
+    trace->scopes += !strncmp(query, "SELECT revision,author_seq,hidden FROM chat_messages",
+        sizeof("SELECT revision,author_seq,hidden FROM chat_messages") - 1);
     return 0;
 }
 static void trace_start(sqlite3* db, struct journal_trace* trace) {
@@ -88,7 +108,7 @@ static void trace_stop(sqlite3* db) {
     assert(!sqlite3_trace_v2(db, 0, NULL, NULL));
 }
 static void assert_full_rebuild_matches(sqlite3* db) {
-    const char* tables[] = {"chat_heads", "msg_" TEST_CHANNEL, "feedback_" TEST_CHANNEL, "chat_effects"};
+    const char* tables[] = {"chat_heads", "chat_messages", "chat_reactions", "chat_poll_answers", "chat_totals", "chat_effects"};
     uint8_t before[MT_HASH_SIZE], after[MT_HASH_SIZE];
     char ns[70], query[256];
     snprintf(ns, sizeof(ns), "%u:%s", MT_DATA_CHAT_LOG, TEST_CHANNEL);
@@ -98,7 +118,7 @@ static void assert_full_rebuild_matches(sqlite3* db) {
         snprintf(query, sizeof(query), "CREATE TEMP TABLE saved_%u AS SELECT * FROM %s", i, tables[i]);
         sql(db, query);
     }
-    assert(!cl_rebuild_derived(db, TEST_CHANNEL, "test comparison"));
+    assert(!chat_log_rebuild(db, TEST_CHANNEL) && !cl_reindex(db, TEST_CHANNEL));
     assert(!merkle_tree_get(db, ns, 0, 0, after) && !memcmp(before, after, sizeof(before)));
     for (unsigned i = 0; i < sizeof(tables) / sizeof(*tables); i++) {
         snprintf(query, sizeof(query), "SELECT count(*) FROM (SELECT * FROM %s EXCEPT SELECT * FROM saved_%u)", tables[i], i);
@@ -107,21 +127,6 @@ static void assert_full_rebuild_matches(sqlite3* db) {
         assert(!number(db, query));
     }
     sql(db, "ROLLBACK");
-}
-static void boundary(struct UTUN_INSTANCE* inst, const struct UTUN_INSTANCE* member, const char* head, unsigned epoch, int deleted) {
-    char tags[256];
-    uint8_t body[512], signature[64];
-    snprintf(tags, sizeof(tags), "{\"ver\":\"%u\",\"_message_epoch\":\"%u\",\"_chat_seal\":\"%s\",\"deleted\":\"%s\"}", epoch + 1, epoch, head,
-             deleted ? "yes" : "no");
-    int n = member_sync_build_owner_msg(TEST_CHANNEL, member->my_ed25519_pubkey, tags, body, sizeof(body));
-    assert(n > 0 && !sc_ed25519_sign(group_private, body, n, signature));
-    sql(inst->topo_sqlite_db, "BEGIN IMMEDIATE");
-    assert(!topo_node_sqlite_member_owner_put(inst->topo_sqlite_db, TEST_CHANNEL, member->my_ed25519_pubkey, tags, signature, 0));
-    char query[200];
-    snprintf(query, sizeof(query), "UPDATE peers_" TEST_CHANNEL " SET admitted=%d WHERE node_id=%llu", !deleted, (unsigned long long)member->node_id);
-    sql(inst->topo_sqlite_db, query);
-    assert(!chat_log_rebuild(inst->topo_sqlite_db, TEST_CHANNEL));
-    sql(inst->topo_sqlite_db, "COMMIT");
 }
 static void message(struct UTUN_INSTANCE* author, struct db_sync_record* r, const char* text, int action) {
     static char json[4096];
@@ -135,7 +140,7 @@ static void message(struct UTUN_INSTANCE* author, struct db_sync_record* r, cons
     r->revision.edited_at = action == CL_CREATE ? 0 : 200 + r->revision.ver;
     if (action == CL_CREATE) {
         memset(r->revision.nonce, 7, 16);
-        assert(!group_policy_message_generation(author->topo_sqlite_db, TEST_CHANNEL, r->author, r->revision.generation));
+        assert(!admin_state_chat_grant(author->topo_sqlite_db, TEST_CHANNEL, r->author_ed, ADMIN_CHAT_WRITE, r->revision.generation));
     }
 }
 static void append_message(struct UTUN_INSTANCE* author, struct db_sync_record* r) {
@@ -175,7 +180,7 @@ static struct jl_pull* stage_heads(struct UTUN_INSTANCE* from, struct UTUN_INSTA
     assert(!sqlite3_finalize(st));
     return state;
 }
-static int transfer_until(struct UTUN_INSTANCE* from, struct UTUN_INSTANCE* to, int pause_on) {
+static int transfer_until(struct UTUN_INSTANCE* from, struct UTUN_INSTANCE* to, int pause_on, unsigned* positions) {
     sqlite3 *a = from->topo_sqlite_db, *b = to->topo_sqlite_db;
     struct jl_pull* pull = stage_heads(from, to);
     int result = 0;
@@ -191,6 +196,7 @@ static int transfer_until(struct UTUN_INSTANCE* from, struct UTUN_INSTANCE* to, 
         }
         int kind = pull->fetch.length ? pull->fetch.data[0] : 0;
         if (!kind || kind == pause_on) { result = kind; break; }
+        if (positions && kind == CL_FETCH_POSITION) (*positions)++;
         struct merkle_sync_sql_request request = {.action=MT_SQL_SERVE_DEPENDENCY, .fetch=pull->fetch, .capacity=MT_PAGE_SIZE - MS_HEADER};
         strcpy(request.ns, TEST_CHANNEL);
         sql(a, "BEGIN");
@@ -219,7 +225,7 @@ static int transfer_until(struct UTUN_INSTANCE* from, struct UTUN_INSTANCE* to, 
     return result;
 }
 static void transfer(struct UTUN_INSTANCE* from, struct UTUN_INSTANCE* to) {
-    assert(!transfer_until(from, to, 0));
+    assert(!transfer_until(from, to, 0, NULL));
 }
 
 static void dependency_range(struct UASYNC* ua) {
@@ -289,7 +295,7 @@ static void incremental_updates(struct UASYNC* ua) {
     trace_stop(right);
     assert(trace.heads == 2 && trace.scopes == 2 && !trace.replay && !trace.clear_inventory);
     assert(number(right, "SELECT updated AND initial FROM chat_effects WHERE version=2") == 1);
-    assert(number(right, "SELECT count(*) FROM msg_" TEST_CHANNEL " WHERE json_extract(data,'$.d')='unrelated'") == 1);
+    assert(number(right, "SELECT count(*) FROM chat_history" " WHERE json_extract(data,'$.d')='unrelated'") == 1);
 
     feedback(&source, r.message_id, "ok", 3);
     struct net_job push = {.type=CHAT_LOG_PUSH, .size=MEMBER_LOG_WIRE_MAX};
@@ -299,7 +305,7 @@ static void incremental_updates(struct UASYNC* ua) {
     sql(right, "BEGIN IMMEDIATE");
     assert(net_work(right, &push) && !push.changes);
     sql(right, "ROLLBACK");
-    assert(number(right, "SELECT max(seq) FROM member_log") == 2 && !number(right, "SELECT count(*) FROM feedback_" TEST_CHANNEL));
+    assert(number(right, "SELECT max(seq) FROM member_log") == 2 && !number(right, "SELECT count(*) FROM chat_reactions"));
     sql(right, "DROP TRIGGER fail_head");
 
     trace_start(right, &trace);
@@ -308,66 +314,11 @@ static void incremental_updates(struct UASYNC* ua) {
     assert(!net_work(right, &push) && !push.changes);
     sql(right, "COMMIT");
     trace_stop(right);
-    assert(trace.heads == 1 && trace.scopes == 1 && !trace.replay && !trace.clear_inventory);
-    assert(number(right, "SELECT ver FROM feedback_" TEST_CHANNEL) == 3);
+    assert(trace.heads == 1 && trace.scopes == 0 && !trace.replay && !trace.clear_inventory);
+    assert(number(right, "SELECT seq FROM chat_reactions") == 3);
     assert_full_rebuild_matches(right);
     dispose(&source); dispose(&receiver);
     puts("PASS CHAT incremental history: local, PUSH, and tail update only affected paths; rollback and full replay agree");
-}
-
-static struct jl_pull* stage_seal(sqlite3* source, sqlite3* receiver, const char* seal) {
-    uint8_t page[2 + CL_SEAL_SIZE] = {0, CL_SEAL_SIZE};
-    sqlite3_stmt* st = NULL;
-    assert(!sqlite3_prepare_v2(source, "SELECT wire FROM chat_seals WHERE lower(hex(id))=?", -1, &st, NULL));
-    assert(!sqlite3_bind_text(st, 1, seal, -1, SQLITE_STATIC) && sqlite3_step(st) == SQLITE_ROW && sqlite3_column_bytes(st, 0) == CL_SEAL_SIZE);
-    memcpy(page + 2, sqlite3_column_blob(st, 0), CL_SEAL_SIZE);
-    assert(!sqlite3_finalize(st));
-    merkle_key_t after = {{0}}, next;
-    assert(!cl_inventory_key(page + 2, CL_SEAL_SIZE, next.bytes));
-    void* pull;
-    int result;
-    sql(receiver, "BEGIN IMMEDIATE");
-    assert(!jl_begin_write(receiver, TEST_CHANNEL, &pull));
-    assert(!jl_stage_write(receiver, pull, merkle_sync_level_prefix(cl_read64(next.bytes), MT_MAX_LEVEL), 0, &after, &next, 0, page, sizeof(page),
-        &result) && result == MT_OK);
-    sql(receiver, "COMMIT");
-    return pull;
-}
-
-static void staging_budget(struct UASYNC* ua) {
-    struct UTUN_INSTANCE a, b;
-    setup(&a, ua); setup(&b, ua); seed(&a, &a); seed(&b, &a);
-    struct db_sync_record msg = {0};
-    message(&a, &msg, "prefix", CL_CREATE); append_message(&a, &msg);
-    transfer(&a, &b);
-    message(&a, &msg, "continuation", CL_EDIT); append_message(&a, &msg);
-    sqlite3* db = b.topo_sqlite_db;
-    void* state = NULL;
-    assert(!jl_begin_write(db, TEST_CHANNEL, &state));
-    struct jl_pull* pull = state;
-    uint8_t seal_page[2 + CL_SEAL_SIZE] = {0, CL_SEAL_SIZE, 2};
-    merkle_key_t start = {{0}}, next;
-    const size_t seal_cost = CL_SEAL_SIZE + 64 + 88;
-    pull->staged_bytes = JL_STAGE_LIMIT - seal_cost;
-    assert(!cl_inventory_key(seal_page + 2, CL_SEAL_SIZE, next.bytes));
-    uint64_t prefix = merkle_sync_level_prefix(cl_read64(next.bytes), MT_MAX_LEVEL);
-    assert(stage(&b, pull, prefix, 0, &start, &next, 0, seal_page, sizeof(seal_page)) == MT_OK);
-    assert(pull->staged_bytes == JL_STAGE_LIMIT);
-    sql(db, "INSERT INTO chat_seal_stage SELECT pull,id,0,zeroblob(32) FROM chat_head_stage");
-    uint8_t head_page[2 + CL_HEAD_SIZE] = {0, CL_HEAD_SIZE, 1};
-    memcpy(head_page + 3, a.my_ed25519_pubkey, 32);
-    assert(!cl_inventory_key(head_page + 2, CL_HEAD_SIZE, next.bytes));
-    prefix = merkle_sync_level_prefix(cl_read64(next.bytes), MT_MAX_LEVEL);
-    assert(stage(&b, pull, prefix, 0, &start, &next, 0, head_page, sizeof(head_page)) == MT_ERR_LIMIT);
-    assert(sqlite3_get_autocommit(db) && pull->staged_bytes == JL_STAGE_LIMIT);
-    assert(number(db, "SELECT count(*) FROM chat_head_stage") == 1 && number(db, "SELECT count(*) FROM chat_seal_stage") == 1);
-    abort_pull(&b, pull);
-    assert(!number(db, "SELECT count(*) FROM chat_head_stage") && !number(db, "SELECT count(*) FROM chat_seal_stage"));
-    assert(number(db, "SELECT ver FROM msg_" TEST_CHANNEL) == 1);
-    transfer(&a, &b);
-    assert(number(db, "SELECT ver FROM msg_" TEST_CHANNEL) == 2);
-    dispose(&b); dispose(&a);
-    puts("PASS CHAT staging budget counts seal cursor, cleans both tables and resumes from committed prefix");
 }
 
 static void ack_framing(void) {
@@ -379,95 +330,8 @@ static void ack_framing(void) {
     assert(journal_ack_valid(ack, 40) && !journal_ack_valid(ack, 39) && !journal_ack_valid(ack, 41));
 }
 static unsigned history_events;
-static void history_event(struct UTUN_INSTANCE* inst, int type, const uint8_t* data, int size) {
-    assert(sqlite3_get_autocommit(inst->topo_sqlite_db));
-    assert(type == CHAT_EVT_MSG_RECEIVED && size == 98 && data[0] == 64 && data[97] == 1);
-    assert(!memcmp(data + 1, TEST_CHANNEL, 64));
-    history_events++;
-}
-static void seal_projection_changes(struct UASYNC* ua) {
-    struct UTUN_INSTANCE source, receiver;
-    setup(&source, ua); setup(&receiver, ua);
-    seed(&source, &source); seed(&receiver, &source);
-    sqlite3 *left = source.topo_sqlite_db, *right = receiver.topo_sqlite_db;
-    struct db_sync_record r = {0};
-    message(&source, &r, "previous grant", CL_CREATE); append_message(&source, &r);
-    uint8_t missing_scope[32] = {9};
-    feedback(&source, missing_scope, "ok", 2);
-    char first[65], second[65];
-    sql(left, "BEGIN IMMEDIATE");
-    assert(!chat_log_seal(left, TEST_CHANNEL, source.my_ed25519_pubkey, first));
-    sql(left, "COMMIT");
-    boundary(&receiver, &source, first, 1, 1);
-    struct jl_pull* pull = stage_seal(left, right, first);
-    sql(right, "BEGIN IMMEDIATE");
-    assert(!jl_commit_write(right, pull) && pull->changed);
-    sql(right, "COMMIT");
-    abort_pull(&receiver, pull);
-
-    sql(right, "BEGIN IMMEDIATE");
-    uint8_t wire[MEMBER_LOG_WIRE_MAX];
-    size_t n = sizeof(wire);
-    int changes;
-    assert(member_log_get(left, TEST_CHANNEL, source.my_ed25519_pubkey, 1, wire, &n) == 1);
-    assert(!cl_accept(right, TEST_CHANNEL, wire, n, 1, &changes) && changes == CL_CHANGE_BLOCK);
-    sql(right, "COMMIT");
-    assert(!number(right, "SELECT count(*) FROM msg_" TEST_CHANNEL));
-    assert(jl_finish_read(right, TEST_CHANNEL));
-    pull = stage_heads(&source, &receiver);
-    sql(right, "BEGIN IMMEDIATE");
-    assert(!jl_commit_write(right, pull) && !pull->changed && pull->fetch.data[0] == CL_FETCH_TAIL);
-    sql(right, "COMMIT");
-    struct merkle_sync_sql_request request = {.action=MT_SQL_SERVE_DEPENDENCY, .fetch=pull->fetch, .capacity=MT_PAGE_SIZE - MS_HEADER};
-    strcpy(request.ns, TEST_CHANNEL);
-    assert(!jl_dependency_work(&source, &request));
-    request.action = MT_SQL_APPLY_DEPENDENCY; request.pull = pull;
-    receiver.chat_content_started = 1;
-    history_events = 0;
-    chat_event_set_handler(&receiver, history_event);
-    sql(right, "BEGIN IMMEDIATE");
-    assert(!jl_dependency_sql(right, &request) && request.changes == (CL_CHANGE_BLOCK | CL_CHANGE_HISTORY));
-    assert(!history_events);
-    sql(right, "COMMIT");
-    jl_dependency_committed(&receiver, &request);
-    assert(history_events == 1 && !jl_finish_read(right, TEST_CHANNEL));
-    assert(number(right, "SELECT count(*) FROM msg_" TEST_CHANNEL) == 1);
-    assert(number(right, "SELECT count(*) FROM feedback_" TEST_CHANNEL) == 1);
-    abort_pull(&receiver, pull);
-
-    boundary(&source, &source, first, 1, 0);
-    feedback(&source, missing_scope, "", 3);
-    sql(left, "BEGIN IMMEDIATE");
-    assert(!chat_log_seal(left, TEST_CHANNEL, source.my_ed25519_pubkey, second));
-    sql(left, "COMMIT");
-    boundary(&receiver, &source, second, 2, 1);
-    assert(!number(right, "SELECT count(*) FROM msg_" TEST_CHANNEL));
-    uint8_t before[MT_HASH_SIZE], after[MT_HASH_SIZE];
-    assert(!merkle_sync_read_hash(&receiver, MT_DATA_CHAT_LOG, TEST_CHANNEL, 0, 0, before));
-    pull = stage_seal(left, right, second);
-    sql(right, "BEGIN IMMEDIATE");
-    assert(!jl_commit_write(right, pull) && pull->changed && history_events == 1);
-    sql(right, "COMMIT");
-    publish(&receiver, pull);
-    assert(history_events == 2 && jl_finish_read(right, TEST_CHANNEL));
-    assert(!merkle_sync_read_hash(&receiver, MT_DATA_CHAT_LOG, TEST_CHANNEL, 0, 0, after) && !memcmp(before, after, sizeof(before)));
-    assert(number(right, "SELECT count(*) FROM msg_" TEST_CHANNEL) == 1);
-    assert(number(right, "SELECT count(*) FROM feedback_" TEST_CHANNEL) == 1);
-    struct journal_trace trace;
-    trace_start(right, &trace);
-    sql(right, "BEGIN IMMEDIATE");
-    assert(!jl_commit_write(right, pull) && !pull->changed);
-    sql(right, "COMMIT");
-    trace_stop(right);
-    publish(&receiver, pull);
-    assert(history_events == 2 && !trace.replay && !trace.clear_inventory);
-    assert_full_rebuild_matches(right);
-    abort_pull(&receiver, pull);
-    dispose(&source); dispose(&receiver);
-    puts("PASS CHAT seals: checkpoint and previously missing seal link restore history, including with unchanged Merkle root");
-}
-static unsigned feedback_events;
 static uint8_t feedback_message[32];
+static unsigned feedback_events;
 static void feedback_event(struct UTUN_INSTANCE* inst, int type, const uint8_t* data, int size) {
     (void)inst;
     assert(type == CHAT_EVT_FEEDBACK_CHANGED && size == 98 && data[0] == 64 && data[97] == CHAT_FEEDBACK_REACTION);
@@ -506,8 +370,8 @@ static void message_and_feedback_checks(struct UASYNC* ua) {
     feedback(&a, r.message_id, "ok", 3);
     feedback(&a, r.message_id, "", 4);
     transfer(&a, &b);
-    assert(number(b.topo_sqlite_db, "SELECT ver FROM msg_" TEST_CHANNEL) == 1);
-    assert(number(b.topo_sqlite_db, "SELECT json_extract(data,'$.d')='original' FROM msg_" TEST_CHANNEL) == 1);
+    assert(number(b.topo_sqlite_db, "SELECT ver FROM chat_history") == 1);
+    assert(number(b.topo_sqlite_db, "SELECT json_extract(data,'$.d')='original' FROM chat_history") == 1);
     memcpy(feedback_message, r.message_id, 32);
     chat_event_set_handler(&b, feedback_event);
     for (uint64_t seq = 3; seq <= 4; seq++) {
@@ -536,9 +400,9 @@ static void colliding_projections(struct UASYNC* ua) {
     transfer(&b, &receiver);
     sqlite3* db = receiver.topo_sqlite_db;
     assert(number(db, "SELECT count(*) FROM member_chains") == 2);
-    assert(number(db, "SELECT count(DISTINCT author_ed) FROM feedback_" TEST_CHANNEL "") == 2);
+    assert(number(db, "SELECT count(DISTINCT author_ed) FROM chat_reactions" "") == 2);
     char projected[192];
-    snprintf(projected, sizeof(projected), "SELECT count(*) FROM msg_" TEST_CHANNEL " WHERE accepted_key=x'%s'",
+    snprintf(projected, sizeof(projected), "SELECT count(*) FROM chat_history" " WHERE accepted_key=x'%s'",
         sc_public_key_hex(r.author_ed, (char[65]){0}));
     assert(number(db, projected) == 1);
     dispose(&a); dispose(&b); dispose(&receiver);
@@ -557,7 +421,7 @@ static void deleted_attachment_history(struct UASYNC* ua) {
     struct db_sync_record r = {.author=a.node_id, .timestamp=100, .action=CL_CREATE,
         .data=strbuf_str(&json), .size=json.len};
     r.revision.nonce[0] = 8;
-    assert(!group_policy_message_generation(a.topo_sqlite_db, TEST_CHANNEL, a.node_id, r.revision.generation));
+    assert(!admin_state_chat_grant(a.topo_sqlite_db, TEST_CHANNEL, a.my_ed25519_pubkey, ADMIN_CHAT_WRITE, r.revision.generation));
     append_message(&a, &r); assert(attachment_store_public_read(a.topo_sqlite_db, TEST_CHANNEL, file.media_id) == 1);
     char tombstone[256];
     snprintf(tombstone, sizeof(tombstone), "{\"n\":%llu,\"ch\":\"" TEST_CHANNEL "\",\"ct\":\"text/plain\",\"d\":\"\",\"deleted\":1}",
@@ -568,10 +432,10 @@ static void deleted_attachment_history(struct UASYNC* ua) {
     assert(number(db, "SELECT count(*) FROM attachment_refs WHERE released=1") == 1);
     assert(attachment_store_public_read(db, TEST_CHANNEL, file.media_id) == 1);
     sql(db, "BEGIN IMMEDIATE;DELETE FROM attachment_refs;DELETE FROM attachment_objects");
-    assert(!chat_log_prepare(db)); sql(db, "COMMIT");
+    assert(!chat_log_rebuild(db, TEST_CHANNEL)); sql(db, "COMMIT");
     assert(number(db, "SELECT count(*) FROM attachment_refs WHERE released=1") == 1);
     assert(attachment_store_public_read(db, TEST_CHANNEL, file.media_id) == 1);
-    assert(number(db, "SELECT json_extract(data,'$.deleted') FROM msg_" TEST_CHANNEL "") == 1);
+    assert(number(db, "SELECT json_extract(data,'$.deleted') FROM chat_history" "") == 1);
     strbuf_free(&json); u_free(body);
 
     /* Описание уже зарегистрированного объекта неизменно, даже если сообщение с другим описанием корректно. */
@@ -584,7 +448,7 @@ static void deleted_attachment_history(struct UASYNC* ua) {
     r.revision.nonce[0] = 9; r.revision.edited_at = 0; r.timestamp = 300;
     append_message(&a, &r); transfer(&a, &b);
     assert(number(db, "SELECT count(*) FROM member_log") == 3);
-    assert(number(db, "SELECT count(*) FROM msg_" TEST_CHANNEL) == 2);
+    assert(number(db, "SELECT count(*) FROM chat_history") == 2);
     assert(number(db, "SELECT count(*) FROM attachment_refs") == 1);
     assert(number(db, "SELECT count(*) FROM attachment_objects WHERE substr(hash,1,1)=x'03'") == 1);
     strbuf_free(&json); u_free(body); dispose(&a); dispose(&b);
@@ -599,7 +463,7 @@ static void record_validation(struct UASYNC* ua) {
     sqlite3 *db = source.topo_sqlite_db, *live_db = live.topo_sqlite_db;
     struct db_sync_record record = {.timestamp = 100, .action = CL_CREATE};
     memcpy(record.author_ed, source.my_ed25519_pubkey, 32);
-    assert(!group_policy_key_generation(db, TEST_CHANNEL, record.author_ed, record.revision.generation));
+    assert(!admin_state_chat_grant(db, TEST_CHANNEL, record.author_ed, ADMIN_CHAT_WRITE, record.revision.generation));
     record.revision.nonce[0] = 1;
     assert(!db_sync_message_id(record.timestamp, record.author_ed, &record.revision, record.message_id));
     uint8_t body[57 + DB_SYNC_MESSAGE_MAX] = {CL_CREATE};
@@ -627,7 +491,7 @@ static void record_validation(struct UASYNC* ua) {
         assert(rc == (i ? SQLITE_OK : SQLITE_MISMATCH) && !packet.reply && packet.changes == (i ? CL_CHANGE_BLOCK : 0));
         sql(live_db, "COMMIT");
         assert(number(live_db, "SELECT count(*) FROM member_log") == i);
-        assert(!number(live_db, "SELECT count(*) FROM msg_" TEST_CHANNEL));
+        assert(!number(live_db, "SELECT count(*) FROM chat_history"));
         if (!i) assert(!merkle_sync_read_hash(&live, MT_DATA_CHAT_LOG, TEST_CHANNEL, 0, 0, unchanged) && !memcmp(root, unchanged, 32));
     }
     memset(&record, 0, sizeof(record)); message(&source, &record, "next valid message", CL_CREATE); append_message(&source, &record);
@@ -643,11 +507,11 @@ static void record_validation(struct UASYNC* ua) {
         char path[768]; snprintf(path, sizeof(path), "%s", sqlite3_db_filename(replica->topo_sqlite_db, "main"));
         assert(!sqlite3_close(replica->topo_sqlite_db) && !sqlite3_open(path, &replica->topo_sqlite_db));
         sqlite3* rebuilt = replica->topo_sqlite_db;
-        sql(rebuilt, "BEGIN IMMEDIATE;DELETE FROM msg_" TEST_CHANNEL);
-        assert(!chat_log_prepare(rebuilt)); sql(rebuilt, "COMMIT");
+        sql(rebuilt, "BEGIN IMMEDIATE;DELETE FROM chat_messages");
+        assert(!chat_log_rebuild(rebuilt, TEST_CHANNEL)); sql(rebuilt, "COMMIT");
         assert(number(rebuilt, "SELECT max(head_seq) FROM member_chains") == 2);
-        assert(number(rebuilt, "SELECT count(*) FROM msg_" TEST_CHANNEL) == 1);
-        assert(number(rebuilt, "SELECT ver FROM msg_" TEST_CHANNEL) == 2);
+        assert(number(rebuilt, "SELECT count(*) FROM chat_history") == 1);
+        assert(number(rebuilt, "SELECT ver FROM chat_history") == 2);
         assert(!merkle_sync_read_hash(replica, MT_DATA_CHAT_LOG, TEST_CHANNEL, 0, 0, unchanged) && !memcmp(root, unchanged, 32));
     }
     dispose(&source); dispose(&live); dispose(&pull);
@@ -674,7 +538,7 @@ static int variant_cmp(const void* a, const void* b) {
 }
 static void fork_variants(struct UTUN_INSTANCE* a, struct fork_variant* variants, unsigned count, uint64_t seq) {
     uint8_t body[] = {CL_FEEDBACK, CHAT_FEEDBACK_REACTION, 1, 0}, scope[32] = {1}, grant[32];
-    assert(!group_policy_key_generation(a->topo_sqlite_db, TEST_CHANNEL, a->my_ed25519_pubkey, grant));
+    assert(!admin_state_chat_grant(a->topo_sqlite_db, TEST_CHANNEL, a->my_ed25519_pubkey, ADMIN_CHAT_WRITE, grant));
     for (unsigned i = 0; i < count; i++) {
         struct member_log_record block;
         variants[i].size = sizeof(variants[i].wire);
@@ -685,6 +549,50 @@ static void fork_variants(struct UTUN_INSTANCE* a, struct fork_variant* variants
     }
     qsort(variants, count, sizeof(*variants), variant_cmp);
 }
+
+static int keep_test_block(void* context, const struct member_log_record* block) {
+    (void)context;
+    (void)block;
+    return 0;
+}
+
+static void long_fork(struct UASYNC* ua) {
+    struct UTUN_INSTANCE source, peer;
+    setup(&source, ua);
+    setup(&peer, ua);
+    seed(&source, &source);
+    seed(&peer, &source);
+    sqlite3 *left = source.topo_sqlite_db, *right = peer.topo_sqlite_db;
+    const uint8_t* author = source.my_ed25519_pubkey;
+    uint8_t body[] = {CL_FEEDBACK, CHAT_FEEDBACK_REACTION, 1, 0}, scope[32] = {1}, grant[32];
+    assert(!admin_state_chat_grant(left, TEST_CHANNEL, author, ADMIN_CHAT_WRITE, grant));
+    sql(left, "BEGIN IMMEDIATE");
+    sql(right, "BEGIN IMMEDIATE");
+    for (uint64_t seq = 1; seq <= 512; seq++) {
+        struct member_log_record block;
+        assert(!member_log_make(left, TEST_CHANNEL, author, seq, scope, grant, body, sizeof(body), source.my_ed25519_privkey, &block));
+        assert(member_log_accept(left, &block, author, keep_test_block, NULL) == 1);
+        assert(member_log_accept(right, &block, author, keep_test_block, NULL) == 1);
+    }
+    struct fork_variant alternatives[2];
+    fork_variants(&source, alternatives, 2, 513);
+    assert(member_log_accept_wire(left, TEST_CHANNEL, author, alternatives[0].wire, alternatives[0].size, author, keep_test_block, NULL) == 1);
+    assert(member_log_accept_wire(right, TEST_CHANNEL, author, alternatives[1].wire, alternatives[1].size, author, keep_test_block, NULL) == 1);
+    struct member_log_record tail;
+    assert(!member_log_make(left, TEST_CHANNEL, author, 999999999, scope, grant, body, sizeof(body), source.my_ed25519_privkey, &tail));
+    assert(member_log_accept(left, &tail, author, keep_test_block, NULL) == 1);
+    assert(!cl_reindex_author(left, TEST_CHANNEL, author) && !cl_reindex_author(right, TEST_CHANNEL, author));
+    sql(left, "COMMIT");
+    sql(right, "COMMIT");
+
+    unsigned positions = 0;
+    assert(!transfer_until(&source, &peer, 0, &positions));
+    assert(positions == 11 && fork_proof_matches(right, author, 513, alternatives[0].hash, alternatives[1].hash));
+    dispose(&source);
+    dispose(&peer);
+    puts("PASS CHAT long fork: 11 position requests after 512 common signed blocks");
+}
+
 static void fork_priorities(struct UASYNC* ua) {
     struct UTUN_INSTANCE a, b;
     setup(&a, ua); setup(&b, ua);
@@ -709,7 +617,7 @@ static void fork_priorities(struct UASYNC* ua) {
     trace_start(left, &trace);
     transfer(&b, &a);
     trace_stop(left);
-    assert(trace.replay == 1 && trace.clear_inventory == 1);
+    assert(!trace.replay && !trace.clear_inventory && !trace.scopes);
     assert(fork_proof_matches(left, author, 1, early[2].hash, early[3].hash));
     sql(left, "BEGIN IMMEDIATE");
     assert(member_log_prove(left, TEST_CHANNEL, author, late[0].wire, late[0].size, late[1].wire, late[1].size) == 0);
@@ -725,6 +633,7 @@ static void fork_priorities(struct UASYNC* ua) {
     old.fetch.length = CL_PROOF_QUERY_SIZE; old.fetch.data[0] = CL_FETCH_PROOF;
     memcpy(old.fetch.data + 1, author, 32); cl_write64(old.fetch.data + CL_SUBJECT, 1);
     memcpy(old.fetch.data + CL_SUBJECT + 8, early[2].hash, 32); memcpy(old.fetch.data + CL_SUBJECT + 40, early[3].hash, 32);
+    old.fetch.data[CL_SUBJECT + 72] = ADMIN_LOG_PROOF_FORK;
     assert(jl_dependency_work(&b, &old) && old.result == MT_ERR_STALE && !old.length);
 
     trace_start(left, &trace);
@@ -735,13 +644,49 @@ static void fork_priorities(struct UASYNC* ua) {
     assert(fork_proof_matches(left, author, 1, early[0].hash, early[1].hash));
     assert(fork_proof_matches(right, author, 1, early[0].hash, early[1].hash));
     struct member_log_head head;
-    assert(!cl_valid_head(left, TEST_CHANNEL, author, &head, NULL) && head.blocked && !head.seq);
-    assert(!cl_valid_head(right, TEST_CHANNEL, author, &head, NULL) && head.blocked && !head.seq);
+    assert(!member_log_valid_head(left, TEST_CHANNEL, author, &head, NULL) && head.blocked && !head.seq);
+    assert(!member_log_valid_head(right, TEST_CHANNEL, author, &head, NULL) && head.blocked && !head.seq);
     uint8_t a_root[32], b_root[32];
     assert(!merkle_sync_read_hash(&a, MT_DATA_CHAT_LOG, TEST_CHANNEL, 0, 0, a_root));
     assert(!merkle_sync_read_hash(&b, MT_DATA_CHAT_LOG, TEST_CHANNEL, 0, 0, b_root) && !memcmp(a_root, b_root, 32));
     dispose(&a); dispose(&b);
     puts("PASS CHAT fork priority: earliest sequence, two lowest hashes, propagation and equal Merkle roots");
+}
+
+static void time_proof_merkle(struct UASYNC* ua, uint64_t rollback_us) {
+    struct UTUN_INSTANCE source, receiver;
+    setup(&source, ua); setup(&receiver, ua);
+    seed(&source, &source); seed(&receiver, &source);
+    sqlite3 *left = source.topo_sqlite_db, *right = receiver.topo_sqlite_db;
+    const uint8_t* author = source.my_ed25519_pubkey;
+    const uint8_t message_id[32] = {1}, body[] = {CL_FEEDBACK};
+    feedback(&source, message_id, "ok", 1);
+    struct member_log_head head;
+    assert(!member_log_head(left, TEST_CHANNEL, author, &head) && head.seq == 1 && head.time_us > rollback_us);
+    struct member_log_record child;
+    uint8_t wire[MEMBER_LOG_WIRE_MAX], hash[32];
+    size_t size = sizeof(wire);
+    sql(left, "BEGIN IMMEDIATE");
+    assert(!member_log_make(left, TEST_CHANNEL, author, head.time_us, message_id, message_id, body, sizeof(body),
+        source.my_ed25519_privkey, &child));
+    child.time_us = head.time_us - rollback_us;
+    assert(!member_log_encode(&child, wire, &size));
+    assert(EVP_Digest(wire, size - 64, hash, NULL, EVP_sha256(), NULL) == 1);
+    assert(!sc_ed25519_sign(source.my_ed25519_privkey, hash, sizeof(hash), wire + size - 64));
+    int changes;
+    assert(!cl_accept(left, TEST_CHANNEL, wire, size, 1, &changes) && changes == (CL_CHANGE_PROOF | CL_CHANGE_HISTORY));
+    sql(left, "COMMIT");
+
+    transfer(&source, &receiver);
+    uint8_t hashes[64], root[32], replica_root[32];
+    uint64_t fault;
+    int kind;
+    assert(member_log_fault_info(right, TEST_CHANNEL, author, &fault, hashes, &kind) == 1 && fault == 2 && kind == ADMIN_LOG_PROOF_TIME);
+    assert(!member_log_valid_head(right, TEST_CHANNEL, author, &head, NULL) && head.blocked && head.seq == 1);
+    assert(!merkle_sync_read_hash(&source, MT_DATA_CHAT_LOG, TEST_CHANNEL, 0, 0, root));
+    assert(!merkle_sync_read_hash(&receiver, MT_DATA_CHAT_LOG, TEST_CHANNEL, 0, 0, replica_root) && !memcmp(root, replica_root, 32));
+    dispose(&source); dispose(&receiver);
+    printf("PASS CHAT time proof: %s timestamp, Merkle propagation and retained valid prefix\n", rollback_us ? "decreasing" : "equal");
 }
 
 /* При разной длине журналов узел должен заморозить цепочку и передать доказательство дальше. */
@@ -771,19 +716,19 @@ static int unequal_fork(struct UASYNC* ua, struct UTUN_INSTANCE* source, const u
     int added;
     assert(!cl_accept(db, TEST_CHANNEL, alternate, size, 1, &added) && added == 1);
     sql(db, "COMMIT");
-    int first = transfer_until(source, &shorter, 0);
-    int second = first ? transfer_until(source, &shorter, 0) : first;
+    int first = transfer_until(source, &shorter, 0, NULL);
+    int second = first ? transfer_until(source, &shorter, 0, NULL) : first;
     uint64_t fault;
-    assert(!cl_valid_head(db, TEST_CHANNEL, author, &head, &fault));
-    sqlite3_int64 visible = number(db, "SELECT coalesce(max(ver),0) FROM msg_" TEST_CHANNEL);
+    assert(!member_log_valid_head(db, TEST_CHANNEL, author, &head, &fault));
+    sqlite3_int64 visible = number(db, "SELECT coalesce(max(ver),0) FROM chat_history");
     int proof = fork_proof_matches(db, author, 3, original.hash, fork.hash), forwarded = 0;
     if (proof) {
         struct UTUN_INSTANCE third;
         setup(&third, ua);
         seed(&third, source);
         struct member_log_head third_head;
-        int transferred = transfer_until(&shorter, &third, 0);
-        assert(!cl_valid_head(third.topo_sqlite_db, TEST_CHANNEL, author, &third_head, NULL));
+        int transferred = transfer_until(&shorter, &third, 0, NULL);
+        assert(!member_log_valid_head(third.topo_sqlite_db, TEST_CHANNEL, author, &third_head, NULL));
         forwarded = !transferred && third_head.blocked && third_head.seq == 2 &&
             fork_proof_matches(third.topo_sqlite_db, author, 3, original.hash, fork.hash);
         dispose(&third);
@@ -797,85 +742,6 @@ static int unequal_fork(struct UASYNC* ua, struct UTUN_INSTANCE* source, const u
 }
 
 /* Прерываем при первом запросе цепочки среза и начинаем новый pull с Merkle-сверки. */
-static int interrupted_seal(struct UASYNC* ua, struct UTUN_INSTANCE* source, struct UTUN_INSTANCE* author, const char* seal) {
-    struct UTUN_INSTANCE receiver;
-    setup(&receiver, ua);
-    seed(&receiver, author);
-    boundary(&receiver, author, seal, 1, 1);
-    int interrupted = transfer_until(source, &receiver, CL_FETCH_SEAL);
-    assert(jl_finish_read(receiver.topo_sqlite_db, TEST_CHANNEL) < 0);
-    int resumed = interrupted == CL_FETCH_SEAL ? transfer_until(source, &receiver, 0) : -1;
-    uint8_t source_root[32], receiver_root[32];
-    assert(!merkle_sync_read_hash(source, MT_DATA_CHAT_LOG, TEST_CHANNEL, 0, 0, source_root));
-    assert(!merkle_sync_read_hash(&receiver, MT_DATA_CHAT_LOG, TEST_CHANNEL, 0, 0, receiver_root));
-    int same_root = !memcmp(source_root, receiver_root, 32);
-    sqlite3* db = receiver.topo_sqlite_db;
-    sqlite3_int64 message_ver = number(db, "SELECT coalesce(max(ver),0) FROM msg_" TEST_CHANNEL);
-    sqlite3_int64 feedback_ver = number(db, "SELECT coalesce(max(ver),0) FROM feedback_" TEST_CHANNEL);
-    int ok = interrupted == CL_FETCH_SEAL && !resumed && same_root && message_ver == 1 && feedback_ver == 2 && !jl_finish_read(db, TEST_CHANNEL);
-    fprintf(ok ? stdout : stderr, "%s CHAT interrupted seal: paused=%d resumed=%d equal_roots=%d message_ver=%lld feedback_ver=%lld\n",
-        ok ? "PASS" : "FAIL", interrupted, resumed, same_root, (long long)message_ver, (long long)feedback_ver);
-    dispose(&receiver);
-    return !ok;
-}
-
-/* Срез старше обнаруженной развилки: новый узел проверяет ancestry, затем сам выдаёт proof следующему. */
-static int seal_after_fork(struct UASYNC* ua) {
-    struct UTUN_INSTANCE a, b, c;
-    setup(&a, ua);
-    setup(&b, ua);
-    setup(&c, ua);
-    seed(&a, &a);
-    seed(&b, &a);
-    seed(&c, &a);
-    sqlite3* db = a.topo_sqlite_db;
-    struct db_sync_record r = {0};
-    message(&a, &r, "safe", CL_CREATE);
-    append_message(&a, &r);
-    feedback(&a, r.message_id, "ok", 2);
-    message(&a, &r, "disputed", CL_EDIT);
-    append_message(&a, &r);
-    feedback(&a, r.message_id, "", 4);
-    uint8_t wire[MEMBER_LOG_WIRE_MAX], body[57 + DB_SYNC_MESSAGE_MAX], grant[32];
-    size_t size = sizeof(wire);
-    struct member_log_record fork;
-    message(&a, &r, "other branch", CL_EDIT);
-    body[0] = CL_EDIT;
-    cl_write64(body + 1, r.timestamp);
-    memcpy(body + 9, r.revision.nonce, 16);
-    memcpy(body + 25, r.revision.generation, 32);
-    memcpy(body + 57, r.data, r.size);
-    memcpy(grant, r.revision.generation, 32);
-    sql(db, "BEGIN IMMEDIATE");
-    sql(db, "DELETE FROM member_log WHERE seq>=3;UPDATE member_chains SET head_seq=2,head_hash=(SELECT block_hash FROM member_log WHERE seq=2)");
-    assert(!member_log_make(db, TEST_CHANNEL, a.my_ed25519_pubkey, 1000000, r.message_id, grant, body, 57 + r.size, a.my_ed25519_privkey, &fork));
-    assert(!member_log_encode(&fork, wire, &size));
-    sql(db, "ROLLBACK");
-    int failed = unequal_fork(ua, &a, wire, size);
-    char seal[65];
-    sql(db, "BEGIN IMMEDIATE");
-    assert(!chat_log_seal(db, TEST_CHANNEL, a.my_ed25519_pubkey, seal));
-    sql(db, "COMMIT");
-    boundary(&a, &a, seal, 1, 1);
-    boundary(&b, &a, seal, 1, 1);
-    boundary(&c, &a, seal, 1, 1);
-    sql(db, "BEGIN IMMEDIATE");
-    int added = 0;
-    assert(!cl_accept(db, TEST_CHANNEL, wire, size, 1, &added) && added == (CL_CHANGE_PROOF | CL_CHANGE_HISTORY));
-    sql(db, "COMMIT");
-    transfer(&a, &b);
-    transfer(&b, &c);
-    assert(number(b.topo_sqlite_db, "SELECT max(seq) FROM member_log") == 2 && number(c.topo_sqlite_db, "SELECT max(seq) FROM member_log") == 2);
-    assert(number(b.topo_sqlite_db, "SELECT count(*) FROM chat_seal_evidence") == 2 &&
-           number(c.topo_sqlite_db, "SELECT count(*) FROM chat_seal_evidence") == 2);
-    assert(number(c.topo_sqlite_db, "SELECT ver FROM msg_" TEST_CHANNEL "") == 1 && number(c.topo_sqlite_db, "SELECT ver FROM feedback_" TEST_CHANNEL "") == 2);
-    failed += interrupted_seal(ua, &b, &a, seal);
-    dispose(&a);
-    dispose(&b);
-    dispose(&c);
-    puts("PASS closed checkpoint beyond fork: verified safe prefix survives through two fresh peers");
-    return failed;
-}
 static void invitation_audit(struct UASYNC* ua) {
     struct UTUN_INSTANCE member, replica;
     setup(&member, ua); setup(&replica, ua);
@@ -921,15 +787,14 @@ static void invitation_audit(struct UASYNC* ua) {
     assert((memcmp(sig[first], block.body + 33, 64) < 0) == !!memcmp(roots[0], roots[1], 32));
     transfer(&member, &replica);
     assert(number(replica.topo_sqlite_db, "SELECT count(*) FROM member_log WHERE substr(body,1,1)=x'05'") == 3);
-    assert(number(replica.topo_sqlite_db, "SELECT count(*) FROM msg_" TEST_CHANNEL "") == 0);
+    assert(number(replica.topo_sqlite_db, "SELECT count(*) FROM chat_history" "") == 0);
     dispose(&member); dispose(&replica);
 }
 static void canonical_history_scope(struct UASYNC* ua) {
     struct UTUN_INSTANCE source, replica;
     setup(&source, ua); setup_channel(&replica, ua, TEST_CHANNEL);
     seed(&source, &source);
-    assert(test_member_seed(&replica, TEST_CHANNEL, source.my_keys.public_key, source.my_ed25519_pubkey, source.my_ed25519_privkey,
-        group_private, "{}", NULL, NULL) >= 0);
+    seed(&replica, &source);
     struct db_sync_record record = {0};
     message(&source, &record, "same group", CL_CREATE);
     append_message(&source, &record);
@@ -941,10 +806,78 @@ static void canonical_history_scope(struct UASYNC* ua) {
     assert(!cl_accept(db, TEST_CHANNEL, wire, size, 1, &added) && added == 1);
     sql(db, "COMMIT");
     assert(chat_log_message_check(db, TEST_CHANNEL, &record) == 1);
-    assert(number(db, "SELECT count(*) FROM msg_" TEST_CHANNEL " WHERE json_extract(data,'$.d')='same group'") == 1);
+    assert(number(db, "SELECT count(*) FROM chat_history" " WHERE json_extract(data,'$.d')='same group'") == 1);
     dispose(&source); dispose(&replica);
     puts("PASS CHAT signed history resolves the same public key on both nodes");
 }
+static void moderation_fork(struct UASYNC* ua) {
+    struct UTUN_INSTANCE author;
+    setup(&author, ua);
+    sqlite3* db = author.topo_sqlite_db;
+    assert(test_member_seed(&author, TEST_CHANNEL, author.my_keys.public_key, author.my_ed25519_pubkey,
+        author.my_ed25519_privkey, group_private, "{}", NULL, NULL) >= 0);
+    uint8_t group[32], group_x[32], join[MEMBER_JOIN_MSG_SIZE], signature[64];
+    assert(!sc_hex_to_binary(TEST_CHANNEL, group, 32));
+    assert(!sc_identity_public_x("test group", group, group_x));
+    assert(member_sync_build_join_msg(group_x, group, author.my_ed25519_pubkey, author.my_keys.public_key,
+        join, sizeof(join)) == sizeof(join));
+    assert(!sc_ed25519_sign(author.my_ed25519_privkey, join, sizeof(join), signature));
+    sql(db, "BEGIN IMMEDIATE");
+    assert(!admin_state_create(db, group, group_private, author.my_ed25519_pubkey, signature, 1, "{\"name\":\"journal\"}", NULL));
+    uint8_t moderator[32], moderator_seed[32], x[32], secret[32];
+    assert(!sc_identity_generate(x, secret, moderator, moderator_seed));
+    struct admin_join_consent consent = {.attempt=1};
+    struct admin_log_head joined;
+    int rights_changed;
+    assert(!admin_join_consent_sign(group, group, moderator, moderator_seed, &consent));
+    assert(!admin_state_join_write(db, group, group, group_private, moderator, &consent, 2, &joined, &rights_changed) && rights_changed);
+    assert(!admin_state_rights_write(db, group, group, group_private, moderator, 3,
+        ADMIN_RIGHT_EDIT_MESSAGE | ADMIN_RIGHT_DELETE_MESSAGE, 0, &rights_changed) && rights_changed);
+    sql(db, "COMMIT");
+    struct db_sync_record message_record = {0};
+    message(&author, &message_record, "original", CL_CREATE);
+    append_message(&author, &message_record);
+
+    struct admin_log_head genesis, head;
+    assert(!admin_log_head(db, group, &genesis));
+    head = genesis;
+    uint8_t wire[2048];
+    char json[180];
+    const int actions[] = {ADMIN_LOG_MESSAGE_EDIT, ADMIN_LOG_MESSAGE_DELETE, ADMIN_LOG_GROUP_INFO};
+    const uint8_t* seeds[] = {moderator_seed, moderator_seed, group_private};
+    for (unsigned i = 0; i < sizeof(actions)/sizeof(actions[0]); i++) {
+        if (i == 2) head = genesis;
+        struct admin_log_record record = {.seq=head.seq+1,.prev_seq=head.seq,.timestamp=10+i,.action=actions[i]};
+        memcpy(record.group, group, 32);
+        memcpy(record.signer, i == 2 ? group : moderator, 32);
+        memcpy(record.subject, author.my_ed25519_pubkey, 32);
+        memcpy(record.prev_signature, head.signature, 64);
+        snprintf(json, sizeof(json), "{\"message_id\":\"%s\",\"text\":\"moderated\"}",
+            sc_public_key_hex(message_record.message_id, (char[65]){0}));
+        if (i == 2) strcpy(json, "{\"name\":\"winning branch\"}");
+        record.body = (const uint8_t*)json;
+        record.body_size = strlen(json);
+        size_t size = sizeof(wire);
+        assert(!admin_log_sign(&record, seeds[i], wire, &size));
+        struct admin_log_frame frame = {.data=wire,.size=size};
+        sql(db, "BEGIN IMMEDIATE");
+        int changed;
+        assert(!admin_state_update(db, group, head.seq, &frame, 1, &changed) && changed);
+        assert(!chat_log_apply_admin(db, TEST_CHANNEL, &changed) && changed);
+        sql(db, "COMMIT");
+        assert(!admin_log_head(db, group, &head));
+        if (i == 0) {
+            assert(number(db, "SELECT json_extract(data,'$.d')='moderated' FROM chat_history"));
+            message(&author, &message_record, "author edit", CL_EDIT);
+            append_message(&author, &message_record);
+            assert(number(db, "SELECT json_extract(data,'$.d')='moderated' FROM chat_history"));
+        } else if (i == 1) assert(number(db, "SELECT hidden FROM chat_history"));
+        else assert(number(db, "SELECT hidden=0 AND json_extract(data,'$.d')='author edit' FROM chat_history"));
+    }
+    dispose(&author);
+    puts("PASS CHAT moderation: author edit, moderator priority, deletion and rollback of the administrative branch");
+}
+
 int main(void) {
     debug_config_init();
     debug_set_level(DEBUG_LEVEL_WARN);
@@ -952,7 +885,6 @@ int main(void) {
     struct UASYNC* ua = uasync_create();
     assert(ua);
     ack_framing();
-    staging_budget(ua);
     invitation_audit(ua);
     canonical_history_scope(ua);
     struct UTUN_INSTANCE a, b, c;
@@ -974,29 +906,15 @@ int main(void) {
     feedback(&a, r.message_id, "ok", 2);
     transfer(&a, &b);
     transfer(&a, &b);
-    assert(number(b.topo_sqlite_db, "SELECT ver FROM msg_" TEST_CHANNEL "") == 1 && number(b.topo_sqlite_db, "SELECT ver FROM feedback_" TEST_CHANNEL "") == 2);
-    char seal[65];
-    sql(b.topo_sqlite_db, "BEGIN IMMEDIATE");
-    assert(!chat_log_seal(b.topo_sqlite_db, TEST_CHANNEL, a.my_ed25519_pubkey, seal));
-    sql(b.topo_sqlite_db, "COMMIT");
-    message(&a, &r, "excluded edit", CL_EDIT);
+    assert(number(b.topo_sqlite_db, "SELECT ver FROM chat_history" "") == 1 && number(b.topo_sqlite_db, "SELECT seq FROM chat_reactions" "") == 2);
+    message(&a, &r, "edited", CL_EDIT);
     append_message(&a, &r);
     assert(r.revision.ver == 3);
     feedback(&a, r.message_id, "", 4);
-    transfer(&a, &b);
-    assert(number(b.topo_sqlite_db, "SELECT ver FROM msg_" TEST_CHANNEL "") == 3);
-    boundary(&b, &a, seal, 1, 1);
-    assert(number(b.topo_sqlite_db, "SELECT ver FROM msg_" TEST_CHANNEL "") == 1);
-    assert(number(b.topo_sqlite_db, "SELECT ver FROM feedback_" TEST_CHANNEL "") == 2);
-    transfer(&b, &a);
-    boundary(&a, &a, seal, 1, 1);
-    boundary(&a, &a, seal, 1, 0);
-    message(&a, &r, "returned", CL_EDIT);
+    message(&a, &r, "second edit", CL_EDIT);
     append_message(&a, &r);
-    assert(r.revision.ver == 5);
-    boundary(&b, &a, seal, 1, 0);
     transfer(&a, &b);
-    assert(number(b.topo_sqlite_db, "SELECT ver FROM msg_" TEST_CHANNEL "") == 5);
+    assert(number(b.topo_sqlite_db, "SELECT ver FROM chat_history") == 5);
     /* Две подписи seq=5 создаются без изменения сохранённого журнала. */
     uint8_t original[MEMBER_LOG_WIRE_MAX], alternative[MEMBER_LOG_WIRE_MAX], body[57 + DB_SYNC_MESSAGE_MAX], grant[32];
     size_t first_size = sizeof(original), second_size = sizeof(alternative);
@@ -1010,7 +928,7 @@ int main(void) {
     memcpy(body + 57, r.data, r.size);
     sql(db, "BEGIN IMMEDIATE");
     sql(db, "DELETE FROM member_log WHERE seq=5;UPDATE member_chains SET head_seq=4,head_hash=(SELECT block_hash FROM member_log WHERE seq=4)");
-    assert(!group_policy_message_generation(db, TEST_CHANNEL, a.node_id, grant));
+    assert(!admin_state_chat_grant(db, TEST_CHANNEL, a.my_ed25519_pubkey, ADMIN_CHAT_EDIT, grant));
     assert(!member_log_make(db, TEST_CHANNEL, a.my_ed25519_pubkey, 900000, r.message_id, grant, body, 57 + r.size, a.my_ed25519_privkey, &fork));
     assert(!member_log_encode(&fork, alternative, &second_size));
     sql(db, "ROLLBACK");
@@ -1018,7 +936,7 @@ int main(void) {
     int added = 0;
     assert(!cl_accept(db, TEST_CHANNEL, alternative, second_size, 1, &added));
     sql(db, "COMMIT");
-    assert(number(db, "SELECT seq FROM member_faults") == 5 && number(db, "SELECT ver FROM msg_" TEST_CHANNEL "") == 1);
+    assert(number(db, "SELECT seq FROM member_faults") == 5 && number(db, "SELECT ver FROM chat_history") == 3);
     message(&a, &r, "after compromise", CL_EDIT);
     sql(db, "BEGIN IMMEDIATE");
     assert(chat_log_message(db, TEST_CHANNEL, &r, a.my_ed25519_privkey, NULL));
@@ -1026,27 +944,27 @@ int main(void) {
     transfer(&a, &b);
     transfer(&b, &c); /* C получает proof прежде отсутствовавшего префикса. */
     assert(number(c.topo_sqlite_db, "SELECT seq FROM member_faults") == 5 && number(c.topo_sqlite_db, "SELECT max(seq) FROM member_log") == 4);
-    boundary(&c, &a, seal, 1, 0);
-    assert(number(c.topo_sqlite_db, "SELECT ver FROM msg_" TEST_CHANNEL "") == 1);
+    assert(number(c.topo_sqlite_db, "SELECT ver FROM chat_history") == 3);
     /* Реакция на ещё отсутствующее сообщение не останавливает линейную цепочку. */
     seed(&c, &c);
     uint8_t pending[32] = {99};
     feedback(&c, pending, "ok", 1);
-    assert(number(c.topo_sqlite_db, "SELECT count(*) FROM feedback_" TEST_CHANNEL "") == 2);
+    assert(number(c.topo_sqlite_db, "SELECT count(*) FROM chat_reactions") == 1);
     dispose(&a);
     dispose(&b);
     dispose(&c);
     fork_priorities(ua);
+    time_proof_merkle(ua, 0);
+    time_proof_merkle(ua, 1);
+    long_fork(ua);
     dependency_range(ua);
     incremental_updates(ua);
-    seal_projection_changes(ua);
     message_and_feedback_checks(ua);
-    int failed = seal_after_fork(ua);
     deleted_attachment_history(ua);
     record_validation(ua);
     colliding_projections(ua);
+    moderation_fork(ua);
     uasync_destroy(ua, 1);
-    puts("PASS CHAT journal baseline: atomic rollback, one sequence, head/tail sync, revoke/readmission, independent fork proof, pending target");
-    if (failed) fprintf(stderr, "FAIL CHAT journal: %d regression checks failed\n", failed);
-    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
+    puts("PASS CHAT journal baseline: atomic rollback, one sequence, head/tail sync, independent fork proof, pending target");
+    return EXIT_SUCCESS;
 }

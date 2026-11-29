@@ -217,6 +217,28 @@ static void snapshots(struct UTUN_INSTANCE* inst) {
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "PASS member snapshots:%u SQL/allocation faults,retries,NULL/canonical guards,property event suppression,zero-padded strings", cases);
 }
 
+static void device_types(struct UTUN_INSTANCE* inst) {
+    uint8_t wire[CHAT_MEMBER_DISPLAY_SIZE]; struct chat_member_display member;
+    assert(!chat_core_get_single_member(inst, channel, inst->my_ed25519_pubkey, wire));
+    assert(!chat_core_deserialize_member(wire, &member) && member.is_self && member.client_type == CLIENT_TYPE_DESKTOP);
+
+    struct TOPO_NODE phone = {.timestamp = 1, .client_type = CLIENT_TYPE_MOBILE, .node_name = "phone", .connection_order = CONNECTION_ORDER_DEFAULT};
+    uint8_t private_key[32], seed[32], message[TOPO_SIG_MSG_MAX_SIZE];
+    assert(!sc_identity_generate(phone.public_key, private_key, phone.ed25519_public_key, seed));
+    phone.node_id = sc_derive_node_id_from_pubkey(phone.public_key);
+    assert(!topo_node_sqlite_member_placeholder_put(inst->topo_sqlite_db, channel, phone.node_id, phone.public_key, phone.ed25519_public_key));
+    assert(!chat_core_get_single_member(inst, channel, phone.ed25519_public_key, wire));
+    assert(!chat_core_deserialize_member(wire, &member) && !member.online && member.client_type == UINT8_MAX);
+
+    int size = topo_node_build_sig_msg(&phone, message, sizeof(message));
+    assert(size > 0 && !sc_ed25519_sign(seed, message, (size_t)size, phone.x25519_self_sig));
+    assert(!topo_node_sqlite_snapshot_put(inst->topo_sqlite_db, &phone));
+    assert(!chat_core_get_single_member(inst, channel, phone.ed25519_public_key, wire));
+    assert(!chat_core_deserialize_member(wire, &member) && !member.online && member.client_type == CLIENT_TYPE_MOBILE);
+    assert(!topo_node_sqlite_member_del(inst->topo_sqlite_db, channel, phone.node_id));
+    DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "PASS member device: local desktop; offline peer unknown before signed snapshot and mobile afterward");
+}
+
 static int veto(void* arg) { (*(unsigned*)arg)++; return 1; }
 
 static void mutes(struct UTUN_INSTANCE* inst) {
@@ -382,7 +404,7 @@ static void member_limit(struct UTUN_INSTANCE* inst) {
 
 static char local_attributes[2048];
 static void read_local_attributes(void) {
-    char sql[160]; snprintf(sql, sizeof(sql), "SELECT local_attrs FROM msg_%s LIMIT 1", channel);
+    char sql[160]; snprintf(sql, sizeof(sql), "SELECT local_attrs FROM chat_history WHERE group_id=x'%s' LIMIT 1", channel);
     sqlite3_stmt* st = NULL; assert(sqlite3_prepare_v2(reader, sql, -1, &st, NULL) == SQLITE_OK);
     assert(sqlite3_step(st) == SQLITE_ROW); const char* text = (const char*)sqlite3_column_text(st, 0);
     snprintf(local_attributes, sizeof(local_attributes), "%s", text ? text : ""); assert(sqlite3_finalize(st) == SQLITE_OK);
@@ -392,7 +414,7 @@ static void message_queries(struct UTUN_INSTANCE* inst) {
     struct chat_msg_submit req = {.inst = inst, .data = (uint8_t*)"hello", .data_len = 5};
     strcpy(req.channel_id, channel); strcpy(req.content_type, "text"); assert(!chat_core_submit_message(inst, &req));
     assert(chat_core_count(inst, channel) == 1);
-    char sql[256]; snprintf(sql, sizeof(sql), "SELECT author_signature,message_id FROM msg_%s LIMIT 1", channel);
+    char sql[256]; snprintf(sql, sizeof(sql), "SELECT author_signature,message_id FROM chat_history WHERE group_id=x'%s' LIMIT 1", channel);
     sqlite3_stmt* st = NULL; uint8_t signature[64], message_id[32];
     assert(sqlite3_prepare_v2(reader, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
     assert(sqlite3_column_bytes(st, 0) == 64); memcpy(signature, sqlite3_column_blob(st, 0), 64);
@@ -406,7 +428,7 @@ static void message_queries(struct UTUN_INSTANCE* inst) {
     const enum fault points[] = {F_PREPARE, F_BIND, F_STEP, F_FINALIZE, F_EXEC, F_EXEC};
     for (unsigned mode = 0; mode < 2; mode++) for (unsigned i = 0; i < sizeof(points) / sizeof(points[0]); i++) {
         assert(!chat_core_update_local_attrs(inst, channel, req.timestamp, signature, "{}"));
-        target = i == 4 ? "BEGIN IMMEDIATE /* local attrs */" : i == 5 ? "COMMIT /* local attrs */" : "UPDATE \"msg_";
+        target = i == 4 ? "BEGIN IMMEDIATE /* local attrs */" : i == 5 ? "COMMIT /* local attrs */" : "UPDATE chat_message_local SET local_attrs=";
         fault = points[i]; bind_index = 1;
         if (mode) chat_core_mark_voice_played(inst, channel, message_id);
         else assert(chat_core_update_local_attrs(inst, channel, req.timestamp, signature, attributes) < 0);
@@ -450,39 +472,34 @@ static void archive_lifecycle(struct UTUN_INSTANCE* inst) {
     uint8_t reaction[8], emoji = 5; int reaction_size = chat_reactions_encode(&emoji, 1, reaction, sizeof(reaction));
     assert(reaction_size > 0 && chat_feedback_set(inst, channel, request.message_id, CHAT_FEEDBACK_REACTION,
         reaction, reaction_size, NULL) == 1);
-    char* feedback_before = NULL; assert(!chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, request.message_id, 0, &feedback_before));
+    char* feedback_before = NULL; assert(!chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, request.message_id, &feedback_before));
     struct DB_SYNC_INSTANCE* si = db_sync_instance_find(inst, group_id); assert(si);
     uint32_t before = chat_core_count(inst, channel);
-    char sql[256], data[DB_SYNC_MESSAGE_MAX + 1]; sqlite3_stmt* st = NULL;
-    snprintf(sql, sizeof(sql), "SELECT data,nonce,generation,author_signature FROM msg_%s WHERE message_id=?", channel);
+    char sql[256]; sqlite3_stmt* st = NULL;
+    snprintf(sql, sizeof(sql), "SELECT author_signature FROM chat_history WHERE group_id=x'%s' AND message_id=?", channel);
     assert(sqlite3_prepare_v2(inst->topo_sqlite_db, sql, -1, &st, NULL) == SQLITE_OK);
     assert(sqlite3_bind_blob(st, 1, request.message_id, 32, SQLITE_STATIC) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
-    size_t length = sqlite3_column_bytes(st, 0); assert(length < sizeof(data)); memcpy(data, sqlite3_column_blob(st, 0), length);
-    struct db_message_revision old = {.ver = 1}; uint8_t signature[64];
-    memcpy(old.nonce, sqlite3_column_blob(st, 1), 16); memcpy(old.generation, sqlite3_column_blob(st, 2), 32);
-    memcpy(signature, sqlite3_column_blob(st, 3), 64); assert(sqlite3_finalize(st) == SQLITE_OK);
+    uint8_t signature[64];
+    memcpy(signature, sqlite3_column_blob(st, 0), 64);
+    assert(sqlite3_finalize(st) == SQLITE_OK);
     struct chat_member_tags* tags = chat_member_tags_load(inst, channel, inst->my_ed25519_pubkey); assert(tags);
     assert(!chat_member_tags_set(tags, "deleted", "yes"));
     target = "COMMIT /* tags */"; fault = F_EXEC;
     assert(chat_member_tags_commit(inst, tags) < 0 && fault == F_NONE && sqlite3_get_autocommit(inst->topo_sqlite_db)); target = NULL;
-    uint8_t retained_generation[32];
     assert(chat_core_count(inst, channel) == before && db_sync_count(si) == before);
-    assert(!group_policy_message_generation(inst->topo_sqlite_db, channel, inst->node_id, retained_generation)
-        && !memcmp(retained_generation, old.generation, 32));
     assert(!chat_member_tags_commit(inst, tags)); chat_member_tags_free(tags);
-    assert(chat_core_count(inst, channel) == before && db_sync_count(si) == before && !db_sync_verify(si));
-    char* feedback_after = NULL; assert(!chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, request.message_id, 0, &feedback_after));
+    assert(chat_core_count(inst, channel) == before && db_sync_count(si) == before);
+    char* feedback_after = NULL; assert(!chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, request.message_id, &feedback_after));
     assert(!strcmp(feedback_before, feedback_after)); u_free(feedback_after);
     char json[8192]; size_t bytes;
-    assert(!chat_core_get_messages_json(inst, channel, 100, 0, json, sizeof(json), &bytes) && strstr(json, "\"archived\":0"));
+    assert(!chat_core_get_messages_json(inst, channel, 100, 0, json, sizeof(json), &bytes));
     assert(!chat_core_update_local_attrs(inst, channel, request.timestamp, signature, "{\"archive_local\":true}"));
     assert(chat_core_edit_message(inst, channel, request.message_id, 1, "forbidden", 9) < 0);
     tags = chat_member_tags_load(inst, channel, inst->my_ed25519_pubkey); assert(tags);
     assert(!chat_member_tags_set(tags, "deleted", "no") && !chat_member_tags_commit(inst, tags)); chat_member_tags_free(tags);
     assert(db_sync_count(si)==before && chat_core_count(inst, channel) == before);
-    assert(db_sync_insert_signed(si, data, length, signature, 64, request.timestamp, NULL, &old) == -1);
     assert(chat_feedback_set(inst, channel, request.message_id, CHAT_FEEDBACK_REACTION, NULL, 0, NULL) == 1);
-    assert(!chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, request.message_id, 0, &feedback_after));
+    assert(!chat_feedback_snapshot(inst->topo_sqlite_db, inst->my_ed25519_pubkey, channel, request.message_id, &feedback_after));
     assert(strcmp(feedback_before, feedback_after)); u_free(feedback_before); u_free(feedback_after);
     struct chat_msg_submit fresh = {.content_type = "text", .data = (uint8_t*)"new membership", .data_len = 14};
     snprintf(fresh.channel_id, sizeof(fresh.channel_id), "%s", channel); assert(!chat_core_submit_message(inst, &fresh));
@@ -499,7 +516,7 @@ int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_ERROR); debug_set_category_level(DEBUG_CATEGORY_CHAT_SYNC, DEBUG_LEVEL_INFO);
     size_t baseline = u_get_allocated_count(); utun_instance_set_tun_init_enabled(0);
     char directory[512] = "/tmp/utun-member-sql-XXXXXX"; assert(!test_mkdtemp(directory)); char config[1024], database[600];
-    snprintf(config, sizeof(config), "[global]\nmy_node_name=member test\ndb_path=%s\n[ntp]\nenabled=no\n"
+    snprintf(config, sizeof(config), "[global]\nmy_node_name=member test\nclient_type=1\ndb_path=%s\n[ntp]\nenabled=no\n"
         "[chatserver]\ngroup_autoconnect=0\nstorage_autoload=0\n", directory);
     struct UASYNC* ua = uasync_create(); assert(ua);
     struct UTUN_INSTANCE* inst = utun_instance_create_from_str(ua, config);
@@ -512,6 +529,7 @@ int main(void) {
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "member test: finalize fault result=%d count=%d fault_pending=%d", rc, count, fail_query);
     assert(rc < 0 && !wire && !count && !fail_query);
     assert(!chat_core_get_member_list(inst, channel, &wire, &count) && count == 1); u_free(wire);
+    device_types(inst);
     const uint64_t peers[] = {7, 8, UINT64_MAX};
     for (unsigned i = 0; i < 3; i++) {
         struct SC_MYKEYS keys; uint8_t ed[32], seed[32];

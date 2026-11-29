@@ -1,5 +1,6 @@
 #include "chat_sync_sql.h"
 #include "../db_changes.h"
+#include "../group/admin_log.h"
 #include "chat_channel.h"
 #include "chat_core_priv.h"
 #include "../transport_layer/secure_channel.h"
@@ -60,6 +61,12 @@ int chat_sync_group_read(sqlite3* db, const struct chat_profile_identity* identi
     if (rc) goto done;
     stage = "own JOIN finalize"; rc = sqlite3_finalize(st); st = NULL; if (rc) goto done;
     stage = "own signed profile"; rc = chat_profile_read(db, identity, channel, &result.profile);
+    if (!rc) {
+        struct admin_log_head head;
+        stage = "administrative head";
+        rc = admin_log_head(db, result.ed, &head);
+        if (!rc) result.admin_journal = head.seq != 0;
+    }
 done:
     { int final = sqlite3_finalize(st); if (!rc) rc = final;
       else if (final) DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "JOIN group READ cleanup finalize rc=%d", final); }
@@ -100,7 +107,7 @@ int chat_sync_join_accept_write(sqlite3* db, struct chat_sync_join_input* input,
     struct db_changes_origin source = db_changes_source(db, NULL, input->peer, "JOIN response");
     const uint8_t* p = input->data; size_t size = input->size;
     const uint8_t *group_sig = NULL, *peer_ed = NULL;
-    if (size < 3 || p[0] != 1) goto done;
+    if (size < 3 || (p[0] != 1 && p[0] != 2)) goto done;
     size_t json_size = (size_t)p[1] * 256 + p[2]; p += 3;
     if (!json_size || json_size > GROUP_INFO_MAX || size < json_size + 3 + 32 + 64 + 64 + 72 + 72 + 2 + 96 ||
         memchr(p, 0, json_size)) goto done;
@@ -126,6 +133,7 @@ int chat_sync_join_accept_write(sqlite3* db, struct chat_sync_join_input* input,
     stage = "description signature";
     rc = chat_sync_join_description_check(db, input->channel, json, owner, input->group_keys, group_signature);
     if (rc) goto done;
+    if (input->preserve_archive) goto own_request;
     stage = "description write";
     rc = topo_node_sqlite_channel_put_description_write(db, input->channel, json, owner,
         group_x, NULL, group_ed, NULL, group_signature);
@@ -143,6 +151,7 @@ int chat_sync_join_accept_write(sqlite3* db, struct chat_sync_join_input* input,
     stage = "admission projection";
     int projected = group_policy_project(db, input->identity.self, input->channel, &out->admission);
     if (projected) { rc = projected < 0 ? -projected : projected; goto done; }
+own_request:
     out->join_ts = input->identity.now / UINT64_C(1000000); out->update_ts = out->join_ts;
     if (!out->join_ts || out->join_ts > INT64_MAX) { rc = SQLITE_RANGE; stage = "invitation timestamp"; goto done; }
     stage = "own JOIN signature";

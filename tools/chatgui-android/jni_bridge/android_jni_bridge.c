@@ -35,6 +35,9 @@
 #include "../../../lib/speex_ns.h"
 #include "../../../lib/sqlite3.h"
 #include "../../../src/chat/chat_core.h"
+#include "../../../src/chat/chat_admin.h"
+#include "../../../src/chat/chat_leave.h"
+#include "../../../src/chat/chat_recovery.h"
 #include "../../../src/chat/member_sync.h"
 #include "../../../src/media_async/encrypted_file.h"
 #include "../../../src/media_async/attachment_send.h"
@@ -47,6 +50,7 @@
 #include "../../../src/chat/chat_member.h"
 #include "../../../src/chat/group_avatar.h"
 #include "../../../src/chat/group_policy.h"
+#include "../../../src/group/admin_state.h"
 #include "../../../src/chat/group_info.h"
 #include "../../../src/kanban/kanban.h"
 #include "../../../src/member_files/member_files.h"
@@ -263,7 +267,7 @@ int utun_bridge_send_message(const char* channel_id, const char* text, const uin
     return 0;
 }
 
-static void bridge_create_group(const char* name, const char* type) {
+static void bridge_create_group(const char* name, const char* type, struct chat_initial_policy policy) {
     if (!name || !name[0] || strlen(name) >= 128 || !type || (strcmp(type, "chat") && strcmp(type, "kanban"))) {
         bridge_log(BLEV_ERROR, "create group: invalid name/type"); return;
     }
@@ -271,10 +275,11 @@ static void bridge_create_group(const char* name, const char* type) {
     struct chat_create_auto_arg* req = u_calloc(1, sizeof(*req));
     if (!req) { bridge_log(BLEV_ERROR, "create group: OOM"); return; }
     memcpy(req->name, name, strlen(name) + 1); strcpy(req->group_type, type);
+    req->initial_policy = policy;
     bridge_post_request(chat_core_create_channel_auto_trampoline, req, &req->inst);
 }
 void utun_bridge_create_channel(const char* name, const char* channel_id) {
-    (void)channel_id; bridge_create_group(name, "chat");
+    (void)channel_id; bridge_create_group(name, "chat", (struct chat_initial_policy){0});
 }
 
 void utun_bridge_connect_node(const char* address, int port, const char* pubkey_hex) {
@@ -453,15 +458,15 @@ static char* bridge_channels_json(sqlite3* db, const uint8_t (*online_ids)[32], 
         const void* group_key = sqlite3_column_blob(st, 4);
         if (!group_key || sqlite3_column_bytes(st, 4) != 32) { rc = SQLITE_CORRUPT; goto failed; }
         char group_hex[65]; sc_public_key_hex(group_key, group_hex);
-        char messages_table[80], peers_table[80], sql[512], preview[160] = "";
-        msg_table_name(channel, messages_table, sizeof(messages_table));
+        char messages_table[CHAT_HISTORY_SELECT_MAX], peers_table[80], sql[512], preview[160] = "";
+        chat_history_select(channel, messages_table, sizeof(messages_table));
         peers_table_name(channel, peers_table, sizeof(peers_table));
         const char* group_type = (const char*)sqlite3_column_text(st, 3); int encrypted = 0;
         if (group_type && !strcmp(group_type, "chat")) {
         snprintf(sql, sizeof(sql), "SELECT accepted_key,"
             "CASE WHEN json_valid(CAST(data AS TEXT)) THEN json_extract(CAST(data AS TEXT),'$.ct') END,"
             "CASE WHEN json_valid(CAST(data AS TEXT)) THEN json_extract(CAST(data AS TEXT),'$.d') END"
-            " FROM \"%s\" ORDER BY id DESC LIMIT 1", messages_table);
+            " FROM %s ORDER BY timestamp DESC,message_id DESC LIMIT 1", messages_table);
         rc = sqlite3_prepare_v2(db, sql, -1, &last, NULL); if (rc) goto failed;
         int last_rc = sqlite3_step(last);
         if (last_rc == SQLITE_ROW) {
@@ -519,21 +524,17 @@ char* utun_bridge_get_channels_json(void) {
 
 static char* bridge_messages_json(sqlite3* db, const uint8_t self[32], const char* base, const char* channel_id,
     int limit, const uint8_t* anchor, int exact, int* error) {
-    char table[80], sql[2048], selection[1024]; msg_table_name(channel_id, table, sizeof(table));
-    if (exact && anchor) snprintf(selection, sizeof(selection), "SELECT * FROM \"%s\" WHERE message_id=?2", table);
-    else if (anchor) snprintf(selection, sizeof(selection),
-        "SELECT * FROM \"%s\" ORDER BY timestamp DESC,message_id DESC LIMIT ?1 OFFSET min("
-        "max(0,(SELECT count(*) FROM \"%s\" n JOIN \"%s\" a ON a.message_id=?2 "
-        "WHERE (n.timestamp,n.message_id)>(a.timestamp,a.message_id)) - ?1/2),"
-        "max(0,(SELECT count(*) FROM \"%s\")-?1))", table, table, table, table);
-    else snprintf(selection, sizeof(selection), "SELECT * FROM \"%s\" ORDER BY timestamp DESC,message_id DESC LIMIT ?1", table);
+    char sql[3072];
+    const char* selection = exact && anchor
+        ? "SELECT * FROM chat_history WHERE group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?3) AND hidden=0 AND message_id=?2"
+        : chat_history_window_sql(anchor != NULL);
     snprintf(sql, sizeof(sql),
         "SELECT m.id,m.timestamp,m.local_attrs,m.message_id,"
         "CASE WHEN json_valid(CAST(data AS TEXT)) THEN json_extract(CAST(data AS TEXT),'$.ct') END,"
         "CASE WHEN json_valid(CAST(data AS TEXT)) THEN json_extract(CAST(data AS TEXT),'$.d') END,"
         "CASE WHEN json_valid(CAST(data AS TEXT)) THEN json_extract(CAST(data AS TEXT),'$.reply_to') END,"
         "a.ready,a.downloaded,a.decrypting,a.error,a.plain_path,a.info,a.content_type,COALESCE(r.state,-1),length(a.key)=32,m.ver,m.edited_at,"
-        "CASE WHEN json_valid(CAST(data AS TEXT)) THEN json_extract(CAST(data AS TEXT),'$.reply_quote') END,m.accepted_key"
+        "CASE WHEN json_valid(CAST(data AS TEXT)) THEN json_extract(CAST(data AS TEXT),'$.reply_quote') END,m.accepted_key,m.revision"
         " FROM (%s) m LEFT JOIN attachment_keys a ON a.channel=?3 AND a.message_id=m.message_id"
         " LEFT JOIN attachment_key_requests r ON r.channel=a.channel AND r.message_id=a.message_id AND r.incoming=0"
         " ORDER BY m.timestamp,m.message_id", selection);
@@ -554,8 +555,9 @@ static char* bridge_messages_json(sqlite3* db, const uint8_t self[32], const cha
         const uint8_t* id = sqlite3_column_blob(st, 3);
         const char* type = (const char*)sqlite3_column_text(st, 4), *body = (const char*)sqlite3_column_text(st, 5);
         const uint8_t* author_ed = sqlite3_column_blob(st, 19);
+        const uint8_t* revision = sqlite3_column_blob(st, 20);
         if (!id || sqlite3_column_bytes(st, 3) != 32 || sqlite3_column_bytes(st, 5) > DB_SYNC_MESSAGE_MAX ||
-            !author_ed || sqlite3_column_bytes(st, 19) != 32) {
+            !author_ed || sqlite3_column_bytes(st, 19) != 32 || !revision || sqlite3_column_bytes(st, 20) != 32) {
             *error = SQLITE_CORRUPT;
             DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "bridge: corrupt message ch=%s id=%lld", channel_id, (long long)local_id); result = -1; break;
         }
@@ -644,8 +646,8 @@ static char* bridge_messages_json(sqlite3* db, const uint8_t self[32], const cha
         if (result >= 0) result = strbuf_addf(&out, ",\"ts\":%lld,\"isOutgoing\":%s,\"text\":",
             (long long)ts, !memcmp(author_ed, self, 32) ? "true" : "false");
         if (result >= 0) result = strbuf_add_json_string(&out, text);
-        if (result >= 0) result = strbuf_addf(&out, ",\"ver\":%lld,\"editedAt\":%lld",
-            (long long)sqlite3_column_int64(st, 16), (long long)sqlite3_column_int64(st, 17));
+        if (result >= 0) result = strbuf_addf(&out, ",\"ver\":%lld,\"editedAt\":%lld,\"revision\":\"%s\"",
+            (long long)sqlite3_column_int64(st, 16), (long long)sqlite3_column_int64(st, 17), sc_public_key_hex(revision, (char[65]){0}));
         if (result >= 0) result = strbuf_addf(&out, ",\"contentType\":");
         if (result >= 0) result = strbuf_add_json_string(&out, type);
         if (result >= 0) result = strbuf_addf(&out, ",\"filePath\":");
@@ -661,6 +663,13 @@ static char* bridge_messages_json(sqlite3* db, const uint8_t self[32], const cha
                 "\"width\":%u,\"height\":%u,\"waveform\":", encryption_state, (unsigned long long)file_size,
                 info.duration_ms, info.width, info.height);
             if (result >= 0) result = strbuf_add_json_string(&out, info.waveform);
+        }
+        if (result >= 0 && !exact) {
+            char* feedback = NULL;
+            int rc = chat_feedback_snapshot(db, self, channel_id, id, &feedback);
+            if (rc) { *error = -rc; result = -1; }
+            else result = strbuf_addf(&out, ",\"feedback\":%s", feedback);
+            u_free(feedback);
         }
         if (result >= 0) result = strbuf_addf(&out, "}");
     }
@@ -834,7 +843,7 @@ static char* bridge_members_json(sqlite3* db, const uint8_t self[32], const char
     snprintf(sql, sizeof(sql),
         "SELECT COALESCE(n.name,''),COALESCE(p.local_nick,''),COALESCE(p.adm_tags,''),"
         "COALESCE(p.node_type,0),COALESCE(n.rtt,0),COALESCE(p.storage,0),COALESCE(p.userinfo,''),"
-        "p.source,length(p.adm_tags_sig),COALESCE(p.deleted,0),p.radio_muted,hex(p.ed25519_pubkey),p.ed25519_pubkey=?"
+        "p.source,length(p.adm_tags_sig),COALESCE(p.deleted,0),p.radio_muted,lower(hex(p.ed25519_pubkey)),p.ed25519_pubkey=?"
         " FROM \"%s\" p LEFT JOIN nodes n ON p.ed25519_pubkey=n.ed25519_pubkey"
         " WHERE p.record_state=0 AND (p.admitted=1 OR p.source!=0 OR p.deleted!=0) ORDER BY p.ed25519_pubkey", peers_tbl);
     struct strbuf out = strbuf_new();
@@ -1856,12 +1865,13 @@ failed:
 
 enum bridge_query_kind { QUERY_CHANNELS, QUERY_MESSAGES, QUERY_MEMBERS, QUERY_DETAIL, QUERY_LINKS, QUERY_SIGNING_KEY, QUERY_SET_NICK,
                          QUERY_OWNER, QUERY_MEMBERSHIP, QUERY_SETTING, QUERY_SOUND, QUERY_RADIO_SUBSCRIBERS, QUERY_RADIO_START,
-                         QUERY_BLUETOOTH_PEERS, QUERY_DM_MEMBERS };
+                         QUERY_BLUETOOTH_PEERS, QUERY_DM_MEMBERS, QUERY_ADMIN_MEMBER, QUERY_ADMIN_SAVE, QUERY_MODERATION, QUERY_POST_ACCESS };
 /* Аргументы живут до deferred complete; SQL-задачи имеют собственные копии. JSON принадлежит JNI caller. */
 struct bridge_query {
     enum bridge_query_kind kind;
     const char* channel;
     const char* value;
+    const char* nickname;
     const uint8_t* anchor;
     const uint8_t* ed;
     uint64_t node;
@@ -1887,6 +1897,7 @@ static void bridge_query_run(void* arg) {
         }
         case QUERY_CHANNELS: case QUERY_MESSAGES: case QUERY_MEMBERS: case QUERY_DETAIL:
         case QUERY_SET_NICK: case QUERY_OWNER: case QUERY_MEMBERSHIP: case QUERY_SOUND: case QUERY_DM_MEMBERS:
+        case QUERY_ADMIN_MEMBER: case QUERY_ADMIN_SAVE: case QUERY_MODERATION: case QUERY_POST_ACCESS:
             DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "deferred member query reached synchronous dispatcher kind=%d", q->kind);
             q->status = -1; break;
         case QUERY_SETTING: q->number = utun_bridge_chat_setting_get_int(q->channel, (int)q->number); break;
@@ -1921,9 +1932,52 @@ static void bridge_query_dm_members_done(void* arg, const struct dm_members_resu
 static void bridge_query_json_done(void* arg, const struct db_async_result* result, char* json) {
     struct bridge_query* q = arg; q->status = result->status; q->json = json; q->complete(q->completion_arg);
 }
+static int bridge_query_admin_work(sqlite3* db, void* arg) {
+    struct bridge_query* q = arg;
+    if (q->kind == QUERY_POST_ACCESS) {
+        enum chat_post_access access = CHAT_POST_UNAVAILABLE;
+        int rc = chat_admin_post_access_read(db, q->channel, &access);
+        q->number = access;
+        return rc;
+    }
+    if (q->kind == QUERY_MODERATION) {
+        unsigned rights = 0;
+        int rc = chat_admin_moderation_read(db, q->channel, &rights);
+        q->number = rights;
+        return rc == SQLITE_NOTFOUND ? SQLITE_OK : rc;
+    }
+    struct chat_admin_member_view view;
+    int rc = chat_admin_member_read(db, q->channel, q->ed, &view);
+    if (rc) return rc;
+    char join[129];
+    sc_public_key_hex(view.join, join);
+    sc_public_key_hex(view.join + 32, join + 64);
+    char* json = sqlite3_mprintf("{\"join\":\"%s\",\"rights\":%u,\"grant\":%u,\"revoke\":%u,\"flags\":%u,\"editableFlags\":%u,"
+        "\"active\":%d,\"canExclude\":%d}", join, view.rights, view.grant, view.revoke, view.flags, view.editable_flags,
+        view.active, view.can_exclude);
+    if (json) q->json = u_strdup(json);
+    sqlite3_free(json);
+    return q->json ? SQLITE_OK : SQLITE_NOMEM;
+}
+static void bridge_query_admin_done(void* arg, const struct db_async_result* result) {
+    struct bridge_query* q = arg;
+    q->status = result->status;
+    q->complete(q->completion_arg);
+}
 static void bridge_query_begin(void* arg, instance_lite_complete_fn complete, void* completion_arg) {
     struct bridge_query* q = arg; q->complete = complete; q->completion_arg = completion_arg;
     struct UTUN_INSTANCE* inst = instance_lite_get_instance();
+    if (q->kind == QUERY_ADMIN_MEMBER || q->kind == QUERY_MODERATION || q->kind == QUERY_POST_ACCESS) {
+        if (inst && inst->db_worker && chat_core_generation(inst)) {
+            db_async_run(inst->db_worker, &(struct db_async_task){.name=q->kind == QUERY_POST_ACCESS ? "chat-post-access" : "admin-member",.mode=DB_ASYNC_READ,
+                .data=q,.work=bridge_query_admin_work,.done=bridge_query_admin_done});
+        } else { q->status = DB_ASYNC_CLOSED; complete(completion_arg); }
+        return;
+    }
+    if (q->kind == QUERY_ADMIN_SAVE) {
+        chat_core_save_member_async(inst, q->channel, q->ed, q->nickname, q->value, bridge_query_admin_done, q);
+        return;
+    }
     if (q->kind == QUERY_CHANNELS || q->kind == QUERY_MESSAGES || q->kind == QUERY_MEMBERS || q->kind == QUERY_DETAIL) {
         enum utun_bridge_json_kind kind = q->kind == QUERY_CHANNELS ? UTUN_BRIDGE_JSON_CHANNELS :
             q->kind == QUERY_MESSAGES ? UTUN_BRIDGE_JSON_MESSAGES : q->kind == QUERY_MEMBERS ? UTUN_BRIDGE_JSON_MEMBERS : UTUN_BRIDGE_JSON_DETAIL;
@@ -1946,7 +2000,9 @@ static int bridge_query_call(struct bridge_query* query) {
      * SQL-операции ждут только во frontend; deferred из самого uasync отклоняется без взаимного ожидания. */
     int deferred = query->kind == QUERY_CHANNELS || query->kind == QUERY_MESSAGES || query->kind == QUERY_MEMBERS ||
         query->kind == QUERY_DETAIL || query->kind == QUERY_SET_NICK || query->kind == QUERY_OWNER ||
-        query->kind == QUERY_MEMBERSHIP || query->kind == QUERY_SOUND || query->kind == QUERY_DM_MEMBERS;
+        query->kind == QUERY_MEMBERSHIP || query->kind == QUERY_SOUND || query->kind == QUERY_DM_MEMBERS ||
+        query->kind == QUERY_ADMIN_MEMBER || query->kind == QUERY_ADMIN_SAVE || query->kind == QUERY_MODERATION ||
+        query->kind == QUERY_POST_ACCESS;
     int rc = deferred ? instance_lite_call_deferred(bridge_query_begin, query) : instance_lite_call(bridge_query_run, query);
     if (!rc && !query->status) return 0;
     bridge_log(BLEV_WARN, "Core query unavailable/cancelled kind=%d status=%d", query->kind, query->status); return -1;
@@ -2559,23 +2615,31 @@ JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeSendMessage(
     return rc == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeEditMessage(
-    JNIEnv* env, jobject thiz, jstring channelId, jbyteArray messageId, jlong version, jbyteArray text, jlong requestId) {
-    (void)thiz;
-    uint8_t id[32];
-    if (!instance_lite_is_running() || !text || !channelId || version <= 0 || !messageId ||
-        (*env)->GetArrayLength(env, messageId) != 32 || jni_message_id(env, messageId, id) < 0) {
+static jboolean android_message_change(JNIEnv* env, jstring channel_id, jbyteArray message_id, jlong version, jbyteArray text,
+    jlong request_id, jbyteArray author, jbyteArray revision) {
+    uint8_t id[32], actor_target[32], expected[32];
+    if (!instance_lite_is_running() || !channel_id || (!author && (!text || version <= 0)) || !message_id ||
+        (*env)->GetArrayLength(env, message_id) != 32 || jni_message_id(env, message_id, id) < 0 ||
+        (author && (!revision || (*env)->GetArrayLength(env, author) != 32 || (*env)->GetArrayLength(env, revision) != 32 ||
+            jni_message_id(env, author, actor_target) < 0 || jni_message_id(env, revision, expected) < 0 || mf_zero(actor_target, 32)))) {
         bridge_log(BLEV_ERROR, "edit: unavailable core/invalid target"); return JNI_FALSE;
     }
-    jsize length = (*env)->GetArrayLength(env, text);
-    if (length <= 0 || length > DB_SYNC_MESSAGE_MAX) { bridge_log(BLEV_ERROR, "edit: invalid bytes=%d", length); return JNI_FALSE; }
+    jsize length = text ? (*env)->GetArrayLength(env, text) : 0;
+    if (text && (length <= 0 || length > DB_SYNC_MESSAGE_MAX)) {
+        bridge_log(BLEV_ERROR, "edit: invalid bytes=%d", length); return JNI_FALSE;
+    }
     struct chat_msg_submit* req = u_calloc(1, sizeof(*req) + length);
     if (!req) { bridge_log(BLEV_ERROR, "edit: allocation failed"); u_free(req); return JNI_FALSE; }
     req->data = (uint8_t*)(req + 1); req->data_len = length;
-    req->expected_ver = (uint64_t)version; req->request_id = (uint64_t)requestId; memcpy(req->message_id, id, 32);
-    (*env)->GetByteArrayRegion(env, text, 0, length, (jbyte*)req->data);
-    const char* channel = jni_utf8(env, channelId);
-    if (!channel || (*env)->ExceptionCheck(env) || strlen(channel) >= sizeof(req->channel_id)) {
+    req->expected_ver = (uint64_t)version; req->request_id = (uint64_t)request_id; memcpy(req->message_id, id, 32);
+    if (author) {
+        req->delete_message = !text;
+        memcpy(req->moderation_author, actor_target, 32);
+        memcpy(req->expected_revision, expected, 32);
+    }
+    if (length) (*env)->GetByteArrayRegion(env, text, 0, length, (jbyte*)req->data);
+    const char* channel = jni_utf8(env, channel_id);
+    if (!chat_channel_valid(channel) || (*env)->ExceptionCheck(env)) {
         bridge_log(BLEV_ERROR, "edit: JNI copy failed");
         if (channel) u_free((void*)channel);
         u_free(req); return JNI_FALSE;
@@ -2583,17 +2647,48 @@ JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeEditMessage(
     snprintf(req->channel_id, sizeof(req->channel_id), "%s", channel);
     u_free((void*)channel);
     int posted = bridge_post_request(chat_core_submit_trampoline, req, &req->inst);
-    bridge_log(BLEV_INFO, "edit queued ver=%llu request=%llu", (unsigned long long)version, (unsigned long long)requestId);
+    bridge_log(BLEV_INFO, "message change queued=%d moderation=%d delete=%d request=%llu", !posted, author != NULL, !text,
+        (unsigned long long)request_id);
     return posted == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeEditMessage(
+    JNIEnv* env, jobject thiz, jstring channel_id, jbyteArray message, jlong version, jbyteArray text, jlong request_id) {
+    (void)thiz;
+    return android_message_change(env, channel_id, message, version, text, request_id, NULL, NULL);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeModerateMessage(
+    JNIEnv* env, jobject thiz, jstring channel_id, jbyteArray message, jbyteArray author, jbyteArray revision, jbyteArray text, jlong request_id) {
+    (void)thiz;
+    return android_message_change(env, channel_id, message, 0, text, request_id, author, revision);
+}
+
+JNIEXPORT jint JNICALL Java_com_utun_chat_data_NativeLib_nativeModerationRights(JNIEnv* env, jobject thiz, jstring channel_id) {
+    (void)thiz;
+    const char* channel = jni_utf8(env, channel_id);
+    struct bridge_query q = {.kind=QUERY_MODERATION,.channel=channel};
+    jint result = chat_channel_valid(channel) && !bridge_query_call(&q) ? (jint)q.number : 0;
+    u_free((void*)channel);
+    return result;
+}
+
+JNIEXPORT jint JNICALL Java_com_utun_chat_data_NativeLib_nativePostAccess(JNIEnv* env, jobject thiz, jstring channel_id) {
+    (void)thiz;
+    const char* channel = jni_utf8(env, channel_id);
+    struct bridge_query q = {.kind=QUERY_POST_ACCESS, .channel=channel};
+    jint result = chat_channel_valid(channel) && !bridge_query_call(&q) ? (jint)q.number : CHAT_POST_UNAVAILABLE;
+    u_free((void*)channel);
+    return result;
+}
+
 JNIEXPORT void JNICALL Java_com_utun_chat_data_NativeLib_nativeCreateChannel(
-    JNIEnv* env, jobject thiz, jstring name, jstring channelId, jstring groupType) {
+    JNIEnv* env, jobject thiz, jstring name, jstring channelId, jstring groupType, jboolean allow_unverified_write, jboolean allow_verified_invite) {
     (void)thiz;
     const char* n = jni_utf8(env, name);
     const char* c = jni_utf8(env, channelId);
     const char* type = jni_utf8(env, groupType);
-    bridge_create_group(n, type);
+    bridge_create_group(n, type, (struct chat_initial_policy){allow_unverified_write, allow_verified_invite});
     if (type) u_free((void*)type);
     if (c) u_free((void*)c);
     if (n) u_free((void*)n);
@@ -3479,6 +3574,36 @@ JNIEXPORT void JNICALL Java_com_utun_chat_data_NativeLib_nativeDeleteChannel(
     u_free((void*)ch);
 }
 
+JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeLeaveGroup(
+    JNIEnv* env, jobject thiz, jstring channelId) {
+    (void)thiz;
+    const char* channel = jni_utf8(env, channelId);
+    struct chat_leave_request* request = NULL;
+    if (channel && strlen(channel) == 64) request = u_calloc(1, sizeof(*request));
+    if (request) memcpy(request->channel, channel, sizeof(request->channel));
+    u_free((void*)channel);
+    if (!request) { bridge_log(BLEV_WARN, "group leave request unavailable"); return JNI_FALSE; }
+    return bridge_post_request(chat_leave_trampoline, request, &request->inst) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeOwnJournalReview(
+    JNIEnv* env, jobject thiz, jint action, jstring channel_id, jlong first, jlong last) {
+    (void)thiz;
+    const char* channel = channel_id ? jni_utf8(env, channel_id) : NULL;
+    struct chat_review_request* request = NULL;
+    if (action == CHAT_REVIEW_REFRESH || ((action == CHAT_REVIEW_CONFIRM || action == CHAT_REVIEW_REJECT) &&
+        channel && strlen(channel) == 64 && first > 0 && last >= first)) request = u_calloc(1, sizeof(*request));
+    if (request) {
+        request->action = action;
+        request->first = (uint64_t)first;
+        request->last = (uint64_t)last;
+        if (action != CHAT_REVIEW_REFRESH) memcpy(request->channel, channel, sizeof(request->channel));
+    }
+    u_free((void*)channel);
+    if (!request) { bridge_log(BLEV_WARN, "own journal review request unavailable"); return JNI_FALSE; }
+    return bridge_post_request(chat_recovery_trampoline, request, &request->inst) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL Java_com_utun_chat_data_NativeLib_nativeSetMemberFlags(
     JNIEnv* env, jobject thiz, jstring channelId, jstring key,
     jboolean admin, jboolean supernode, jboolean moder, jboolean storage,
@@ -3489,6 +3614,31 @@ JNIEXPORT void JNICALL Java_com_utun_chat_data_NativeLib_nativeSetMemberFlags(
     if (bridge_editor_key(env, key, ed))
         utun_bridge_set_member_flags(ch, ed, admin, supernode, moder, storage, verified, deleted);
     u_free((void*)ch);
+}
+
+JNIEXPORT jstring JNICALL Java_com_utun_chat_data_NativeLib_nativeAdminMember(
+    JNIEnv* env, jobject thiz, jstring channel_id, jstring key) {
+    (void)thiz;
+    const char* channel = jni_utf8(env, channel_id);
+    uint8_t ed[32];
+    struct bridge_query q = {.kind=QUERY_ADMIN_MEMBER,.channel=channel,.ed=ed};
+    jstring result = NULL;
+    if (chat_channel_valid(channel) && bridge_editor_key(env, key, ed) && !bridge_query_call(&q)) result = jni_text(env, q.json);
+    u_free(q.json); u_free((void*)channel);
+    return result;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeSaveAdminMember(
+    JNIEnv* env, jobject thiz, jstring channel_id, jstring key, jstring nick, jstring json) {
+    (void)thiz;
+    const char* channel = jni_utf8(env, channel_id);
+    const char* nickname = nick ? jni_utf8(env, nick) : NULL;
+    const char* value = json ? jni_utf8(env, json) : NULL;
+    uint8_t ed[32];
+    struct bridge_query q = {.kind=QUERY_ADMIN_SAVE,.channel=channel,.ed=ed,.nickname=nickname,.value=value};
+    int ok = chat_channel_valid(channel) && (!nick || nickname) && (!json || value) && bridge_editor_key(env, key, ed) && !bridge_query_call(&q);
+    u_free((void*)value); u_free((void*)nickname); u_free((void*)channel);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL Java_com_utun_chat_data_NativeLib_nativeGetMemberLinks(
@@ -4018,18 +4168,20 @@ JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeGroupInfo(
 }
 
 JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeGroupPolicy(
-    JNIEnv* env, jobject thiz, jlong id, jstring group, jboolean all, jstring token, jstring keep) {
+    JNIEnv* env, jobject thiz, jlong id, jstring group, jboolean all, jint chat_flags, jstring token, jstring keep) {
     (void)thiz;
     const char* key = group ? jni_utf8(env, group) : NULL;
     const char* t = token ? jni_utf8(env, token) : NULL;
     const char* k = keep ? jni_utf8(env, keep) : NULL;
-    if (!id || !chat_channel_valid(key) || !k || strlen(k) > 1024 * 1024 || (token && !t) || (t && strlen(t) != 64)) {
+    if (!id || !chat_channel_valid(key) || !k || strlen(k) > 1024 * 1024 || (token && !t) || (t && strlen(t) != 64) ||
+        (chat_flags != -1 && ((unsigned)chat_flags & ~ADMIN_POLICY_CONTENT))) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT, "Android policy invalid request id=%lld group=%s", (long long)id, key ? key : "-");
         u_free((void*)key); u_free((void*)t); u_free((void*)k); return JNI_FALSE;
     }
     struct group_policy_request* q = u_calloc(1, sizeof(*q) + strlen(k) + 1);
     if (q) {
         q->id = id; strcpy(q->group, key); q->all_members = all ? 1 : 0;
+        if (chat_flags != -1) { q->change_chat_flags = 1; q->chat_flags = (unsigned)chat_flags; }
         if (t) memcpy(q->token, t, 65);
         memcpy(q->keep, k, strlen(k) + 1);
     } else DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "Android policy request allocation failed");

@@ -2,6 +2,7 @@
 """Android-подготовка: SDK bootstrap, отказы, пути проекта и последующая сборка без устройства."""
 
 import contextlib
+import io
 import os
 from pathlib import Path
 import shutil
@@ -48,6 +49,9 @@ class AndroidPreparationTests(unittest.TestCase):
         self.commands.append(command)
         if command[0] == str(self.manager) and "--licenses" not in command:
             self.install_packages()
+        if "stdout" in kwargs:
+            self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
+            print("verbose native compiler output", file=kwargs["stdout"])
 
     def prepare(self, run=None, download=None):
         with contextlib.ExitStack() as stack:
@@ -58,6 +62,7 @@ class AndroidPreparationTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(android.platform, "machine", return_value="x86_64"))
             stack.enter_context(mock.patch.object(android.shutil, "which", return_value="/tool"))
             stack.enter_context(mock.patch.object(android.deps, "run", side_effect=run or self.fake_run))
+            stack.enter_context(mock.patch.object(android.subprocess, "run", side_effect=run or self.fake_run))
             fetch = stack.enter_context(mock.patch.object(android.deps, "download", side_effect=download))
             stack.enter_context(mock.patch.object(sys, "argv", ["prepare_android.py", "--sdk", str(self.sdk), "--jobs", "3", "--if-needed"]))
             android.main()
@@ -65,11 +70,14 @@ class AndroidPreparationTests(unittest.TestCase):
 
     def test_existing_sdk_prepares_native_dependencies_and_gradle(self):
         (self.project / "local.properties").write_text("# keep\ncustom.setting=value\nsdk.dir=/old\nndk.dir=/old-ndk\n")
-        fetch = self.prepare()
+        with contextlib.redirect_stdout(io.StringIO()) as terminal:
+            fetch = self.prepare()
         fetch.assert_not_called()
         self.assertEqual([command[command.index("--only") + 1] for command in self.commands[:-1]], ["common", "android"])
         self.assertTrue(all("--if-needed" in command for command in self.commands[:-1]))
         self.assertEqual(self.commands[-1][-1], "--version")
+        self.assertNotIn("verbose native compiler output", terminal.getvalue())
+        self.assertIn("verbose native compiler output", (self.project / "prepare_android.log").read_text())
         self.assertIn("custom.setting=value", (self.project / "local.properties").read_text())
         self.assertEqual(android.properties(self.project / "local.properties")["sdk.dir"], str(self.sdk))
         self.assertNotIn("ndk.dir", android.properties(self.project / "local.properties"))
@@ -99,9 +107,14 @@ class AndroidPreparationTests(unittest.TestCase):
     def test_native_failure_does_not_claim_ready_or_run_gradle(self):
         def fail(command, **kwargs):
             self.commands.append([str(arg) for arg in command])
+            kwargs["stdout"].write("first compiler command\n" + "verbose compiler output\n" * 60 + "fatal compiler error\n")
             raise subprocess.CalledProcessError(23, command)
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.prepare(run=fail)
+        with contextlib.redirect_stderr(io.StringIO()) as terminal:
+            with self.assertRaisesRegex(RuntimeError, "23.*prepare_android.log"):
+                self.prepare(run=fail)
+        self.assertIn("fatal compiler error", terminal.getvalue())
+        self.assertNotIn("first compiler command", terminal.getvalue())
+        self.assertIn("first compiler command", (self.project / "prepare_android.log").read_text())
         self.assertEqual(len(self.commands), 1)
 
     def test_properties_round_trip_spaces_and_preserve_other_settings(self):
@@ -119,33 +132,47 @@ class AndroidPreparationTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "JDK 17–23"):
                     android.java_home()
 
-    def test_build_uses_configured_sdk_without_environment(self):
+    def build_fixture(self, prepare_script, gradle_script):
         for name in ("prepare_android.py", "prepare_dependencies.py"):
             shutil.copyfile(ROOT / "tools" / name, self.root / "tools" / name)
         shutil.copyfile(ROOT / "tools/chatgui-android/build.sh", self.project / "build.sh")
         (self.project / "local.properties").write_text(f"sdk.dir={self.sdk}\n")
-        (self.project / "prepare_build.sh").write_text('#!/bin/sh\nprintf "%s" "$*" > prepared-arguments\n')
+        (self.project / "prepare_build.sh").write_text(f"#!/bin/sh\n{prepare_script}\n")
         wrapper = self.project / "gradlew"
-        wrapper.write_text('#!/bin/sh\ntest -f prepared-arguments || exit 29\nprintf "%s" "$ANDROID_HOME" > selected-sdk\n'
-                           'mkdir -p app/build/outputs/apk/debug\n: > app/build/outputs/apk/debug/app-debug.apk\n')
+        wrapper.write_text(f"#!/bin/sh\n{gradle_script}\n")
         wrapper.chmod(0o755)
         env = {key: value for key, value in os.environ.items() if key not in ("ANDROID_HOME", "ANDROID_SDK_ROOT")}
-        result = subprocess.run(["bash", str(self.project / "build.sh"), "noinstall"], env=env, text=True, capture_output=True)
+        return subprocess.run(["bash", str(self.project / "build.sh"), "noinstall"], env=env, text=True, capture_output=True)
+
+    def test_build_uses_configured_sdk_without_environment(self):
+        result = self.build_fixture('printf "%s" "$*" > prepared-arguments',
+            'test -f prepared-arguments || exit 29\nprintf "%s" "$ANDROID_HOME" > selected-sdk\n'
+            'mkdir -p app/build/outputs/apk/debug\n: > app/build/outputs/apk/debug/app-debug.apk\n'
+            'echo "verbose Gradle output"\necho "compiler warning" >&2')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.project / "selected-sdk").read_text(), str(self.sdk))
         self.assertEqual((self.project / "prepared-arguments").read_text(), "--if-needed")
+        self.assertNotIn("verbose Gradle output", result.stdout)
+        self.assertNotIn("compiler warning", result.stderr)
+        log = (self.project / "build_android_debug.log").read_text()
+        self.assertIn("verbose Gradle output", log)
+        self.assertIn("compiler warning", log)
 
     def test_preparation_failure_stops_before_gradle(self):
-        for name in ("prepare_android.py", "prepare_dependencies.py"):
-            shutil.copyfile(ROOT / "tools" / name, self.root / "tools" / name)
-        shutil.copyfile(ROOT / "tools/chatgui-android/build.sh", self.project / "build.sh")
-        (self.project / "prepare_build.sh").write_text('#!/bin/sh\necho "ERROR: SDK preparation failed" >&2\nexit 23\n')
-        (self.project / "gradlew").write_text('#!/bin/sh\ntouch unexpected-gradle-call\n')
-        env = {key: value for key, value in os.environ.items() if key not in ("ANDROID_HOME", "ANDROID_SDK_ROOT")}
-        result = subprocess.run(["bash", str(self.project / "build.sh"), "noinstall"], env=env, text=True, capture_output=True)
-        self.assertNotEqual(result.returncode, 0)
+        result = self.build_fixture('echo "ERROR: SDK preparation failed" >&2\nexit 23', 'touch unexpected-gradle-call')
+        self.assertEqual(result.returncode, 23)
         self.assertIn("Android preparation failed; APK build not started", result.stderr)
         self.assertFalse((self.project / "unexpected-gradle-call").exists())
+
+    def test_gradle_failure_shows_tail_and_keeps_full_log(self):
+        result = self.build_fixture(":",
+            'echo "first compiler command"\ni=0\nwhile [ "$i" -lt 60 ]; do echo "verbose Gradle output"; i=$((i + 1)); done\n'
+            'echo "Gradle failure details" >&2\nexit 24')
+        self.assertEqual(result.returncode, 24)
+        self.assertIn("Gradle failure details", result.stderr)
+        self.assertIn("build_android_debug.log", result.stderr)
+        self.assertNotIn("first compiler command", result.stderr)
+        self.assertIn("first compiler command", (self.project / "build_android_debug.log").read_text())
 
 
 if __name__ == "__main__":

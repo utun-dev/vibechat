@@ -14,6 +14,7 @@ struct chat_sync_group_snapshot {
     uint8_t signed_by[32]; /* Полный Ed25519 пригласившего либо нули для группы. */
     uint8_t owner[32]; /* Ed25519 владельца из подписанного описания. */
     uint64_t join_ts; /* Время приглашения участника. */
+    int admin_journal; /* Источник уже создал административный журнал группы. */
     uint8_t x[32], ed[32]; /* Публичная идентичность группы. */
     uint8_t join_signature[64], invitation_signature[64]; /* Собственный JOIN и дерево его приглашения. */
     struct group_info_record description; /* Подписанные исходные байты описания. */
@@ -33,6 +34,7 @@ struct chat_sync_join_input {
     const uint8_t* data; /* Описание и запись A из расшифрованного INFO_RESP. Caller хранит до возврата worker. */
     size_t size;
     int chat_content; /* Frozen наличие сервиса сообщений для подготовки его схемы. */
+    int preserve_archive; /* Проверить INFO и подготовить запрос, сохранив существующий снимок группы. */
 };
 struct chat_sync_join_prepared {
     struct group_protocol_prepared protocol; /* SQL schema/history, активировать после commit. */

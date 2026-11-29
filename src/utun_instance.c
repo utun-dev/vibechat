@@ -5,6 +5,7 @@
 #include "chat/merkle_sync.h"
 #include "chat/chat_feedback.h"
 #include "chat/chat_log.h"
+#include "chat/chat_recovery.h"
 #include "chat/group_policy.h"
 #include "utun_instance.h"
 #include "transport_layer/packet_transport.h"
@@ -247,6 +248,9 @@ static int instance_init_common(struct UTUN_INSTANCE* instance, struct UASYNC* u
         instance->topo_groups = NULL;
     }
 
+    if (!async_database && instance->topo_sqlite_db && chat_recovery_check_key(instance->topo_sqlite_db, instance->my_ed25519_pubkey)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CONFIG, "local identity is blocked or could not be verified"); return -1;
+    }
     if (!async_database && (socket_monitor_init(instance) < 0 || auto_socket_init(instance) < 0)) {
         DEBUG_ERROR(DEBUG_CATEGORY_SOCKET, "Socket monitoring/automatic socket initialization failed"); return -1;
     }
@@ -431,7 +435,7 @@ struct instance_db_bootstrap {
     uint8_t private_key[32];
     char name[64], schema_error[2048];
     uint64_t now;
-    int incompatible;
+    int incompatible, identity_compromised;
     struct UTUN_INSTANCE* inst;            /* Только callbacks uasync; живёт до drain worker. */
     utun_instance_ready_fn done;
     void* arg;
@@ -464,6 +468,12 @@ static int instance_db_prepare(sqlite3* db, void* data) {
     if (db_schema_init(db)) {
         instance_db_error_copy(job); int rc = sqlite3_extended_errcode(db);
         return job->incompatible ? SQLITE_SCHEMA : rc ? rc : SQLITE_ERROR;
+    }
+    int key_status = chat_recovery_check_key(db, node->ed25519_public_key);
+    if (key_status) {
+        job->identity_compromised = key_status == SQLITE_AUTH;
+        if (job->identity_compromised) snprintf(job->schema_error, sizeof(job->schema_error), "Identity blocked. Create a new identity.");
+        return key_status;
     }
     db_changes_open(db, NULL, NULL, node->ed25519_public_key, node->node_id);
     int verified = member_log_verify_own_read(db, node->ed25519_public_key);
@@ -520,6 +530,7 @@ static void instance_db_activated(void* data, const struct db_async_result* outc
         }
     }
     inst->database_starting = 0; inst->database_ready = !result.status; inst->database_incompatible = job->incompatible;
+    inst->identity_compromised = job->identity_compromised;
     snprintf(inst->database_error, sizeof(inst->database_error), "%s", *job->schema_error ? job->schema_error : result.status ? result.message : "");
     if (result.status) DEBUG_ERROR(DEBUG_CATEGORY_SYS, "core database bootstrap failed node=%016llx status=%d rc=%d schema=%d: %s",
         (unsigned long long)inst->node_id, result.status, result.sqlite_code, job->incompatible, inst->database_error);
@@ -889,6 +900,7 @@ static int mkdir_recursive(const char *path) {
 
 int utun_core_start(struct UTUN_INSTANCE *instance) {
     if (!instance || instance->destroying) { DEBUG_ERROR(DEBUG_CATEGORY_SYS, "core start: missing or destroying instance"); return -1; }
+    if (instance->identity_compromised) { DEBUG_ERROR(DEBUG_CATEGORY_SYS, "core start refused: local identity is blocked"); return -1; }
     if (instance->database_starting || (db_async_can_write(instance->db_worker) && !instance->database_ready)) {
         DEBUG_ERROR(DEBUG_CATEGORY_SYS, "core start waits for successful database bootstrap"); return -1;
     }
@@ -1090,7 +1102,7 @@ static void chat_start_done(void* data, const struct db_async_result* outcome) {
         if (chat_core_activate(inst, job->core) || (job->members && member_sync_activate(inst, job->members)) ||
             group_avatar_activate(inst)) goto failed;
         chat_profile_batch_activate(inst, job->profiles);
-        if (job->content && (chat_feedback_activate(inst) || db_sync_enable(inst) || db_sync_register_model(inst))) goto failed;
+        if (job->content && (chat_feedback_activate(inst) || db_sync_enable(inst))) goto failed;
         for (int i = 0; i < job->count; i++) {
             struct chat_start_channel* channel = &job->channels[i];
             if (chat_channel_activate(inst, channel->id, &channel->protocol)) goto failed;
@@ -1181,7 +1193,7 @@ static int chat_service_activate(struct UTUN_INSTANCE* instance, const struct ch
         }
     } else {
     if (db_sync_enable(instance) < 0 || group_service_start(instance) < 0 ||
-        chat_feedback_init(instance) < 0 || db_sync_register_model(instance) < 0) goto fail;
+        chat_feedback_init(instance) < 0) goto fail;
     char** groups = NULL; int rows = 0, columns = 0;
     if (sqlite3_get_table(instance->topo_sqlite_db, "SELECT channel_id FROM channels WHERE group_type='chat'",
         &groups, &rows, &columns, NULL) != SQLITE_OK) {
@@ -1283,7 +1295,6 @@ void chat_service_stop(struct UTUN_INSTANCE* instance) {
     }
     merkle_sync_unregister(instance, MT_DATA_CHAT_LOG);
 
-    merkle_sync_unregister(instance, MT_DATA_MESSAGES);
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "chat service stopped");
 }
 
@@ -1466,6 +1477,7 @@ static void instance_restart_done(void* data, const struct db_async_result* resu
     int failed = result->status || inst->destroying;
     if (!failed && restart->kanban && kanban_service_start(inst)) failed = 1;
     inst->reload_pending = 0; inst->running = failed ? 0 : restart->running;
+    inst->reload_failed = failed;
     if (failed) DEBUG_ERROR(DEBUG_CATEGORY_CONFIG, "async full reload failed status=%d rc=%d destroying=%u: %s",
         result->status, result->sqlite_code, inst->destroying, result->message);
     else DEBUG_INFO(DEBUG_CATEGORY_CONFIG, "async full reload ready core=%u utun=%u groups=%u chat=%u kanban=%u",

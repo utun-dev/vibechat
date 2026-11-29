@@ -172,6 +172,8 @@ void stcp_conn_free(struct stcp_conn *c);
 const char* stcp_conn_peer_str(struct stcp_conn *c);
 struct stcp_log_context { char text[768]; };
 struct stcp_log_context stcp_conn_describe(const struct stcp_conn *c);
+/* Для логов: 1 для ожидаемой сетевой ошибки исходящей пробы c, 0 для остальных ошибок или соединений. */
+int stcp_expected_probe_failure(const struct stcp_conn *c, int error);
 void stcp_conn_set_tx_queue(struct stcp_conn *c, struct ll_queue *q);
 void stcp_conn_set_rx_queue(struct stcp_conn *c, struct ll_queue *q);
 void stcp_conn_set_on_close(struct stcp_conn *c, void (*cb)(struct stcp_conn *conn, int err, void *arg), void *arg);

@@ -1,4 +1,5 @@
 #include "group_protocol.h"
+#include "../chat/chat_admin_sync.h"
 #include "../chat/chat_core_priv.h"
 #include "../chat/chat_feedback.h"
 #include "../chat/chat_log.h"
@@ -37,15 +38,20 @@ int group_protocol_schema(struct UTUN_INSTANCE* inst, const char* group) {
         DEBUG_ERROR(DEBUG_CATEGORY_GROUP, "legacy group schema rejected in RW; use prepare_write"); return -1;
     }
     int type = group_protocol_type(inst ? inst->topo_sqlite_db : NULL, group);
-    return type < 0 ? -1 : type == 1 && inst->chat_content_started ? chat_feedback_ensure_channel(inst->topo_sqlite_db, group) : 0;
+    return type < 0 ? -1 : 0;
 }
 
 static void content_ready(struct TOPO_GROUP* group, const uint8_t peer[32], int ready, void* arg) {
     struct UTUN_INSTANCE* inst = arg;
-    if (ready) group_protocol_peer_ready(inst, group->channel_id, peer);
+    if (ready) {
+        chat_admin_sync_peer_ready(inst, group->group_id, peer);
+        group_protocol_peer_ready(inst, group->channel_id, peer);
+    }
     else {
+        chat_admin_sync_peer_down(inst, group->group_id, peer);
         merkle_sync_cancel(inst, MT_DATA_KANBAN, peer, group->channel_id);
         merkle_sync_cancel(inst, MT_DATA_CHAT_LOG, peer, group->channel_id);
+        db_sync_own_peer_down(inst, group->channel_id, peer);
     }
 }
 
@@ -58,9 +64,7 @@ int group_protocol_prepare_write(sqlite3* db, const char* group, int chat_conten
     int code = topo_node_sqlite_member_local_init_write(db, group); if (code) return code;
     result.kind = (enum group_protocol_kind)type;
     if (type == GROUP_PROTOCOL_CHAT && chat_content) {
-        code = chat_feedback_ensure_channel(db, group); if (code) return -code;
-        char table[96]; snprintf(table, sizeof(table), "msg_%s", group);
-        int rc = db_sync_instance_prepare(db, table, group, &result.history); if (rc) return rc;
+        int rc = db_sync_instance_prepare(db, group, &result.history); if (rc) return rc;
     }
     *out = result; return SQLITE_OK;
 }
@@ -123,17 +127,6 @@ int group_protocol_prepare(struct UTUN_INSTANCE* inst, const char* group) {
     }
     return group_protocol_activate(inst, group, &prepared);
 }
-int group_protocol_archive(sqlite3* db, uint64_t self, const char* group) {
-    int type = group_protocol_type(db, group);
-    (void)self;
-    if (type == 1) { int changed=0; int rc = chat_log_rebuild_changed(db, group, &changed); return rc ? rc : changed; }
-    return type < 0 ? -SQLITE_ERROR : 0;
-}
-void group_protocol_archived(struct UTUN_INSTANCE* inst, const char* group) {
-    int type = group_protocol_current(inst, group);
-    if (!type && inst && !db_async_can_write(inst->db_worker)) type = group_protocol_type(inst->topo_sqlite_db, group);
-    if (type == 1) { chat_log_publish(inst, group); }
-}
 void group_protocol_members_changed(struct UTUN_INSTANCE* inst, const char* group) {
     int type = group_protocol_current(inst, group);
     if (!type && inst && !db_async_can_write(inst->db_worker)) type = group_protocol_type(inst->topo_sqlite_db, group);
@@ -141,15 +134,15 @@ void group_protocol_members_changed(struct UTUN_INSTANCE* inst, const char* grou
     else if (type == 1) {
         chat_log_changed(inst, group);
         merkle_sync_revalidate_peers(inst, MT_DATA_CHAT_LOG, group);
-        db_sync_members_changed(inst, group);
     }
 }
 void group_protocol_peer_ready(struct UTUN_INSTANCE* inst, const char* group, const uint8_t peer[32]) {
-    member_sync_audit_invitation(inst, group, NULL);
     int type = group_protocol_current(inst, group);
-    if (type == 2) { kanban_peer_ready(inst, group, peer); return; }
+    if (type == 2) {
+        member_sync_audit_invitation(inst, group, NULL);
+        kanban_peer_ready(inst, group, peer); return;
+    }
     if (type != 1 || !inst->chat_content_started) return;
-    struct DB_SYNC_INSTANCE* si = si_find(inst, group); if (si) db_sync_instance_set_gated(si, 0);
     chat_log_peer_ready(inst, group, peer);
 
 }

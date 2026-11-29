@@ -46,6 +46,7 @@
 #include "../src/media_delivery/file_transfer.c"
 /* Сверяем историю, настройки и отложенную выдачу настоящих моделей синхронизации. */
 #include "../src/chat/db_sync.c"
+#include "../src/group/admin_state.h"
 #include "../src/chat/chat_log_priv.h"
 #include "../src/chat/merkle_sync.c"
 
@@ -787,6 +788,8 @@ static int key_value(struct UTUN_INSTANCE* inst, const char* sql) {
 }
 
 /* Два канала одного автора: выдача ключа A продолжается, очередь GRANT в B отзывается до отправки. */
+static int history_grant(struct UTUN_INSTANCE* inst, const char* group, const uint8_t author[32]);
+
 static int attachment_isolation(void) {
     struct UTUN_INSTANCE* server = fixture.nodes[0]; struct UTUN_INSTANCE* client = fixture.nodes[1];
     REQUIRE(access_sql(server, "UPDATE peers_" GROUP_B " SET admitted=1") == SQLITE_OK);
@@ -807,6 +810,7 @@ static int attachment_isolation(void) {
     for (unsigned group = 0; group < 2; group++) {
         struct chat_msg_submit message = {.inst = server, .data = (uint8_t*)"key isolation", .data_len = 13};
         strcpy(message.channel_id, fixture.groups[0][group]->channel_id);
+        REQUIRE(!history_grant(server, message.channel_id, server->my_ed25519_pubkey));
         snprintf(message.content_type, sizeof(message.content_type), "text");
         REQUIRE(!chat_core_submit_message(server, &message));
         uint8_t* body = bodies[group]; memcpy(body, "AK01", 4); body[4] = 1; /* REQUEST */
@@ -1032,14 +1036,26 @@ static int dm_isolation(void) {
     return 0;
 }
 
+static int history_grant(struct UTUN_INSTANCE* inst, const char* group, const uint8_t author[32]) {
+    char key[65];
+    sc_public_key_hex(author, key);
+    char* sql = sqlite3_mprintf(
+        "INSERT OR IGNORE INTO group_admin_state VALUES(x'%q',1,x'%q',json_array(printf('%%0128d',0),1,1,0,0,0,0,0,0,0));"
+        "INSERT OR IGNORE INTO chat_grants(group_id,member_id,right,grant_id,opened,from_seq,from_hash)"
+        " VALUES(x'%q',x'%q',1,x'%q',1,0,zeroblob(32));", group, key, group, key, key);
+    if (!sql) return SQLITE_NOMEM;
+    int rc = sqlite3_exec(inst->topo_sqlite_db, sql, NULL, NULL, NULL);
+    sqlite3_free(sql);
+    return rc;
+}
 /* Низкоуровневая RAM-фикстура wire: подпись блока проверяется штатным приёмом CHAT. */
 static size_t history_block(struct UTUN_INSTANCE* author,const char* group,uint64_t timestamp,const char* text,uint8_t* out,size_t capacity) {
     struct db_message_revision revision={.nonce={0x67}}; uint8_t body[512],scope[32]; char json[400];
     snprintf(json,sizeof(json),"{\"n\":%llu,\"ch\":\"%s\",\"ct\":\"text/plain\",\"d\":\"%s\"}",
         (unsigned long long)author->node_id,group,text);
-    REQUIRE(!group_policy_message_generation(author->topo_sqlite_db,group,author->node_id,revision.generation));
+    REQUIRE(!admin_state_chat_grant(author->topo_sqlite_db,group,author->my_ed25519_pubkey,ADMIN_CHAT_WRITE,revision.generation));
     REQUIRE(!db_sync_message_id(timestamp,author->my_ed25519_pubkey,&revision,scope));
-    body[0]=1; db_write64(body+1,timestamp); memcpy(body+9,revision.nonce,16); memcpy(body+25,revision.generation,32);
+    body[0]=1; cl_write64(body+1,timestamp); memcpy(body+9,revision.nonce,16); memcpy(body+25,revision.generation,32);
     memcpy(body+57,json,strlen(json)); struct member_log_record block;
     REQUIRE(!sqlite3_exec(author->topo_sqlite_db,"BEGIN IMMEDIATE",NULL,NULL,NULL));
     REQUIRE(!member_log_make(author->topo_sqlite_db,group,author->my_ed25519_pubkey,timestamp*1000,scope,revision.generation,body,57+strlen(json),
@@ -1053,7 +1069,7 @@ static int history_isolation(void) {
     struct ETCP_CONN* conn = instance_find_conn(server, client->node_id);
     REQUIRE(access_sql(server, "UPDATE peers_" GROUP_B " SET admitted=1") == SQLITE_OK);
     member_sync_destroy(server); /* chat_sync владеет новым общим Merkle вместо отдельного тестового MEMBERS. */
-    REQUIRE(!chat_sync_init(server) && !chat_feedback_init(server) && !db_sync_register_model(server));
+    REQUIRE(!chat_sync_init(server) && !chat_feedback_init(server) );
     for (unsigned i = 0; i < 2; i++)
         REQUIRE(!topo_group_new_conn(fixture.groups[i][1], instance_find_conn(fixture.nodes[i], fixture.nodes[1 - i]->node_id)));
     uint64_t deadline = get_time_tb() + 50000;
@@ -1068,77 +1084,58 @@ static int history_isolation(void) {
     struct DB_SYNC_INSTANCE* tables[2];
     for (unsigned g = 0; g < 2; g++) {
         tables[g] = db_sync_instance_find(server, 111 + g); REQUIRE(tables[g]);
-        REQUIRE(!db_sync_verify(tables[g])); tables[g]->sync_gated = 0;
+        REQUIRE(!history_grant(server, tables[g]->ns, server->my_ed25519_pubkey));
+        REQUIRE(!history_grant(server, tables[g]->ns, client->my_ed25519_pubkey));
+        REQUIRE(!history_grant(client, tables[g]->ns, client->my_ed25519_pubkey));
         db_sync_set_insert_cb(tables[g], NULL, NULL); /* Здесь проверяется репликация произвольного подписанного тела. */
         merkle_sync_cancel(server, MT_DATA_CHAT_LOG, client->my_ed25519_pubkey, tables[g]->ns);
     }
-    uint8_t push[DB_SYNC_HEADER_SIZE + DB_WIRE_FIXED + 7] = {ETCP_ID_DB_SYNC};
-    struct db_message_revision revision = {.ver = 1, .nonce = {0x67}};
+    uint8_t push[DB_SYNC_HEADER_SIZE + 1] = {ETCP_ID_DB_SYNC};
     const uint8_t* group_b = topo_group_wire_id(fixture.groups[0][1]);
     const uint8_t* group_a = topo_group_wire_id(fixture.groups[0][0]); REQUIRE(group_a && group_b);
-    memcpy(push + DB_SYNC_SCOPE_OFF, group_b, 32); push[DB_SYNC_TYPE_OFF] = DB_MSG_PUSH;
-    uint8_t* record = push + DB_SYNC_HEADER_SIZE;
-    REQUIRE(!group_policy_message_generation(client->topo_sqlite_db, GROUP_B, client->node_id, revision.generation));
-    REQUIRE(!db_sync_message_id(100, client->my_ed25519_pubkey, &revision, record));
-    db_write64(record + 32, 100); memcpy(record + DB_WIRE_AUTHOR, client->my_ed25519_pubkey, 32);
-    memcpy(record + DB_WIRE_NONCE, revision.nonce, 16);
-    db_write64(record + DB_WIRE_VERSION, 1); db_write32(record + DB_WIRE_LENGTH, 7); memcpy(record + DB_WIRE_BODY, "history", 7);
-    REQUIRE(!db_sync_sign_message(client->topo_sqlite_db, topo_groups_channel(client->topo_groups, 112), 100, client->my_ed25519_pubkey, &revision, "history", 7, client->my_ed25519_privkey, record + DB_WIRE_BODY + 7));
-    memcpy(record + DB_WIRE_BODY + 7 + DB_SIG_SIZE, revision.generation, 32);
+    memcpy(push + DB_SYNC_SCOPE_OFF, group_b, 32); push[DB_SYNC_TYPE_OFF] = 0x05;
     unsigned before = db_sync_count(tables[1]);
     REQUIRE(!inject(push, sizeof(push)));
     check("bare DB_SYNC PUSH cannot create CHAT history",db_sync_count(tables[1])==before);
     uint8_t journal[DB_SYNC_HEADER_SIZE + MEMBER_LOG_WIRE_MAX] = {ETCP_ID_DB_SYNC};
-    memcpy(journal + DB_SYNC_SCOPE_OFF, group_b, 32); journal[DB_SYNC_TYPE_OFF] = 0x30;
+    memcpy(journal + DB_SYNC_SCOPE_OFF, group_b, 32); journal[DB_SYNC_TYPE_OFF] = CHAT_LOG_PUSH;
     size_t journal_size=history_block(client,GROUP_B,100,"history",journal + DB_SYNC_HEADER_SIZE,sizeof(journal) - DB_SYNC_HEADER_SIZE);
     REQUIRE(!inject(journal,journal_size + DB_SYNC_HEADER_SIZE));
     check("admitted member block is committed in B",db_sync_count(tables[1])==before+1);
     uint8_t sound[CHAT_SYNC_GROUP_SIZE + 1] = {ETCP_ID_CHAT_SYNC, CS_MSG_SOUND_SETTING};
     memcpy(sound + CHAT_SYNC_SCOPE_OFF, topo_group_wire_id(fixture.groups[0][1]), 32);
-    tables[1]->sync_gated = 1;
     REQUIRE(!inject(sound, sizeof(sound)));
     struct SI_PEER* p = si_peer_find(tables[1], client->my_ed25519_pubkey); REQUIRE(p);
     check("admitted SOUND_SETTING is applied before history is ready", p->sound_on == 0);
-    tables[1]->sync_gated = 0;
     sound[CHAT_SYNC_GROUP_SIZE] = 1; REQUIRE(!inject(sound, sizeof(sound)));
     check("admitted SOUND_SETTING is applied after history is ready", si_peer_find(tables[1], client->my_ed25519_pubkey)->sound_on == 1);
 
     /* ACK адресован своей настоящей записи; чужой допуск не должен менять delivered_peers. */
-    uint8_t signature[64], ack[DB_SYNC_HEADER_SIZE + 40] = {ETCP_ID_DB_SYNC};
-    struct db_message_revision local_revision = revision;
-    REQUIRE(!group_policy_message_generation(server->topo_sqlite_db, GROUP_B, server->node_id, local_revision.generation));
-    REQUIRE(!db_sync_sign_message(server->topo_sqlite_db, topo_groups_channel(server->topo_groups, 112), 101, server->my_ed25519_pubkey, &local_revision, "local", 5, server->my_ed25519_privkey, signature));
+    uint8_t ack[DB_SYNC_HEADER_SIZE + 40] = {ETCP_ID_DB_SYNC};
     uint8_t local_wire[MEMBER_LOG_WIRE_MAX]; size_t local_size=history_block(server,GROUP_B,101,"local",local_wire,sizeof(local_wire));
     REQUIRE(!sqlite3_exec(server->topo_sqlite_db,"BEGIN IMMEDIATE",NULL,NULL,NULL));
     int added=0; REQUIRE(!cl_accept(server->topo_sqlite_db,GROUP_B,local_wire,local_size,0,&added));
     REQUIRE(!sqlite3_exec(server->topo_sqlite_db,"COMMIT",NULL,NULL,NULL));
-    memcpy(ack + DB_SYNC_SCOPE_OFF, group_b, 32); ack[DB_SYNC_TYPE_OFF] = 0x36;
-    REQUIRE(!db_sync_message_id(101, server->my_ed25519_pubkey, &local_revision, ack + DB_SYNC_HEADER_SIZE)); db_write64(ack + DB_SYNC_HEADER_SIZE + 32, db_read64(local_wire + MEMBER_LOG_SEQUENCE_OFFSET));
-    /* Новая версия уже известного сообщения остаётся криптографически корректной после отзыва. */
-    revision.ver = 2; revision.edited_at = 102;
-    db_write64(record + DB_WIRE_VERSION, revision.ver); db_write64(record + DB_WIRE_EDITED, revision.edited_at);
-    REQUIRE(!db_sync_sign_message(client->topo_sqlite_db, topo_groups_channel(client->topo_groups, 112), 100, client->my_ed25519_pubkey, &revision, "history", 7, client->my_ed25519_privkey, record + DB_WIRE_BODY + 7));
+    memcpy(ack + DB_SYNC_SCOPE_OFF, group_b, 32); ack[DB_SYNC_TYPE_OFF] = CHAT_LOG_ACK;
+    memcpy(ack + DB_SYNC_HEADER_SIZE, local_wire + MEMBER_LOG_SCOPE_OFFSET, 32);
+    memcpy(ack + DB_SYNC_HEADER_SIZE + 32, local_wire + MEMBER_LOG_SEQUENCE_OFFSET, 8);
     char sql[256]; snprintf(sql, sizeof(sql), "UPDATE peers_" GROUP_B " SET admitted=0 WHERE node_id=%lld", (long long)client->node_id);
     REQUIRE(access_sql(server, sql) == SQLITE_OK);
     REQUIRE(topo_group_peer_ready(fixture.groups[0][1], client->node_id));
     REQUIRE(!inject(push, sizeof(push)) && !inject(ack, sizeof(ack)));
-    check("revoked DB_SYNC PUSH cannot edit existing history", key_value(server, "SELECT ver FROM msg_" GROUP_B " WHERE timestamp=100") == 1);
-    check("revoked DB_SYNC ACK cannot acknowledge history", key_value(server, "SELECT delivered_peers FROM msg_" GROUP_B " WHERE timestamp=101") == 0);
+    check("revoked DB_SYNC PUSH cannot edit existing history", key_value(server, "SELECT ver FROM chat_history WHERE group_id=x'" GROUP_B "' AND timestamp=100") == 1);
+    check("revoked DB_SYNC ACK cannot acknowledge history", key_value(server, "SELECT delivered_peers FROM chat_history WHERE group_id=x'" GROUP_B "' AND timestamp=101") == 0);
     sound[CHAT_SYNC_GROUP_SIZE] = 0; REQUIRE(!inject(sound, sizeof(sound)));
     check("revoked SOUND_SETTING cannot change B", si_peer_find(tables[1], client->my_ed25519_pubkey)->sound_on == 1);
     merkle_sync_cancel(server, MT_DATA_CHAT_LOG, client->my_ed25519_pubkey, GROUP_B);
     uint8_t wake[MS_HEADER] = {ETCP_ID_MEMBER_SYNC}; memcpy(wake + MS_SCOPE_OFF, group_b, 32); wake[MS_TYPE_OFF] = MS_WAKE; wake[MS_DATASET_OFF] = MT_DATA_CHAT_LOG;
     REQUIRE(!inject(wake, sizeof(wake)));
-    check("revoked MESSAGES cannot create a Merkle session", !ms_find(server->msync, conn, NULL, MT_DATA_CHAT_LOG, 112, MS_EXCHANGE));
-    check("revoked MESSAGES cannot start locally", merkle_sync_start(server, MT_DATA_CHAT_LOG, instance_find_conn_by_key(server, client->my_keys.public_key), GROUP_B, NULL, NULL) < 0);
+    check("revoked CHAT_LOG cannot create a Merkle session", !ms_find(server->msync, conn, NULL, MT_DATA_CHAT_LOG, 112, MS_EXCHANGE));
+    check("revoked CHAT_LOG cannot start locally", merkle_sync_start(server, MT_DATA_CHAT_LOG, instance_find_conn_by_key(server, client->my_keys.public_key), GROUP_B, NULL, NULL) < 0);
     memcpy(sound + CHAT_SYNC_SCOPE_OFF, topo_group_wire_id(fixture.groups[0][0]), 32); REQUIRE(!inject(sound, sizeof(sound)));
     p = si_peer_find(tables[0], client->my_ed25519_pubkey);
     check("neighbouring SOUND_SETTING still works through same ETCP", p && !p->sound_on && fixture.transport->links_up);
     uint8_t other[sizeof(push)]; memcpy(other, push, sizeof(other)); memcpy(other + DB_SYNC_SCOPE_OFF, group_a, 32);
-    REQUIRE(!group_policy_message_generation(client->topo_sqlite_db, GROUP_A, client->node_id, revision.generation));
-    REQUIRE(!db_sync_message_id(100, client->my_ed25519_pubkey, &revision, other + DB_SYNC_HEADER_SIZE));
-    REQUIRE(!db_sync_sign_message(client->topo_sqlite_db, topo_groups_channel(client->topo_groups, 111), 100, client->my_ed25519_pubkey, &revision, "history", 7, client->my_ed25519_privkey, other + DB_SYNC_HEADER_SIZE + DB_WIRE_BODY + 7));
-    memcpy(other + DB_SYNC_HEADER_SIZE + DB_WIRE_BODY + 7 + DB_SIG_SIZE, revision.generation, 32);
     before = db_sync_count(tables[0]); REQUIRE(!inject(other, sizeof(other)));
     check("neighbouring bare PUSH is also denied",db_sync_count(tables[0])==before);
     memcpy(journal + DB_SYNC_SCOPE_OFF, group_a, 32); journal_size=history_block(client,GROUP_A,100,"history",journal + DB_SYNC_HEADER_SIZE,sizeof(journal) - DB_SYNC_HEADER_SIZE);
@@ -1147,8 +1144,8 @@ static int history_isolation(void) {
 
     REQUIRE(access_sql(server, "UPDATE peers_" GROUP_B " SET admitted=1") == SQLITE_OK);
     REQUIRE(!inject(push, sizeof(push)) && !inject(ack, sizeof(ack)));
-    check("old PUSH stays rejected; journal ACK succeeds after readmission", key_value(server, "SELECT ver FROM msg_" GROUP_B " WHERE timestamp=100") == 1 &&
-        key_value(server, "SELECT delivered_peers FROM msg_" GROUP_B " WHERE timestamp=101") == 1);
+    check("old PUSH stays rejected; journal ACK succeeds after readmission", key_value(server, "SELECT ver FROM chat_history WHERE group_id=x'" GROUP_B "' AND timestamp=100") == 1 &&
+        key_value(server, "SELECT delivered_peers FROM chat_history WHERE group_id=x'" GROUP_B "' AND timestamp=101") == 1);
     merkle_sync_cancel(server, MT_DATA_CHAT_LOG, client->my_ed25519_pubkey, GROUP_B);
     REQUIRE(!merkle_sync_start(server, MT_DATA_CHAT_LOG, instance_find_conn_by_key(server, client->my_keys.public_key), GROUP_B, NULL, NULL));
     struct ms_session* session = ms_find(server->msync, conn, NULL, MT_DATA_CHAT_LOG, 112, MS_EXCHANGE); REQUIRE(session);
@@ -1169,7 +1166,7 @@ static int history_isolation(void) {
     REQUIRE(access_sql(server, sql) == SQLITE_OK);
     memcpy(sound + CHAT_SYNC_SCOPE_OFF, topo_group_wire_id(fixture.groups[0][1]), 32); REQUIRE(!inject(sound, sizeof(sound)));
     check("revoked self cannot accept SOUND_SETTING", si_peer_find(tables[1], client->my_ed25519_pubkey)->sound_on == 1);
-    check("revoked self cannot serve MESSAGES", !db_message_peer(server, GROUP_B, instance_find_conn_by_key(server, client->my_keys.public_key)));
+    check("revoked self cannot serve CHAT_LOG", !db_sync_journal_can_run(server, GROUP_B, instance_find_conn_by_key(server, client->my_keys.public_key)));
     REQUIRE(access_sql(server, "UPDATE peers_" GROUP_B " SET admitted=1") == SQLITE_OK);
     const char* invalid[] = {"source=1", "deleted=1", "x25519_pubkey=zeroblob(32)"};
     char public_key[65]; bytes_to_hex(client->my_keys.public_key, 32, public_key, sizeof(public_key));
@@ -1177,16 +1174,16 @@ static int history_isolation(void) {
         snprintf(sql, sizeof(sql), "UPDATE peers_" GROUP_B " SET %s WHERE node_id=%lld", invalid[i], (long long)client->node_id);
         REQUIRE(access_sql(server, sql) == SQLITE_OK);
         REQUIRE(!inject(sound, sizeof(sound)));
-        char label[128]; snprintf(label, sizeof(label), "invalid membership %s grants neither SOUND_SETTING nor MESSAGES", invalid[i]);
-        check(label, si_peer_find(tables[1], client->my_ed25519_pubkey)->sound_on == 1 && !db_message_peer(server, GROUP_B, instance_find_conn_by_key(server, client->my_keys.public_key)));
+        char label[128]; snprintf(label, sizeof(label), "invalid membership %s grants neither SOUND_SETTING nor CHAT_LOG", invalid[i]);
+        check(label, si_peer_find(tables[1], client->my_ed25519_pubkey)->sound_on == 1 && !db_sync_journal_can_run(server, GROUP_B, instance_find_conn_by_key(server, client->my_keys.public_key)));
         snprintf(sql, sizeof(sql), "UPDATE peers_" GROUP_B " SET source=0,deleted=0,x25519_pubkey=x'%s' WHERE node_id=%lld",
             public_key, (long long)client->node_id);
         REQUIRE(access_sql(server, sql) == SQLITE_OK);
     }
     fixture.groups[0][1]->stopping = 1;
     REQUIRE(!inject(sound, sizeof(sound)));
-    check("stopping group cannot accept SOUND_SETTING or MESSAGES", si_peer_find(tables[1], client->my_ed25519_pubkey)->sound_on == 1 &&
-        !db_message_peer(server, GROUP_B, instance_find_conn_by_key(server, client->my_keys.public_key)));
+    check("stopping group cannot accept SOUND_SETTING or CHAT_LOG", si_peer_find(tables[1], client->my_ed25519_pubkey)->sound_on == 1 &&
+        !db_sync_journal_can_run(server, GROUP_B, instance_find_conn_by_key(server, client->my_keys.public_key)));
     fixture.groups[0][1]->stopping = 0;
     return 0;
 }

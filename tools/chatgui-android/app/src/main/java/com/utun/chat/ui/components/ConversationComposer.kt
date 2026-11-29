@@ -49,7 +49,8 @@ private val selectedAttachmentSaver = listSaver<SelectedAttachment?, Any>(save =
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
-                         onRecordVideo: () -> Unit, onCapturePhoto: (() -> Unit)? = null, enabled: Boolean = true) {
+                         onRecordVideo: () -> Unit, onCapturePhoto: (() -> Unit)? = null, enabled: Boolean = true,
+                         postBlockReason: String? = null, allowEditWhenPostBlocked: Boolean = true) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val activeTarget by rememberUpdatedState(target)
@@ -59,6 +60,8 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
     val reply = if (target is ConversationTarget.Channel) replies[target.id] else null
     val editing by viewModel.editing.collectAsState()
     val edit = editing?.takeIf { target is ConversationTarget.Channel && it.channelId == target.id }
+    val blockReason = postBlockReason?.takeUnless { edit != null && allowEditWhenPostBlocked }
+    val inputAllowed = enabled && blockReason == null
     var savedDraft by rememberSaveable(target, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     var activeEditRevision by rememberSaveable(target) { mutableStateOf(0L) }
     LaunchedEffect(edit) {
@@ -74,7 +77,8 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
     val batchStates by viewModel.composerSubmissions.states.collectAsState()
     val batch = batchStates[target]
     val deletingDm by viewModel.dmDeleting.collectAsState()
-    val pending = batch?.finished == false || target.nativeId in submitting || (target is ConversationTarget.Pm && target.id in deletingDm)
+    val deleting = target is ConversationTarget.Pm && target.id in deletingDm
+    val pending = batch?.finished == false || target.nativeId in submitting || deleting
     if (sendFailed) AlertDialog(onDismissRequest = viewModel::dismissMessageSendError,
         text = { Text(stringResource(if (sendTooLarge) R.string.quote_too_large else R.string.message_send_failed)) },
         confirmButton = { TextButton(onClick = viewModel::dismissMessageSendError) { Text(stringResource(R.string.close)) } })
@@ -85,7 +89,12 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
     LaunchedEffect(batch, pendingToken) {
         if (batch != null && batch.token == pendingToken) {
             if (batch.attachmentSaved == true && selected?.id == pendingAttachmentId) selected = null
-            if (batch.textSaved == true && textRevision == pendingTextRevision) { text = TextFieldValue(); textRevision++ }
+            if (batch.textSaved == true) {
+                if (textRevision == pendingTextRevision) {
+                    LogManager.addLog("DEBUG", "Composer", "Clearing saved draft target=${target.nativeId} revision=$textRevision")
+                    text = TextFieldValue(); textRevision++
+                } else LogManager.addLog("DEBUG", "Composer", "Keeping draft after save target=${target.nativeId} sent=$pendingTextRevision current=$textRevision")
+            }
             if (batch.finished) {
                 viewModel.composerSubmissions.consume(target, batch.token)
                 pendingToken = null; pendingAttachmentId = null
@@ -111,6 +120,12 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
     val preparations by viewModel.attachmentPreparations.collectAsState()
     val preparation = preparations[target.nativeId]
     DisposableEffect(target) { onDispose { viewModel.cancelVoiceRecording(target) } }
+    LaunchedEffect(target, postBlockReason) {
+        if (postBlockReason != null) {
+            menu = false
+            viewModel.cancelVoiceRecording(target)
+        }
+    }
     LaunchedEffect(recording) {
         try { while (recording) { level = NativeLib.voiceGetPeakLevel(); delay(80) } }
         catch (e: CancellationException) { throw e }
@@ -141,10 +156,13 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
             }
         }
     }
+    val controlsEnabled = inputAllowed && !preparing && !pending
+    // Отключение поля в Compose завершает сессию IME. В чатах сохраняем её до подтверждения отправки.
+    val keepInputSession = inputAllowed && !controlsEnabled && !deleting && (target is ConversationTarget.Channel || target is ConversationTarget.Pm)
     Column {
         if (edit != null) Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
             Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.editing_message), Modifier.weight(1f))
+                Text(stringResource(if (edit.message.isOutgoing) R.string.editing_message else R.string.moderation_editing), Modifier.weight(1f))
                 IconButton(onClick = { viewModel.cancelEdit(edit) }, enabled = !pending) {
                     Icon(Icons.Default.Close, stringResource(R.string.edit_cancel))
                 }
@@ -163,10 +181,18 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
         else if (preparation?.failed == true) Text(stringResource(R.string.attachment_prepare_failed), color = MaterialTheme.colorScheme.error,
             modifier = Modifier.padding(8.dp))
         key(target) { InputBar(
-            text = text, onTextChange = { text = it; textRevision++ }, enabled = enabled && !preparing && !pending,
+            text = text, onTextChange = {
+                if (!inputAllowed) return@InputBar
+                // При завершении ввода IME может обновить выделение или композицию, сохранив текст черновика.
+                if (it.text != text.text) {
+                    if (keepInputSession) return@InputBar
+                    textRevision++
+                }
+                text = it
+            }, enabled = controlsEnabled, textFieldEnabled = controlsEnabled || keepInputSession, disabledReason = blockReason,
             focusRevision = edit?.revision ?: reply?.revision ?: 0, editing = edit != null,
             onSend = {
-                if (!enabled || preparing || pending) return@InputBar
+                if (!inputAllowed || preparing || pending) return@InputBar
                 if (edit != null) {
                     val sent = text.text
                     if (sent.isBlank()) return@InputBar
@@ -224,8 +250,9 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
             },
             isRecording = recording, isRecordingLocked = locked, recordingDurationMs = duration, recordingLevel = level,
             onPttPressed = { if (edit == null) viewModel.startVoiceRecording(target) },
-            onPttReleased = { if (!viewModel.isRecordingLocked.value) viewModel.sendVoiceMessage() },
-            onPttLock = { viewModel.lockVoiceRecording() }, onVoiceSend = { viewModel.sendVoiceMessage() },
+            onPttReleased = { if (inputAllowed && !viewModel.isRecordingLocked.value) viewModel.sendVoiceMessage() },
+            onPttLock = { if (inputAllowed) viewModel.lockVoiceRecording() },
+            onVoiceSend = { if (inputAllowed) viewModel.sendVoiceMessage() },
             onVoiceCancel = { viewModel.cancelVoiceRecording(target) }, onAttachClicked = { if (edit == null) menu = true },
             pendingAttachmentName = if (edit == null) selected?.name ?: "" else "", pendingAttachmentSize = selected?.size ?: 0,
             onClearAttachment = { selected = null }, isVideoMode = target is ConversationTarget.Card || videoMode,

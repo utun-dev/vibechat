@@ -4,6 +4,7 @@
 #include "../db/db_manager.h"
 #include "../transport/member_edit.h"
 #include "debug_config.h"
+#include <QFrame>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QPushButton>
@@ -15,6 +16,7 @@
 extern "C" {
 #include "../../../src/chat/chat_core.h"
 #include "../../../src/chat/chat_member.h"
+#include "../../../src/group/admin_state.h"
 }
 
 MemberPropsDialog::MemberPropsDialog(DbManager* db, const QString& channelId,
@@ -47,7 +49,7 @@ MemberPropsDialog::MemberPropsDialog(DbManager* db, const QString& channelId,
     if (m_db && m_db->m_db && ed.size() == 32) {
         QString tbl = m_db->peersTableName(channelId);
         QByteArray sql = QString(
-            "SELECT p.adm_tags,p.local_nick,length(c.ed25519_privkey),length(n.devgroup_ed),p.node_id FROM \"%1\" p "
+            "SELECT p.adm_tags,p.local_nick,length(c.ed25519_privkey),length(n.devgroup_ed),p.node_id,c.group_type FROM \"%1\" p "
             "JOIN channels c ON c.channel_id=? LEFT JOIN nodes n ON n.ed25519_pubkey=p.ed25519_pubkey AND n.node_id=p.node_id "
             "WHERE p.ed25519_pubkey=? AND p.record_state=0"
         ).arg(tbl).toUtf8();
@@ -69,12 +71,21 @@ MemberPropsDialog::MemberPropsDialog(DbManager* db, const QString& channelId,
             curNick = DbManager::colText(st, 1);
             m_nodeId = sqlite3_column_int64(st, 4);
             m_haveAdminKey = sqlite3_column_int(st, 2) == 32; inDeviceGroup = sqlite3_column_int(st, 3) == 32;
+            m_signedChat = DbManager::colText(st, 5) == "chat";
         }
         int finish = sqlite3_finalize(st); loaded = rc == SQLITE_ROW && finish == SQLITE_OK && m_nodeId;
         if (!loaded) DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member properties: read ch=%s ed=%s rc=%d finalize=%d: %s",
             qPrintable(channelId), ed.toHex().constData(), rc, finish, sqlite3_errmsg(m_db->m_db));
     } else {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "member properties: missing database or Ed25519 at open");
+    }
+    if (loaded && m_signedChat) {
+        const auto* member = reinterpret_cast<const uint8_t*>(ed.constData());
+        m_adminLoaded = chat_admin_member_read(m_db->m_db, qPrintable(channelId), member, &m_adminView) == SQLITE_OK;
+        isAdmin = m_adminView.rights != 0;
+        isSuper = m_adminView.flags & CHAT_ADMIN_SUPERNODE;
+        curStorage = m_adminView.flags & CHAT_ADMIN_STORAGE;
+        curVerified = m_adminView.flags & CHAT_ADMIN_VERIFIED;
     }
     const bool haveKey = m_haveAdminKey;
 
@@ -120,7 +131,33 @@ MemberPropsDialog::MemberPropsDialog(DbManager* db, const QString& channelId,
     m_deletedCb->setEnabled(haveKey);
     layout->addWidget(m_deletedCb);
 
-    if (!haveKey) {
+    if (m_signedChat) {
+        m_adminCb->hide();
+        m_deletedCb->hide();
+        if (m_adminLoaded && m_adminView.active) {
+            auto* divider = new QFrame(this);
+            divider->setFrameShape(QFrame::HLine);
+            divider->setFrameShadow(QFrame::Sunken);
+            layout->addWidget(divider);
+            const char* labels[] = {
+                QT_TRANSLATE_NOOP("ChatGui", "Invite members"), QT_TRANSLATE_NOOP("ChatGui", "Exclude members"),
+                QT_TRANSLATE_NOOP("ChatGui", "Verify members"), QT_TRANSLATE_NOOP("ChatGui", "Manage infrastructure roles"),
+                QT_TRANSLATE_NOOP("ChatGui", "Grant admin rights"), QT_TRANSLATE_NOOP("ChatGui", "Revoke admin rights"),
+                QT_TRANSLATE_NOOP("ChatGui", "Edit others’ messages"), QT_TRANSLATE_NOOP("ChatGui", "Delete others’ messages")
+            };
+            for (unsigned i = 0; i < sizeof(m_rights) / sizeof(*m_rights); ++i) {
+                auto* box = new QCheckBox(QCoreApplication::translate("ChatGui", labels[i]), this);
+                box->setChecked(m_adminView.rights & (1u << i));
+                m_rights[i] = box;
+                layout->addWidget(box);
+            }
+        }
+        if (m_adminView.can_exclude) {
+            m_excludeBtn = new QPushButton(QCoreApplication::translate("ChatGui", "Exclude from group"), this);
+            connect(m_excludeBtn, &QPushButton::clicked, this, &MemberPropsDialog::onExclude);
+            layout->addWidget(m_excludeBtn);
+        }
+    } else if (!haveKey) {
         auto* hint = new QLabel(QCoreApplication::translate("ChatGui", "(Moderator/Super require group private key)"), this);
         hint->setStyleSheet("color: palette(placeholder-text); font-size: 11px;");
         layout->addWidget(hint);
@@ -182,9 +219,22 @@ MemberPropsDialog::MemberPropsDialog(DbManager* db, const QString& channelId,
 
 void MemberPropsDialog::setSaving(bool saving) {
     m_saveBtn->setEnabled(m_loaded && !saving); m_nickEdit->setEnabled(m_loaded && !saving && !m_isOwn);
-    for (auto* box : {m_adminCb, m_superCb, m_storageCb, m_verifiedCb, m_deletedCb})
-        box->setEnabled(m_loaded && !saving && m_haveAdminKey);
-    m_transferBtn->setEnabled(m_loaded && !saving && m_haveAdminKey && !m_isOwn);
+    if (m_signedChat) {
+        const unsigned flags = m_loaded && !saving ? m_adminView.editable_flags : 0;
+        m_superCb->setEnabled(flags & CHAT_ADMIN_SUPERNODE);
+        m_storageCb->setEnabled(flags & CHAT_ADMIN_STORAGE);
+        m_verifiedCb->setEnabled(flags & CHAT_ADMIN_VERIFIED);
+        for (unsigned i = 0; i < sizeof(m_rights) / sizeof(*m_rights); ++i) {
+            const unsigned bit = 1u << i;
+            const unsigned allowed = m_adminView.rights & bit ? m_adminView.revoke : m_adminView.grant;
+            if (m_rights[i]) m_rights[i]->setEnabled(m_loaded && !saving && (allowed & bit));
+        }
+        if (m_excludeBtn) m_excludeBtn->setEnabled(m_loaded && !saving && m_adminView.can_exclude);
+    } else {
+        for (auto* box : {m_adminCb, m_superCb, m_storageCb, m_verifiedCb, m_deletedCb})
+            box->setEnabled(m_loaded && !saving && m_haveAdminKey);
+    }
+    m_transferBtn->setEnabled(m_loaded && !saving && m_haveAdminKey && !m_isOwn && (!m_signedChat || m_adminView.active));
 }
 
 void MemberPropsDialog::finishSave(int result) {
@@ -198,6 +248,24 @@ void MemberPropsDialog::finishSave(int result) {
 void MemberPropsDialog::onSave() {
     if (m_saveContext) return;
     if (!m_loaded) { finishSave(-1); return; }
+    if (m_signedChat) {
+        unsigned rights = 0;
+        for (unsigned i = 0; i < sizeof(m_rights) / sizeof(*m_rights); ++i)
+            if (m_rights[i] && m_rights[i]->isChecked()) rights |= 1u << i;
+        const unsigned flags = (m_verifiedCb->isChecked() ? CHAT_ADMIN_VERIFIED : 0) |
+            (m_superCb->isChecked() ? CHAT_ADMIN_SUPERNODE : 0) | (m_storageCb->isChecked() ? CHAT_ADMIN_STORAGE : 0);
+        if (!m_adminLoaded || (rights == m_adminView.rights && flags == m_adminView.flags)) {
+            save(m_haveAdminKey ? QString("{\"ver\":\"%1\"}").arg(m_currentVer).toUtf8() : QByteArray());
+            return;
+        }
+        const QByteArray join(reinterpret_cast<const char*>(m_adminView.join), sizeof(m_adminView.join));
+        save(QJsonDocument(QJsonObject{
+            {"admin_action", "edit"}, {"join", QString::fromLatin1(join.toHex())},
+            {"rights_from", QString::number(m_adminView.rights)}, {"rights_to", QString::number(rights)},
+            {"flags_from", QString::number(m_adminView.flags)}, {"flags_to", QString::number(flags)}
+        }).toJson(QJsonDocument::Compact));
+        return;
+    }
     int ver = m_currentVer;
     QString json;
     json += QString("{\"ver\":\"%1\"").arg(ver);
@@ -208,9 +276,25 @@ void MemberPropsDialog::onSave() {
     json += QString(",\"deleted\":\"%1\"").arg(m_deletedCb->isChecked() ? "yes" : "no");
     json += "}";
 
+    save(m_haveAdminKey ? json.toUtf8() : QByteArray());
+}
+
+void MemberPropsDialog::onExclude() {
+    if (m_saveContext || !m_adminView.can_exclude) return;
+    QPointer<MemberPropsDialog> alive(this);
+    const QString name = m_memberName.isEmpty() ? QString::fromLatin1(m_ed25519.toHex()) : m_memberName;
+    const auto answer = QMessageBox::question(this, QCoreApplication::translate("ChatGui", "Exclude from group"),
+        QCoreApplication::translate("ChatGui", "Exclude %1 from the group? They will need a new invitation to return.").arg(name),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (!alive || answer != QMessageBox::Yes || m_saveContext) return;
+    const QByteArray join(reinterpret_cast<const char*>(m_adminView.join), sizeof(m_adminView.join));
+    save(QJsonDocument(QJsonObject{{"admin_action", "exclude"}, {"join", QString::fromLatin1(join.toHex())}}).toJson(QJsonDocument::Compact));
+}
+
+void MemberPropsDialog::save(const QByteArray& json) {
     m_errorLabel->clear(); setSaving(true); m_saveContext = new QObject(this);
     if (!gui_bridge_save_member(m_db ? m_db->m_db : nullptr, m_channelId, m_ed25519, m_nickEdit->text().trimmed(),
-        m_haveAdminKey ? json.toUtf8() : QByteArray(), m_saveContext, [this](int result) { finishSave(result); })) finishSave(-1);
+        json, m_saveContext, [this](int result) { finishSave(result); })) finishSave(-1);
 }
 
 void MemberPropsDialog::onTransferAdmin() {

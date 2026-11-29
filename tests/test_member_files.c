@@ -70,7 +70,8 @@ static void protocol_test(void) {
 }
 
 static void avatar_storage_test(const char* directory) {
-    char root[1200]; snprintf(root, sizeof(root), "%s/avatar-store", directory);
+    // Два полных Ed25519 и имя объекта дают путь длиннее MAX_PATH на Windows.
+    char root[1200]; snprintf(root, sizeof(root), "%s/avatar-store-%080x", directory, 0u);
     struct mf_storage* s = mf_storage_create(root, MF_AVATAR_MAX_BYTES, 200000);
     EXPECT(s && mf_storage_initialize(s) == MF_OK, "avatar storage initialized"); if (!s) return;
     memset(&q, 0, sizeof(q)); fixture_key(77, q.owner); snprintf(q.path, sizeof(q.path), "avatars");
@@ -99,6 +100,13 @@ static void avatar_storage_test(const char* directory) {
         mf_get64(r.data + 24) == 1 && mf_get64(r.data + 32) == 1, "avatars counted once in UID quota");
     EXPECT(!mf_avatar_file_valid("../avatar.png") && !mf_avatar_file_valid("avatar.png"), "noncanonical avatar names rejected");
     mf_storage_destroy(s);
+    s = mf_storage_create(root, MF_AVATAR_MAX_BYTES, 200000);
+    EXPECT(s && mf_storage_initialize(s) == MF_OK, "restart with a long avatar path");
+    if (s) {
+        snprintf(q.path, sizeof(q.path), "avatars"); run(s, 55, 88, MF_LIST, MF_OK);
+        EXPECT(r.data_len == MF_ENTRY_HEADER + 68 && !memcmp(r.data + MF_ENTRY_HEADER, hash, 64), "list committed avatar after restart");
+        mf_storage_destroy(s);
+    }
 }
 
 static void storage_test(const char* directory) {
@@ -202,6 +210,21 @@ static void storage_test(const char* directory) {
     } while (r.more && pages < 8);
     EXPECT(entries == 66 && pages >= 2 && !r.more, "all directory entries across pages");
     mf_storage_destroy(s);
+    s = mf_storage_create(directory, 40000, 200000);
+    EXPECT(s && !mf_storage_initialize(s), "prepare long path fixture"); if (!s) return;
+    memset(q.version, 0, sizeof(q.version)); q.cursor = 0; q.path[0] = 0;
+    for (unsigned i = 0; i < 5; i++) {
+        size_t offset = strlen(q.path);
+        if (offset) q.path[offset++] = '/';
+        size_t component = i < 4 ? 200 : MF_PATH_MAX - offset;
+        memset(q.path + offset, 'a', component); q.path[offset + component] = 0;
+        run(s, 55, 77, MF_MKDIR, MF_OK);
+    }
+    run(s, 55, 88, MF_LIST, MF_OK); EXPECT(!r.data_len, "list at the maximum relative path");
+    mf_storage_destroy(s);
+    s = mf_storage_create(directory, 40000, 200000);
+    EXPECT(s && !mf_storage_initialize(s), "restart with the maximum relative path");
+    if (s) { run(s, 55, 88, MF_LIST, MF_OK); mf_storage_destroy(s); }
 }
 
 #ifndef _WIN32

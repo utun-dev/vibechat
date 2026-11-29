@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Полная сборка Linux: системные инструменты → внешние зависимости → ядро → GUI.
-# Все реальные сборки выполняют штатные build.sh и tools/chatgui/build_nix.sh.
+# Полная сборка ядра Linux: проверка системных инструментов и запуск build.sh --full.
 set -euo pipefail
 cd "$(dirname "$0")"
 if [ -f ./proxy.sh ]; then
@@ -8,14 +7,13 @@ if [ -f ./proxy.sh ]; then
 fi
 
 JOBS=4
-GUI=1
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --help|-h)
-            echo "Usage: ./build_linux_full.sh [-jN] [--no-gui]"
-            echo "Prepares dependencies and builds uTun and VibeChat; missing packages are installed through apt/sudo."
+            echo "Usage: ./build_linux_full.sh [-jN]"
+            echo "Prepares dependencies and builds the uTun core; missing packages are installed through apt/sudo."
             exit 0 ;;
-        --no-gui) GUI=0 ;;
+        --no-gui) ;; # Сборка ядра теперь используется по умолчанию.
         -j)
             [[ $# -gt 1 ]] || { echo "ERROR: -j requires a job count" >&2; exit 1; }
             shift; JOBS=$1 ;;
@@ -29,7 +27,6 @@ done
 
 # Проверяем инструменты до скачивания исходников. Для других дистрибутивов перечисляем недостающее.
 required=(python3 curl tar patch make gcc g++ autoreconf automake libtoolize pkg-config)
-[[ "$GUI" = 0 ]] || required+=(cmake)
 missing=()
 for tool in "${required[@]}"; do command -v "$tool" >/dev/null || missing+=("$tool"); done
 if (( ${#missing[@]} )); then
@@ -43,7 +40,7 @@ if (( ${#missing[@]} )); then
         SUDO=(sudo --preserve-env=http_proxy,https_proxy,HTTP_PROXY,HTTPS_PROXY,no_proxy,NO_PROXY)
     fi
     "${SUDO[@]}" apt-get update &&
-        "${SUDO[@]}" apt-get install -y build-essential autoconf automake libtool pkg-config python3 curl ca-certificates tar patch cmake || {
+        "${SUDO[@]}" apt-get install -y build-essential autoconf automake libtool pkg-config python3 curl ca-certificates tar patch || {
         echo "ERROR: apt could not install build tools; check network access and package-manager permissions" >&2; exit 1;
     }
     for tool in "${required[@]}"; do
@@ -51,7 +48,7 @@ if (( ${#missing[@]} )); then
     done
 fi
 
-# Одинаковые пути OpenSSL для обычной/полной сборки и дочерней CMake-сборки GUI.
+# Проверка HPKE использует тот же OpenSSL, что и build.sh.
 source tools/build_openssl.sh
 
 # Заголовок и символ HPKE проверяются вместе: одной подходящей версии openssl CLI недостаточно.
@@ -68,17 +65,5 @@ if ! printf '%s\n' '#include <openssl/hpke.h>' \
     exit 1
 fi
 
-# Каждая штатная сборка сама готовит свои зависимости; Android-компоненты здесь не нужны.
-echo "INFO: building uTun"
-bash build.sh --full --no-gui "-j$JOBS"
-if [[ "$GUI" = 1 ]]; then
-    echo "INFO: building VibeChat"
-    if command -v apt-get >/dev/null; then
-        bash tools/chatgui/build_nix.sh --full "-j$JOBS"
-    else
-        # Без apt используем установленные системные библиотеки; CMake назовёт недостающие.
-        bash tools/chatgui/build_nix.sh "-j$JOBS"
-    fi
-fi
-echo "INFO: build complete: src/utun"
-[[ "$GUI" = 0 ]] || echo "INFO: GUI: tools/chatgui/build/vibechat"
+echo "INFO: running full uTun core build for Linux"
+bash build.sh --full "-j$JOBS"

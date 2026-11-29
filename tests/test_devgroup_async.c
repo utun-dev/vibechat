@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /* FILE/RW: настоящий автомат двух PIN, copied SQL continuations и доставка уже проверенного router payload. */
-#include "test_join_id.h"
+#include "test_membership.h"
 #include "../src/chat/chat_devgroup_invite.c"
 #include "../src/chat/group_info.h"
 #include "../src/db_storage.h"
@@ -86,6 +86,7 @@ static int block(sqlite3* db, void* data) {
 }
 static void block_done(void* data, const struct db_async_result* result) { (void)data; assert(!result->status); }
 static void seed(const char* channel, const uint8_t x[32], const uint8_t ed[32], const uint8_t key[32]) {
+    assert(!test_copy_group_admissions(instances, 2, channel, ed, key));
     for (unsigned destination = 0; destination < 2; destination++) for (unsigned author = 0; author < 2; author++) {
         uint8_t body[MEMBER_JOIN_MSG_SIZE], join[64], signature[64]; struct UTUN_INSTANCE* node = instances[author];
         int length = member_sync_build_join_msg(x, ed, node->my_ed25519_pubkey, node->my_keys.public_key, body, sizeof(body));

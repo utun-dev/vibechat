@@ -57,7 +57,8 @@ struct socket_node {
     socket_callback_t write_cbk;      // For FD type
     socket_t_callback_t read_cbk_sock;  // For SOCK type
     socket_t_callback_t write_cbk_sock; // For SOCK type
-    socket_callback_t except_cbk;
+    socket_callback_t except_cbk;        // For FD type
+    socket_t_callback_t except_cbk_sock; // For SOCK type
     void* user_data;
     const char* name; // Строковый идентификатор сокета для диагностики (литерал)
     int active;       // 1 if socket is active, 0 if freed (for reuse)
@@ -136,9 +137,9 @@ static void socket_array_destroy(struct socket_array* sa) {
 }
 
 static int socket_array_add_internal(struct socket_array* sa, int fd, socket_t sock, int type,
-                                     socket_callback_t read_cbk_fd, socket_callback_t write_cbk_fd,
-                                     socket_t_callback_t read_cbk_sock, socket_t_callback_t write_cbk_sock,
-                                     socket_callback_t except_cbk, const char* name, void* user_data) {
+                                     socket_callback_t read_cbk_fd, socket_callback_t write_cbk_fd, socket_callback_t except_cbk_fd,
+                                     socket_t_callback_t read_cbk_sock, socket_t_callback_t write_cbk_sock, socket_t_callback_t except_cbk_sock,
+                                     const char* name, void* user_data) {
     if (!sa || fd < 0) return -1;
     if (fd >= sa->capacity) {
         if (fd > INT_MAX - 16) {
@@ -213,7 +214,8 @@ static int socket_array_add_internal(struct socket_array* sa, int fd, socket_t s
     sa->sockets[index].write_cbk = write_cbk_fd;
     sa->sockets[index].read_cbk_sock = read_cbk_sock;
     sa->sockets[index].write_cbk_sock = write_cbk_sock;
-    sa->sockets[index].except_cbk = except_cbk;
+    sa->sockets[index].except_cbk = except_cbk_fd;
+    sa->sockets[index].except_cbk_sock = except_cbk_sock;
     sa->sockets[index].user_data = user_data;
     sa->sockets[index].name = name ? name : "?";
     sa->sockets[index].active = 1;
@@ -235,12 +237,12 @@ static int socket_array_add_internal(struct socket_array* sa, int fd, socket_t s
 static int socket_array_add(struct socket_array* sa, int fd, socket_callback_t read_cbk, 
                             socket_callback_t write_cbk, socket_callback_t except_cbk, const char* name, void* user_data) {
     return socket_array_add_internal(sa, fd, SOCKET_INVALID, SOCKET_NODE_TYPE_FD,
-                                     read_cbk, write_cbk, NULL, NULL, except_cbk, name, user_data);
+                                     read_cbk, write_cbk, except_cbk, NULL, NULL, NULL, name, user_data);
 }
 
 // Wrapper for adding socket_t (cross-platform sockets)
 static int socket_array_add_socket_t(struct socket_array* sa, socket_t sock, socket_t_callback_t read_cbk,
-                                     socket_t_callback_t write_cbk, socket_callback_t except_cbk, const char* name, void* user_data) {
+                                     socket_t_callback_t write_cbk, socket_t_callback_t except_cbk, const char* name, void* user_data) {
     // On Windows, SOCKET is UINT_PTR, so we need to handle indexing differently
 #ifdef _WIN32
     int fd = (int)(intptr_t)sock;  // Use socket value as index on Windows (simplified)
@@ -250,7 +252,7 @@ static int socket_array_add_socket_t(struct socket_array* sa, socket_t sock, soc
     if (fd < 0) return -1;
 #endif
     return socket_array_add_internal(sa, fd, sock, SOCKET_NODE_TYPE_SOCK,
-                                     NULL, NULL, read_cbk, write_cbk, except_cbk, name, user_data);
+                                     NULL, NULL, NULL, read_cbk, write_cbk, except_cbk, name, user_data);
 }
 
 static int socket_array_remove(struct socket_array* sa, int fd) {
@@ -269,6 +271,7 @@ static int socket_array_remove(struct socket_array* sa, int fd) {
     sa->sockets[index].read_cbk_sock = NULL;
     sa->sockets[index].write_cbk_sock = NULL;
     sa->sockets[index].except_cbk = NULL;
+    sa->sockets[index].except_cbk_sock = NULL;
     sa->sockets[index].user_data = NULL;
     sa->sockets[index].name = NULL;
     sa->sockets[index].enable_read = 0;
@@ -331,6 +334,14 @@ static void socket_force_unregister(struct UASYNC* ua, int fd) {
         ua->socket_free_count++;
         ua->poll_fds_dirty = 1;
     }
+}
+
+/* Вызвать обработчик с исходным типом дескриптора. На Windows socket_t шире int. */
+static int socket_dispatch_exception(struct socket_node* node) {
+    if (node->except_cbk_sock) node->except_cbk_sock(node->sock, node->user_data);
+    else if (node->except_cbk) node->except_cbk(node->fd, node->user_data);
+    else return 0;
+    return 1;
 }
 
 // Callback to u_free timeout node and update counters
@@ -806,8 +817,7 @@ void* uasync_add_socket_t(struct UASYNC* ua, socket_t sock, socket_t_callback_t 
     if (reserve_poll_fds(ua, ua->sockets->count + 2) < 0) return NULL;
 #endif
 
-    int index = socket_array_add_socket_t(ua->sockets, sock, read_cbk, write_cbk, 
-                                          (socket_callback_t)except_cbk, name, user_data);
+    int index = socket_array_add_socket_t(ua->sockets, sock, read_cbk, write_cbk, except_cbk, name, user_data);
     if (index < 0) return NULL;
     
     ua->socket_alloc_count++;
@@ -897,7 +907,7 @@ static err_t socket_set_monitoring(struct UASYNC* ua, void* s_id, int read_flag,
         struct epoll_event ev = {0};
         if ((node->read_cbk || node->read_cbk_sock) && want_read) ev.events |= EPOLLIN;
         if ((node->write_cbk || node->write_cbk_sock) && want_write) ev.events |= EPOLLOUT;
-        if (node->except_cbk) ev.events |= EPOLLPRI;
+        if (node->except_cbk || node->except_cbk_sock) ev.events |= EPOLLPRI;
         ev.data.u64 = ((uint64_t)node->gen << 32) | (uint32_t)node->fd;
         if (epoll_ctl(ua->epoll_fd, EPOLL_CTL_MOD, node->fd, &ev) < 0) {
             DEBUG_ERROR(DEBUG_CATEGORY_SOCKET, "epoll modify failed: fd=%d read=%d write=%d error=%s",
@@ -959,7 +969,7 @@ static int rebuild_poll_fds(struct UASYNC* ua) {
             if (cur->read_cbk && cur->enable_read) ua->poll_fds[idx].events |= POLLIN;
             if (cur->write_cbk && cur->enable_write) ua->poll_fds[idx].events |= POLLOUT;
         }
-        if (cur->except_cbk) ua->poll_fds[idx].events |= POLLPRI;
+        if (cur->except_cbk || cur->except_cbk_sock) ua->poll_fds[idx].events |= POLLPRI;
         
         idx++;
     }
@@ -1004,8 +1014,7 @@ static void process_epoll_events(struct UASYNC* ua, struct epoll_event* events, 
         node = socket_array_get(ua->sockets, fd);
         if (!node || node->gen != gen) continue;
         if (flags & (EPOLLERR | EPOLLHUP | EPOLLPRI)) {
-            if (node->except_cbk) node->except_cbk(node->fd, node->user_data);
-            else if (flags & (EPOLLERR | EPOLLHUP)) {
+            if (!socket_dispatch_exception(node) && (flags & (EPOLLERR | EPOLLHUP))) {
                 DEBUG_WARN(DEBUG_CATEGORY_SOCKET, "socket HUP/ERR without except handler: fd=%d name=%s flags=0x%x — unregister",
                            fd, node->name, flags);
                 socket_force_unregister(ua, fd);
@@ -1240,7 +1249,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
             if (node->read_cbk && node->enable_read) FD_SET(s, &read_fds);
             if (node->write_cbk && node->enable_write) FD_SET(s, &write_fds);
         }
-        if (node->except_cbk) FD_SET(s, &except_fds);
+        if (node->except_cbk || node->except_cbk_sock) FD_SET(s, &except_fds);
         
         if (s > max_fd) max_fd = s;
     }
@@ -1289,9 +1298,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
             int cb_called = 0;
 
             if (has_except) {
-                if (node->except_cbk) {
-                    node->except_cbk(node->fd, node->user_data);
-                }
+                socket_dispatch_exception(node);
                 cb_called++;
             }
 
@@ -1423,9 +1430,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
                     if (!node || node->gen != generation) continue;
                 }
                 /* Treat as exceptional condition */
-                if (node->except_cbk) {
-                    node->except_cbk(node->fd, node->user_data);
-                } else {
+                if (!socket_dispatch_exception(node)) {
                     DEBUG_WARN(DEBUG_CATEGORY_SOCKET, "socket HUP/ERR/NVAL without except handler: fd=%d rev=0x%x name='%s' type=%s r=%p w=%p — unregister",
                                fd, ua->poll_fds[i].revents, node->name ? node->name : "?",
                                node->type == SOCKET_NODE_TYPE_SOCK ? "SOCK" : "FD",
@@ -1443,9 +1448,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
                     if (!node) node = socket_array_get_by_sock(ua->sockets, fd);
                     if (!node || node->gen != generation) continue;
                 }
-                if (node->except_cbk) {
-                    node->except_cbk(node->fd, node->user_data);
-                }
+                socket_dispatch_exception(node);
                 cb_called++;
             }
         }
@@ -1629,7 +1632,7 @@ void uasync_print_resources(struct UASYNC* ua, const char* prefix) {
                        sn->type == SOCKET_NODE_TYPE_SOCK ? "SOCK" : "FD",
                        (void*)(sn->type == SOCKET_NODE_TYPE_SOCK ? (void*)sn->read_cbk_sock : (void*)sn->read_cbk),
                        (void*)(sn->type == SOCKET_NODE_TYPE_SOCK ? (void*)sn->write_cbk_sock : (void*)sn->write_cbk),
-                       (void*)sn->except_cbk, sn->user_data);
+                       sn->type == SOCKET_NODE_TYPE_SOCK ? (void*)sn->except_cbk_sock : (void*)sn->except_cbk, sn->user_data);
             }
         }
         DEBUG_INFO(DEBUG_CATEGORY_SYS, "   Total active sockets: %d", active_sockets);

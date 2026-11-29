@@ -52,14 +52,17 @@
 #include <algorithm>
 #include <memory>
 #include <thread>
+#include "db_async.h"
 
 static std::vector<std::unique_ptr<LottieIcon>> s_icons;
 
 extern "C" {
 #include "../transport/gui_bridge.h"
 #include "chat/chat_core.h"
+#include "chat/chat_admin.h"
 #include "chat/chat_attachment.h"
 #include "chat/chat_poll.h"
+#include "group/admin_state.h"
 #include "dm/dm_core.h"
 #include "dm/dm_media.h"
 #include "video/video.h"
@@ -114,7 +117,7 @@ static QIcon headerActionIcon(HeaderActionIcon type, const QColor& color) {
     return outlineIcon(path, color, 24);
 }
 
-static QPixmap makeAvatar(const QColor &color, const QString &letter, int size = MessageDelegate::kAvatar) {
+static QPixmap makeAvatarPlaceholder(const QColor &color, const QString &letter, int size = MessageDelegate::kAvatar) {
     QPixmap pix(size, size);
     pix.fill(Qt::transparent);
     QPainter p(&pix);
@@ -132,17 +135,21 @@ static QPixmap makeAvatar(const QColor &color, const QString &letter, int size =
     return pix;
 }
 
+static QPixmap messageAvatar(const QString& channel, const QByteArray& owner) {
+    auto* manager = AvatarManager::instance();
+    return manager ? QPixmap::fromImage(manager->image(channel, owner)) : QPixmap();
+}
 
 static void setMsg(QStandardItem *item,
                    const QString &author, const QString &text, const QString &time,
-                   const QPixmap &avatar, bool edited,
+                   const QPixmap &avatarPlaceholder, bool edited,
                    bool hasQuote, const QString &qAuthor, const QString &qText,
                    const QVariantList &reactions) {
     item->setData(author,  MsgAuthorRole);
     item->setData(text,    MsgTextRole);
     item->setData(time,    MsgTimeRole);
     item->setData(edited,  MsgEditedRole);
-    item->setData(QVariant::fromValue(avatar), MsgAvatarRole);
+    item->setData(avatarPlaceholder, MsgAvatarPlaceholderRole);
     item->setData(hasQuote, MsgHasQuoteRole);
     if (hasQuote) {
         item->setData(qAuthor, MsgQuoteAuthorRole);
@@ -167,17 +174,10 @@ MessageList::MessageList(DbManager* db, AudioRecorder* recorder, QWidget *parent
     if (auto* manager = AvatarManager::instance()) connect(manager, &AvatarManager::changed, this,
         [this, manager](const QString& channel, const QByteArray& owner) {
             if (channel != m_currentChannelId && !isDmChannel(m_currentChannelId)) return;
-            const QImage image = manager->image(m_currentChannelId, owner);
+            const QPixmap avatar = QPixmap::fromImage(manager->image(m_currentChannelId, owner));
             for (int row = 0; row < m_model->rowCount(); row++) {
                 auto* item = m_model->item(row);
                 if (item->data(MsgAuthorAddressRole).toByteArray() != owner) continue;
-                QPixmap avatar;
-                if (!image.isNull()) avatar = QPixmap::fromImage(image);
-                else {
-                    const AccountRow account = m_db->getAccount(item->data(MsgAuthorAddressRole).toByteArray());
-                    avatar = makeAvatar(QColor(account.avatarColor), account.avatarLetter.isEmpty() ?
-                        item->data(MsgAuthorRole).toString().left(1) : account.avatarLetter);
-                }
                 item->setData(avatar, MsgAvatarRole);
             }
         });
@@ -335,6 +335,9 @@ MessageList::MessageList(DbManager* db, AudioRecorder* recorder, QWidget *parent
             auto* share = menu.addAction(text("Invite"));
             menu.addSeparator();
             auto* settings = menu.addAction(text("Group Settings"));
+            auto* blockchain = menu.addAction(QCoreApplication::translate("BlockchainWindow", "Group blockchain"));
+            blockchain->setObjectName(QStringLiteral("groupBlockchainAction"));
+            auto* leave = menu.addAction(text("Leave group"));
             QPointer<MessageList> guard(this);
             auto* action = menu.exec(m_groupMenuButton->mapToGlobal(QPoint(0, m_groupMenuButton->height())));
             if (!guard || !action) return;
@@ -346,6 +349,8 @@ MessageList::MessageList(DbManager* db, AudioRecorder* recorder, QWidget *parent
             if (action == files) emit filesRequested(channel);
             else if (action == share) emit shareInviteRequested(channel);
             else if (action == settings) emit channelSettingsRequested(channel);
+            else if (action == blockchain) emit groupBlockchainRequested(channel);
+            else if (action == leave) emit leaveGroupRequested(channel);
         });
 
         header->setStyleSheet("QWidget#messageHeader { background: palette(window); }");
@@ -433,6 +438,10 @@ MessageList::MessageList(DbManager* db, AudioRecorder* recorder, QWidget *parent
     m_formattingPanel = new FormattingPanel(m_view->viewport());
 
     m_inputBar = new InputBar(m_emojiPanel, m_formattingPanel, recorder, this);
+    if (m_db) connect(m_db, &DbManager::databaseChanged, this, [this] {
+        resetPostAccess();
+        if (m_db->isOpen()) refreshPostAccess();
+    });
     connect(m_inputBar, &InputBar::videoRecordingRequested, this, &MessageList::videoRecordingRequested);
     connect(m_inputBar, &InputBar::messageAccepted, this, &MessageList::showLatestMessages);
     setFocusProxy(m_inputBar);
@@ -442,19 +451,10 @@ MessageList::MessageList(DbManager* db, AudioRecorder* recorder, QWidget *parent
     window()->installEventFilter(m_view);
 
     connect(m_inputBar, &InputBar::saveEdit, this,
-        [this](const QString& channel, const QByteArray& id, quint64 version, const QString& text, quint64 request) {
-        const auto bytes = text.toUtf8();
-        if (!gui_bridge_get_inst() || !gui_bridge_is_uasync_ready() || channel != m_currentChannelId ||
-            isDmChannel(channel) || id.size() != 32) {
-            GUI_ERROR("edit: unavailable target=%s", qPrintable(channel)); m_inputBar->submissionResult(request, false); return;
-        }
-        auto* req = (struct chat_msg_submit*)u_calloc(1, sizeof(struct chat_msg_submit) + bytes.size());
-        if (!req) { GUI_ERROR("edit: allocation failed"); m_inputBar->submissionResult(request, false); return; }
-        req->request_id = request; req->expected_ver = version;
-        snprintf(req->channel_id, sizeof(req->channel_id), "%s", channel.toUtf8().constData());
-        memcpy(req->message_id, id.constData(), 32); req->data = (uint8_t*)(req + 1); req->data_len = bytes.size();
-        memcpy(req->data, bytes.constData(), bytes.size());
-        if (gui_bridge_submit_message(req) < 0) { u_free(req); m_inputBar->submissionResult(request, false); }
+        [this](const QString& channel, const QByteArray& id, quint64 version, const QString& text, quint64 request,
+               const QByteArray& author, const QByteArray& revision) {
+        if (!submitMessageChange(channel, id, version, text, request, author, revision))
+            m_inputBar->submissionResult(request, false);
     });
     connect(m_inputBar, &InputBar::sendMessage, this, [this](const QString &text, const QByteArray& reply, quint64 request, const QByteArray& quote) {
         if (!gui_bridge_get_inst() || !gui_bridge_is_uasync_ready()) {
@@ -646,6 +646,52 @@ void MessageList::refreshChannelTitle() {
     if (m_channelTitle) m_channelTitle->setText(title);
 }
 
+static QString postBlockReason(int access) {
+    const char* text;
+    switch (access) {
+        case CHAT_POST_ALLOWED: return {};
+        case CHAT_POST_VERIFIED_ONLY: text = "Only verified members can post."; break;
+        case CHAT_POST_NOT_MEMBER: text = "You are not a member of this group."; break;
+        case CHAT_POST_JOINING: text = "Waiting for membership confirmation…"; break;
+        case CHAT_POST_REVIEW: text = "Confirm your recovered actions to post."; break;
+        case CHAT_POST_DENIED: text = "You do not have permission to post in this group."; break;
+        default: text = "Write permission is unavailable."; break;
+    }
+    return QCoreApplication::translate("ChatGui", text);
+}
+
+void MessageList::resetPostAccess() {
+    ++m_postAccessRevision;
+    if (m_currentChannelId.size() == 64) m_inputBar->setPostBlockReason(postBlockReason(CHAT_POST_UNAVAILABLE));
+}
+
+void MessageList::refreshPostAccess(const QString& channel) {
+    const auto current = m_currentChannelId;
+    if (current.size() != 64 || (!channel.isEmpty() && current != channel)) return;
+    const auto revision = ++m_postAccessRevision;
+    const auto apply = [this](int access) {
+        m_inputBar->setPostBlockReason(postBlockReason(access), access == CHAT_POST_VERIFIED_ONLY || access == CHAT_POST_DENIED);
+    };
+    const auto work = [id = current.toLatin1()](DbReadView& db, QVariant* value) {
+        enum chat_post_access access = CHAT_POST_UNAVAILABLE;
+        const int rc = chat_admin_post_access_read(db.m_db, id.constData(), &access);
+        if (!rc) *value = int(access);
+        return rc;
+    };
+    if (m_db && m_db->isOpen()) {
+        if (!m_db->hasAsyncReader()) {
+            QVariant value;
+            const int rc = work(*m_db, &value);
+            apply(rc ? CHAT_POST_UNAVAILABLE : value.toInt());
+            return;
+        }
+        if (m_db->readAsync(this, work, [this, revision, apply](const db_async_result& result, const QVariant& value) {
+            if (revision == m_postAccessRevision) apply(result.status || !value.isValid() ? CHAT_POST_UNAVAILABLE : value.toInt());
+        })) return;
+    }
+    resetPostAccess();
+}
+
 void MessageList::loadChannel(const QString& channelId) {
     if (m_messageMenu) m_messageMenu->close();
     ++m_jumpRevision;
@@ -697,6 +743,14 @@ void MessageList::loadChannel(const QString& channelId) {
     m_inputBar->setEnabled(!channelId.isEmpty() && (!isDmChannel(channelId) || dmAvailable));
     m_inviteBtn->setEnabled(dmAvailable);
     m_inputBar->setRecordingContext(m_db ? m_db->dbPath() + "/media" : QString(), channelId, generation);
+    if (channelId.size() == 64) {
+        if (!sameChannel)
+            m_inputBar->setPostBlockReason(QCoreApplication::translate("ChatGui", "Checking write permission…"));
+        refreshPostAccess();
+    } else {
+        ++m_postAccessRevision;
+        m_inputBar->setPostBlockReason({});
+    }
     m_readDebounce->stop();
 
     refreshChannelTitle();
@@ -747,17 +801,13 @@ void MessageList::loadChannel(const QString& channelId) {
             m_avatarCache[m.authorEd] = color;
         }
 
-        auto avatar = makeAvatar(color, letter);
-        if (auto* manager = AvatarManager::instance()) {
-            const QImage image = manager->image(m_currentChannelId, m.authorEd);
-            if (!image.isNull()) avatar = QPixmap::fromImage(image);
-        }
         auto time   = QDateTime::fromMSecsSinceEpoch(m.timestamp).toString("HH:mm");
 
         QVariantList reacts;
         auto *item = new QStandardItem();
-        setMsg(item, author, QString::fromUtf8(m.data), time, avatar, false,
+        setMsg(item, author, QString::fromUtf8(m.data), time, makeAvatarPlaceholder(color, letter), false,
                false, QString(), QString(), reacts);
+        item->setData(messageAvatar(m_currentChannelId, m.authorEd), MsgAvatarRole);
         item->setData(m.id, MsgIdRole);
         item->setData(m.authorEd, MsgAuthorAddressRole);
         item->setData(m.isOutgoing ? 1 : 0, MsgIsOutgoingRole);
@@ -823,7 +873,7 @@ void MessageList::showLatestMessages() {
     scrollHistoryToBottom();
 }
 
-void MessageList::refresh(bool outgoing) {
+void MessageList::refresh(bool outgoing, bool reconciledHistory) {
     if (m_currentChannelId.isEmpty()) return;
     if (outgoing) showLatestMessages();
 
@@ -834,16 +884,38 @@ void MessageList::refresh(bool outgoing) {
 
     if (!m_db || !m_db->isOpen()) return;
 
+    if (!reconciledHistory && !m_historyAnchor.isEmpty()) { refreshReplies(); return; }
+    DbReadView read(m_db->m_db, m_db->dbPath());
+    const auto newMsgs = read.getMessages(m_currentChannelId, 200, m_historyAnchor);
+    if (read.sqlError() != SQLITE_OK) return;
+    const bool wasAtBottom = m_historyAnchor.isEmpty() && nearHistoryBottom();
+    const QPersistentModelIndex top(m_view->indexAt(QPoint(1, 1)));
+    const int offset = m_view->visualRect(top).top();
+    if (reconciledHistory) {
+        QHash<QString, const MessageRow*> visible;
+        for (const auto& m : newMsgs) visible.insert(QString::fromLatin1(m.messageId.toHex()), &m);
+        for (int row = m_model->rowCount() - 1; row >= 0; --row) {
+            auto* item = m_model->item(row);
+            const auto key = item->data(MsgMessageKeyRole).toString();
+            const auto* m = visible.value(key);
+            if (!m) {
+                if (m_pollDialog && m_pollDialogMessage == key) m_pollDialog->reject();
+                m_feedback.remove(key); m_model->removeRow(row);
+                continue;
+            }
+            if (item->data(MsgRevisionRole).toByteArray() == m->revision) continue;
+            item->setData(QString::fromUtf8(m->data), MsgTextRole);
+            setupFeedback(item, *m, m_currentChannelId);
+            updateReply(item, m->replyTo, m->replyQuote);
+        }
+    }
     refreshReplies();
-    if (!m_historyAnchor.isEmpty()) return;
     QSet<QString> present;
     for (int row = 0; row < m_model->rowCount(); row++) present.insert(m_model->item(row)->data(MsgMessageKeyRole).toString());
-    auto newMsgs = m_db->getMessages(m_currentChannelId, 200);
     if (newMsgs.isEmpty()) return;
 
     m_localNicks = m_db->getLocalNicknames(m_currentChannelId);
 
-    const bool wasAtBottom = nearHistoryBottom();
     bool added = false;
 
     for (const auto& m : newMsgs) {
@@ -855,15 +927,11 @@ void MessageList::refresh(bool outgoing) {
         QColor  color(acc.avatarColor);
         if (!m_avatarCache.contains(m.authorEd))
             m_avatarCache[m.authorEd] = color;
-        auto avatar = makeAvatar(color, letter);
-        if (auto* manager = AvatarManager::instance()) {
-            const QImage image = manager->image(m_currentChannelId, m.authorEd);
-            if (!image.isNull()) avatar = QPixmap::fromImage(image);
-        }
         auto time   = QDateTime::fromMSecsSinceEpoch(m.timestamp).toString("HH:mm");
         auto *item = new QStandardItem();
-        setMsg(item, author, QString::fromUtf8(m.data), time, avatar, false,
+        setMsg(item, author, QString::fromUtf8(m.data), time, makeAvatarPlaceholder(color, letter), false,
                false, QString(), QString(), QVariantList{});
+        item->setData(messageAvatar(m_currentChannelId, m.authorEd), MsgAvatarRole);
         item->setData(m.id, MsgIdRole);
         item->setData(m.authorEd, MsgAuthorAddressRole);
         item->setData(m.isOutgoing ? 1 : 0, MsgIsOutgoingRole);
@@ -877,7 +945,12 @@ void MessageList::refresh(bool outgoing) {
     }
 
     m_model->setSortRole(MsgRawTimestampRole); m_model->sort(0);
-    if (added && wasAtBottom) scrollHistoryToBottom();
+    if ((added || reconciledHistory) && wasAtBottom) scrollHistoryToBottom();
+    else if (reconciledHistory && top.isValid()) {
+        m_view->doItemsLayout();
+        m_view->scrollTo(top, QAbstractItemView::PositionAtTop);
+        m_view->verticalScrollBar()->setValue(m_view->verticalScrollBar()->value() - offset);
+    }
     m_readDebounce->start();
 }
 
@@ -1180,6 +1253,10 @@ void MessageList::onMessageSubmitted(const uint8_t* data, int len) {
     if (!data || len != 9 || data[8] > 2) { GUI_ERROR("send: invalid submission result bytes=%d", len); return; }
     quint64 request = 0;
     for (unsigned i = 0; i < 8; ++i) request |= quint64(data[i]) << (8 * i);
+    if (request && request == m_moderationDeleteRequest) {
+        moderationDeleteResult(data[8] == 1);
+        return;
+    }
     m_inputBar->submissionResult(request, data[8] == 1, data[8] == 2);
     emit videoRecordingSubmitted(request, data[8] == 1, data[8] == 2);
 }
@@ -1191,13 +1268,14 @@ void MessageList::onMessageUpdated(const uint8_t* data, int len) {
     if (channel != m_currentChannelId || !m_db) return;
     const QByteArray id((const char*)data + 1 + data[0], 32);
     const auto message = m_db->getMessageByKey(channel, id);
-    if (message.messageId.isEmpty()) { GUI_WARN("edit: updated message disappeared ch=%s", qPrintable(channel)); return; }
+    if (message.messageId.isEmpty() && m_db->sqlError() != SQLITE_OK) return;
     auto* sb = m_view->verticalScrollBar(); const bool atBottom = sb->value() == sb->maximum();
     const QPersistentModelIndex top(m_view->indexAt(QPoint(1, 1))); const int offset = m_view->visualRect(top).top();
     for (int row = 0; row < m_model->rowCount(); ++row) {
         auto* item = m_model->item(row);
         if (item->data(MsgMessageKeyRole).toString() != QString::fromLatin1(id.toHex())) continue;
-        if (item->data(MsgVersionRole).toULongLong() >= message.version) break;
+        if (message.messageId.isEmpty()) { m_model->removeRow(row); break; }
+        if (item->data(MsgRevisionRole).toByteArray() == message.revision) break;
         item->setData(QString::fromUtf8(message.data), MsgTextRole);
         setupFeedback(item, message, channel); updateReply(item, message.replyTo, message.replyQuote); break;
     }
@@ -1206,6 +1284,76 @@ void MessageList::onMessageUpdated(const uint8_t* data, int len) {
     else if (top.isValid()) { m_view->scrollTo(top, QAbstractItemView::PositionAtTop); sb->setValue(sb->value() - offset); }
     GUI_DEBUG("edit: row refreshed ch=%s id=%s ver=%llu", qPrintable(channel), id.toHex().constData(),
         (unsigned long long)message.version);
+}
+
+void MessageList::moderationDeleteResult(bool committed) {
+    m_moderationDeleteRequest = 0;
+    if (!committed && m_moderationDeleteChannel == m_currentChannelId)
+        QToolTip::showText(QCursor::pos(), QCoreApplication::translate("ChatGui", "Could not delete message. It may have changed."), m_view);
+    m_moderationDeleteChannel.clear();
+}
+
+bool MessageList::submitMessageChange(const QString& channel, const QByteArray& id, quint64 version, const QString& text, quint64 request,
+                                     const QByteArray& author, const QByteArray& revision, bool deleting) {
+    const bool valid = author.isEmpty() ? version && revision.isEmpty() : author.size() == 32 && revision.size() == 32 && !version;
+    if (!gui_bridge_get_inst() || !gui_bridge_is_uasync_ready() || channel != m_currentChannelId ||
+        isDmChannel(channel) || id.size() != 32 || !valid) {
+        GUI_WARN("message change: target unavailable ch=%s delete=%d", qPrintable(channel), deleting);
+        return false;
+    }
+    const auto bytes = text.toUtf8();
+    auto* req = static_cast<chat_msg_submit*>(u_calloc(1, sizeof(chat_msg_submit) + size_t(bytes.size())));
+    if (!req) { GUI_ERROR("message change: request allocation failed"); return false; }
+    req->request_id = request; req->expected_ver = version; req->delete_message = deleting;
+    snprintf(req->channel_id, sizeof(req->channel_id), "%s", channel.toUtf8().constData());
+    memcpy(req->message_id, id.constData(), sizeof(req->message_id));
+    if (!author.isEmpty()) {
+        memcpy(req->moderation_author, author.constData(), sizeof(req->moderation_author));
+        memcpy(req->expected_revision, revision.constData(), sizeof(req->expected_revision));
+    }
+    req->data = reinterpret_cast<uint8_t*>(req + 1); req->data_len = bytes.size();
+    if (!bytes.isEmpty()) memcpy(req->data, bytes.constData(), size_t(bytes.size()));
+    if (!gui_bridge_submit_message(req)) return true;
+    u_free(req);
+    return false;
+}
+
+void MessageList::addMessageEditActions(QMenu* menu, const QModelIndex& index) {
+    const QString channel = index.data(MsgChannelIdRole).toString();
+    const QByteArray id = QByteArray::fromHex(index.data(MsgMessageKeyRole).toString().toLatin1());
+    if (!m_db || channel != m_currentChannelId || isDmChannel(channel) || id.size() != 32) return;
+    const bool own = index.data(MsgIsOutgoingRole).toBool();
+    const auto type = index.data(MsgContentTypeRole).toString();
+    const bool text = type == "text" || type == "text/plain";
+    unsigned rights = 0;
+    if (!own && chat_admin_moderation_read(m_db->m_db, qPrintable(channel), &rights) != SQLITE_OK) return;
+    if (text && (own || (rights & ADMIN_RIGHT_EDIT_MESSAGE))) {
+        auto* action = menu->addAction(QCoreApplication::translate("ChatGui", own ? "Edit message" : "Edit as moderator"));
+        connect(action, &QAction::triggered, this, [this, channel, id, own] {
+            if (channel != m_currentChannelId || !m_db) return;
+            const auto message = m_db->getMessageByKey(channel, id);
+            if (message.messageId != id || message.isOutgoing != own) return;
+            if (own) m_inputBar->editMessage(id, message.version, QString::fromUtf8(message.data));
+            else m_inputBar->editMessage(id, 0, QString::fromUtf8(message.data), message.authorEd, message.revision);
+        });
+    }
+    if (own || !(rights & ADMIN_RIGHT_DELETE_MESSAGE)) return;
+    auto* action = menu->addAction(QCoreApplication::translate("ChatGui", "Delete as moderator"));
+    action->setEnabled(!m_moderationDeleteRequest);
+    connect(action, &QAction::triggered, this, [this, channel, id] {
+        if (channel != m_currentChannelId || !m_db || m_moderationDeleteRequest) return;
+        const auto message = m_db->getMessageByKey(channel, id);
+        if (message.messageId != id || message.isOutgoing) return;
+        QPointer<MessageList> alive(this);
+        const auto answer = QMessageBox::question(this, QCoreApplication::translate("ChatGui", "Delete as moderator"),
+            QCoreApplication::translate("ChatGui", "Delete this message for everyone in the group?"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (!alive || answer != QMessageBox::Yes || channel != m_currentChannelId || m_moderationDeleteRequest) return;
+        const auto request = InputBar::nextSubmissionId();
+        m_moderationDeleteRequest = request;
+        m_moderationDeleteChannel = channel;
+        if (!submitMessageChange(channel, id, 0, {}, request, message.authorEd, message.revision, true)) moderationDeleteResult(false);
+    });
 }
 
 void MessageList::onMessageContextMenu(const QPoint& pos) {
@@ -1237,15 +1385,7 @@ void MessageList::onMessageContextMenu(const QPoint& pos) {
                 const auto link = makeObjectLink(group.ed25519_pubkey, group.name, {}, {}, messageId, DbManager::messagePreview(message));
                 if (!link.isEmpty()) { QApplication::clipboard()->setText(link); GUI_INFO("object link copied ch=%s message=%s", qPrintable(channel), qPrintable(messageId)); }
             });
-        if (idx.data(MsgIsOutgoingRole).toBool() && (ct == "text" || ct == "text/plain")) {
-            connect(menu.addAction(QCoreApplication::translate("ChatGui", "Edit message")), &QAction::triggered, this,
-                [this, channel, messageId] {
-                if (channel != m_currentChannelId || !m_db) return;
-                const auto message = m_db->getMessageByKey(channel, QByteArray::fromHex(messageId.toLatin1()));
-                if (message.isOutgoing && message.messageId.size() == 32)
-                    m_inputBar->editMessage(message.messageId, message.version, QString::fromUtf8(message.data));
-            });
-        }
+        addMessageEditActions(&menu, idx);
         connect(menu.addAction(QCoreApplication::translate("ChatGui", "Reply")), &QAction::triggered, this, [this, channel, messageId]() {
             replyToMessage(channel, messageId);
         });
@@ -1481,17 +1621,13 @@ void MessageList::onDmMessages(const uint8_t* data, int len) {
         QColor color(acc.avatarColor);
         if (!m_avatarCache.contains(authorEd))
             m_avatarCache[authorEd] = color;
-        auto avatar = makeAvatar(color, letter);
-        if (auto* manager = AvatarManager::instance()) {
-            const QImage image = manager->image(m_currentChannelId, authorEd);
-            if (!image.isNull()) avatar = QPixmap::fromImage(image);
-        }
         auto time = QDateTime::fromMSecsSinceEpoch((qint64)ts).toString("HH:mm");
         if (!file && !status.isEmpty()) time += QStringLiteral(" · ") + status;
 
         auto *item = new QStandardItem();
-        setMsg(item, name, text, time, avatar, false,
+        setMsg(item, name, text, time, makeAvatarPlaceholder(color, letter), false,
                false, QString(), QString(), QVariantList{});
+        item->setData(messageAvatar(m_currentChannelId, authorEd), MsgAvatarRole);
         item->setData((qint64)seq, MsgIdRole);
         item->setData(messageKey, MsgMessageKeyRole);
         item->setData(authorEd, MsgAuthorAddressRole);

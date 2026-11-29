@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Инкрементальная сборка Linux, FreeBSD и Windows/MSYS2; тесты собираются целями check.
+# Инкрементальная сборка ядра для Linux, FreeBSD и Windows/MSYS2; тесты собираются целями check.
 set -euo pipefail
 cd "$(dirname "$0")"
 if [ -f ./proxy.sh ]; then
@@ -9,9 +9,6 @@ fi
 MODE=normal
 CLEAN=0
 FULL=0
-BUILD_GUI=1
-BUILD_INSTALLER=0
-INSTALLER_KIND=""
 JOBS=4
 MAKE_ARGS=()
 MAKE_SETTINGS=()
@@ -20,23 +17,20 @@ STATE=.utun-build-state
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help)
-            echo "Usage: ./build.sh [--clean] [--full] [--asan|--hardened] [--no-gui] [--installer|--deb] [-jN] [make arguments]"
+            echo "Usage: ./build.sh [--clean] [--full] [--asan|--hardened] [-jN] [make arguments]"
             echo "  --clean     Rebuild objects without forcing configure"
-            echo "  --full      Regenerate, configure and rebuild everything"
+            echo "  --full      Regenerate, configure and rebuild the core"
             echo "  --asan      AddressSanitizer"
             echo "  --hardened  Enable compiler security hardening"
-            echo "  --no-gui    Skip the separately configured ChatGUI"
-            echo "  --installer Build ChatGUI Release installer: DEB on Linux, Inno Setup on Windows"
-            echo "  --deb       Build Linux ChatGUI DEB in tools/chatgui/build-deb/installer"
             echo "  -jN, -j N   Parallel jobs (default: 4)"
             echo "  CC/CFLAGS/CPPFLAGS/LDFLAGS/LIBS assignments are passed to configure"
-            echo "  Tests are built on demand: ./check.sh or ./build.sh --no-gui check"
+            echo "  Tests are built on demand: ./check.sh or ./build.sh check"
             exit 0 ;;
         --clean) CLEAN=1 ;;
         --full) FULL=1 ;;
-        --no-gui) BUILD_GUI=0 ;;
-        --installer) BUILD_INSTALLER=1 ;;
-        --deb) BUILD_INSTALLER=1; INSTALLER_KIND=deb ;;
+        --no-gui) ;; # Сборка ядра теперь используется по умолчанию.
+        --installer|--deb)
+            echo "ERROR: $1 is a VibeChat packaging option; run the build script in tools/chatgui" >&2; exit 1 ;;
         --asan|--hardened)
             selected_mode=${1#--}
             if [[ "$MODE" != normal && "$MODE" != "$selected_mode" ]]; then
@@ -58,21 +52,6 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: invalid job count: $JOBS" >&2; exit 1; }
 PLATFORM=$(uname -s)
-if [[ "${MSYSTEM:-}" = UCRT64 && "$BUILD_GUI" = 1 ]]; then
-    bash tools/chatgui/install_deps_win.sh || { echo "ERROR: Windows build dependencies could not be installed" >&2; exit 1; }
-fi
-if [[ "$BUILD_INSTALLER" = 1 ]]; then
-    [[ "$BUILD_GUI" = 1 && "$MODE" = normal ]] || { echo "ERROR: --installer requires GUI and normal build mode" >&2; exit 1; }
-    if [[ "$PLATFORM" = Linux && -z "${MSYSTEM:-}" ]]; then
-        INSTALLER_KIND=deb
-        bash tools/chatgui/package_deb.sh --check
-    elif [[ "${MSYSTEM:-}" = UCRT64 && "$INSTALLER_KIND" != deb ]]; then
-        INSTALLER_KIND=windows
-        bash tools/chatgui/package_win.sh --check
-    else
-        echo "ERROR: --installer requires Linux or Windows/UCRT64; --deb requires Linux" >&2; exit 1
-    fi
-fi
 
 MAKE_TOOL=${MAKE:-make}
 if [[ "$PLATFORM" = FreeBSD ]]; then
@@ -237,7 +216,7 @@ echo "INFO: compiling: mode=$MODE jobs=$JOBS"
 echo "INFO: tests are built on demand by check targets or an explicit test target"
 "$MAKE_TOOL" "-j$JOBS" "${MAKE_ARGS[@]}" 2>&1 | tee -a build.log || { echo "ERROR: build failed; see build.log" >&2; exit 1; }
 
-# Состояние обновляется после успешной сборки ядра; ошибка GUI не инвалидирует готовые объекты.
+# Состояние обновляется после успешной сборки ядра.
 GENERATION_OUTPUT=$(hash_files "${AUTOTOOLS_OUTPUTS[@]}")
 CONFIG_OUTPUT=$(hash_files "${CONFIG_OUTPUTS[@]}")
 state_tmp="$STATE.tmp.$$"
@@ -245,18 +224,5 @@ trap 'rm -f "$state_tmp"' EXIT
 printf '%s\n' "$GENERATION_INPUT" "$GENERATION_OUTPUT" "$CONFIG_REQUEST" "$CONFIG_OUTPUT" > "$state_tmp"
 mv -f "$state_tmp" "$STATE"
 
-if [[ "$BUILD_GUI" = 1 && ( "$BUILD_INSTALLER" = 1 || -f tools/chatgui/build/CMakeCache.txt ) ]]; then
-    command -v cmake >/dev/null || { echo "ERROR: ChatGUI exists but cmake is not available" >&2; exit 1; }
-    echo "INFO: building ChatGUI with its CMake configuration: jobs=$JOBS"
-    if [[ "${MSYSTEM:-}" = UCRT64 ]]; then
-        GUI_ARGS=("-j$JOBS")
-        [[ "$BUILD_INSTALLER" != 1 ]] || GUI_ARGS+=(--installer)
-        (cd tools/chatgui && bash build.sh "${GUI_ARGS[@]}") || { echo "ERROR: ChatGUI build failed" >&2; exit 1; }
-    elif [[ "$INSTALLER_KIND" = deb ]]; then
-        bash tools/chatgui/build_nix.sh --deb "-j$JOBS" || { echo "ERROR: ChatGUI DEB build failed" >&2; exit 1; }
-    else
-        bash tools/chatgui/build_nix.sh "-j$JOBS" || { echo "ERROR: ChatGUI build failed" >&2; exit 1; }
-    fi
-fi
 echo "Build completed successfully!"
 echo "Binary: src/utun"

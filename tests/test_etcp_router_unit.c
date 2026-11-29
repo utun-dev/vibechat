@@ -1751,9 +1751,20 @@ static int test_loopback_length_and_errors(void) {
     PASS(); return 0;
 }
 
-/* Destroy должен отменить и транзит, даже если физический ETCP остаётся живым. */
-static int test_destroy_pending_transit(void) {
-    TEST("router destroy cancels transit waiters and route timers on live transports");
+static __thread struct { int created, create_level, discarded, discard_level, discard_details; } transit_log;
+
+static void capture_transit_log(int level, const char* category, const char* message) {
+    if (strcmp(category, "etcp_route")) return;
+    if (strstr(message, "transit_q: new")) { transit_log.created++; transit_log.create_level = level; }
+    if (strstr(message, "transit queues discarded packets:")) {
+        transit_log.discarded++; transit_log.discard_level = level;
+        transit_log.discard_details = strstr(message, "peer=") && strstr(message, "pairs=1 discarded=1");
+    }
+}
+
+/* Destroy отменяет транзит на живом ETCP и сообщает только о потерянных пакетах на обычном уровне. */
+static int test_destroy_pending_transit(debug_level_t threshold) {
+    TEST(threshold == DEBUG_LEVEL_TRACE ? "transit queue lifecycle is visible in TRACE" : "transit teardown logs packet loss in WARN");
     struct UASYNC* ua; struct UTUN_INSTANCE inst; etcp_recv_fn recv_cb;
     SETUP();
     struct TOPO_GROUPS groups = {.instance = &inst}; inst.topo_groups = &groups;
@@ -1784,16 +1795,26 @@ static int test_destroy_pending_transit(void) {
         .src_node_id = TEST_REMOTE_NODE, .dst_node_id = next.peer_node_id, .svc_id = TEST_SVC_ID,
         .reset_id = 1, .flags = ROUTER_FLAG_START};
     struct ll_entry* e = ll_alloc_lldgram(sizeof(packet)); TESTASSERT(e);
+    debug_level_t saved = g_debug_config.category_levels[DEBUG_CATEGORY_ETCPROUTE];
+    debug_set_category_level(DEBUG_CATEGORY_ETCPROUTE, threshold);
+    memset(&transit_log, 0, sizeof(transit_log));
+    debug_set_log_hook(capture_transit_log);
     memcpy(e->dgram, &packet, sizeof(packet)); e->len = sizeof(packet); recv_cb(&fake_conn, e);
-    TESTASSERT(next.transit_queues && next.transit_queues->count == 1 && next.send_input_q->waiter_head);
+    int queued = next.transit_queues && next.transit_queues->count == 1 && next.send_input_q->waiter_head;
     etcp_router_destroy(&inst);
     int cancelled = !next.transit_queues && !next.send_input_q->waiter_head;
     etcp_router_transit_queues_destroy(&next);
+    debug_set_log_hook(NULL);
+    debug_set_category_level(DEBUG_CATEGORY_ETCPROUTE, saved);
     queue_entry_free(queue_data_get(next.send_input_q)); queue_free(next.send_input_q);
     queue_entry_free(queue_data_get(inst.connections)); queue_free(inst.connections); inst.connections = NULL;
     topo_address_detach(group, node); topo_nodeq_clear_paths(node); queue_entry_free(queue_data_get(group->nodes)); queue_free(group->nodes);
     queue_entry_free(queue_data_get(groups.group_list)); queue_free(groups.group_list); inst.topo_groups = NULL;
-    TEARDOWN(); TESTASSERT(cancelled); PASS(); return 0;
+    TEARDOWN(); TESTASSERT(queued && cancelled);
+    TESTASSERT(transit_log.created == (threshold == DEBUG_LEVEL_TRACE));
+    TESTASSERT(!transit_log.created || transit_log.create_level == DEBUG_LEVEL_TRACE);
+    TESTASSERT(transit_log.discarded == 1 && transit_log.discard_level == DEBUG_LEVEL_WARN && transit_log.discard_details);
+    PASS(); return 0;
 }
 
 /* Независимо раскрываем wire через CCM и проверяем подпись, не используя парный decoder. */
@@ -1883,7 +1904,8 @@ int main(void) {
     test_reopen_from_close_callback();
     test_nested_loopback();
     test_loopback_length_and_errors();
-    test_destroy_pending_transit();
+    test_destroy_pending_transit(DEBUG_LEVEL_INFO);
+    test_destroy_pending_transit(DEBUG_LEVEL_TRACE);
     test_init_destroy();
     test_bind_unbind();
     test_conn_get_create();

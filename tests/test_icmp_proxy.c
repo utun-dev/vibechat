@@ -52,7 +52,7 @@ static const char* cfg_node_client(void) {
         "enabled=yes\n"
         "tun_name=tun_tcp\n"
         "tun_ip=10.99.0.1\n"
-        "via_node=e6a1785a9fa59bf5278e4d14c716dbe9782343092f301e02e8a6554998f13d64\n");
+        "via_node=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b6274f\n");
     return buf;
 }
 

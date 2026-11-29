@@ -10,11 +10,15 @@
 #include <QJsonObject>
 #include <QCoreApplication>
 #include <QPointer>
+#include "chat/chat_core.h"
 #include "chat/chat_poll.h"
 #include "chat/group_avatar.h"
 #include "dm/dm_identity.h"
 #include "routing_layer/devgroup.h"
 #include "db_async.h"
+extern "C" {
+#include "mem.h"
+}
 
 /* ── helpers ── */
 
@@ -33,8 +37,8 @@ QString DbReadView::sanitizeTableName(const QString& chId) {
     return s;
 }
 
-QString DbReadView::msgTableName(const QString& chId) const {
-    return QStringLiteral("msg_") + sanitizeTableName(chId);
+QString DbReadView::historySelection(const QString& chId) const {
+    return QStringLiteral("(SELECT * FROM chat_history WHERE group_id=x'%1' AND hidden=0)").arg(sanitizeTableName(chId));
 }
 QString DbReadView::peersTableName(const QString& chId) const {
     return QStringLiteral("peers_") + sanitizeTableName(chId);
@@ -278,8 +282,8 @@ static QString mediaPreviewBody(const QString& ct, const QByteArray& d) {
 QString DbReadView::getChannelLastMessage(const QString& channelId) const {
     if (groupType(channelId) != QStringLiteral("chat")) return {};
     QString sql = QStringLiteral(
-        "SELECT accepted_key, data FROM \"%1\" ORDER BY id DESC LIMIT 1")
-        .arg(msgTableName(channelId));
+        "SELECT accepted_key, data FROM %1 ORDER BY timestamp DESC,message_id DESC LIMIT 1")
+        .arg(historySelection(channelId));
     sqlite3_stmt* stmt = prepareOrNull(sql.toUtf8().constData());
     if (!stmt) return {};
     QString result;
@@ -316,8 +320,19 @@ static MessageRow readMessage(sqlite3_stmt* stmt, const QByteArray& self) {
     m.localAttrs = DbReadView::colBlob(stmt, 4); m.messageId = DbReadView::colBlob(stmt, 5);
     m.version = quint64(sqlite3_column_int64(stmt, 6)); m.editedAt = sqlite3_column_int64(stmt, 7);
     m.authorEd = DbReadView::colBlob(stmt, 8);
+    m.revision = DbReadView::colBlob(stmt, 9);
     m.isOutgoing = self.size() == 32 && m.authorEd == self;
     return m;
+}
+
+static int readFeedback(sqlite3* db, const QByteArray& channel, const QByteArray& self, MessageRow& message) {
+    if (message.messageId.size() != 32) return SQLITE_CORRUPT;
+    char* json = nullptr;
+    const int rc = chat_feedback_snapshot(db, self.size() == 32 ? reinterpret_cast<const uint8_t*>(self.constData()) : nullptr,
+        channel.constData(), reinterpret_cast<const uint8_t*>(message.messageId.constData()), &json);
+    if (rc == 0) message.feedback = QByteArray(json);
+    u_free(json);
+    return -rc;
 }
 
 /* Окно вокруг оригинала выбирается одним SQL snapshot, включая одинаковые timestamp. */
@@ -326,21 +341,23 @@ QList<MessageRow> DbReadView::getMessages(const QString& chId, int limit, const 
     if (limit <= 0 || (!around.isEmpty() && around.size() != 32)) {
         recordError(SQLITE_MISUSE); GUI_ERROR("history: invalid anchor/window bytes=%d limit=%d", int(around.size()), limit); return list;
     }
-    QString sql = QStringLiteral(
-        "SELECT id, data, timestamp, author_signature, local_attrs, message_id, ver, edited_at, accepted_key"
-        " FROM \"%1\" ORDER BY timestamp DESC, message_id DESC LIMIT ?1").arg(msgTableName(chId));
-    if (!around.isEmpty()) sql += QStringLiteral(
-        " OFFSET min(max(0,(SELECT count(*) FROM \"%1\" n JOIN \"%1\" a ON a.message_id=?2 "
-        "WHERE (n.timestamp,n.message_id)>(a.timestamp,a.message_id)) - ?1/2),"
-        "max(0,(SELECT count(*) FROM \"%1\")-?1))").arg(msgTableName(chId));
-    sqlite3_stmt* stmt = prepareOrNull(sql.toUtf8().constData());
+    const auto sql = QStringLiteral(
+        "SELECT id,data,timestamp,author_signature,local_attrs,message_id,ver,edited_at,accepted_key,revision"
+        " FROM (%1) ORDER BY timestamp DESC,message_id DESC")
+        .arg(QString::fromLatin1(chat_history_window_sql(!around.isEmpty()))).toUtf8();
+    sqlite3_stmt* stmt = prepareOrNull(sql.constData());
     if (!stmt) return list;
     int rc = sqlite3_bind_int(stmt, 1, limit);
     if (rc == SQLITE_OK && !around.isEmpty()) rc = sqlite3_bind_blob(stmt, 2, around.constData(), around.size(), SQLITE_TRANSIENT);
+    const auto channel = chId.toUtf8();
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(stmt, 3, channel.constData(), channel.size(), SQLITE_TRANSIENT);
     if (rc != SQLITE_OK) { finishRead(stmt, rc); return {}; }
     const QByteArray self = localEd25519();
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        list.prepend(readMessage(stmt, self));
+        auto message = readMessage(stmt, self);
+        rc = readFeedback(m_db, channel, self, message);
+        if (rc != SQLITE_OK) break;
+        list.prepend(std::move(message));
     }
     if (!finishRead(stmt, rc)) return {};
     if (!around.isEmpty()) GUI_DEBUG("history: window loaded ch=%s anchor=%s rows=%d limit=%d",
@@ -351,15 +368,19 @@ QList<MessageRow> DbReadView::getMessages(const QString& chId, int limit, const 
 QList<MessageRow> DbReadView::getMessagesSince(const QString& chId, qint64 sinceId) const {
     QList<MessageRow> list;
     QString sql = QStringLiteral(
-        "SELECT id, data, timestamp, author_signature, local_attrs, message_id, ver, edited_at, accepted_key"
-        " FROM \"%1\" WHERE id > ? ORDER BY id ASC").arg(msgTableName(chId));
+        "SELECT id, data, timestamp, author_signature, local_attrs, message_id, ver, edited_at, accepted_key, revision"
+        " FROM %1 WHERE id > ? ORDER BY id ASC").arg(historySelection(chId));
     sqlite3_stmt* stmt = prepareOrNull(sql.toUtf8().constData());
     if (!stmt) return list;
     int rc = sqlite3_bind_int64(stmt, 1, sinceId);
     if (rc != SQLITE_OK) { finishRead(stmt, rc); return {}; }
     const QByteArray self = localEd25519();
+    const QByteArray channel = chId.toUtf8();
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        list.append(readMessage(stmt, self));
+        auto message = readMessage(stmt, self);
+        rc = readFeedback(m_db, channel, self, message);
+        if (rc != SQLITE_OK) break;
+        list.append(std::move(message));
     }
     return finishRead(stmt, rc) ? list : QList<MessageRow>();
 }
@@ -367,8 +388,8 @@ QList<MessageRow> DbReadView::getMessagesSince(const QString& chId, qint64 since
 MessageRow DbReadView::getMessageById(const QString& chId, qint64 msgId) const {
     MessageRow m;
     QString sql = QStringLiteral(
-        "SELECT id, data, timestamp, author_signature, local_attrs, message_id, ver, edited_at, accepted_key"
-        " FROM \"%1\" WHERE id = ?").arg(msgTableName(chId));
+        "SELECT id, data, timestamp, author_signature, local_attrs, message_id, ver, edited_at, accepted_key, revision"
+        " FROM %1 WHERE id = ?").arg(historySelection(chId));
     sqlite3_stmt* stmt = prepareOrNull(sql.toUtf8().constData());
     if (!stmt) return m;
     int rc = sqlite3_bind_int64(stmt, 1, msgId);
@@ -406,8 +427,8 @@ AttachmentRow DbReadView::getAttachment(const QString& channel, const QByteArray
 MessageRow DbReadView::getMessageByKey(const QString& chId, const QByteArray& key) const {
     MessageRow message;
     if (key.size() != 32) { recordError(SQLITE_MISUSE); GUI_ERROR("reply: invalid lookup key bytes=%d", int(key.size())); return message; }
-    const auto sql = QStringLiteral("SELECT id,data,timestamp,author_signature,local_attrs,message_id,ver,edited_at,accepted_key "
-                                   "FROM \"%1\" WHERE message_id=?").arg(msgTableName(chId)).toUtf8();
+    const auto sql = QStringLiteral("SELECT id,data,timestamp,author_signature,local_attrs,message_id,ver,edited_at,accepted_key,revision "
+                                   "FROM %1 WHERE message_id=?").arg(historySelection(chId)).toUtf8();
     sqlite3_stmt* stmt = prepareOrNull(sql.constData());
     if (!stmt) return message;
     int rc = sqlite3_bind_blob(stmt, 1, key.constData(), key.size(), SQLITE_TRANSIENT);
@@ -506,6 +527,18 @@ QString DbReadView::getDisplayName(const QByteArray& ed25519, const QString& cha
     return QString::fromLatin1(ed25519.toHex());
 }
 
+QString DbReadView::getNodeName(const QByteArray& ed25519) const {
+    if (ed25519.size() != 32) {
+        GUI_WARN("node name: invalid signing key length=%d", int(ed25519.size())); return {};
+    }
+    sqlite3_stmt* st = prepareOrNull("SELECT name FROM nodes WHERE ed25519_pubkey=? AND name<>'' ORDER BY node_id LIMIT 1");
+    if (!st) return {};
+    int rc = sqlite3_bind_blob(st, 1, ed25519.constData(), 32, SQLITE_STATIC);
+    if (rc == SQLITE_OK) rc = sqlite3_step(st);
+    const QString name = rc == SQLITE_ROW ? colText(st, 0) : QString();
+    return finishRead(st, rc) ? name : QString();
+}
+
 QByteArray DbReadView::localEd25519() const {
     sqlite3_stmt* stmt = prepareOrNull("SELECT ed25519_pubkey FROM local_identity WHERE id=1");
     if (!stmt) return {};
@@ -590,7 +623,7 @@ qint64 DbReadView::getUiStateInt64(const QString& key, qint64 defaultVal) const 
 int DbReadView::getUnreadCount(const QString& channelId, qint64 lastReadMsgId) const {
     if (groupType(channelId) != QStringLiteral("chat")) return 0;
     QString sql = QStringLiteral(
-        "SELECT COUNT(*) FROM \"%1\" WHERE id > ?").arg(msgTableName(channelId));
+        "SELECT COUNT(*) FROM %1 WHERE id > ?").arg(historySelection(channelId));
     sqlite3_stmt* stmt = prepareOrNull(sql.toUtf8().constData());
     if (!stmt) return 0;
     int rc = sqlite3_bind_int64(stmt, 1, lastReadMsgId);

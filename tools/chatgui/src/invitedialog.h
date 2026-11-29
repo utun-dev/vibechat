@@ -31,8 +31,9 @@ private:
     void requestLink(const QByteArray& target);
     void revokeLink();
     void setLink(const QString& link);
+    void setLinkError(const QString& error); // Очищает ссылку и показывает причину под её полем.
     void onCandidates(const char* chId, int chIdLen, const uint8_t* data, int len);
-    void onLinkReady(const char* chId, int chIdLen, uint64_t requestId, const char* link);
+    void onLinkReady(const char* chId, int chIdLen, uint64_t requestId, int result, const char* link);
     void onLocalDevices(const uint8_t* data, int len);
     void onLocalDelivery(const uint8_t* data, int len);
     void sendLocalInvite();
@@ -44,6 +45,8 @@ private:
     DbManager*  m_db;              // Заимствованная БД, не закрывается диалогом.
     QComboBox*  m_nodeCombo;       // Дочерний список connection-узлов, первым идёт auto-кандидат.
     QLineEdit*  m_linkEdit;        // Готовая ссылка, только чтение; очищается при новом запросе.
+    QPushButton* m_copyLink;       // Активна только при готовой ссылке.
+    QLabel*     m_linkError;       // Дочернее сообщение об ошибке построения ссылки.
     QLabel*     m_qrLabel;         // Дочерний QR готовой ссылки.
     QWidget*    m_localRow;             // выбор устройства; скрыт, пока устройств нет
     QComboBox*  m_devices;         // Дочерний список устройств LAN, данные пункта — бинарный адрес транспорта.

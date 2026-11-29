@@ -3,6 +3,69 @@
 <TS version="2.1" language="ru_RU" sourcelanguage="en_US">
 <context>
     <name>ChatGui</name>
+    <message><source>Only verified members can post.</source><translation>Писать могут только проверенные участники.</translation></message>
+    <message><source>You are not a member of this group.</source><translation>Вы не состоите в этой группе.</translation></message>
+    <message><source>Waiting for membership confirmation…</source><translation>Ожидается подтверждение вступления…</translation></message>
+    <message><source>Confirm your recovered actions to post.</source><translation>Подтвердите восстановленные действия, чтобы писать.</translation></message>
+    <message><source>You do not have permission to post in this group.</source><translation>У вас нет права писать в эту группу.</translation></message>
+    <message><source>Write permission is unavailable.</source><translation>Право записи недоступно.</translation></message>
+    <message><source>Checking write permission…</source><translation>Проверяется право записи…</translation></message>
+    <message><source>Who may post, react and vote</source><translation>Кто может писать, ставить реакции и голосовать</translation></message>
+    <message><source>Verified members only</source><translation>Только проверенные участники</translation></message>
+    <message><source>Owner and moderators with invitation permission</source><translation>Владелец и модераторы с правом приглашать</translation></message>
+    <message><source>Also verified members</source><translation>Также проверенные участники</translation></message>
+    <message><source>Edit as moderator</source><translation>Править как модератор</translation></message>
+    <message><source>Editing as moderator</source><translation>Правка модератором</translation></message>
+    <message><source>Delete as moderator</source><translation>Удалить как модератор</translation></message>
+    <message><source>Delete this message for everyone in the group?</source><translation>Удалить это сообщение у всех участников группы?</translation></message>
+    <message><source>Could not delete message. It may have changed.</source><translation>Не удалось удалить сообщение. Возможно, оно изменилось.</translation></message>
+    <message><source>Group permissions</source><translation>Права в группе</translation></message>
+    <message><source>Only verified members can post, react and vote</source><translation>Писать, ставить реакции и голосовать могут только подтверждённые участники</translation></message>
+    <message><source>Allow members to edit their own messages</source><translation>Разрешить правку своих сообщений</translation></message>
+    <message><source>Allow members to delete their own messages</source><translation>Разрешить удаление своих сообщений</translation></message>
+    <message><source>The group changed. Review the refreshed permissions and apply again.</source><translation>Группа изменилась. Проверьте обновлённые права и подтвердите снова.</translation></message>
+    <message><source>Group permissions saved.</source><translation>Права в группе сохранены.</translation></message>
+    <message><source>Could not save group permissions.</source><translation>Не удалось сохранить права в группе.</translation></message>
+    <message>
+        <source>Invite members</source>
+        <translation>Приглашать участников</translation>
+    </message>
+    <message>
+        <source>Exclude members</source>
+        <translation>Исключать участников</translation>
+    </message>
+    <message>
+        <source>Verify members</source>
+        <translation>Подтверждать участников</translation>
+    </message>
+    <message>
+        <source>Manage infrastructure roles</source>
+        <translation>Назначать роли supernode и storage</translation>
+    </message>
+    <message>
+        <source>Grant admin rights</source>
+        <translation>Выдавать права администратора</translation>
+    </message>
+    <message>
+        <source>Revoke admin rights</source>
+        <translation>Отзывать права администратора</translation>
+    </message>
+    <message>
+        <source>Edit others’ messages</source>
+        <translation>Редактировать чужие сообщения</translation>
+    </message>
+    <message>
+        <source>Delete others’ messages</source>
+        <translation>Удалять чужие сообщения</translation>
+    </message>
+    <message>
+        <source>Exclude from group</source>
+        <translation>Исключить из группы</translation>
+    </message>
+    <message>
+        <source>Exclude %1 from the group? They will need a new invitation to return.</source>
+        <translation>Исключить %1 из группы? Для возвращения понадобится новое приглашение.</translation>
+    </message>
     <message><source>Cannot access the profile folder. Check its permissions and retry.</source><translation>Не удалось открыть папку профиля. Проверьте права доступа и повторите запуск.</translation></message>
     <message><source>Check access to the profile file and available disk space.
 %1</source><translation>Проверьте доступ к файлу профиля и свободное место на диске.
@@ -134,6 +197,8 @@ Type: %2</source><translation>%1 отправил(а) вам буфер обме
     <message><source>Who may invite members</source><translation>Кто может приглашать участников</translation></message>
     <message><source>Owner and administrators only</source><translation>Только владелец и администраторы</translation></message>
     <message><source>All group members</source><translation>Все участники группы</translation></message>
+    <message><source>Administrators and verified members</source><translation>Администраторы и подтверждённые участники</translation></message>
+    <message><source>These permissions apply to new joins.</source><translation>Эти права действуют для новых вступлений.</translation></message>
     <message><source>When permissions are restricted, members whose invitation chain no longer qualifies leave the group at the next synchronization. Select members below to re-sign with the group key and keep them.</source><translation>При следующей сверке участники с неподходящей цепочкой приглашений покинут группу. Отметьте тех, кого нужно переподписать ключом группы, чтобы сохранить их участие.</translation></message>
     <message><source>The request timed out. Reopen settings to check the result.</source><translation>Время ожидания истекло. Откройте настройки снова, чтобы проверить результат.</translation></message>
     <message><source>Membership changed. Review the refreshed list and apply again.</source><translation>Состав группы изменился. Проверьте обновлённый список и подтвердите снова.</translation></message>
@@ -282,10 +347,14 @@ Type: %2</source><translation>%1 отправил(а) вам буфер обме
     <message><source>Subscriber is on a phone call</source><translation>Абонент разговаривает по телефону</translation></message>
     <message><source>Call anyway</source><translation>Всё равно позвонить</translation></message>
     <message><source>Phone status unknown</source><translation>Статус телефона неизвестен</translation></message>
+    <message><source>Phone</source><translation>Телефон</translation></message>
+    <message><source>Desktop</source><translation>Десктоп</translation></message>
     <message><source>Busy on a call</source><translation>Занят звонком</translation></message>
     <message><source>Phone is free</source><translation>Телефон свободен</translation></message>
     <message><source>Call by radio</source><translation>Вызвать по рации</translation></message>
     <message><source>Radio call</source><translation>Вызов по рации</translation></message>
+    <message><source>Unknown member</source><translation>Неизвестный участник</translation></message>
+    <message><source>Unknown group</source><translation>Неизвестная группа</translation></message>
     <message><source>Radio call declined</source><translation>Вызов по рации отклонён</translation></message>
     <message><source>Subscriber is busy</source><translation>Абонент занят</translation></message>
     <message><source>Subscriber is unavailable</source><translation>Абонент недоступен</translation></message>
@@ -459,7 +528,6 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Automatic</source><translation>Автоматически</translation></message>
     <message><source>Camera</source><translation>Камера</translation></message>
     <message><source>Screen</source><translation>Экран</translation></message>
-    <message><source>Window</source><translation>Окно</translation></message>
     <message><source>Screen (system selection)</source><translation>Экран (системный выбор)</translation></message>
     <message><source>Rotation</source><translation>Поворот</translation></message>
     <message><source>The red edge marks the top for viewers</source><translation>Красная грань отмечает верх изображения у зрителей</translation></message>
@@ -524,6 +592,11 @@ ACK всех подключений за секунду: %4</translation></messa
     <message><source>Stream video conversion failed</source><translation>Ошибка преобразования кадра трансляции</translation></message>
     <message><source>Options</source><translation>Действия</translation></message>
     <message><source>Group files</source><translation>Файлы группы</translation></message>
+    <message><source>Leave group</source><translation>Покинуть группу</translation></message>
+    <message><source>Leave this group? A new invitation will be required to rejoin. Local history will be kept.</source><translation>Покинуть группу? Для повторного вступления понадобится новое приглашение. История сохранится на устройстве.</translation></message>
+    <message><source>Waiting for a group member to confirm your departure.</source><translation>Ожидается подтверждение выхода от участника группы.</translation></message>
+    <message><source>You left the group.</source><translation>Вы покинули группу.</translation></message>
+    <message><source>Could not leave the group.</source><translation>Не удалось покинуть группу.</translation></message>
     <message><source>My files</source><translation>Мои файлы</translation></message>
     <message><source>Invite by node link</source><translation>Пригласить по ссылке узла</translation></message>
     <message>
@@ -1451,6 +1524,7 @@ Buffer drops: %7 · Underruns: %8</source>
         <source>Failed to apply radio settings. Check that the core and configuration file are available; see the radio log for details.</source>
         <translation>Не удалось применить настройки рации. Проверьте доступность ядра и файла конфигурации; подробности в логе radio.</translation>
     </message>
+    <message><source>Could not create a link through this node. “Hide my sockets” is enabled in Network settings.</source><translation>Не удалось создать ссылку через этот узел. В настройках сети включено «Скрывать мои сокеты».</translation></message>
     <message>
         <location filename="../src/invitedialog.cpp" line="+157"/>
         <source>Failed to build the link (see log)</source>
@@ -2830,6 +2904,7 @@ Directories: %5</source>
     <message><source>Your answer</source><translation>Свой ответ</translation></message>
     <message><source>Vote / results</source><translation>Голосование / результаты</translation></message>
     <message><source>Withdraw vote</source><translation>Отменить голос</translation></message>
+    <message><source>More answers</source><translation>Ещё ответы</translation></message>
     <message><source>Participants</source><translation>Участников</translation></message>
     <message><source>React</source><translation>Реакция</translation></message>
     <message><source>Clear reactions</source><translation>Снять все реакции</translation></message>
@@ -3411,6 +3486,74 @@ See log:
         <source>No video frames were recorded</source>
         <translation>Не записано ни одного видеокадра</translation>
     </message>
+    <message>
+        <source>This key was blocked because you did not recognize recovered actions.</source>
+        <translation>Ключ заблокирован, потому что вы не узнали восстановленные действия.</translation>
+    </message>
+    <message>
+        <source>Recovered actions</source>
+        <translation>Восстановленные действия</translation>
+    </message>
+    <message>
+        <source>Could not save your decision. Try again.</source>
+        <translation>Не удалось сохранить решение. Попробуйте ещё раз.</translation>
+    </message>
+    <message>
+        <source>Your key is blocked. Restart the app to create a new key.</source>
+        <translation>Ключ заблокирован. Перезапустите приложение, чтобы создать новый ключ.</translation>
+    </message>
+    <message>
+        <source>Actions from your key were recovered in %1. This can happen after restoring an older copy of the database. Are these your actions?</source>
+        <translation>В группе «%1» восстановились действия, подписанные вашим ключом. Такое возможно после восстановления старой копии базы. Это ваши действия?</translation>
+    </message>
+    <message>
+        <source>Sent a message</source>
+        <translation>Отправка сообщения</translation>
+    </message>
+    <message>
+        <source>Sent an attachment</source>
+        <translation>Отправка вложения</translation>
+    </message>
+    <message>
+        <source>Edited a message</source>
+        <translation>Правка сообщения</translation>
+    </message>
+    <message>
+        <source>Deleted a message</source>
+        <translation>Удаление сообщения</translation>
+    </message>
+    <message>
+        <source>Created a poll</source>
+        <translation>Создание опроса</translation>
+    </message>
+    <message>
+        <source>Voted in a poll</source>
+        <translation>Голосование в опросе</translation>
+    </message>
+    <message>
+        <source>Removed a vote</source>
+        <translation>Отзыв голоса</translation>
+    </message>
+    <message>
+        <source>Reacted to a message</source>
+        <translation>Установка реакции</translation>
+    </message>
+    <message>
+        <source>Removed a reaction</source>
+        <translation>Снятие реакции</translation>
+    </message>
+    <message>
+        <source>Recorded a group invitation</source>
+        <translation>Запись приглашения в группу</translation>
+    </message>
+    <message>
+        <source>These are my actions</source>
+        <translation>Это мои действия</translation>
+    </message>
+    <message>
+        <source>Block this key</source>
+        <translation>Заблокировать ключ</translation>
+    </message>
 </context>
 <context>
     <name>DevgroupDialog</name>
@@ -3450,5 +3593,80 @@ See log:
     <message><source>Accepting will end stream playback and open the radio channel.</source><translation>При принятии вызова просмотр трансляции завершится и откроется канал рации.</translation></message>
     <message><source>Your broadcast will continue.</source><translation>Ваша трансляция продолжится.</translation></message>
     <message><source>At least %1 s behind live. Waiting to catch up.</source><translation>Отставание от эфира: не менее %1 с. Ожидаем восстановления.</translation></message>
+</context>
+<context>
+    <name>BlockchainWindow</name>
+    <message><source>Group blockchain</source><translation>Блокчейн группы</translation></message>
+    <message><source>Member blockchain</source><translation>Блокчейн участника</translation></message>
+    <message><source>Group key</source><translation>Ключ группы</translation></message>
+    <message><source>Group created</source><translation>Группа создана</translation></message>
+    <message><source>Transaction started</source><translation>Начало транзакции</translation></message>
+    <message><source>Transaction ended</source><translation>Конец транзакции</translation></message>
+    <message><source>Member joined</source><translation>Участник вступил</translation></message>
+    <message><source>Member left</source><translation>Участник вышел</translation></message>
+    <message><source>Member removed</source><translation>Участник исключён</translation></message>
+    <message><source>Violation recorded</source><translation>Зафиксировано нарушение</translation></message>
+    <message><source>Member properties changed</source><translation>Свойства участника изменены</translation></message>
+    <message><source>Admin rights changed</source><translation>Права администратора изменены</translation></message>
+    <message><source>Group policy changed</source><translation>Политика группы изменена</translation></message>
+    <message><source>Group details changed</source><translation>Сведения о группе изменены</translation></message>
+    <message><source>Group avatar changed</source><translation>Аватар группы изменён</translation></message>
+    <message><source>Message edited by admin</source><translation>Администратор изменил сообщение</translation></message>
+    <message><source>Message removed by admin</source><translation>Администратор удалил сообщение</translation></message>
+    <message><source>Member rights boundary set</source><translation>Установлена граница прав участника</translation></message>
+    <message><source>Action carried over</source><translation>Действие перенесено</translation></message>
+    <message><source>Unknown action</source><translation>Неизвестное действие</translation></message>
+    <message><source>Transaction #%1</source><translation>Транзакция №%1</translation></message>
+    <message><source>Transaction boundaries</source><translation>Границы транзакции</translation></message>
+    <message><source>Signed time (µs)</source><translation>Подписанное время, мкс</translation></message>
+    <message><source>Signer</source><translation>Подписант</translation></message>
+    <message><source>Subject</source><translation>Адресат</translation></message>
+    <message><source>Previous record and signature</source><translation>Предыдущая запись и её подпись</translation></message>
+    <message><source>Member chain boundary</source><translation>Граница личной цепочки</translation></message>
+    <message><source>Proof</source><translation>Доказательство</translation></message>
+    <message><source>%1 · first invalid record #%2</source><translation>%1 · первая недействительная запись №%2</translation></message>
+    <message><source>Signature</source><translation>Подпись</translation></message>
+    <message><source>Original record</source><translation>Исходная запись</translation></message>
+    <message><source>Original predecessor</source><translation>Предшественник исходной записи</translation></message>
+    <message><source>Original signed JSON</source><translation>Исходный подписанный JSON</translation></message>
+    <message><source>Signed JSON</source><translation>Подписанный JSON</translation></message>
+    <message><source>Invitation recorded</source><translation>Приглашение записано</translation></message>
+    <message><source>Inviter: %1</source><translation>Пригласивший: %1</translation></message>
+    <message><source>Reaction set</source><translation>Поставил реакцию</translation></message>
+    <message><source>Reaction removed</source><translation>Снял реакцию</translation></message>
+    <message><source>Vote cast</source><translation>Проголосовал</translation></message>
+    <message><source>Vote withdrawn</source><translation>Отозвал голос</translation></message>
+    <message><source>Message deleted</source><translation>Удалил сообщение</translation></message>
+    <message><source>Poll created</source><translation>Создал опрос</translation></message>
+    <message><source>Message edited</source><translation>Изменил сообщение</translation></message>
+    <message><source>Message sent</source><translation>Отправил сообщение</translation></message>
+    <message><source>Attachment sent</source><translation>Отправил вложение</translation></message>
+    <message><source>Outside valid prefix</source><translation>Вне действительного префикса</translation></message>
+    <message><source>Block hash</source><translation>Хеш блока</translation></message>
+    <message><source>Previous block hash</source><translation>Хеш предыдущего блока</translation></message>
+    <message><source>Object ID</source><translation>ID объекта</translation></message>
+    <message><source>Permission grant</source><translation>Основание права</translation></message>
+    <message><source>Signed payload (hex)</source><translation>Подписанное содержимое в hex</translation></message>
+    <message><source>Fork</source><translation>Развилка</translation></message>
+    <message><source>Timestamp violation</source><translation>Нарушение времени</translation></message>
+    <message><source>Proof in group blockchain</source><translation>Доказательство в блокчейне группы</translation></message>
+    <message><source>Unknown proof</source><translation>Неизвестное доказательство</translation></message>
+    <message><source>Time</source><translation>Время</translation></message>
+    <message><source>Action</source><translation>Действие</translation></message>
+    <message><source>Summary</source><translation>Сводка</translation></message>
+    <message><source>Go to record</source><translation>Перейти к №</translation></message>
+    <message><source>Open member blockchain</source><translation>Открыть блокчейн участника</translation></message>
+    <message><source>Refresh</source><translation>Обновить</translation></message>
+    <message><source>Record number</source><translation>Номер записи</translation></message>
+    <message><source>Select a record to see its details.</source><translation>Выберите запись, чтобы увидеть детали.</translation></message>
+    <message><source>Loading records…</source><translation>Загружаются записи…</translation></message>
+    <message><source>Showing local history through #%1</source><translation>Последняя запись в локальной истории — №%1</translation></message>
+    <message><source>No records saved locally.</source><translation>Локально сохранённых записей нет.</translation></message>
+    <message><source>Loading record…</source><translation>Загружается запись…</translation></message>
+    <message><source>Could not read the record.</source><translation>Не удалось прочитать запись.</translation></message>
+    <message><source>Enter a record number from 1 to %1.</source><translation>Введите номер записи от 1 до %1.</translation></message>
+    <message><source>Refresh to continue.</source><translation>Обновите список, чтобы продолжить.</translation></message>
+    <message><source>Blockchain changed. Refresh to continue.</source><translation>Цепочка изменилась. Обновите список, чтобы продолжить.</translation></message>
+    <message><source>Could not read the blockchain.</source><translation>Не удалось прочитать блокчейн.</translation></message>
 </context>
 </TS>

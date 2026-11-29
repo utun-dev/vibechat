@@ -11,6 +11,7 @@
 // member_sync/chat_join инициализируются вручную.
 
 #include "chat_join.h"
+#include "../group/admin_state.h"
 #include "chat_core_priv.h"
 #include "chat_sync.h"
 #include "chat_event.h"
@@ -168,8 +169,16 @@ static int serialize_member(const uint8_t* x25519, const uint8_t* ed25519,
 
 static uint64_t fixture_join_key(uint64_t group) { return group == UINT64_C(61616161616) ? JOIN_KEY + 2 : JOIN_KEY; }
 
+static struct admin_join_consent fixture_consent(struct UTUN_INSTANCE* inst, uint64_t group, const struct joiner* j, uint64_t attempt) {
+    const uint8_t* ed = topo_group_wire_id(topo_groups_find(inst->topo_groups, group));
+    struct admin_join_consent consent = {.attempt=attempt};
+    assert(ed && admin_join_consent_sign(ed, inst->my_ed25519_pubkey, j->ed_pub, j->ed_priv, &consent) == SQLITE_OK);
+    return consent;
+}
+
 static int submit_join(const struct joiner* j, uint64_t group, const uint8_t* member, size_t len) {
-    return chat_join_process_request(g_inst[0], group, j->ed_pub, fixture_join_key(group), 1, member, len);
+    struct admin_join_consent consent = fixture_consent(g_inst[0], group, j, 1);
+    return chat_join_process_request(g_inst[0], group, j->ed_pub, fixture_join_key(group), &consent, member, len);
 }
 
 static int verified_join(const struct joiner* j, uint64_t group, const uint8_t* member, size_t len) {
@@ -183,14 +192,17 @@ static void t_e2e_request(void) {
     uint8_t ch_x[32], ch_ed[32];
     assert(!topo_node_sqlite_channel_get(inst->topo_sqlite_db, CH_COMP, NULL, 0, NULL, ch_x, ch_ed, NULL));
     struct joiner j, other; make_joiner(&j, ch_x, ch_ed); make_joiner(&other, ch_x, ch_ed);
+    struct admin_join_consent consent = fixture_consent(inst, group, &j, 100);
     uint8_t member[512], request[JOIN_REQUEST_MAX_SIZE], changed[JOIN_REQUEST_MAX_SIZE]; size_t len, size;
     assert(!serialize_member(j.x_pub, j.ed_pub, j.join_sig, j.join_ts, request, sizeof(request), &size));
     TEST("JOIN member: wrong identity, invalid signature and truncation");
-    assert(chat_join_process_request(inst, group, other.ed_pub, JOIN_KEY, 100, request, size) == CHAT_CONNECT_AUTH);
+    assert(chat_join_process_request(inst, group, other.ed_pub, JOIN_KEY, &consent, request, size) == CHAT_CONNECT_AUTH);
     for (size_t cut = 0; cut < size; cut++)
-        assert(chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, 100, request, cut) < 0);
+        assert(chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, &consent, request, cut) < 0);
     memcpy(changed, request, size); changed[64] ^= 1;
-    assert(chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, 100, changed, size) == CHAT_CONNECT_AUTH);
+    assert(chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, &consent, changed, size) == CHAT_CONNECT_AUTH);
+    struct admin_join_consent replay = consent; replay.attempt++;
+    assert(chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, &replay, request, size) == CHAT_CONNECT_AUTH);
     assert(!topo_node_sqlite_member_in_channel(inst->topo_sqlite_db, CH_COMP, j.node_id)); OK();
     TEST("E2E JOIN: signed profile must be a UTF-8 object of unique string fields"); {
         uint8_t signature[64], body[256]; size_t rejected_size;
@@ -204,15 +216,15 @@ static void t_e2e_request(void) {
             int n = member_sync_build_update_msg(TEST_JOIN_ID(ch_x, ch_ed, j.ed_pub, j.x_pub), record.update_ts, record.userinfo, body, sizeof(body));
             assert(n > 0 && !sc_ed25519_sign(j.ed_priv, body, (size_t)n, signature));
             assert(!chat_join_serialize_member(&record, changed, sizeof(changed), &rejected_size));
-            assert(chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, 103, changed, rejected_size) < 0);
+            assert(chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, &consent, changed, rejected_size) < 0);
             assert(!topo_node_sqlite_member_in_channel(inst->topo_sqlite_db, CH_COMP, j.node_id));
         }
         OK();
     }
     TEST("E2E JOIN: exact replay is idempotent and adds only once"); {
         join_results = 0; chat_event_set_handler(inst, check_join_event);
-        assert(!chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, 100, request, size));
-        assert(!chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, 100, request, size));
+        assert(!chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, &consent, request, size));
+        assert(!chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, &consent, request, size));
         assert(join_results == 1 && topo_node_sqlite_member_allowed(inst->topo_sqlite_db, CH_COMP, j.node_id));
         chat_event_set_handler(inst, NULL); OK();
     }
@@ -223,9 +235,10 @@ static void t_e2e_request(void) {
         assert(!sc_ed25519_sign(latest.ed_priv, body, sizeof(body), latest.join_sig));
         assert(!serialize_member(latest.x_pub, latest.ed_pub, latest.join_sig, latest.join_ts, member, sizeof(member), &len));
         memcpy(changed, member, len); latest_size = len;
-        assert(!chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, 102, changed, latest_size));
-        assert(!chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, 100, request, size));
-        assert(!chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, 102, changed, latest_size));
+        struct admin_join_consent later = fixture_consent(inst, group, &j, 102);
+        assert(!chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, &later, changed, latest_size));
+        assert(!chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, &consent, request, size));
+        assert(!chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, &later, changed, latest_size));
         OK();
     }
     TEST("E2E JOIN: known Ed cannot change even with valid encryption"); {
@@ -235,7 +248,7 @@ static void t_e2e_request(void) {
         assert(bytes > 0 && sc_ed25519_sign(replacement.ed_priv, body, bytes, replacement.join_sig) == SC_OK);
         assert(!serialize_member(j.x_pub, replacement.ed_pub, replacement.join_sig,
             replacement.join_ts, member, sizeof(member), &len));
-        assert(chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, 101, member, len) < 0);
+        assert(chat_join_process_request(inst, group, j.ed_pub, JOIN_KEY, &consent, member, len) < 0);
         uint8_t key[32]; assert(!topo_node_sqlite_member_keys(inst->topo_sqlite_db, CH_COMP, j.node_id, 0, NULL, key));
         assert(!memcmp(key, j.ed_pub, 32)); OK();
     }
@@ -249,8 +262,9 @@ static void t_e2e_request(void) {
         int bytes = member_sync_build_update_msg(TEST_JOIN_ID(ch_x, ch_ed, large.ed_pub, large.x_pub), 1, record.userinfo, signed_body, sizeof(signed_body));
         assert(bytes > 0 && sc_ed25519_sign(large.ed_priv, signed_body, bytes, update) == SC_OK);
         assert(!chat_join_serialize_member(&record, changed, sizeof(changed), &size));
-        assert(size == JOIN_MEMBER_FIXED_SIZE + MS_USERINFO_MAX && size + 40 <= CHAT_JOIN_BODY_MAX);
-        assert(!chat_join_process_request(inst, group, large.ed_pub, JOIN_KEY, 102, changed, size)); OK();
+        assert(size == JOIN_MEMBER_FIXED_SIZE + MS_USERINFO_MAX && size + JOIN_REQUEST_PREFIX_SIZE <= CHAT_JOIN_BODY_MAX);
+        struct admin_join_consent large_consent = fixture_consent(inst, group, &large, 102);
+        assert(!chat_join_process_request(inst, group, large.ed_pub, JOIN_KEY, &large_consent, changed, size)); OK();
     }
 }
 
