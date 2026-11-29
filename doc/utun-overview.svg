@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 740 538" width="740" height="538" role="img" aria-labelledby="title description">
+  <title id="title">uTun и сервисы на его основе</title>
+  <desc id="description">uTun — коллекция сетевых протоколов для связи внутри группы. Подключение узлов, маршрутизация, согласование состава и допуска, шифрование и подписи, надёжная доставка и агрегация каналов обеспечивают работу чата, звонков, трансляций и файлового менеджера.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#47759e"/>
+    </marker>
+  </defs>
+
+  <rect width="740" height="538" rx="24" fill="#edf4fa"/>
+  <rect x="24" y="24" width="692" height="252" rx="18" fill="#143654"/>
+  <g font-family="DejaVu Sans, Arial, sans-serif">
+    <text x="52" y="89" fill="#fff" font-size="48" font-weight="700">uTun</text>
+    <path d="M200 48v49" stroke="#6485a7" stroke-width="2"/>
+    <text x="225" y="65" fill="#fff" font-size="25">
+      <tspan x="225">Коллекция сетевых протоколов</tspan>
+      <tspan x="225" dy="32">для связи внутри группы</tspan>
+    </text>
+    <g fill="#254c72">
+      <rect x="48" y="120" width="312" height="38" rx="9"/>
+      <rect x="380" y="120" width="312" height="38" rx="9"/>
+      <rect x="48" y="167" width="312" height="38" rx="9"/>
+      <rect x="380" y="167" width="312" height="38" rx="9"/>
+      <rect x="48" y="214" width="312" height="38" rx="9"/>
+      <rect x="380" y="214" width="312" height="38" rx="9"/>
+    </g>
+    <g fill="#f4f8fc" font-size="21" text-anchor="middle">
+      <text x="204" y="147">Подключение узлов · NCD</text>
+      <text x="536" y="147">Маршрутизация · BGP</text>
+      <text x="204" y="194">Состав группы и допуск</text>
+      <text x="536" y="194">Шифрование и подписи</text>
+      <text x="204" y="241">Надёжная доставка · ETCP</text>
+      <text x="536" y="241">Агрегация каналов</text>
+    </g>
+
+    <g fill="none" stroke="#47759e" stroke-width="3" stroke-linecap="round">
+      <path d="M370 276v19m0 44v144"/>
+      <g marker-end="url(#arrow)">
+        <path d="M370 395H340"/>
+        <path d="M370 395h30"/>
+        <path d="M370 483H340"/>
+        <path d="M370 483h30"/>
+      </g>
+    </g>
+    <text x="370" y="327" fill="#143654" font-size="27" font-weight="700" text-anchor="middle">Сервисы на базе uTun</text>
+
+    <g fill="#fff" stroke="#bdd1e4" stroke-width="2">
+      <rect x="24" y="360" width="312" height="70" rx="12"/>
+      <rect x="404" y="360" width="312" height="70" rx="12"/>
+      <rect x="24" y="448" width="312" height="70" rx="12"/>
+      <rect x="404" y="448" width="312" height="70" rx="12"/>
+    </g>
+    <g fill="none" stroke="#286493" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M52 383h28a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4H63l-7 5v-5h-4a4 4 0 0 1-4-4v-14a4 4 0 0 1 4-4Zm5 8h18m-18 7h12"/>
+      <path d="M430 383c-3 2-3 6-1 11 4 7 9 12 17 15 5 2 9 1 11-2l2-3-8-6-4 4c-4-2-8-6-10-10l3-4-6-8Z"/>
+      <path d="M54 473h24v20H54zM63 478l7 5-7 5zM50 470l-3-3m36 3 3-3m-36 29-3 3m36-3 3 3"/>
+      <path d="M428 473h13l5 5h15v15h-33z"/>
+    </g>
+    <g fill="#143654" font-size="27" font-weight="700">
+      <text x="104" y="404">Чат</text>
+      <text x="480" y="404">Звонки</text>
+      <text x="104" y="492">Трансляции</text>
+      <text x="480" y="478" font-size="24">
+        <tspan x="480">Файловый</tspan>
+        <tspan x="480" dy="26">менеджер</tspan>
+      </text>
+    </g>
+  </g>
+</svg>
