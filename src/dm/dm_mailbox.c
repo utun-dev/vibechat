@@ -24,13 +24,19 @@
 #include <string.h>
 #include <stdio.h>
 #include <openssl/sha.h>
+#include <openssl/rand.h>
 
 #define MB_ID "dm_mailbox"
-#define MB_PUT 1       /* [recipient_ed25519:32][каноническое тело] */
-#define MB_DELIVER 2   /* [каноническое тело] */
-#define MB_RECEIPT 3   /* [подписанная квитанция получателя] */
-#define MB_STORED 4    /* [conv:8][seq:8][recipient_ed25519:32][SHA256(message):32] */
-#define MB_MEDIA_REQUEST 5 /* [recipient_ed25519:32][file-message], отдельный заказ хранения */
+#define MB_INFLIGHT 128
+#define MB_BYTES (1024u * 1024u)
+#define MB_PERMITS 256
+_Static_assert(DM_BODY_MAX + MB_TOKEN_SIZE + MB_RECIPIENT_SIZE + 1 <= ROUTER_SIGNED_ENCRYPTED_LIMIT, "DM PUT too large");
+
+/* Выдача и отзыв выполняются исключительно в uasync. После restart действующих разрешений нет. */
+struct mb_permit {
+    uint8_t peer[32], ticket[MB_TICKET_SIZE];
+    uint64_t until;
+};
 
 struct dm_mb_state {
     struct UTUN_INSTANCE* inst;
@@ -42,6 +48,19 @@ struct dm_mb_state {
     struct mb_put_job* puts;       /* Незавершённые handle: stop отсоединяет владельца и запрашивает rollback. */
     struct mb_outgoing_job* outgoing; /* Проверка исходящих PUT/MEDIA_REQUEST, только слабые ссылки uasync. */
     struct mb_receive_job* incoming; /* Доставленные endpoint-сообщения до commit/отказа dm_receive_submit. */
+    struct mb_control_job* controls;
+    struct mb_permit offered[MB_PERMITS], granted[MB_PERMITS];
+    struct { uint8_t peer[32]; uint64_t until; int media; } cooldown[16];
+    unsigned cooldown_next, pending, control_count;
+    size_t pending_bytes;
+};
+
+struct mb_control_job {
+    struct dm_mail_control sql;
+    struct dm_mb_state* owner;
+    struct mb_control_job* next;
+    struct UTUN_INSTANCE* inst;
+    uint64_t group;
 };
 
 struct mb_receive_job {
@@ -53,6 +72,8 @@ struct mb_receive_job {
 };
 
 struct mb_outgoing_sql {
+    uint8_t node[32]; /* Первое открытое назначение, если есть. */
+    int assigned, stored;
     uint64_t recipient;
     uint8_t self[32];    /* Замороженные источник и конкретный адресат. */
     uint8_t recipient_ed[32];  /* Точный адресат исходящего пакета. */
@@ -85,6 +106,8 @@ struct mb_delivery_job {
     struct UTUN_INSTANCE* inst;    /* Ядро живёт до DB drain. */
 };
 struct mb_put_sql {
+    struct dm_mail_limits limits;
+    uint8_t token[MB_TOKEN_SIZE];
     uint64_t recipient;          /* Локальный ключ строки очереди. */
     uint8_t recipient_ed[32];    /* Адресат из подписанной кодограммы. */
     const uint8_t* body;          /* Собственная копия в конце job, живёт до итогового callback. */
@@ -161,15 +184,29 @@ static void mb_put_detach(struct mb_put_job* job) {
     if (!job->owner) return;
     struct mb_put_job** slot = &job->owner->puts;
     while (*slot && *slot != job) slot = &(*slot)->next;
-    if (*slot) *slot = job->next;
+    if (*slot) {
+        *slot = job->next;
+        job->owner->pending--; job->owner->pending_bytes -= job->sql.size;
+    }
     else DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM mailbox PUT cleanup lost owner=%p", (void*)job->owner);
     job->owner = NULL;
+}
+/* FULL привязан к конкретной выдаче GRANT. Повторный отказ не удалит более новое назначение. */
+static void mb_full(struct dm_mb_state* mb, uint64_t group, const uint8_t* author, const struct mb_put_sql* sql, int media) {
+    uint8_t ticket[MB_TICKET_SIZE];
+    memcpy(ticket, sql->body, 16); memcpy(ticket + MB_STORED_RECIPIENT_OFF, sql->recipient_ed, 32);
+    SHA256(sql->body, sql->size, ticket + MB_STORED_HASH_OFF);
+    memcpy(ticket + MB_STORED_SIZE, sql->token, MB_TOKEN_SIZE);
+    if (media) mb_send(mb, group, author, MB_MEDIA_FULL, ticket, MB_STORED_SIZE);
+    else mb_send(mb, group, author, MB_FULL, ticket, sizeof(ticket));
 }
 /* Ответ подтверждает committed запись. После mb_send owner может быть уничтожен, job уже отсоединён. */
 static void mb_put_finished(void* arg, const struct db_async_result* result) {
     struct mb_put_job* job = arg; job->tx = NULL; int current = mb_put_current(job);
     struct dm_mb_state* owner = job->owner; mb_put_detach(job);
-    if (result->status || !current) {
+    if (current && job->sql.limits.full && result->status) {
+        mb_full(owner, job->group, job->author_ed, &job->sql, job->media_only);
+    } else if (result->status || !current) {
         DEBUG_WARN(DEBUG_CATEGORY_DM, "DM mailbox PUT complete author=%016llx seq=%llu status=%d sqlite=%d current=%d: %s",
             (unsigned long long)job->author, (unsigned long long)job->seq, result->status, result->sqlite_code, current,
             result->message[0] ? result->message : "mailbox stopped or access changed");
@@ -207,7 +244,11 @@ static int mb_put_verify_receipt(sqlite3* db, void* arg) {
     struct mb_put_sql* sql = arg; return dm_store_verify_receipt(db, sql->receipt, sql->body, sql->size);
 }
 static int mb_put_register_media(sqlite3* db, void* arg) {
-    struct mb_put_sql* sql = arg; return dm_mailbox_media_register(db, sql->recipient_ed, sql->body, sql->size);
+    struct mb_put_sql* sql = arg;
+    sqlite3_int64 before = sqlite3_total_changes64(db);
+    int rc = dm_mailbox_media_register(db, sql->recipient_ed, sql->body, sql->size);
+    if (rc || before == sqlite3_total_changes64(db)) return rc;
+    return dm_mail_quota(db, &sql->limits, sql->body + DM_MSG_AUTHOR_OFF, sql->recipient_ed);
 }
 static void mb_put_commit(void* arg, const struct db_async_result* result) {
     struct mb_put_job* job = arg; if (mb_put_continue(job, result->status)) db_tx_commit(job->tx);
@@ -221,10 +262,24 @@ static void mb_put_exact(void* arg, const struct db_sql_result* result) {
     }
     job->reply = MB_STORED; db_tx_commit(job->tx);
 }
-static void mb_put_inserted(void* arg, const struct db_sql_result* result) {
-    struct mb_put_job* job = arg; if (!mb_put_continue(job, result->outcome.status)) return;
+static void mb_put_lookup(struct mb_put_job* job) {
     db_tx_query(job->tx, "SELECT msg FROM dm_pending_messages WHERE recipient=? AND sender=? AND seq=?",
         DB_ARGS(DB_BLOB(job->sql.recipient_ed, 32), DB_BLOB(job->author_ed, 32), DB_I64(job->seq)), mb_put_exact, job);
+}
+static int mb_quota_work(sqlite3* db, void* arg) {
+    struct mb_put_sql* sql = arg;
+    return dm_mail_quota(db, &sql->limits, sql->body + DM_MSG_AUTHOR_OFF, sql->recipient_ed);
+}
+static void mb_quota_checked(void* arg, const struct db_async_result* result) {
+    struct mb_put_job* job = arg;
+    if (mb_put_continue(job, result->status)) mb_put_lookup(job);
+}
+/* При дубле места уже заняты. Даже после снижения квоты проверяем и подтверждаем исходное тело. */
+static void mb_put_inserted(void* arg, const struct db_sql_result* result) {
+    struct mb_put_job* job = arg; if (!mb_put_continue(job, result->outcome.status)) return;
+    if (!result->changes) { mb_put_lookup(job); return; }
+    db_tx_run(job->tx, &(struct db_async_task){.name="mailbox-quota", .work=mb_quota_work, .data=&job->sql,
+        .done=mb_quota_checked, .guard=mb_put_current});
 }
 /* Tombstone не восстанавливает pending: копируем и проверяем квитанцию, иначе сохраняем неизменяемое тело. */
 static void mb_put_tombstone(void* arg, const struct db_sql_result* result) {
@@ -257,7 +312,8 @@ static void mb_put_ready(void* arg, const struct db_async_result* result) {
 }
 
 /* Вход копируется до освобождения пакета; SQL/crypto идут в handle, допуск и ответ остаются в uasync. */
-static void mb_put_async(struct dm_mb_state* mb, uint64_t gid, uint64_t source, const uint8_t source_ed[32], const uint8_t* p, size_t len, int media_only) {
+static void mb_put_async(struct dm_mb_state* mb, uint64_t gid, uint64_t source, const uint8_t source_ed[32],
+                         const uint8_t* p, size_t len, int media_only, const uint8_t* token) {
     struct dm_message_view view;
     if (!p || len < MB_RECIPIENT_SIZE || len - MB_RECIPIENT_SIZE > DM_BODY_MAX ||
         dm_message_parse(p + MB_RECIPIENT_SIZE, len - MB_RECIPIENT_SIZE, &view) || view.size != len - MB_RECIPIENT_SIZE ||
@@ -269,13 +325,18 @@ static void mb_put_async(struct dm_mb_state* mb, uint64_t gid, uint64_t source, 
             (unsigned long long)gid); return;
     }
     size_t body_size = len - MB_RECIPIENT_SIZE;
+    if (mb->pending >= MB_INFLIGHT || body_size > MB_BYTES - mb->pending_bytes) {
+        DEBUG_WARN(DEBUG_CATEGORY_DM, "DM PUT worker queue busy pending=%u bytes=%zu", mb->pending, mb->pending_bytes); return;
+    }
     struct mb_put_job* job = u_calloc(1, sizeof(*job) + body_size);
     if (!job) { DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM mailbox PUT job allocation failed bytes=%zu", len); return; }
     memcpy(job->sql.recipient_ed, p, MB_RECIPIENT_SIZE);
     memcpy(job->body, p + MB_RECIPIENT_SIZE, body_size); job->sql.body = job->body; job->sql.size = body_size; job->sql.recipient = recipient;
     memcpy(job->author_ed, view.author_ed, 32);
     job->owner = mb; job->inst = mb->inst; job->group = gid; job->author = view.author; job->seq = view.seq; job->media_only = media_only;
-    job->next = mb->puts; mb->puts = job;
+    job->sql.limits = dm_mail_limits_read(mb->inst);
+    if (token) memcpy(job->sql.token, token, MB_TOKEN_SIZE);
+    job->next = mb->puts; mb->puts = job; mb->pending++; mb->pending_bytes += body_size;
     job->tx = db_tx_begin(mb->inst->db_worker, "mailbox-put", DB_ASYNC_WRITE, mb_put_ready, mb_put_finished, job);
     if (!job->tx) {
         DEBUG_WARN(DEBUG_CATEGORY_DM, "DM mailbox PUT begin refused author=%016llx seq=%llu",
@@ -284,8 +345,9 @@ static void mb_put_async(struct dm_mb_state* mb, uint64_t gid, uint64_t source, 
 }
 
 /* Принять неизменяемое тело; подтверждать только durable запись или точный повтор. */
-static void mb_put_received(struct dm_mb_state* mb, uint64_t gid, uint64_t source, const uint8_t source_ed[32], const uint8_t* p, size_t len, int media_only) {
-    if (db_async_can_write(mb->inst->db_worker)) { mb_put_async(mb, gid, source, source_ed, p, len, media_only); return; }
+static void mb_put_received(struct dm_mb_state* mb, uint64_t gid, uint64_t source, const uint8_t source_ed[32],
+                            const uint8_t* p, size_t len, int media_only, const uint8_t* token) {
+    if (db_async_can_write(mb->inst->db_worker)) { mb_put_async(mb, gid, source, source_ed, p, len, media_only, token); return; }
     if (!p || len < MB_RECIPIENT_SIZE || len - MB_RECIPIENT_SIZE > DM_BODY_MAX) {
         DEBUG_WARN(DEBUG_CATEGORY_DM, "%s: invalid PUT bytes=%zu", MB_ID, len); return;
     }
@@ -302,11 +364,14 @@ static void mb_put_received(struct dm_mb_state* mb, uint64_t gid, uint64_t sourc
         return;
     }
     sqlite3_stmt* st = NULL;
+    struct mb_put_sql sql = {.body=p, .size=len, .limits=dm_mail_limits_read(mb->inst)};
+    memcpy(sql.recipient_ed, recipient_ed, 32);
+    if (token) memcpy(sql.token, token, MB_TOKEN_SIZE);
     if (mb_exec(mb, "BEGIN IMMEDIATE") != 0) return;
     if (media_only) {
-        if (!dm_message_media(p, len) || dm_mailbox_media_register(mb->db, recipient_ed, p, len) || mb_exec(mb, "COMMIT"))
-            mb_exec(mb, "ROLLBACK");
-        else DEBUG_INFO(DEBUG_CATEGORY_DM, "DM media request committed author=%016llx recipient=%016llx seq=%llu",
+        if (!dm_message_media(p, len) || mb_put_register_media(mb->db, &sql) || mb_exec(mb, "COMMIT")) {
+            if (!mb_exec(mb, "ROLLBACK") && sql.limits.full) mb_full(mb, gid, source_ed, &sql, 1);
+        } else DEBUG_INFO(DEBUG_CATEGORY_DM, "DM media request committed author=%016llx recipient=%016llx seq=%llu",
             (unsigned long long)author, (unsigned long long)recipient, (unsigned long long)seq);
         return;
     }
@@ -343,6 +408,14 @@ static void mb_put_received(struct dm_mb_state* mb, uint64_t gid, uint64_t sourc
     if (rc != SQLITE_DONE) goto fail;
     sqlite3_finalize(st);
     st = NULL;
+    if (sqlite3_changes(mb->db)) {
+        rc = mb_quota_work(mb->db, &sql);
+        if (sql.limits.full) {
+            if (!mb_exec(mb, "ROLLBACK")) mb_full(mb, gid, source_ed, &sql, 0);
+            return;
+        }
+        if (rc) goto fail;
+    }
     rc = sqlite3_prepare_v2(mb->db,
         "SELECT msg FROM dm_pending_messages WHERE recipient=? AND sender=? AND seq=?", -1, &st, NULL);
     if (rc != SQLITE_OK) goto fail;
@@ -394,6 +467,7 @@ static void mb_receipt_done(void* arg, const struct db_async_result* result) {
             result->message[0] ? result->message : "mailbox stopped/replaced or core is being destroyed"); return;
     }
     const struct dm_mail_receipt_update* update = &job->sql.update;
+    if (!update->known) return;
     if (update->removed) DEBUG_INFO(DEBUG_CATEGORY_DM, "DM mailbox delivery committed sender=%016llx recipient=%016llx seq=%llu",
         (unsigned long long)update->author, (unsigned long long)update->recipient, (unsigned long long)update->seq);
     mb_send(job->owner, job->group, job->sql.receipt + DM_FACT_AUTHOR_OFF, MB_RECEIPT, job->sql.receipt, DM_RECEIPT_SIZE);
@@ -451,47 +525,6 @@ static void mb_receipt_received(struct dm_mb_state* mb, uint64_t gid, uint64_t s
     mb_receipt_done(job, &result); mb_receipt_cleanup(job);
 }
 
-struct mb_store_write {
-    uint64_t conv, seq;                   /* Копии для диагностики; owner/instance не удерживаются. */
-    uint8_t recipient[32], source_ed[32];                /* Проверенный маршрут до суперузла. */
-    int submitted;                       /* 1=ожидание STORED после отправки PUT,0=подтверждённый STORED. */
-};
-/* Итог короткой WRITE: собственные ID позволяют завершить логирование без живого mailbox. */
-static void mb_store_done(void* arg, const struct db_sql_result* result) {
-    struct mb_store_write* job = arg;
-    if (result->outcome.status) DEBUG_ERROR(DEBUG_CATEGORY_DM,
-        "DM mailbox %s failed super=%s conv=%llu seq=%llu recipient=%s status=%d sqlite=%d: %s",
-        job->submitted ? "PUT tracking" : "STORED", sc_public_key_hex(job->source_ed, (char[65]){0}), (unsigned long long)job->conv,
-        (unsigned long long)job->seq, sc_public_key_hex(job->recipient, (char[65]){0}), result->outcome.status,
-        result->outcome.sqlite_code, result->outcome.message);
-    else if (!job->submitted && !result->changes) DEBUG_WARN(DEBUG_CATEGORY_DM,
-        "DM mailbox STORED without matching PUT super=%s conv=%llu seq=%llu recipient=%s",
-        sc_public_key_hex(job->source_ed, (char[65]){0}), (unsigned long long)job->conv, (unsigned long long)job->seq, sc_public_key_hex(job->recipient, (char[65]){0}));
-    else DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM mailbox %s committed super=%s conv=%llu seq=%llu changed=%lld",
-        job->submitted ? "PUT tracking" : "custody", sc_public_key_hex(job->source_ed, (char[65]){0}), (unsigned long long)job->conv,
-        (unsigned long long)job->seq, (long long)result->changes);
-    u_free(job);
-}
-/* Принятый факт может сохраниться после stop: callback использует только собственные ID, не runtime.
- * PUT tracking ставится до следующего события uasync; обычная FIFO применит его перед пришедшим STORED. */
-static int mb_store_queue(struct dm_mb_state* mb, const uint8_t source_ed[32], const uint8_t fact[MB_STORED_SIZE], int submitted) {
-    const uint8_t* recipient = fact + MB_STORED_RECIPIENT_OFF;
-    if (!dm_wire_node_id(recipient)) return -1;
-    struct mb_store_write* job = u_calloc(1, sizeof(*job));
-    if (!job) { DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM mailbox store fact allocation failed submitted=%d", submitted); return -1; }
-    memcpy(job->source_ed, source_ed, 32); job->submitted = submitted;
-    memcpy(&job->conv, fact, 8); memcpy(&job->seq, fact + 8, 8); memcpy(job->recipient, recipient, 32);
-    char conv[21]; snprintf(conv, sizeof(conv), "%llu", (unsigned long long)job->conv);
-    const char* sql = submitted ?
-        "UPDATE dm_delivery SET submitted_to=?,submitted_hash=? WHERE conv_id=? AND author=? AND seq=? AND recipient=? AND receipt IS NULL" :
-        "UPDATE dm_delivery SET supernode=? WHERE conv_id=? AND author=? AND seq=? AND recipient=? AND receipt IS NULL"
-        " AND submitted_to=? AND submitted_hash=?";
-    struct db_args args = submitted ? DB_ARGS(DB_BLOB(source_ed, 32), DB_BLOB(fact + MB_STORED_HASH_OFF, 32), DB_TEXT(conv), DB_BLOB(mb->inst->my_ed25519_pubkey, 32),
-        DB_I64(job->seq), DB_BLOB(job->recipient, 32)) : DB_ARGS(DB_BLOB(source_ed, 32), DB_TEXT(conv), DB_BLOB(mb->inst->my_ed25519_pubkey, 32),
-        DB_I64(job->seq), DB_BLOB(job->recipient, 32), DB_BLOB(source_ed, 32), DB_BLOB(fact + MB_STORED_HASH_OFF, 32));
-    db_exec(mb->inst->db_worker, sql, args, mb_store_done, job); return 0;
-}
-
 /* Суперузел должен сохранять роль и допуск до начала SQL и ответа на committed DELIVER. */
 static int mb_receive_current(void* arg) {
     struct mb_receive_job* job = arg;
@@ -508,6 +541,141 @@ static void mb_delivered(void* arg, const struct dm_receive_result* result) {
         else DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM mailbox DELIVER cleanup lost owner=%p", (void*)job->owner);
     }
     u_free(job);
+}
+
+/* Позиция включает полный хеш, отправителя, беседу и адресата. Гасим разрешение до отправки в SQL. */
+static int mb_permit_take(struct mb_permit* list, const uint8_t peer[32], const uint8_t* fact, const uint8_t* token) {
+    uint64_t now = get_time_us();
+    for (unsigned i = 0; i < MB_PERMITS; i++) {
+        struct mb_permit* p = &list[i];
+        if (p->until <= now || memcmp(p->peer, peer, 32) || memcmp(p->ticket, fact, MB_STORED_SIZE)) continue;
+        if (token && memcmp(p->ticket + MB_STORED_SIZE, token, MB_TOKEN_SIZE)) return 0;
+        p->until = 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* Короткоживущее состояние. Повтор OFFER заменяет предыдущее разрешение того же узла. */
+static int mb_permit_add(struct mb_permit* list, const uint8_t peer[32], const uint8_t* fact, const uint8_t* token) {
+    mb_permit_take(list, peer, fact, NULL);
+    uint64_t now = get_time_us();
+    for (unsigned i = 0; i < MB_PERMITS; i++) {
+        struct mb_permit* p = &list[i];
+        if (p->until > now) continue;
+        memcpy(p->peer, peer, 32); memcpy(p->ticket, fact, MB_STORED_SIZE);
+        if (token) memcpy(p->ticket + MB_STORED_SIZE, token, MB_TOKEN_SIZE);
+        p->until = now + 30000000;
+        return 1;
+    }
+    DEBUG_WARN(DEBUG_CATEGORY_DM, "DM mailbox permission queue full limit=%u", MB_PERMITS);
+    return 0;
+}
+
+static int mb_control_current(void* arg) {
+    struct mb_control_job* job = arg;
+    if (!job->owner || job->inst->destroying || !job->inst->chat_content_started || job->inst->dm_mailbox != job->owner ||
+        !topo_group_chat_key_allowed(job->inst, job->group, job->sql.peer)) return 0;
+    if (job->sql.cmd == MB_OFFER) return dm_peer_role_key(job->inst, job->inst->my_ed25519_pubkey, "supernode");
+    if (job->sql.cmd == MB_GRANT || job->sql.cmd == MB_STORED) return dm_peer_role_key(job->inst, job->sql.peer, "supernode");
+    return 1;
+}
+
+static void mb_control_cleanup(void* arg) {
+    struct mb_control_job* job = arg;
+    if (job->owner) {
+        struct mb_control_job** slot = &job->owner->controls;
+        while (*slot && *slot != job) slot = &(*slot)->next;
+        if (*slot) { *slot = job->next; job->owner->control_count--; }
+        else DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM control cleanup lost owner");
+    }
+    u_free(job->sql.put); u_free(job);
+}
+
+static int mb_control_work(sqlite3* db, void* arg) {
+    struct mb_control_job* job = arg;
+    return dm_mail_control_write(db, &job->sql);
+}
+
+/* Заполненный S пропускаем при следующем выборе. Обслуживание договорённых передач продолжается. */
+static void mb_pause(struct dm_mb_state* mb, const uint8_t peer[32], int media) {
+    unsigned i = mb->cooldown_next++ % 16;
+    memcpy(mb->cooldown[i].peer, peer, 32); mb->cooldown[i].until = get_time_us() + 30000000; mb->cooldown[i].media = media;
+    DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM mailbox FULL peer=%s media=%d retry in 30s", sc_public_key_hex(peer, (char[65]){0}), media);
+}
+
+/* GRANT и PUT выдаются после успешной сверки. FINAL/CLOSED не зависят от сохранения роли S. */
+static void mb_control_done(void* arg, const struct db_async_result* result) {
+    struct mb_control_job* job = arg;
+    struct dm_mail_control* c = &job->sql;
+    if (result->status || !mb_control_current(job)) {
+        DEBUG_WARN(DEBUG_CATEGORY_DM, "DM control cancelled cmd=%u status=%d sqlite=%d: %s", c->cmd, result->status,
+            result->sqlite_code, result->message); return;
+    }
+    struct dm_mb_state* mb = job->owner;
+    struct dm_mail_reply* r = &c->reply;
+    if (c->cmd == MB_FULL && c->released) mb_pause(mb, c->peer, 0);
+    if (!r->cmd) return;
+    if (r->cmd == MB_GRANT) {
+        uint8_t* token = r->data + MB_STORED_SIZE;
+        if (RAND_bytes(token, MB_TOKEN_SIZE) != 1) { DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM GRANT random token failed"); return; }
+        if (!mb_permit_add(mb->granted, c->peer, r->data, token)) return;
+    }
+    DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM control committed cmd=%u reply=%u peer=%s bytes=%zu", c->cmd, r->cmd,
+        sc_public_key_hex(c->peer, (char[65]){0}), r->size);
+    mb_send(mb, job->group, r->node, r->cmd, r->cmd == MB_PUT ? c->put : r->data, r->size);
+}
+
+/* Один FIFO writer упорядочивает PUT, CHECK и FINAL, включая уже начавшиеся транзакции. */
+static void mb_control(struct dm_mb_state* mb, uint64_t gid, const uint8_t source[32], uint8_t cmd, const uint8_t* p, size_t len) {
+    if (mb->control_count >= MB_INFLIGHT + 16 || (mb->control_count >= MB_INFLIGHT && (cmd == MB_OFFER || cmd == MB_GRANT || cmd == MB_PUT))) {
+        DEBUG_WARN(DEBUG_CATEGORY_DM, "DM control queue busy cmd=%u pending=%u", cmd, mb->control_count); return;
+    }
+    if (cmd == MB_GRANT && !mb_permit_take(mb->offered, source, p, NULL)) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM GRANT ignored: no active offer"); return;
+    }
+    if (cmd == MB_FINAL) {
+        if (memcmp(p + DM_FACT_AUTHOR_OFF, source, 32)) { DEBUG_WARN(DEBUG_CATEGORY_DM, "DM FINAL from non-author"); return; }
+        uint8_t fact[MB_STORED_SIZE]; memcpy(fact, p + 8, 16); memcpy(fact + MB_STORED_RECIPIENT_OFF, p + DM_FACT_RECIPIENT_OFF, 64);
+        mb_permit_take(mb->granted, source, fact, NULL);
+    } else if (cmd == MB_CHECK) mb_permit_take(mb->granted, source, p, p + MB_STORED_SIZE);
+    struct mb_control_job* job = u_calloc(1, sizeof(*job));
+    if (!job) { DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM control allocation failed"); return; }
+    job->owner = mb; job->inst = mb->inst; job->group = gid; job->sql.cmd = cmd;
+    memcpy(job->sql.self, mb->inst->my_ed25519_pubkey, 32); memcpy(job->sql.peer, source, 32);
+    memcpy(job->sql.input, p, len);
+    struct dm_mail_limits limits = dm_mail_limits_read(mb->inst);
+    job->sql.max_jobs = limits.jobs < limits.bytes / 512 ? limits.jobs : limits.bytes / 512;
+    job->sql.now = (int64_t)ntp_time_get_seconds(mb->inst);
+    job->next = mb->controls; mb->controls = job; mb->control_count++;
+    if (!mb_control_current(job)) {
+        DEBUG_WARN(DEBUG_CATEGORY_DM, "DM control denied cmd=%u", cmd); mb_control_cleanup(job); return;
+    }
+    if (db_async_can_write(mb->inst->db_worker)) {
+        db_async_run(mb->inst->db_worker, &(struct db_async_task){.name="mailbox-control", .mode=DB_ASYNC_WRITE, .data=job,
+            .work=mb_control_work, .guard=cmd == MB_STORED ? NULL : mb_control_current, .done=mb_control_done, .cleanup=mb_control_cleanup});
+    } else {
+        struct db_async_result result; mb_legacy_write(mb, mb_control_work, job, &result);
+        mb_control_done(job, &result); mb_control_cleanup(job);
+    }
+}
+
+/* Без действующего разрешения допустима только сверка прежней записи. */
+static void mb_ticket_put(struct dm_mb_state* mb, uint64_t group, uint64_t source, const uint8_t ed[32], const uint8_t* data, size_t len) {
+    const size_t prefix = MB_TOKEN_SIZE + MB_RECIPIENT_SIZE;
+    if (len < prefix + DM_MSG_FIXED_HDR || len > prefix + DM_BODY_MAX ||
+        !dm_peer_role_key(mb->inst, mb->inst->my_ed25519_pubkey, "supernode")) {
+        DEBUG_WARN(DEBUG_CATEGORY_DM, "DM PUT denied: role or packet size=%zu", len); return;
+    }
+    const uint8_t* body = data + prefix;
+    uint8_t fact[MB_STORED_SIZE]; memcpy(fact, body, 16);
+    memcpy(fact + MB_STORED_RECIPIENT_OFF, data + MB_TOKEN_SIZE, 32);
+    SHA256(body, len - prefix, fact + MB_STORED_HASH_OFF);
+    if (!mb_permit_take(mb->granted, ed, fact, data)) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM PUT without active grant, checking for exact duplicate");
+        mb_control(mb, group, ed, MB_PUT, fact, sizeof(fact)); return;
+    }
+    mb_put_received(mb, group, source, ed, data + MB_TOKEN_SIZE, len - MB_TOKEN_SIZE, 0, data);
 }
 
 /* Никаких диапазонных ACK: одна квитанция подтверждает одно тело. */
@@ -534,8 +702,14 @@ static void mb_recv(struct ETCP_CONN* conn, struct ll_entry* entry) {
         DEBUG_WARN(DEBUG_CATEGORY_DM, "%s: denied group=%llu source=%llu cmd=%u", MB_ID,
             (unsigned long long)gid, (unsigned long long)source, p[0]); goto done;
     }
-    if (p[0] == MB_PUT || p[0] == MB_MEDIA_REQUEST)
-        mb_put_received(mb, gid, source, source_ed, p + 1, len, p[0] == MB_MEDIA_REQUEST);
+    if (p[0] == MB_PUT) mb_ticket_put(mb, gid, source, source_ed, p + 1, len);
+    else if (p[0] == MB_MEDIA_REQUEST) mb_put_received(mb, gid, source, source_ed, p + 1, len, 1, NULL);
+    else if (p[0] == MB_MEDIA_FULL && len == MB_STORED_SIZE && dm_peer_role_key(mb->inst, source_ed, "supernode"))
+        mb_pause(mb, source_ed, 1);
+    else if (((p[0] == MB_OFFER || p[0] == MB_CLOSED || p[0] == MB_STORED) && len == MB_STORED_SIZE) ||
+             ((p[0] == MB_CHECK || p[0] == MB_GRANT || p[0] == MB_FULL || p[0] == MB_EMPTY) && len == MB_TICKET_SIZE) ||
+             (p[0] == MB_FINAL && len == DM_RECEIPT_SIZE))
+        mb_control(mb, gid, source_ed, p[0], p + 1, len);
     else if (p[0] == MB_DELIVER) {
         if (len < DM_MSG_FIXED_HDR) { DEBUG_WARN(DEBUG_CATEGORY_DM, "%s: short delivery", MB_ID); goto done; }
         if (!dm_peer_role_key(mb->inst, source_ed, "supernode")) {
@@ -550,33 +724,6 @@ static void mb_recv(struct ETCP_CONN* conn, struct ll_entry* entry) {
         dm_receive_submit(mb->inst, &(struct dm_receive_query){.body=p + 1, .size=len, .valid=mb_receive_current}, mb_delivered, job);
     } else if (p[0] == MB_RECEIPT && len == DM_RECEIPT_SIZE) {
         mb_receipt_received(mb, gid, source, source_ed, p + 1);
-    } else if (p[0] == MB_STORED && len == MB_STORED_SIZE) {
-        uint64_t conv, seq;
-        memcpy(&conv, p + 1, 8);
-        memcpy(&seq, p + 9, 8);
-        const uint8_t* recipient = p + 1 + MB_STORED_RECIPIENT_OFF;
-        if (!dm_wire_node_id(recipient)) goto done;
-        if (!dm_peer_role_key(mb->inst, source_ed, "supernode")) {
-            DEBUG_WARN(DEBUG_CATEGORY_DM, "DM mailbox: unauthorized STORED super=%llu", (unsigned long long)source); goto done;
-        }
-        if (db_async_can_write(mb->inst->db_worker)) { mb_store_queue(mb, source_ed, p + 1, 0); goto done; }
-        char id[64]; snprintf(id, sizeof(id), "%llu", (unsigned long long)conv);
-        sqlite3_stmt* st = dm_media_prepare(mb->inst,
-            "UPDATE dm_delivery SET supernode=? WHERE conv_id=? AND author=? AND seq=? AND recipient=? AND receipt IS NULL"
-            " AND submitted_to=? AND submitted_hash=?");
-        if (!st) goto done;
-        sqlite3_bind_blob(st, 1, source_ed, 32, SQLITE_STATIC); sqlite3_bind_text(st, 2, id, -1, SQLITE_STATIC);
-        sqlite3_bind_blob(st, 3, mb->inst->my_ed25519_pubkey, 32, SQLITE_STATIC); sqlite3_bind_int64(st, 4, (sqlite3_int64)seq);
-        sqlite3_bind_blob(st, 5, recipient, 32, SQLITE_STATIC);
-        sqlite3_bind_blob(st, 6, source_ed, 32, SQLITE_STATIC); sqlite3_bind_blob(st, 7, p + 1 + MB_STORED_HASH_OFF, 32, SQLITE_STATIC);
-        if (dm_media_step(mb->inst, st)) goto done;
-        if (!sqlite3_changes(mb->db)) {
-            DEBUG_WARN(DEBUG_CATEGORY_DM, "%s: STORED without matching PUT super=%llu conv=%llu seq=%llu recipient=%s", MB_ID,
-                (unsigned long long)source, (unsigned long long)conv, (unsigned long long)seq, sc_public_key_hex(recipient, (char[65]){0}));
-            goto done;
-        }
-        DEBUG_DEBUG(DEBUG_CATEGORY_DM, "%s: custody confirmed super=%llu conv=%llu seq=%llu (await recipient)", MB_ID,
-                    (unsigned long long)source, (unsigned long long)conv, (unsigned long long)seq);
     } else DEBUG_WARN(DEBUG_CATEGORY_DM, "%s: invalid command=%u bytes=%zu", MB_ID, p[0], len);
 done:
     queue_dgram_free(entry);
@@ -602,6 +749,11 @@ static void mb_delivery_done(void* arg, const struct db_async_result* result) {
     if (result->status || !current) {
         DEBUG_WARN(DEBUG_CATEGORY_DM, "DM mailbox delivery complete status=%d rc=%d current=%d: %s",
             result->status, result->sqlite_code, current, result->message[0] ? result->message : "mailbox stopped/replaced"); return;
+    }
+    for (unsigned i = 0; i < job->batch.replies && mb_delivery_current(job); i++) {
+        struct dm_mail_reply* r = &job->batch.reply[i];
+        DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM mailbox retry cmd=%u peer=%s", r->cmd, sc_public_key_hex(r->node, (char[65]){0}));
+        mb_send(job->owner, 0, r->node, r->cmd, r->data, r->size);
     }
     unsigned sent = 0;
     for (unsigned i = 0; i < job->batch.count && mb_delivery_current(job); i++) {
@@ -664,7 +816,9 @@ int dm_mailbox_init(struct UTUN_INSTANCE* inst) {
         inst->dm_mailbox = NULL;
         goto fail;
     }
-    DEBUG_INFO(DEBUG_CATEGORY_DM, "%s: initialized persistent supernode queue", MB_ID);
+    struct dm_mail_limits limits = dm_mail_limits_read(inst);
+    DEBUG_INFO(DEBUG_CATEGORY_DM, "%s: initialized, quota bytes=%lld jobs=%lld per peer=25%% open copies per target=2",
+        MB_ID, (long long)limits.bytes, (long long)limits.jobs);
     return 0;
 fail:
     DEBUG_ERROR(DEBUG_CATEGORY_DM, "%s: initialization failed", MB_ID);
@@ -678,6 +832,7 @@ void dm_mailbox_destroy(struct UTUN_INSTANCE* inst) {
     if (!inst || !inst->dm_mailbox) return;
     struct dm_mb_state* mb = inst->dm_mailbox;
     inst->dm_mailbox = NULL; /* Сначала запретить публикацию из любых завершаемых DB callbacks. */
+    for (struct mb_control_job* job = mb->controls; job; job = job->next) job->owner = NULL;
     for (struct mb_receive_job* job = mb->incoming; job; job = job->next) job->owner = NULL;
     mb->incoming = NULL;
     for (struct mb_outgoing_job* job = mb->outgoing; job; job = job->next) job->owner = NULL;
@@ -696,61 +851,37 @@ void dm_mailbox_destroy(struct UTUN_INSTANCE* inst) {
     u_free(mb);
 }
 
-/* Объявления S ищутся среди своих групп, маршрут до выбранного S выбирается отдельно. */
-static int mb_to_supernodes(struct dm_mb_state* mb, const uint8_t recipient_ed[32], const uint8_t author_ed[32],
-                            uint8_t cmd, const uint8_t* body, size_t len) {
-    struct UTUN_INSTANCE* inst = mb->inst; struct TOPO_GROUPS* groups = inst->topo_groups; int sent = 0;
+/* Для текста сначала предлагаем реквизиты. Один занятый S не блокирует выбор другого. */
+static int mb_offer_send(struct dm_mb_state* mb, const struct mb_outgoing_sql* sql, const uint8_t* data, size_t size) {
+    struct UTUN_INSTANCE* inst = mb->inst; struct TOPO_GROUPS* groups = inst->topo_groups;
+    if (sql->assigned >= 2) return 0;
+    uint64_t route;
+    if (sql->assigned && sql->stored && dm_peer_role_key(inst, sql->node, "supernode") &&
+        dm_route_group_key(inst, sql->node, 0, &route, ETCP_RT_ID_DM_MAILBOX)) return 0;
+    uint64_t now = get_time_us();
     for (struct ll_entry* e = groups && groups->group_list ? groups->group_list->head : NULL; e; e = e->next) {
         struct TOPO_GROUP* group = (struct TOPO_GROUP*)e; size_t cursor = 0; uint8_t ed[32];
         if (!topo_group_chat_key_allowed(inst, group->group_id, inst->my_ed25519_pubkey)) continue;
         while (group_policy_role_key_next(inst, group->channel_id, GROUP_MEMBER_SUPERNODE, &cursor, ed)) {
-            if (!memcmp(ed, inst->my_ed25519_pubkey, 32) || !memcmp(ed, recipient_ed, 32) || !memcmp(ed, author_ed, 32)) continue;
-            int rc = mb_send(mb, group->group_id, ed, cmd, body, len);
+            if (!memcmp(ed, inst->my_ed25519_pubkey, 32) || !memcmp(ed, sql->recipient_ed, 32) ||
+                (sql->assigned && !memcmp(ed, sql->node, 32))) continue;
+            unsigned i = 0;
+            for (; i < 16; i++) if (mb->cooldown[i].until > now && mb->cooldown[i].media == sql->media &&
+                !memcmp(mb->cooldown[i].peer, ed, 32)) break;
+            if (i < 16) continue;
+            if (!sql->media && !mb_permit_add(mb->offered, ed, data, NULL)) return -1;
+            int rc = mb_send(mb, group->group_id, ed, sql->media ? MB_MEDIA_REQUEST : MB_OFFER, data, size);
+            if (!rc) return 0;
             if (inst->destroying || !inst->chat_content_started || inst->dm_mailbox != mb) {
-                DEBUG_WARN(DEBUG_CATEGORY_DM, "DM mailbox fanout stopped during send peer=%s cmd=%u rc=%d",
-                    sc_public_key_hex(ed, (char[65]){0}), cmd, rc); return sent + (rc == 0);
+                DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM placement stopped during send"); return -1;
             }
-            if (!rc) {
-                if (cmd == MB_PUT) {
-                    const uint8_t* message = body + MB_RECIPIENT_SIZE;
-                    if (db_async_can_write(mb->inst->db_worker)) {
-                        uint8_t fact[MB_STORED_SIZE]; memcpy(fact, message, 16);
-                        memcpy(fact + MB_STORED_RECIPIENT_OFF, body, MB_RECIPIENT_SIZE);
-                        SHA256(message, len - MB_RECIPIENT_SIZE, fact + MB_STORED_HASH_OFF);
-                        if (mb_store_queue(mb, ed, fact, 1)) return -1;
-                        sent++; break;
-                    }
-                    uint64_t conv, seq; uint8_t hash[32]; char conversation[64];
-                    memcpy(&conv, message, 8); memcpy(&seq, message + 8, 8); SHA256(message, len - MB_RECIPIENT_SIZE, hash);
-                    snprintf(conversation, sizeof(conversation), "%llu", (unsigned long long)conv);
-                    sqlite3_stmt* submitted = dm_media_prepare(mb->inst,
-                        "UPDATE dm_delivery SET submitted_to=?,submitted_hash=? WHERE conv_id=? AND author=?"
-                        " AND seq=? AND recipient=? AND receipt IS NULL");
-                    if (!submitted) return -1;
-                    int saved = sqlite3_bind_blob(submitted, 1, ed, 32, SQLITE_STATIC);
-                    if (saved == SQLITE_OK) saved = sqlite3_bind_blob(submitted, 2, hash, 32, SQLITE_STATIC);
-                    if (saved == SQLITE_OK) saved = sqlite3_bind_text(submitted, 3, conversation, -1, SQLITE_STATIC);
-                    if (saved == SQLITE_OK) saved = sqlite3_bind_blob(submitted, 4, inst->my_ed25519_pubkey, 32, SQLITE_STATIC);
-                    if (saved == SQLITE_OK) saved = sqlite3_bind_int64(submitted, 5, (sqlite3_int64)seq);
-                    if (saved == SQLITE_OK) saved = sqlite3_bind_blob(submitted, 6, recipient_ed, 32, SQLITE_STATIC);
-                    if (saved != SQLITE_OK) {
-                        DEBUG_ERROR(DEBUG_CATEGORY_DM, "%s: PUT tracking bind failed rc=%d", MB_ID, saved);
-                        sqlite3_finalize(submitted); return -1;
-                    }
-                    if (dm_media_step(mb->inst, submitted)) return -1;
-                    DEBUG_DEBUG(DEBUG_CATEGORY_DM, "%s: PUT submitted super=%s conv=%s seq=%llu recipient=%s tracked=%d", MB_ID,
-                        sc_public_key_hex(ed, (char[65]){0}), conversation, (unsigned long long)seq,
-                        sc_public_key_hex(recipient_ed, (char[65]){0}), sqlite3_changes(mb->db));
-                }
-                sent++;
-                if (cmd == MB_PUT || cmd == MB_MEDIA_REQUEST) break;
-            }
+            if (!sql->media) mb_permit_take(mb->offered, ed, data, NULL);
         }
-        if (sent && (cmd == MB_PUT || cmd == MB_MEDIA_REQUEST)) break;
     }
-    return sent;
+    DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM placement waits for S recipient=%016llx media=%d active=%d",
+        (unsigned long long)sql->recipient, sql->media, sql->assigned);
+    return -1;
 }
-
 /* Проверить подпись и точную ещё действующую durable задачу; удалённая история не оживает из позднего READ. */
 static int mb_outgoing_work(sqlite3* db, void* arg) {
     struct mb_outgoing_sql* sql = arg; int rc = dm_store_verify_message_for(db, sql->recipient, sql->recipient_ed, sql->body, sql->size);
@@ -760,8 +891,9 @@ static int mb_outgoing_work(sqlite3* db, void* arg) {
     const char* query = sql->media ?
         "SELECT f.body FROM dm_files f JOIN dm_conversations c USING(conv_id) LEFT JOIN dm_history h USING(conv_id)"
         " WHERE f.conv_id=? AND f.seq=? AND f.author=? AND f.dir=1 AND c.closed=0 AND COALESCE(h.hidden,0)=0" :
-        "SELECT o.body FROM dm_outbox o JOIN dm_conversations c USING(conv_id) LEFT JOIN dm_history h USING(conv_id)"
+        "SELECT o.body,a.node,a.stored FROM dm_outbox o JOIN dm_conversations c USING(conv_id) LEFT JOIN dm_history h USING(conv_id)"
         " JOIN dm_delivery d ON d.conv_id=o.conv_id AND d.seq=o.seq"
+        " LEFT JOIN dm_mail_assignments a ON a.sender=d.author AND a.recipient=d.recipient AND a.seq=d.seq"
         " WHERE o.conv_id=? AND o.seq=? AND d.author=? AND d.recipient=? AND d.receipt IS NULL"
         " AND c.closed=0 AND COALESCE(h.hidden,0)=0";
     rc = sqlite3_prepare_v2(db, query, -1, &st, NULL);
@@ -775,6 +907,15 @@ static int mb_outgoing_work(sqlite3* db, void* arg) {
         if (sqlite3_column_type(st, 0) == SQLITE_BLOB && sqlite3_column_bytes(st, 0) == (int)sql->size) {
             const void* body = sqlite3_column_blob(st, 0);
             rc = !body ? SQLITE_NOMEM : !memcmp(body, sql->body, sql->size) ? SQLITE_OK : SQLITE_CONSTRAINT;
+        }
+        if (!rc && !sql->media && sqlite3_column_type(st, 1) != SQLITE_NULL) {
+            const void* node = sqlite3_column_blob(st, 1);
+            if (!node || sqlite3_column_bytes(st, 1) != 32) rc = SQLITE_CORRUPT;
+            else {
+                memcpy(sql->node, node, 32); sql->stored = sqlite3_column_int(st, 2);
+                rc = sqlite3_step(st);
+                if (rc == SQLITE_ROW || rc == SQLITE_DONE) { sql->assigned = rc == SQLITE_ROW ? 2 : 1; rc = SQLITE_OK; }
+            }
         }
     } else if (rc == SQLITE_DONE) rc = SQLITE_ABORT;
     int final = sqlite3_finalize(st); if (!rc) rc = final;
@@ -797,14 +938,17 @@ static void mb_outgoing_cleanup(void* arg) {
     }
     u_free(job);
 }
-/* Заимствованные байты копируются в сетевой пакет; актуальные роли/маршруты проверяет fanout. */
+/* Только MEDIA_REQUEST несёт описание файла сразу. Текст будет заново прочитан при GRANT. */
 static int mb_outgoing_send(struct dm_mb_state* mb, const struct mb_outgoing_sql* sql) {
+    if (!sql->media) {
+        uint8_t fact[MB_STORED_SIZE];
+        memcpy(fact, sql->body, 16); memcpy(fact + MB_STORED_RECIPIENT_OFF, sql->recipient_ed, MB_RECIPIENT_SIZE);
+        SHA256(sql->body, sql->size, fact + MB_STORED_HASH_OFF);
+        return mb_offer_send(mb, sql, fact, sizeof(fact));
+    }
     uint8_t body[MB_RECIPIENT_SIZE + DM_BODY_MAX];
     memcpy(body, sql->recipient_ed, MB_RECIPIENT_SIZE); memcpy(body + MB_RECIPIENT_SIZE, sql->body, sql->size);
-    int sent = mb_to_supernodes(mb, sql->recipient_ed, mb->inst->my_ed25519_pubkey, sql->media ? MB_MEDIA_REQUEST : MB_PUT, body, sql->size + MB_RECIPIENT_SIZE);
-    if (sent <= 0) DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM mailbox outgoing waits for reachable S recipient=%016llx media=%d",
-        (unsigned long long)sql->recipient, sql->media);
-    return sent > 0 ? 0 : -1;
+    return mb_offer_send(mb, sql, body, sql->size + MB_RECIPIENT_SIZE);
 }
 static void mb_outgoing_done(void* arg, const struct db_async_result* result) {
     struct mb_outgoing_job* job = arg; int current = mb_outgoing_current(job);
@@ -828,7 +972,9 @@ static int mb_outgoing_submit(struct UTUN_INSTANCE* inst, uint64_t recipient, co
     memcpy(sql.self, inst->my_ed25519_pubkey, 32);
     memcpy(sql.recipient_ed, recipient_ed, MB_RECIPIENT_SIZE);
     if (!db_async_can_write(inst->db_worker)) {
-        if (dm_store_verify_message_for(mb->db, sql.recipient, sql.recipient_ed, sql.body, sql.size)) return -1;
+        /* Синхронный заказ файла принимает и отдельное подписанное описание, без строки outbox. */
+        if (media ? dm_store_verify_message_for(mb->db, sql.recipient, sql.recipient_ed, sql.body, sql.size) :
+                    mb_outgoing_work(mb->db, &sql)) return -1;
         return mb_outgoing_send(mb, &sql);
     }
     struct mb_outgoing_job* job = u_calloc(1, sizeof(*job) + len);
@@ -847,14 +993,15 @@ int dm_mailbox_put(struct UTUN_INSTANCE* inst, const uint8_t recipient_ed[32], c
     return mb_outgoing_submit(inst, dm_wire_node_id(recipient_ed), recipient_ed, 0, msg, len);
 }
 
-/* Копии могут остаться после смены маршрута/суперузла — удалить каждую доступную. */
-void dm_mailbox_receipt(struct UTUN_INSTANCE* inst, const uint8_t* receipt) {
+/* OFFER файла может прийти напрямую или через координатора. Ответ видят только эти участники. */
+void dm_mailbox_offer_receipt(struct UTUN_INSTANCE* inst, const uint8_t issuer[32], const uint8_t* receipt) {
     struct dm_mb_state* mb = inst ? inst->dm_mailbox : NULL;
-    if (!receipt) { DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM receipt fanout: missing validated receipt"); return; }
-    if (!mb) { DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM receipt fanout skipped: mailbox stopped"); return; }
-    mb_to_supernodes(mb, receipt + DM_FACT_RECIPIENT_OFF, receipt + DM_FACT_AUTHOR_OFF, MB_RECEIPT, receipt, DM_RECEIPT_SIZE);
+    if (!mb) { DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM file OFFER receipt skipped: mailbox stopped"); return; }
+    const uint8_t* author = receipt + DM_FACT_AUTHOR_OFF;
+    mb_send(mb, 0, author, MB_RECEIPT, receipt, DM_RECEIPT_SIZE);
+    if (inst->dm_mailbox == mb && memcmp(issuer, author, 32) && memcmp(issuer, inst->my_ed25519_pubkey, 32))
+        mb_send(mb, 0, issuer, MB_RECEIPT, receipt, DM_RECEIPT_SIZE);
 }
-
 int dm_mailbox_store_file(struct UTUN_INSTANCE* inst, const uint8_t recipient[32], const uint8_t* msg, size_t len) {
     return mb_outgoing_submit(inst, dm_wire_node_id(recipient), recipient, 1, msg, len);
 }

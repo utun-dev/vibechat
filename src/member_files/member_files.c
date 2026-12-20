@@ -24,6 +24,7 @@ struct mf_pending {
     struct member_files* files;
     uint64_t group, started, sent, retry_at;
     uint8_t server[MF_ADDRESS_SIZE];
+    int up, write_ready; // READ/WRITE ждут локального UP, тело WRITE также ждёт ответа на заголовок.
     int busy; // Уже залогировано ожидание квитанции; общий срок запроса не продлевается.
     struct mf_message request;
     mf_response_fn callback;
@@ -42,7 +43,8 @@ struct mf_job {
     struct mf_message request, response;
     struct queue_waiter_handle waiter;
     struct mf_roots_job* roots; /* Слабое владение READ виртуального корня; free/cancel отсоединяет callback. */
-    int state; /* 0 queued, 1 disk worker, 2 reply, 3 DB snapshot; command=0 — sweep */
+    struct CONN_MGR_HANDLE* cm; // Для сетевого READ/WRITE до ответа или отмены.
+    int state; /* 0 queued, 1 disk worker, 2 reply, 3 DB snapshot, 4 CM, 5 WRITE body; command=0 — sweep */
     int cancelled; /* Uasync: результат worker больше не выдаётся; память живёт до done. */
 };
 struct mf_roots_sql {
@@ -66,6 +68,10 @@ static void mf_client_ready(struct ll_queue* q, void* arg);
 static void mf_dispatch(struct member_files* f, uint64_t group, const uint8_t peer[MF_ADDRESS_SIZE], const struct mf_message* message);
 static int mf_message_ready(struct member_files* f, uint64_t group, const uint8_t peer[MF_ADDRESS_SIZE], int kind, int command, uint64_t id) {
     if (!f || f->closing) return 0;
+    if (kind == MF_REQUEST && command == MF_WRITE) {
+        for (struct mf_job* j = f->jobs; j; j = j->next)
+            if (j->group == group && j->request.request_id == id && !memcmp(j->peer,peer,MF_ADDRESS_SIZE)) return 1;
+    }
     if (command == MF_STREAM_DATA) return mf_transfer_receive_ready(f, group, peer, kind, id);
     return kind != MF_REQUEST || (command > MF_STREAM_READ && command != MF_QUOTA) || f->job_count < MF_MAX_JOBS;
 }
@@ -250,7 +256,17 @@ static void mf_pending_pump(void* arg) {
         mf_pending_finish(p, NULL, MF_TIMEOUT); return;
     }
     struct ETCP_ROUTER_CONN* blocked;
-    int rc = mf_send(p->files, p->group, p->server, &p->request, &blocked);
+    if (!p->up && (p->request.command == MF_READ || p->request.command == MF_WRITE ||
+                   p->request.command == MF_STREAM_READ || p->request.command == MF_STREAM_WRITE)) return;
+    struct mf_message header;
+    const struct mf_message* packet = &p->request;
+    if (packet->command == MF_WRITE && !p->write_ready) {
+        header = *packet;
+        header.more = 1;
+        header.data_len = 0;
+        packet = &header;
+    }
+    int rc = mf_send(p->files, p->group, p->server, packet, &blocked);
     if (!rc) { p->sent = get_time_tb(); p->retry_at = 0; }
     else if (blocked) etcp_router_conn_on_send_ready(blocked, &p->waiter, mf_client_ready, p);
 }
@@ -272,20 +288,34 @@ static void mf_pending_retry(void* arg) {
 int mf_open_cm(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t ed[MF_ADDRESS_SIZE],
                conn_mgr_cb_t cb, void* arg, struct CONN_MGR_HANDLE** handle) {
     if (!memcmp(ed, inst->my_ed25519_pubkey, MF_ADDRESS_SIZE)) return 0;
-    return conn_mgr_open(inst, group, ed, cb, arg, handle);
+    if (conn_mgr_open(inst,group,ed,cb,arg,handle) || !*handle) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"member_files: CM open failed group=%llx peer=%s",
+                   (unsigned long long)group,sc_public_key_hex(ed,(char[65]){0}));
+        return -1;
+    }
+    return 0;
 }
 
 static void mf_connected(struct CONN_MGR_HANDLE* h, const uint8_t peer[32], uint64_t group, enum conn_mgr_event event, void* arg) {
-    (void)h; (void)peer; (void)group;
     struct mf_pending* p = arg;
+    if (!h || h != p->cm || group != p->group || memcmp(peer,p->server,MF_ADDRESS_SIZE)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"member_files: stale request CM event=%d",event);
+        return;
+    }
     DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "member_files: CM event=%d request=%llu", event, (unsigned long long)p->request.request_id);
-    if (event == CONN_EVENT_UP) mf_pending_wake(p);
+    p->up = event == CONN_EVENT_UP;
+    if (p->up) mf_pending_wake(p);
+    else if (p->request.command == MF_READ || p->request.command == MF_WRITE) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"member_files: block CM lost id=%llu",(unsigned long long)p->request.request_id);
+        mf_pending_finish(p,NULL,MF_TIMEOUT);
+    }
 }
 
 struct mf_pending* member_files_request(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t server[MF_ADDRESS_SIZE],
                                        const struct mf_message* request, mf_response_fn cb, void* arg) {
     struct member_files* f = inst ? inst->member_files : NULL;
     if (request && (request->command < MF_LIST || (request->command > MF_STREAM_READ && request->command != MF_QUOTA) || request->status ||
+        (request->data_len && request->command != MF_WRITE) || (request->command == MF_WRITE && request->more) ||
         request->data_len > MF_BLOCK_SIZE || !mf_path_valid(request->path,
             request->command == MF_LIST || request->command == MF_STAT || request->command == MF_QUOTA) ||
         (request->command == MF_RENAME && !mf_path_valid(request->target, 0)))) {
@@ -300,6 +330,7 @@ struct mf_pending* member_files_request(struct UTUN_INSTANCE* inst, uint64_t gro
     struct mf_pending* p = u_calloc(1, sizeof(*p));
     if (!p) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "member_files: client allocation failed"); return NULL; }
     p->files = f; p->group = group; memcpy(p->server, server, MF_ADDRESS_SIZE); p->request = *request; p->request.kind = MF_REQUEST;
+    p->up = p->write_ready = !memcmp(server,inst->my_ed25519_pubkey,MF_ADDRESS_SIZE);
     p->callback = cb; p->arg = arg; p->started = get_time_tb();
     if (!p->request.request_id && (RAND_bytes((uint8_t*)&p->request.request_id, 8) != 1 || !p->request.request_id)) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "member_files: request random failed"); u_free(p); return NULL;
@@ -333,6 +364,7 @@ void member_files_cancel_request_id(struct UTUN_INSTANCE* inst, uint64_t id) {
 
 static void mf_job_free(struct mf_job* j) {
     struct member_files* f = j->files;
+    if (j->cm) conn_mgr_close(j->cm);
     if (j->roots) { j->roots->owner = NULL; j->roots = NULL; }
     etcp_router_cancel_send_ready(&j->waiter);
     struct mf_job** link = &f->jobs;
@@ -375,6 +407,30 @@ static void mf_server_ready(struct ll_queue* q, void* arg) {
         f->pump = uasync_call_soon(f->inst->ua, f, mf_server_deferred);
         if (!f->pump) DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "member_files: server pump allocation failed");
     }
+}
+
+/* Клиент уже подтвердил UP запросом. Для WRITE подтверждаем свой UP до первого байта. */
+static void mf_block_connected(struct CONN_MGR_HANDLE* h, const uint8_t peer[32], uint64_t group,
+                               enum conn_mgr_event event, void* arg) {
+    struct mf_job* j = arg;
+    if (j->cancelled) return;
+    if (!h || h != j->cm || group != j->group || memcmp(peer,j->peer,MF_ADDRESS_SIZE)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"member_files: stale block CM event=%d",event);
+        return;
+    }
+    DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA,"member_files: server CM id=%llu event=%d",(unsigned long long)j->request.request_id,event);
+    if (event != CONN_EVENT_UP) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"member_files: block cancelled on CM event=%d",event);
+        mf_job_cancel(j);
+        return;
+    }
+    if (j->state != 4) return;
+    if (j->request.command == MF_WRITE) {
+        j->response = j->request;
+        j->response.kind = MF_RESPONSE;
+        j->state = 2;
+    } else j->state = 0;
+    mf_server_ready(NULL,j->files);
 }
 
 static void mf_server_work(void* arg) {
@@ -500,7 +556,8 @@ static void mf_server_pump(struct member_files* f) {
             }
             struct ETCP_ROUTER_CONN* blocked;
             int result = mf_send(f, j->group, j->peer, &j->response, &blocked);
-            if (result <= 0) mf_job_free(j);
+            if (!result && j->cm && j->response.command == MF_WRITE && j->response.more && !j->response.status) j->state = 5;
+            else if (result <= 0) mf_job_free(j);
             else if (blocked) etcp_router_conn_on_send_ready(blocked, &j->waiter, mf_server_ready, f);
         }
         j = next;
@@ -558,6 +615,7 @@ static void mf_dispatch(struct member_files* f, uint64_t group, const uint8_t pe
             (unsigned long long)group, sc_public_key_hex(peer, (char[65]){0}), message->command, (unsigned long long)message->request_id); return;
     }
     struct mf_message m = *message;
+    int remote = memcmp(peer,f->inst->my_ed25519_pubkey,MF_ADDRESS_SIZE) != 0;
     if (m.kind == MF_REQUEST && f->storage_status != MF_OK) {
         int status = mf_server_allowed(f, group, peer, &m) ? f->storage_status : MF_ACCESS_DENIED;
         DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "member_files: request before storage ready id=%llu status=%s",
@@ -574,6 +632,20 @@ static void mf_dispatch(struct member_files* f, uint64_t group, const uint8_t pe
             if (p->group != group || memcmp(p->server, peer, MF_ADDRESS_SIZE) || p->request.request_id != m.request_id) continue;
             if (p->request.command != m.command || memcmp(p->request.owner, m.owner, MF_ADDRESS_SIZE) || strcmp(p->request.path, m.path)) {
                 DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: mismatched response id=%llu", (unsigned long long)m.request_id); return;
+            }
+            if ((m.command == MF_READ || m.command == MF_WRITE) && !p->up) {
+                DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"member_files: early block response id=%llu",(unsigned long long)m.request_id);
+                return;
+            }
+            if (remote && m.command == MF_WRITE && !m.status && m.more) {
+                if (p->sent && !p->write_ready && !m.data_len && m.offset == p->request.offset && m.size == p->request.size &&
+                    !memcmp(m.upload,p->request.upload,16)) {
+                    DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA,"member_files: WRITE ready id=%llu bytes=%u",
+                                (unsigned long long)m.request_id,p->request.data_len);
+                    p->write_ready = 1;
+                    mf_pending_wake(p);
+                }
+                return;
             }
             if (!mf_client_allowed(f, group, peer, &p->request)) { m.status = MF_ACCESS_DENIED; m.data_len = 0; }
             if (m.status == MF_BUSY && (m.command == MF_COMMIT || (m.command >= MF_MKDIR && m.command <= MF_REMOVE_PATH))) {
@@ -601,7 +673,21 @@ static void mf_dispatch(struct member_files* f, uint64_t group, const uint8_t pe
         return;
     }
     for (struct mf_job* other = f->jobs; other; other = other->next) if (other->group == group && !memcmp(other->peer, peer, MF_ADDRESS_SIZE) &&
-        other->request.request_id == m.request_id) return;
+        other->request.request_id == m.request_id) {
+        if (other->state == 5 && m.command == MF_WRITE && !m.more && m.data_len == m.size &&
+            m.size == other->request.size && m.offset == other->request.offset && !memcmp(m.owner,other->request.owner,MF_ADDRESS_SIZE) &&
+            !memcmp(m.upload,other->request.upload,16) && !strcmp(m.path,other->request.path)) {
+            other->request = m;
+            other->state = 0;
+            mf_server_pump(f);
+        }
+        return;
+    }
+    if (remote && (m.data_len || (m.command == MF_WRITE && (!m.more || m.size > MF_BLOCK_SIZE)))) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"member_files: unsolicited block id=%llu",(unsigned long long)m.request_id);
+        mf_reply(f,group,peer,&m,MF_BAD_PACKET);
+        return;
+    }
     if (f->job_count >= MF_MAX_JOBS) {
         DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: server queue full peer=%s", sc_public_key_hex(peer, (char[65]){0})); return;
     }
@@ -614,6 +700,13 @@ static void mf_dispatch(struct member_files* f, uint64_t group, const uint8_t pe
         j->response = m; j->response.kind = MF_RESPONSE; j->response.status = MF_ACCESS_DENIED; j->response.data_len = 0; j->state = 2;
         DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: ACL denied group=%llu peer=%s owner=%s cmd=%u",
                    (unsigned long long)group, sc_public_key_hex(peer, (char[65]){0}), sc_public_key_hex(m.owner, (char[65]){0}), m.command);
+    } else if (remote && (m.command == MF_WRITE || m.command == MF_READ)) {
+        j->state = 4;
+        if (mf_open_cm(f->inst,group,peer,mf_block_connected,j,&j->cm)) {
+            DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"member_files: block CM launch failed id=%llu",(unsigned long long)m.request_id);
+            j->response = m; j->response.kind = MF_RESPONSE; j->response.status = MF_IO_ERROR; j->state = 2;
+        }
+        f->used_storage = 1;
     } else if (mf_zero(m.owner, MF_ADDRESS_SIZE)) mf_roots(j);
     else f->used_storage = 1;
     mf_server_pump(f);

@@ -1,0 +1,9 @@
+gradle.beforeProject { project ->
+    if (project.path == ':app') project.plugins.withId('com.android.application') {
+        project.androidComponents.finalizeDsl { dsl ->
+            dsl.defaultConfig.applicationId = 'com.utun.stripeprobe'
+            dsl.defaultConfig.testInstrumentationRunner = 'com.utun.chat.StripeProbe'
+            dsl.sourceSets.androidTest.java.srcDir(project.rootProject.file('../camera_gpu_probe/stream'))
+        }
+    }
+}

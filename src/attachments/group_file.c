@@ -3,6 +3,7 @@
 #include "manifest.h"
 #include "../media_async/encrypted_file.h"
 #include "../chat/chat_core_priv.h"
+#include "../chat/chat_event.h"
 #include "../chat/group_policy.h"
 #include "../group/group_protocol.h"
 #include "../routing_layer/topo_node_sqlite.h"
@@ -13,6 +14,7 @@
 #include <string.h>
 
 struct group_file_job {
+    struct chat_preparation preparation; /* Копирование, SHA256 и подпись блоков до индексации. */
     struct attachment_job job;
     struct attachment_object object;
     char group[65], card[65], source[1024], destination[1024], type[32], description[4096], base[512];
@@ -113,6 +115,7 @@ static void dispatch(struct group_file_job* job) {
 
 static void indexed(void* data, int error, const struct media_index_result* result) {
     struct group_file_job* job = data;
+    chat_preparation_stop(&job->preparation, error || !result ? 2 : 1);
     if (error || !result || !current(job)) { finish(job, error ? error : -1); return; }
     char* body = attachment_manifest_format(job->description, strlen(job->description), result, job->duration, job->width, job->height);
     if (!body) { finish(job, -1); return; }
@@ -139,9 +142,10 @@ static void saved(void* data, const struct db_async_result* result) {
     if (job->ready) { finish(job, 0); return; }
     DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "group attachment intent committed owner=%d ch=%s quote_bytes=%zu; indexing file",
         job->job.owner, job->group, strlen(job->reply_quote));
+    chat_preparation_watch(&job->preparation, job->inst, 0, job->group, job->job.id, current, job, 1);
     media_index_register_db_async(attachment_service_workers(job->inst), job->inst->ua, job->inst->db_worker,
         CC(job->inst)->db, job->job.author, job->private_key, job->group, job->source, job->destination, job->copy, job->base,
-        current, indexed, job);
+        &job->preparation.progress, current, indexed, job);
 }
 
 void attachment_group_register(struct UTUN_INSTANCE* inst, const struct attachment_group_file* request,

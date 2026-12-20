@@ -42,6 +42,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "{cm:AutoStart}"; GroupDescription: "{cm:AutoStartGroup}"
 
 [InstallDelete]
+Type: files; Name: "{app}\vibechat-pose.exe"
+Type: filesandordirs; Name: "{app}\pose-data"
 ; Снятая при обновлении галочка удаляет только наш прежний ярлык автозагрузки.
 Type: files; Name: "{autostartup}\VibeChat.lnk"; Tasks: not autostart
 

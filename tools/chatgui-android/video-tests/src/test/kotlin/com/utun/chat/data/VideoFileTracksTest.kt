@@ -23,10 +23,27 @@ class VideoFileTracksTest {
     @Test fun missingVideoTrackAndInvalidGeometryCannotBeReportedAsVerified() {
         for (missing in listOf(true, false)) {
             val reader = VideoFileTracks(); val sdk = MediaExtractor.created.last()
-            if (missing) sdk.formats = emptyList() else sdk.formats.single().values[MediaFormat.KEY_WIDTH] = 0
+            if (missing) sdk.formats = emptyList() else sdk.formats.first().values[MediaFormat.KEY_WIDTH] = 0
             assertTrue(runCatching { reader.use { it.verify("file.mp4", "video/avc") } }.isFailure)
             assertTrue(sdk.released)
         }
+    }
+    @Test fun recordedVideoMustNotRequireRotationFromPlayer() {
+        for (rotation in listOf(null, 0, 90, 180, 270)) {
+            val reader = VideoFileTracks(); val sdk = MediaExtractor.created.last()
+            val format = sdk.formats.first().values
+            if (rotation == null) format.remove(MediaFormat.KEY_ROTATION) else format[MediaFormat.KEY_ROTATION] = rotation
+            val result = runCatching { reader.use { it.verify("file.mp4", "video/avc") } }
+            if (rotation == null || rotation == 0) assertTrue(result.getOrThrow().endsWith("rotation=0"))
+            else assertTrue(result.exceptionOrNull()?.message?.contains("needs metadata rotation=$rotation") == true)
+            assertTrue(sdk.released)
+        }
+    }
+    @Test fun missingAacTrackCannotBeAccepted() {
+        val reader = VideoFileTracks(); val sdk = MediaExtractor.created.single()
+        sdk.formats = sdk.formats.take(1)
+        val failure = runCatching { reader.use { it.verify("file.mp4", "video/avc") } }.exceptionOrNull()
+        assertTrue(failure?.message?.contains("no AAC audio track") == true); assertTrue(sdk.released)
     }
     @Test fun readFailurePreservesTheCauseAndRetainsAnUnreleasedExtractor() {
         MediaExtractor.nextFailures = setOf("source", "release")

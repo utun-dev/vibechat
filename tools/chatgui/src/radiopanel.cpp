@@ -1,5 +1,6 @@
 #include <QCoreApplication>
 #include "radiopanel.h"
+#include "chat_style.h"
 #include "radio_audio_engine.h"
 #include "radiosettingspage.h"
 #include "sound_manager.h"
@@ -31,19 +32,74 @@ extern "C" {
 #include <cstring>
 #include <algorithm>
 
-static QIcon outputIcon(const QColor& color, bool speaking) {
-    QPainterPath path; path.moveTo(3, 9); path.lineTo(7, 9); path.lineTo(12, 4);
-    path.lineTo(12, 20); path.lineTo(7, 15); path.lineTo(3, 15); path.closeSubpath();
-    if (speaking) { path.arcMoveTo(QRectF(10, 4, 12, 16), -60); path.arcTo(QRectF(10, 4, 12, 16), -60, 120); }
-    QIcon icon;
-    for (int scale : {1, 2, 3, 4}) {
-        QPixmap pixmap(24 * scale, 24 * scale); pixmap.fill(Qt::transparent);
-        QPainter painter(&pixmap); painter.setRenderHint(QPainter::Antialiasing); painter.scale(scale, scale);
-        painter.setPen(QPen(color, speaking ? 2.6 : 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        painter.drawPath(path); painter.end(); icon.addPixmap(pixmap);
+// Оставляем управление устройствами у QMenuBar, в том числе навигацию стрелками.
+class RadioMenuStyle final : public CaptureControls::MenuStyle {
+public:
+    RadioMenuStyle() : MenuStyle(34, QSize(19, 19)) {}
+    QSize sizeFromContents(ContentsType type, const QStyleOption* option, const QSize& size, const QWidget* widget) const override {
+        if (type == CT_MenuBarItem) return QSize(52, 34);
+        return MenuStyle::sizeFromContents(type, option, size, widget);
     }
-    return icon;
-}
+    void drawControl(ControlElement element, const QStyleOption* option, QPainter* painter, const QWidget* widget) const override {
+        const auto* item = qstyleoption_cast<const QStyleOptionMenuItem*>(option);
+        if (element != CE_MenuBarItem || !item) return MenuStyle::drawControl(element, option, painter, widget);
+        const auto rect = item->rect;
+        if (item->state & (State_Selected | State_Sunken)) {
+            painter->save(); painter->setPen(Qt::NoPen); painter->setBrush(item->palette.button());
+            painter->drawRoundedRect(rect, 8, 8); painter->restore();
+        }
+        item->icon.paint(painter, QRect(rect.left() + 4, rect.center().y() - 9, 19, 19));
+        ChatStyle::drawIcon(*painter, QRectF(rect.right() - 21, rect.center().y() - 7, 15, 15),
+                            ChatStyle::Down, item->palette.color(QPalette::PlaceholderText));
+    }
+};
+
+// Круг ограничивает и рисование, и область нажатия. Состояние передачи общее для мыши, хоткея и VAD.
+class RadioPttButton final : public QPushButton {
+public:
+    explicit RadioPttButton(QWidget* parent) : QPushButton(parent) {
+        setObjectName("radioPttButton");
+        setFixedSize(68, 68);
+        setMask(QRegion(rect(), QRegion::Ellipse));
+        setCursor(Qt::PointingHandCursor);
+    }
+
+protected:
+    bool hitButton(const QPoint& pos) const override { return mask().contains(pos); }
+
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this); p.setRenderHint(QPainter::Antialiasing);
+        const bool tx = property("transmitting").toBool();
+        const auto colors = palette();
+        QColor base = tx ? ChatStyle::live(colors) : colors.highlight().color();
+        QColor ink = tx ? (base.lightness() > 128 ? QColor("#0a392e") : QColor(Qt::white)) : colors.highlightedText().color();
+        if (!isEnabled()) { base = colors.button().color(); ink = colors.color(QPalette::PlaceholderText); }
+        else if (isDown()) base = base.darker(112);
+        else if (underMouse()) base = base.lighter(108);
+        const QRectF disc = QRectF(rect()).adjusted(6, 6, -6, -6);
+        QColor ring = hasFocus() ? colors.link().color() : base;
+        ring.setAlpha(hasFocus() ? 255 : tx || underMouse() ? 180 : 85);
+        p.setPen(QPen(ring, hasFocus() || tx ? 2 : 1.5)); p.setBrush(Qt::NoBrush);
+        p.drawEllipse(disc.adjusted(-4, -4, 4, 4));
+        p.setPen(Qt::NoPen); p.setBrush(base); p.drawEllipse(disc);
+        ChatStyle::drawIcon(p, QRectF(20, 20, 28, 28), ChatStyle::Mic, ink);
+        // В «Графите» основной цвет близок к цвету эфира, поэтому TX различим и по контуру.
+        if (tx) {
+            p.setPen(QPen(ink, 1.8, Qt::SolidLine, Qt::RoundCap));
+            for (const int radius : {14, 19}) {
+                const QRectF wave(34 - radius, 31 - radius, 2 * radius, 2 * radius);
+                p.drawArc(wave, -21 * 16, 42 * 16);
+                p.drawArc(wave, 159 * 16, 42 * 16);
+            }
+        }
+        if (!property("latched").toBool()) return;
+        p.translate(50, 50);
+        p.setPen(QPen(colors.window(), 2)); p.setBrush(colors.windowText()); p.drawEllipse(QPointF(), 10, 10);
+        p.setPen(QPen(colors.window(), 1.5)); p.setBrush(Qt::NoBrush);
+        p.drawArc(QRectF(-3, -6, 6, 8), 0, 180 * 16);
+        p.drawRoundedRect(QRectF(-4.5, -2, 9, 7), 1.5, 1.5);
+    }
+};
 
 /* Полоса показывает текущую вероятность речи, не установленный порог срабатывания. */
 class RadioAutoButton final : public QPushButton {
@@ -53,9 +109,11 @@ protected:
     void paintEvent(QPaintEvent* event) override {
         QPushButton::paintEvent(event);
         auto* engine = RadioAudioEngine::instance();
-        if (engine->autoMode() != 1 && engine->autoMode() != 3) return;
         QPainter painter(this);
-        QRectF track(6, height() - 7, width() - 12, 3);
+        ChatStyle::drawIcon(painter, QRectF(width() - 26, 5, 23, 23), isChecked() ? ChatStyle::ToggleOn : ChatStyle::ToggleOff,
+                            isChecked() ? ChatStyle::live(palette()) : palette().color(QPalette::PlaceholderText));
+        if (engine->autoMode() != 1 && engine->autoMode() != 3) return;
+        QRectF track(6, height() - 4, width() - 12, 2);
         painter.fillRect(track, isChecked() ? QColor(0, 0, 0, 65) : palette().color(QPalette::Mid));
         if (!engine->vadValid()) return;
         track.setWidth(track.width() * std::clamp(engine->vadProbability(), 0.0f, 1.0f));
@@ -63,15 +121,67 @@ protected:
     }
 };
 
+// Таймер только забирает накопленные окна. Шаг спектра задаётся отсчётами PCM и не зависит от задержек GUI.
+class RadioSpeakingMark final : public QWidget {
+public:
+    explicit RadioSpeakingMark(QWidget* parent) : QWidget(parent) {
+        setObjectName("radioSpeakingMark"); setFixedHeight(22); hide();
+        m_timer.setTimerType(Qt::PreciseTimer); m_timer.setInterval(1000 * RadioSpectrum::Hop / RadioSpectrum::Rate);
+        connect(&m_timer, &QTimer::timeout, this, [this] {
+            const auto& levels = m_spectrum.updateLevels(RadioSpectrum::nowUs());
+            if (levels != m_levels) { m_levels = levels; update(); }
+        });
+    }
+    ~RadioSpeakingMark() override { if (m_timer.isActive()) m_spectrum.watch(false); }
+
+protected:
+    void showEvent(QShowEvent* event) override {
+        QWidget::showEvent(event);
+        if (!m_timer.isActive()) { m_spectrum.watch(true); m_levels.fill(0); m_timer.start(); }
+    }
+    void hideEvent(QHideEvent* event) override {
+        if (m_timer.isActive()) { m_timer.stop(); m_spectrum.watch(false); }
+        QWidget::hideEvent(event);
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this); painter.setRenderHint(QPainter::Antialiasing);
+        const qreal step = width() / qreal(RadioSpectrum::Bars);
+        painter.setBrush(ChatStyle::live(palette())); painter.setPen(Qt::NoPen);
+        for (int i = 0; i < RadioSpectrum::Bars; ++i) {
+            const qreal h = 2 + (height() - 2) * m_levels[i];
+            painter.drawRoundedRect(QRectF(i * step, (height() - h) / 2., qMin(3., step * .6), h), 1.5, 1.5);
+        }
+    }
+
+private:
+    RadioSpectrum& m_spectrum = RadioAudioEngine::instance()->spectrum();
+    RadioSpectrum::Levels m_levels{};
+    QTimer m_timer;
+};
+
 RadioPanel::RadioPanel(QWidget* parent) : QWidget(parent) {
     setObjectName(QStringLiteral("radioPanel"));
-    auto* row = new QHBoxLayout(this);
-    row->setContentsMargins(10, 6, 10, 6);
-    row->setSpacing(8);
+    setAttribute(Qt::WA_StyledBackground);
+    setStyleSheet("QWidget#radioPanel { border-bottom: 1px solid palette(mid); }");
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 11, 0, 8); layout->setSpacing(6);
+    auto* title = new QHBoxLayout; title->setContentsMargins(20, 0, 20, 0); title->setSpacing(8);
+    auto* mark = new QLabel(this); mark->setObjectName("radioMark"); title->addWidget(mark);
+    auto* radio = new QLabel(QCoreApplication::translate("ChatGui", "Radio"), this);
+    radio->setStyleSheet("font-weight: 600; font-size: 17px;");
+    title->addWidget(radio); title->addStretch();
+    auto* off = new QPushButton(QCoreApplication::translate("ChatGui", "Listening"), this);
+    off->setObjectName("radioListening"); off->setCursor(Qt::PointingHandCursor);
+    off->setLayoutDirection(Qt::RightToLeft);
+    off->setIconSize(QSize(28, 28)); off->setFixedHeight(35);
+    off->setToolTip(QCoreApplication::translate("ChatGui", "Stop listening"));
+    connect(off, &QPushButton::clicked, this, &RadioPanel::stopRequested);
+    title->addWidget(off); layout->addLayout(title);
+    auto* row = new QHBoxLayout; row->setSpacing(0);
     m_devices = new QMenuBar(this); m_devices->setObjectName("radioDeviceMenus");
     m_devices->setNativeMenuBar(false); m_devices->setMouseTracking(true);
     m_devices->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    auto* menuStyle = new CaptureControls::MenuStyle(34, QSize(24, 24)); menuStyle->setParent(this); m_devices->setStyle(menuStyle);
+    auto* menuStyle = new RadioMenuStyle; menuStyle->setParent(this); m_devices->setStyle(menuStyle);
     m_input = m_devices->addMenu(QCoreApplication::translate("ChatGui", "Microphone"));
     m_output = m_devices->addMenu(QCoreApplication::translate("ChatGui", "Audio output"));
     m_input->setObjectName("radioInputMenu"); m_output->setObjectName("radioOutputMenu");
@@ -80,14 +190,48 @@ RadioPanel::RadioPanel(QWidget* parent) : QWidget(parent) {
         auto* group = new QActionGroup(menu); group->setExclusive(true);
         connect(menu, &QMenu::aboutToShow, this, [this, menu]() { populateDevices(menu, menu == m_input); });
     }
-    row->addWidget(m_devices);
+    row->addStretch(2); row->addWidget(m_devices);
     m_status = new QLabel(this);
     m_status->setObjectName(QStringLiteral("radioStatus"));
     m_status->setTextFormat(Qt::RichText);
-    m_status->setMinimumWidth(0);
-    m_status->setWordWrap(true);
-    m_status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    row->addWidget(m_status, 1);
+    m_status->setWordWrap(false);
+    m_status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    auto* speakers = new QHBoxLayout; speakers->setContentsMargins(20, 0, 20, 0); speakers->setSpacing(10);
+    m_speakerPhoto = new QLabel(this); m_speakerPhoto->setFixedSize(40, 40);
+    m_speakerPhoto->setAlignment(Qt::AlignCenter);
+    m_speakerPhoto->setStyleSheet("border: 1px solid palette(link); border-radius: 20px;");
+    m_speakerPhoto->hide();
+    auto* indication = new QVBoxLayout; indication->setSpacing(1);
+    m_speakingMark = new RadioSpeakingMark(this);
+    // Всегда оставляем место для аватара, строки имени и спектра. Скрытый спектр не опрашивает аудиодвижок.
+    const int lineHeight = m_status->fontMetrics().height() + indication->spacing() + m_speakingMark->height();
+    speakers->addStrut(qMax(m_speakerPhoto->height(), lineHeight));
+    indication->addWidget(m_status, 1); indication->addWidget(m_speakingMark);
+    speakers->addWidget(m_speakerPhoto); speakers->addLayout(indication, 1);
+    layout->addLayout(speakers);
+    m_ptt = new RadioPttButton(this);
+    m_ptt->installEventFilter(this);
+    layout->addWidget(m_ptt, 0, Qt::AlignHCenter);
+    layout->addLayout(row);
+    auto action = [this,row](const char* name, const QString& title) {
+        auto* button = new QPushButton(this);
+        button->setObjectName(name);
+        button->setFixedSize(32, 34);
+        button->setIconSize(QSize(19, 19));
+        button->setCursor(Qt::PointingHandCursor);
+        button->setStyleSheet("QPushButton { border: none; background: transparent; border-radius: 8px; }"
+                              "QPushButton:hover, QPushButton:focus { background: palette(button); }");
+        button->setToolTip(title);
+        button->setAccessibleName(title);
+        row->addStretch(1);
+        row->addWidget(button);
+        return button;
+    };
+    auto* audio = action("radioAudioSettings", QCoreApplication::translate("ChatGui", "Sound and microphone"));
+    connect(audio, &QPushButton::clicked, this, &RadioPanel::audioSettingsRequested);
+    auto* shortcut = action("radioShortcutButton", QCoreApplication::translate("ChatGui", "PTT shortcut"));
+    connect(shortcut, &QPushButton::clicked, this, &RadioPanel::shortcutRequested);
+    row->addStretch(1);
     m_auto = new RadioAutoButton(this);
     m_auto->setObjectName(QStringLiteral("radioAutoButton"));
     m_auto->setAccessibleName(QCoreApplication::translate("ChatGui", "Automatic voice transmission"));
@@ -103,15 +247,14 @@ RadioPanel::RadioPanel(QWidget* parent) : QWidget(parent) {
         m_autoLongPressed = true; m_auto->setDown(false);
         showActivationSettings();
     });
-    m_auto->setStyleSheet("QPushButton:checked { background: palette(highlight); color: palette(highlighted-text); }");
-    row->addWidget(m_auto);
-    m_ptt = new QPushButton(QStringLiteral("PTT"), this);
-    m_ptt->setObjectName(QStringLiteral("radioPttButton"));
-    m_ptt->setAccessibleName(QCoreApplication::translate("ChatGui", "Hold to talk"));
-    m_ptt->installEventFilter(this);
-    m_ptt->setFixedSize(64, 34);
-    m_ptt->setStyleSheet("QPushButton[transmitting=\"true\"] { background: #226d38; color: white; }");
-    row->addWidget(m_ptt);
+    m_auto->setStyleSheet("QPushButton { background: transparent; padding-right: 25px; border-radius: 8px;"
+                          " border: none; font-size: 12px; color: palette(placeholder-text); }"
+                          "QPushButton:hover { background: palette(button); }");
+    row->addWidget(m_auto); row->addStretch(2);
+    m_ptt->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_ptt, &QWidget::customContextMenuRequested, this, [this] {
+        if (!m_ptt->isDown()) emit shortcutRequested();
+    });
     auto* engine = RadioAudioEngine::instance();
     connect(m_ptt, &QPushButton::pressed, this, [engine]() {
         if (engine->pttLatched()) engine->setPttLatched(false, "button-pressed");
@@ -131,7 +274,8 @@ RadioPanel::RadioPanel(QWidget* parent) : QWidget(parent) {
     updateState();
     updateDevices();
     updateDeviceIcons();
-    DEBUG_DEBUG(DEBUG_CATEGORY_RADIO, "RadioPanel: shared device menubar, native hover/arrows, speaker wave/bold green and participant colors");
+    DEBUG_DEBUG(DEBUG_CATEGORY_RADIO, "RadioPanel: round PTT=%dpx speaker row=%dpx spectrum=%d bands",
+                m_ptt->width(), qMax(m_speakerPhoto->height(), lineHeight), RadioSpectrum::Bars);
 }
 
 void RadioPanel::setMembers(MemberListModel* members) {
@@ -169,7 +313,7 @@ bool RadioPanel::eventFilter(QObject* watched, QEvent* event) {
     }
     if (watched == m_ptt && event->type() == QEvent::MouseButtonDblClick && m_ptt->isEnabled()) {
         auto* mouse = static_cast<QMouseEvent*>(event);
-        if (mouse->button() == Qt::LeftButton && m_ptt->rect().contains(mouse->pos())) {
+        if (mouse->button() == Qt::LeftButton && m_ptt->mask().contains(mouse->pos())) {
             RadioAudioEngine::instance()->setPttLatched(true, "button-double-click");
             return true;
         }
@@ -224,18 +368,15 @@ void RadioPanel::updateState() {
     m_auto->setEnabled(engine->isActive() && engine->settingsReady() && !engine->settingsBusy());
     if (!engine->isActive() && m_activationMenu) m_activationMenu->hide();
     m_ptt->setEnabled(engine->isActive() && engine->captureAvailable());
-    m_ptt->setText(engine->pttLatched() ? QStringLiteral("PTT \U0001F512") : QStringLiteral("PTT"));
+    m_ptt->setProperty("latched", engine->pttLatched());
     m_ptt->setToolTip(engine->pttLatched() ? QCoreApplication::translate("ChatGui", "PTT locked. Click to release.")
         : QCoreApplication::translate("ChatGui", "Hold to talk, or double-click to lock PTT. Click again to release. Global shortcuts also work."));
+    m_ptt->setToolTip(m_ptt->toolTip() + "\n" + QCoreApplication::translate("ChatGui", "Right-click to set the PTT shortcut."));
     m_ptt->setAccessibleName(engine->pttLatched() ? QCoreApplication::translate("ChatGui", "PTT locked. Click to release.")
                                         : QCoreApplication::translate("ChatGui", "Hold to talk"));
-    bool transmitting = engine->isTransmitting();
-    if (m_ptt->property("transmitting").toBool() != transmitting || !m_ptt->property("transmitting").isValid()) {
-        m_ptt->setProperty("transmitting", transmitting);
-        m_ptt->style()->unpolish(m_ptt);
-        m_ptt->style()->polish(m_ptt);
-        m_ptt->update();
-    }
+    const bool transmitting = engine->isTransmitting();
+    m_ptt->setProperty("transmitting", transmitting);
+    m_ptt->update();
     QString state;
     if (!engine->captureError().isEmpty()) state = engine->captureError();
     else if (!engine->settingsError().isEmpty()) state = QCoreApplication::translate("ChatGui", "Settings error");
@@ -260,24 +401,36 @@ void RadioPanel::updateState() {
 
 void RadioPanel::updateSpeakers() {
     auto* engine = RadioAudioEngine::instance();
+    QIcon portrait;
     QStringList names, styled; bool speaking = engine->isTransmitting(); int muted = 0;
     if (m_members && engine->isActive()) for (int row = 0; row < m_members->rowCount(); ++row) {
         const auto index = m_members->index(row, 0); const int flags = index.data(Qt::UserRole + 3).toInt();
         if (!index.data(MemberListModel::RadioSpeakingRole).toBool() || (flags & CHAT_MEMBER_FLAG_DELETED)) continue;
         speaking = true;
+        if (names.isEmpty()) portrait = index.data(Qt::DecorationRole).value<QIcon>();
         const bool silent = flags & CHAT_MEMBER_FLAG_RADIO_MUTED; muted += silent;
         const QString name = index.data(Qt::DisplayRole).toString(); names.append(name);
         styled.append(QStringLiteral("<span style=\"color:%1; font-weight:600\">%2</span>")
             .arg(silent ? QStringLiteral("#EF5350") : QStringLiteral("#4CAF50"), name.toHtmlEscaped()));
     }
     QString text = styled.join(QStringLiteral(", ")), hint = names.join(QStringLiteral(", "));
+    if (names.size() == 1 && !muted) text = QStringLiteral("<b>%1</b>").arg(names.first().toHtmlEscaped());
     if (!m_state.isEmpty()) {
         if (!text.isEmpty()) { text += QStringLiteral(" · "); hint += QStringLiteral(" · "); }
         text += m_state.toHtmlEscaped(); hint += engine->settingsError().isEmpty() ? m_state : engine->settingsError();
     }
+    const bool single = names.size() == 1 && !portrait.isNull();
+    if (single) m_speakerPhoto->setPixmap(portrait.pixmap(36, 36));
+    m_speakerPhoto->setVisible(single);
+    const bool spectrum = engine->isTransmitting() || names.size() > muted;
+    m_speakingMark->setVisible(spectrum);
+    const bool idle = text.isEmpty() && !spectrum;
+    if (idle) text = QCoreApplication::translate("ChatGui", "Waiting for speech…");
     if (m_status->text() != text || m_status->accessibleName() != hint || m_speaking != speaking) {
-        DEBUG_DEBUG(DEBUG_CATEGORY_RADIO, "RadioPanel: speaker indicator active=%d names=%d muted=%d status=%d",
-            speaking, int(names.size()), muted, !m_state.isEmpty());
+        DEBUG_DEBUG(DEBUG_CATEGORY_RADIO, "RadioPanel: speaker indicator active=%d names=%d muted=%d status=%d idle=%d spectrum=%d",
+                    speaking, int(names.size()), muted, !m_state.isEmpty(), idle, spectrum);
+        m_status->setAlignment(idle ? Qt::AlignCenter : Qt::AlignLeft | Qt::AlignVCenter);
+        m_status->setForegroundRole(idle ? QPalette::PlaceholderText : QPalette::WindowText);
         m_status->setText(text);
         m_status->setToolTip(hint.isEmpty() ? QString() :
             QStringLiteral("<qt>%1</qt>").arg(hint.toHtmlEscaped().replace('\n', QStringLiteral("<br>"))));
@@ -287,9 +440,18 @@ void RadioPanel::updateSpeakers() {
 }
 
 void RadioPanel::updateDeviceIcons() {
-    const QColor color = palette().color(QPalette::ButtonText);
-    m_input->menuAction()->setIcon(outlineIcon(microphoneOutline(), color, 24));
-    m_output->menuAction()->setIcon(outputIcon(m_speaking ? QColor("#4CAF50") : color, m_speaking));
+    const auto live = ChatStyle::live(palette());
+    const auto ink = palette().color(QPalette::PlaceholderText);
+    auto* off = findChild<QPushButton*>("radioListening");
+    findChild<QLabel*>("radioMark")->setPixmap(ChatStyle::icon(ChatStyle::Radio, live, 22).pixmap(22, 22));
+    off->setText(QCoreApplication::translate("ChatGui", m_speaking ? "On air" : "Listening"));
+    off->setIcon(ChatStyle::icon(ChatStyle::ToggleOn, live, 28));
+    off->setStyleSheet(QStringLiteral("QPushButton { color: %1; padding: 0 2px; border: none; border-radius: 8px; font-size: 12px; }"
+                                      "QPushButton:hover { background: palette(button); }").arg(live.name()));
+    findChild<QPushButton*>("radioAudioSettings")->setIcon(ChatStyle::icon(ChatStyle::Adjust, ink, 19));
+    findChild<QPushButton*>("radioShortcutButton")->setIcon(ChatStyle::icon(ChatStyle::Keyboard, ink, 19));
+    m_input->menuAction()->setIcon(ChatStyle::icon(ChatStyle::Mic, ink, 19));
+    m_output->menuAction()->setIcon(ChatStyle::icon(ChatStyle::Sound, m_speaking ? live : ink, 19));
 }
 
 void RadioPanel::changeEvent(QEvent* event) {

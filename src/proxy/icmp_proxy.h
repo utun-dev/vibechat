@@ -67,9 +67,11 @@ struct icmp_proxy_ctx {
 // inst/ua живут до destroy. 0 = контекст и binding готовы, <0 = ошибка без публикации нового контекста.
 // Контекстом владеет instance; TCP client/server его не уничтожают. Raw socket здесь не создаётся.
 int icmp_proxy_init(struct UTUN_INSTANCE* inst, struct UASYNC* ua);
+
 // Запустить raw exit существующего контекста. 0 = готов (включая явный test_loopback), <0 = -errno.
 // Отказ сохраняет клиентскую сторону и прежнее состояние; политику отсутствия прав выбирает instance.
 int icmp_proxy_enable_exit(struct UTUN_INSTANCE* inst);
+
 // Снять binding, отменить таймер, закрыть raw socket, удалить pending и обнулить inst->icmp_proxy; NULL допустим.
 void icmp_proxy_destroy(struct UTUN_INSTANCE* inst);
 

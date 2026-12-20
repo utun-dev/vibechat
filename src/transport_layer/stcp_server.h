@@ -29,8 +29,10 @@ struct stcp_server *stcp_server_create(struct UASYNC *ua, uint16_t port,
                                         stcp_connect_cb connect_cb, void *arg,
                                         stcp_close_cb close_cb, void *close_arg,
                                         int family);
+
 // Фактический TCP-порт слушателя (port=0 при create выбирает ОС); 0 при ошибке.
 uint16_t stcp_server_get_port(const struct stcp_server *srv);
+
 /* Закрыть listener и все принятые conn с их close callbacks; освободить srv. NULL допустим. */
 void stcp_server_destroy(struct stcp_server *srv);
 

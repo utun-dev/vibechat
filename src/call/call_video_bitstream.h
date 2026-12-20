@@ -18,9 +18,11 @@ struct call_video_bitstream {
 /* codec=1/2, data — полный KEY envelope размером 9..CALL_VIDEO_MAX_FRAME.
  * 0 — заполнен out, -1 — отказ с логом; out на ошибке не меняется, data заимствован на время вызова. */
 int call_video_inspect_key(int codec, const uint8_t *data, size_t length, struct call_video_bitstream *out);
+
 /* Inspect + сравнение геометрии/profile и actual level <= format.level; 0/-1.
  * AVC CB принимается и в Baseline envelope. Сам format предварительно валидирует владелец. */
 int call_video_check_key(const struct call_video_format *format, const uint8_t *data, size_t length);
+
 /* KEY-проба 1280x720 либо 1920x1080, включая обратную ориентацию, fps=30 либо 60.
  * Буфер 8192 байт достаточен; возвращает размер или -1 с диагностикой. */
 int call_video_probe_key(int codec, int profile, unsigned width, unsigned height, unsigned fps, uint8_t *out, size_t capacity);

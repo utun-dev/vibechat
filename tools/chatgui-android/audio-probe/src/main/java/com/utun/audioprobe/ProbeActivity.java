@@ -66,6 +66,8 @@ public final class ProbeActivity extends Activity {
             audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
             int min = AudioRecord.getMinBufferSize(48000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             if (min <= 0) throw new IllegalStateException("record minimum=" + min);
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                throw new SecurityException("RECORD_AUDIO revoked before capture");
             record = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 48000,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min * 2, 3840));
             if (record.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("record not initialized");

@@ -1,32 +1,18 @@
 #include <QCoreApplication>
 #include "chatview.h"
+#include <QTimer>
+#include "chat_icons.h"
 #include "messagedelegate.h"
 #include "message_text.h"
 #include "emoji.h"
 #include "debug_ui.h"
 #include <QPainter>
+#include <QPaintEvent>
 #include <QClipboard>
 #include <QApplication>
 #include <QMouseEvent>
 #include <QKeyEvent>
 #include <QScrollBar>
-#include <QStyleOptionSlider>
-
-/* Перерисовываем светлее только ползунок; дорожку и стрелки рисует стандартный стиль. */
-class HistoryScrollBar : public QScrollBar {
-public:
-    using QScrollBar::QScrollBar;
-protected:
-    void paintEvent(QPaintEvent* event) override {
-        QScrollBar::paintEvent(event);
-        QStyleOptionSlider option; initStyleOption(&option);
-        option.subControls = QStyle::SC_ScrollBarSlider;
-        option.palette.setColor(QPalette::Button, palette().window().color().lightness() < 128 ? QColor("#606060") : QColor("#a0a0a0"));
-        QPainter painter(this);
-        painter.setClipRect(style()->subControlRect(QStyle::CC_ScrollBar, &option, QStyle::SC_ScrollBarSlider, this));
-        style()->drawComplexControl(QStyle::CC_ScrollBar, &option, &painter, this);
-    }
-};
 
 // Текст и реакции сообщения используют общий набор анимированных значков.
 static QSet<QString> animatedEmojiPaths(const QModelIndex &index) {
@@ -49,26 +35,22 @@ ChatView::ChatView(QWidget *parent)
     : QListView(parent)
 {
     setMouseTracking(true);
-    setVerticalScrollBar(new HistoryScrollBar(Qt::Vertical, this));
-    GUI_DEBUG("history scrollbar: native style with theme-aware contrasting thumb");
+    verticalScrollBar()->setStyleSheet(
+        "QScrollBar:vertical { width: 10px; background: palette(base); margin: 0; border: none; }"
+        "QScrollBar::handle:vertical { margin: 1px 2px; min-height: 28px; border-radius: 3px; background: palette(mid); }"
+        "QScrollBar::handle:vertical:hover, QScrollBar::handle:vertical:pressed { background: palette(placeholder-text); }"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }");
+    GUI_DEBUG("ChatView: 10px history scrollbar, palette-aware jump to latest message");
 
-    m_scrollDownBtn = new QPushButton(QStringLiteral("\u25BC"), this);
-    m_scrollDownBtn->setFixedSize(36, 36);
+    m_scrollDownBtn = new QPushButton(ChatStyle::icon(ChatStyle::Down, palette().link().color(), 22), QString(), this);
+    m_scrollDownBtn->setIconSize(QSize(22, 22)); m_scrollDownBtn->setFixedSize(36, 36);
     m_scrollDownBtn->setCursor(Qt::PointingHandCursor);
     m_scrollDownBtn->setStyleSheet(
-        "QPushButton {"
-        "  background: rgba(60,60,60,180);"
-        "  color: #ffffff;"
-        "  border: none;"
-        "  border-radius: 18px;"
-        "  font-size: 16px;"
-        "}"
-        "QPushButton:hover {"
-        "  background: rgba(90,90,90,220);"
-        "}"
-    );
+        "QPushButton { background: palette(button); border: 1px solid palette(mid); border-radius: 18px; }"
+        "QPushButton:hover, QPushButton:focus { background: palette(light); border-color: palette(link); }");
     m_scrollDownBtn->setToolTip(QCoreApplication::translate("ChatGui", "Scroll to bottom"));
-    m_scrollDownBtn->setVisible(false);
+    m_scrollDownBtn->setAccessibleName(m_scrollDownBtn->toolTip()); m_scrollDownBtn->setVisible(false);
 
     connect(m_scrollDownBtn, &QPushButton::clicked, this, [this]() {
         emit latestRequested();
@@ -80,13 +62,18 @@ ChatView::ChatView(QWidget *parent)
     m_scrollDownBtn->raise();
 }
 
+void ChatView::changeEvent(QEvent* event) {
+    QListView::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange && m_scrollDownBtn)
+        m_scrollDownBtn->setIcon(ChatStyle::icon(ChatStyle::Down, palette().link().color(), 22));
+}
+
 void ChatView::setBackgroundImage(const QString &path) {
     if (!m_background.load(path)) {
         GUI_WARN("ChatView: failed to load background path=%s", qPrintable(path));
         return;
     }
-    { QPainter painter(&m_background); painter.fillRect(m_background.rect(), QColor(0, 0, 0, 64)); }
-    GUI_DEBUG("ChatView: background loaded path=%s size=%dx%d black_overlay=64/255",
+    GUI_DEBUG("ChatView: background loaded path=%s size=%dx%d palette overlay",
               qPrintable(path), m_background.width(), m_background.height());
     viewport()->update();
 }
@@ -107,14 +94,30 @@ void ChatView::scrollContentsBy(int dx, int dy) {
     viewport()->update();
 }
 
+void ChatView::animateMedia(const QRect& rect) const {
+    if (!viewport()->isVisible() || !rect.intersects(viewport()->rect())) return;
+    if (m_mediaFrame.isEmpty()) {
+        QTimer::singleShot(33, this, [this] {
+            QRegion frame;
+            frame.swap(m_mediaFrame);
+            viewport()->update(frame);
+        });
+    }
+    m_mediaFrame += rect;
+}
+
 void ChatView::paintEvent(QPaintEvent *event) {
     {
         QPainter p(viewport());
-        if (!m_background.isNull() && palette().window().color().lightness() < 128)
+        p.fillRect(viewport()->rect(), palette().base());
+        if (!m_background.isNull()) {
+            p.setOpacity(palette().window().color().lightness() < 128 ? 0.1 : 0.035);
             p.drawTiledPixmap(viewport()->rect(), m_background);
-        else p.fillRect(viewport()->rect(), palette().base());
+        }
     }
     QListView::paintEvent(event);
+    // Делегат уже запланировал следующий кадр видимых медиа. На таком кадре набор видимых эмодзи не меняется.
+    if (!m_mediaFrame.isEmpty() && event->region().subtracted(m_mediaFrame).isEmpty()) return;
     QSet<QString> visible;
     if (model()) {
         const QRect area = viewport()->rect();
@@ -328,7 +331,7 @@ void ChatView::updateScrollDownBtn() {
     QScrollBar* sb = verticalScrollBar();
     bool atBottom = sb && (sb->value() >= sb->maximum());
     m_scrollDownBtn->setVisible(m_historicalWindow || !atBottom);
-    if (!atBottom) {
+    if (m_historicalWindow || !atBottom) {
         QRect vr = viewport()->geometry();
         m_scrollDownBtn->move(vr.right() - 44, vr.bottom() - 44);
         m_scrollDownBtn->raise();

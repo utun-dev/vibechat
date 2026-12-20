@@ -34,14 +34,14 @@ static int test_phase = 0;
 static void* test_timeout_id = NULL;
 
 static int recv_count[5];
-static uint8_t recv_data[5][256];
+static uint8_t recv_data[5][BROADCAST_MAX_DATA];
 static uint16_t recv_data_len[5];
 
 static void broadcast_cb(const uint8_t* uuid, const uint8_t* data, uint16_t data_len, void* arg) {
     (void)uuid;
     int idx = (int)(intptr_t)arg;
     recv_count[idx]++;
-    if (data_len <= 256) { recv_data_len[idx] = data_len; memcpy(recv_data[idx], data, data_len); }
+    if (data_len <= sizeof(recv_data[idx])) { recv_data_len[idx] = data_len; memcpy(recv_data[idx], data, data_len); }
 }
 
 static void test_timeout_cb(void* arg) {
@@ -258,6 +258,18 @@ int main(void) {
     wait_recv("broadcast2 received", 0, 2, 5000);
     for (int i = 1; i < 5; i++) ASSERT(recv_count[i] == 2, "wrong recv2 count");
     DEBUG_INFO(DEBUG_CATEGORY_BGP, "Phase 3 PASSED: all 4 nodes received second broadcast, no dups");
+
+    /* Максимальная кодограмма проходит фрагментацию и несколько ретрансляций. */
+    uint8_t payload[BROADCAST_MAX_DATA];
+    for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)(i ^ (i >> 8));
+    ASSERT(!broadcast_send(topo_groups_get_default(inst[0]->topo_groups), payload, sizeof(payload)), "max broadcast send");
+    ASSERT(wait_recv("max broadcast received", 0, 3, 5000), "max broadcast timeout");
+    for (int i = 1; i < 5; i++) {
+        ASSERT(recv_data_len[i] == sizeof(payload), "max broadcast length");
+        ASSERT(!memcmp(recv_data[i], payload, sizeof(payload)), "max broadcast contents");
+    }
+    ASSERT(!recv_count[0], "broadcast echoed to sender");
+    puts("PASS broadcast 4096 bytes across five nodes");
 
     test_phase = 1;
 

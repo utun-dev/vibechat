@@ -49,10 +49,12 @@ struct chat_sync_join_prepared {
  * db нужен парсеру. SQLITE_OK при успехе, SQLITE_AUTH при неверных ключах/подписи, иначе код ошибки. */
 int chat_sync_join_description_check(sqlite3* db, const char* channel, const char* json, const uint8_t owner[32],
     const uint8_t keys[64], const uint8_t signature[64]);
+
 /* Worker/caller WRITE: проверить INFO_RESP, атомарно сохранить описание, запись A и индекс,
  * подготовить admission/runtime и подписать собственный JOIN_REQUEST. Без instance/сети/BEGIN/COMMIT.
  * SQLITE_OK/положительная причина. out обнулить до вызова; admission discard нужен также при ошибке. */
 int chat_sync_join_accept_write(sqlite3* db, struct chat_sync_join_input* input, struct chat_sync_join_prepared* out);
+
 /* Worker/READ: соответствует ли сохранённый JOIN ожидаемому pending attempt; отсутствие даёт OK/matches=0.
  * channel/node/signature — frozen подтверждённые входы; положительная SQLite-причина при отказе. */
 int chat_sync_join_matches_read(sqlite3* db, const char* channel, const uint8_t peer_x[32],

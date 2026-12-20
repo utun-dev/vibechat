@@ -26,7 +26,7 @@ import com.google.zxing.common.BitMatrix
 import com.utun.chat.data.InviteCandidate
 import com.utun.chat.data.LogManager
 import com.utun.chat.data.LocalDiscovery
-import com.utun.chat.data.NativeLib
+import com.utun.chat.data.LocalDevice
 
 @Composable
 private fun candidateLabel(c: InviteCandidate): String =
@@ -38,7 +38,7 @@ private fun candidateLabel(c: InviteCandidate): String =
 
 /** Показ зарегистрированной ссылки/QR и отправка её устройству в LAN; генерацией и корреляцией link/pending владеет caller.
  * Первый candidate — визуальный fallback; явный выбор вызывает onSelectNode, начальный запрос делает caller.
- * При открытии запрашивает LAN-снимок и снимает только прежний терминальный результат; активная отправка переживает закрытие.
+ * При открытии снимает только прежний терминальный результат; активная отправка переживает закрытие.
  * Результат LAN относится к сохранённому адресату, не означает JOIN. Состояние копирования сбрасывается при смене ссылки.
  * Ошибки QR оставляют текст/копирование доступными; ошибки clipboard показываются в диалоге. Содержимое ссылки не логируется. */
 @Composable
@@ -47,31 +47,33 @@ fun InviteLinkDialog(
     link: String?,
     pending: Boolean,
     errorRes: Int,
-    onSelectNode: (String) -> Unit,
+    selectedNodeId: String?,
+    askToAllowSockets: Boolean,
+    restarting: Boolean,
+    rediscovering: Boolean,
+    onAllowSockets: (Boolean) -> Unit,
+    onSelectNode: (String?) -> Unit,
+    onSend: (LocalDevice) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     var copied by remember(link) { mutableStateOf(false) }
     var copyFailed by remember(link) { mutableStateOf(false) }
-    var selectedNodeId by remember { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
     val devices by LocalDiscovery.devices.collectAsState()
     val delivery by LocalDiscovery.delivery.collectAsState()
     var selectedDevice by remember { mutableStateOf<String?>(null) }
     var devicesOpen by remember { mutableStateOf(false) }
     val device = devices.firstOrNull { it.address == selectedDevice } ?: devices.firstOrNull()
-    LaunchedEffect(Unit) {
-        LocalDiscovery.clearDelivery()
-        try {
-            if (!NativeLib.requestLocalDevices()) LogManager.addLog("WARN", "INVITE", "LAN device snapshot request rejected")
-        } catch (error: Exception) {
-            LogManager.addLog("ERROR", "INVITE", "LAN device snapshot request failed: ${error.javaClass.simpleName}")
-        }
-    }
-
-    val effectiveSelected = remember(candidates, selectedNodeId) {
-        candidates.firstOrNull { it.address == selectedNodeId } ?: candidates.firstOrNull()
-    }
+    LaunchedEffect(Unit) { LocalDiscovery.clearDelivery() }
+    val effectiveSelected = candidates.firstOrNull { !it.isAuto && it.address == selectedNodeId } ?: candidates.firstOrNull()
+    if (askToAllowSockets) AlertDialog(
+        onDismissRequest = { onAllowSockets(false) },
+        title = { Text(stringResource(R.string.invite_link)) },
+        text = { Text(stringResource(R.string.invite_allow_sockets)) },
+        confirmButton = { TextButton(onClick = { onAllowSockets(true) }) { Text(stringResource(android.R.string.yes)) } },
+        dismissButton = { TextButton(onClick = { onAllowSockets(false) }) { Text(stringResource(R.string.cancel)) } }
+    )
     val qrBitmap = remember(link) { link?.let { generateQRCode(it) } }
 
     AlertDialog(
@@ -85,7 +87,7 @@ fun InviteLinkDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(stringResource(R.string.invite_connect_via))
                     Box(modifier = Modifier.weight(1f)) {
-                        OutlinedButton(onClick = { menuOpen = true }, modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(enabled = !restarting, onClick = { menuOpen = true }, modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 effectiveSelected?.let { candidateLabel(it) } ?: stringResource(R.string.select_node),
                                 maxLines = 1, overflow = TextOverflow.Ellipsis
@@ -97,11 +99,8 @@ fun InviteLinkDialog(
                                     text = { Text(candidateLabel(c)) },
                                     onClick = {
                                         menuOpen = false
-                                        if (selectedNodeId != c.address) {
-                                            selectedNodeId = c.address
-                                            copied = false
-                                            onSelectNode(c.address)
-                                        }
+                                        val manual = c.address.takeUnless { c.isAuto }
+                                        if (selectedNodeId != manual || link == null) onSelectNode(manual)
                                     }
                                 )
                             }
@@ -129,7 +128,7 @@ fun InviteLinkDialog(
                     Spacer(Modifier.height(8.dp))
                     Text(stringResource(R.string.local_invite_devices), style = MaterialTheme.typography.bodyMedium)
                     Box {
-                        OutlinedButton(onClick = { devicesOpen = true }) { Text(device?.label.orEmpty(), maxLines = 1) }
+                        OutlinedButton(enabled = !pending && !rediscovering, onClick = { devicesOpen = true }) { Text(device?.label.orEmpty(), maxLines = 1) }
                         DropdownMenu(expanded = devicesOpen, onDismissRequest = { devicesOpen = false }) {
                             devices.forEach { item ->
                                 DropdownMenuItem(text = { Text(item.label) }, onClick = {
@@ -138,10 +137,11 @@ fun InviteLinkDialog(
                             }
                         }
                     }
-                    Button(enabled = link != null && !pending && device != null && delivery?.pending != true, onClick = {
-                        if (device != null && link != null) LocalDiscovery.send(device, link)
+                    Button(enabled = link != null && !pending && !rediscovering && device != null && delivery?.pending != true, onClick = {
+                        if (device != null) onSend(device)
                     }) { Text(stringResource(R.string.local_invite_send)) }
                 }
+                if (rediscovering) Text(stringResource(R.string.local_invite_sending))
                 delivery?.let { status ->
                     val text = stringResource(when {
                         status.pending -> R.string.local_invite_sending

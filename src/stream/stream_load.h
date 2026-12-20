@@ -45,12 +45,16 @@ struct stream_load {
 
 /* Обнулить накопители/историю, установить начальное время и revision1. Контекст обязателен. */
 void stream_load_init(struct stream_load *load, uint64_t now_ms);
+
 /* Добавить ненулевые packets/bytes в A/Q; OK/ERR_ARGUMENT, при переполнении ничего не меняется. */
 int stream_load_add(struct stream_load *load, uint64_t packets, uint64_t bytes);
+
 /* Убрать учтённые packets/bytes из Q: sent!=0 увеличивает D, иначе X. OK/ERR_STATE; отказ атомарен. */
 int stream_load_remove(struct stream_load *load, uint64_t packets, uint64_t bytes, int sent);
+
 /* После изменения состава выдач поднять revision, сбросить кандидата pressure и growth_rate, не накопители. */
 void stream_load_changed(struct stream_load *load);
+
 /* now_ms>=предыдущей границы; oldest_age_ms вычисляет владелец. Всегда обновляет live Q/pressure и копирует snapshot.
  * OK — записан новый интервал>=200мс; WAIT — ещё рано, прежние rates и актуальный Q всё равно возвращены.
  * ERR_ARGUMENT не меняет load/snapshot. Флаг confirmed требует непрерывного pressure>=500мс. */

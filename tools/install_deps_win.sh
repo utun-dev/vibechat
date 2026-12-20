@@ -29,7 +29,7 @@ else
 fi
 ucrt_packages=(gcc pkgconf openssl ffmpeg)
 if [[ "$GUI" = 1 ]]; then
-    ucrt_packages+=(cmake ninja zlib qt6-base qt6-tools qt6-translations qt6-imageformats qt6-multimedia syntax-highlighting)
+    ucrt_packages+=(cmake ninja zlib qt6-base qt6-tools qt6-translations qt6-imageformats qt6-multimedia syntax-highlighting libusb libjpeg-turbo onnxruntime)
 fi
 for name in "${ucrt_packages[@]}"; do
     required+=("mingw-w64-ucrt-x86_64-$name")
@@ -65,6 +65,9 @@ for name in "${missing[@]}"; do
         qt6-translations) purpose='переводы стандартных элементов Qt' ;;
         qt6-imageformats) purpose='поддержка изображений, включая WebP' ;;
         qt6-multimedia) purpose='камера, захват экрана и воспроизведение медиа' ;;
+        libusb) purpose='прямой изохронный доступ к UVC-камере через WinUSB' ;;
+        libjpeg-turbo) purpose='декодирование MJPEG по мере поступления USB-пакетов' ;;
+        onnxruntime) purpose='модель Silero VAD для звукового тракта VibeChat' ;;
         syntax-highlighting) purpose='подсветка исходного кода в сообщениях' ;;
         *) purpose='дополнительный пакет сборочного окружения' ;;
     esac

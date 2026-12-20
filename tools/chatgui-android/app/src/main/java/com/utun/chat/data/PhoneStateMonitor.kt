@@ -173,6 +173,15 @@ object PhoneStateMonitor {
     }
 
     private fun publish(state: Int) {
+        val next = when {
+            state != 2 -> AudioPath.PhoneUse.FREE
+            watches.values.any { it.state == TelephonyManager.CALL_STATE_OFFHOOK } -> AudioPath.PhoneUse.TALKING
+            else -> AudioPath.PhoneUse.RINGING
+        }
+        if (next != AudioPath.phone) {
+            LogManager.addLog("INFO", "PhoneState", "Phone audio ${AudioPath.phone} -> $next")
+            AudioPath.phone = next
+        }
         if (lastState != state) LogManager.addLog("INFO", "PhoneState", "State=$state enabled=$enabled subscriptions=${activeIds.size}")
         lastState = state // Только для диагностики: повторный publish всё равно отправляет актуальное состояние.
         if (!NativeLib.isReady()) {

@@ -18,7 +18,7 @@
 #include <openssl/sha.h>
 #include <string.h>
 
-enum { FAULT_NONE, FAULT_KEY, FAULT_CTX, FAULT_INIT, FAULT_VERIFY, FAULT_ID };
+enum { FAULT_NONE, FAULT_VERIFY, FAULT_ID };
 static int crypto_fault, crypto_at, crypto_calls, realloc_at, realloc_calls;
 static const char *prepare_fault, *bind_fault, *step_fault, *finalize_fault, *exec_fault;
 static int step_at, step_calls;
@@ -27,19 +27,9 @@ static int crypto_fails(int kind) {
     return crypto_fault == kind && ++crypto_calls == crypto_at;
 }
 
-extern EVP_PKEY* __real_EVP_PKEY_new_raw_public_key(int, ENGINE*, const unsigned char*, size_t);
-EVP_PKEY* __wrap_EVP_PKEY_new_raw_public_key(int type, ENGINE* engine, const unsigned char* key, size_t len) {
-    return crypto_fails(FAULT_KEY) ? NULL : __real_EVP_PKEY_new_raw_public_key(type, engine, key, len);
-}
-extern EVP_MD_CTX* __real_EVP_MD_CTX_new(void);
-EVP_MD_CTX* __wrap_EVP_MD_CTX_new(void) { return crypto_fails(FAULT_CTX) ? NULL : __real_EVP_MD_CTX_new(); }
-extern int __real_EVP_DigestVerifyInit(EVP_MD_CTX*, EVP_PKEY_CTX**, const EVP_MD*, ENGINE*, EVP_PKEY*);
-int __wrap_EVP_DigestVerifyInit(EVP_MD_CTX* ctx, EVP_PKEY_CTX** key_ctx, const EVP_MD* md, ENGINE* engine, EVP_PKEY* key) {
-    return crypto_fails(FAULT_INIT) ? 0 : __real_EVP_DigestVerifyInit(ctx, key_ctx, md, engine, key);
-}
-extern int __real_EVP_DigestVerify(EVP_MD_CTX*, const unsigned char*, size_t, const unsigned char*, size_t);
-int __wrap_EVP_DigestVerify(EVP_MD_CTX* ctx, const unsigned char* sig, size_t size, const unsigned char* msg, size_t len) {
-    return crypto_fails(FAULT_VERIFY) ? -1 : __real_EVP_DigestVerify(ctx, sig, size, msg, len);
+extern sc_status_t __real_sc_ed25519_verify(const uint8_t key[32], const uint8_t* msg, size_t len, const uint8_t sig[64]);
+sc_status_t __wrap_sc_ed25519_verify(const uint8_t key[32], const uint8_t* msg, size_t len, const uint8_t sig[64]) {
+    return crypto_fails(FAULT_VERIFY) ? SC_ERR_CRYPTO : __real_sc_ed25519_verify(key, msg, len, sig);
 }
 extern unsigned char* __real_SHA256(const unsigned char*, size_t, unsigned char*);
 unsigned char* __wrap_SHA256(const unsigned char* data, size_t len, unsigned char* hash) {
@@ -153,7 +143,8 @@ static void purge_root(struct purge_fixture* f, uint8_t out[32]) {
 }
 
 /* Callback видит целый commit и может удалить себя, соседа и вызвать очистку повторно. */
-static void purge_event(const uint8_t ed[32], const char* channel, void* arg) {
+static void purge_event(const uint8_t ed[32], const char* channel, enum member_change change, void* arg) {
+    assert(change == MEMBER_CHANGE_COMMIT);
     (void)ed;
     struct purge_fixture* f = arg;
     assert(!strcmp(channel, PURGE_GROUP) && sqlite3_get_autocommit(f->cc.db));
@@ -214,24 +205,22 @@ static void test_purge_transactions(struct UASYNC* ua) {
 
 static void test_purge_crypto(struct UASYNC* ua) {
     for (int join_only = 0; join_only < 2; join_only++) {
-        for (int kind = FAULT_KEY; kind <= FAULT_VERIFY; kind++) {
-            for (int at = 1; at <= 3; at++) {
-                struct purge_fixture f; purge_setup(&f, ua, join_only);
-                purge_bad(&f, 123);
-                uint8_t before[32]; purge_root(&f, before);
-                assert(member_sync_add_props_cbk(&f.inst, purge_event, &f) == 0);
-                crypto_fault = kind; crypto_at = at;
-                expect_purge_error(&f, before, 2);
-                assert(member_sync_verify_and_purge(&f.inst, PURGE_GROUP) == 1 && f.events == 1);
-                purge_destroy(&f);
-            }
+        for (int at = 1; at <= 3; at++) {
+            struct purge_fixture f; purge_setup(&f, ua, join_only);
+            purge_bad(&f, 123);
+            uint8_t before[32]; purge_root(&f, before);
+            assert(member_sync_add_props_cbk(&f.inst, purge_event, &f) == 0);
+            crypto_fault = FAULT_VERIFY; crypto_at = at;
+            expect_purge_error(&f, before, 2);
+            assert(member_sync_verify_and_purge(&f.inst, PURGE_GROUP) == 1 && f.events == 1);
+            purge_destroy(&f);
         }
     }
     struct purge_fixture f; purge_setup(&f, ua, 0);
     uint8_t before[32]; purge_root(&f, before);
     crypto_fault = FAULT_ID; crypto_at = 1;
     expect_purge_error(&f, before, 1); purge_destroy(&f);
-    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "PASS purge: 24 crypto allocation/init/internal failures across join/update/owner/tree; identity hash error");
+    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "PASS purge: verification failures across join/update/owner/tree and identity hash error");
 }
 
 static void test_purge_dependencies(struct UASYNC* ua) {
@@ -355,7 +344,7 @@ static void test_purge_invalid_records(struct UASYNC* ua) {
 static void test_author_errors(struct UASYNC* ua) {
     struct purge_fixture f; purge_setup(&f, ua, 1); uint8_t key[32];
     assert(member_sync_author_key(f.inst.topo_sqlite_db, PURGE_GROUP, f.member.node_id, key) == MS_AUTHOR_ACTIVE);
-    for (int kind = FAULT_KEY; kind <= FAULT_ID; kind++) {
+    for (int kind = FAULT_VERIFY; kind <= FAULT_ID; kind++) {
         int stages = kind == FAULT_ID ? 1 : 2;
         for (int at = 1; at <= stages; at++) {
             memset(key, 0xa5, sizeof(key)); crypto_fault = kind; crypto_at = at; crypto_calls = 0;

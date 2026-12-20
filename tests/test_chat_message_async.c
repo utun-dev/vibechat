@@ -2,6 +2,7 @@
 #include "../src/utun_instance.h"
 #include "../src/chat/chat_core_priv.h"
 #include "../src/chat/chat_event.h"
+#include "../src/chat/chat_media.h"
 #include "../src/chat/chat_sync.h"
 #include "../src/chat/chat_poll.h"
 #include "../src/chat/chat_channel.h"
@@ -38,11 +39,11 @@ static void (*manual_done)(void*, int);
 static void* manual_arg;
 static char manual_path[MEDIA_PATH_MAX];
 int __real_media_download_start(struct UTUN_INSTANCE*, uint64_t, const struct media_index_result*, const char*, const char*,
-    const uint8_t*, void (*)(void*,int), void*, void (*)(void*,int,int), void*);
+    const uint8_t*, void (*)(void*,int), void*, void (*)(void*,int,int), void*, uint64_t order);
 int __wrap_media_download_start(struct UTUN_INSTANCE* inst, uint64_t group, const struct media_index_result* result,
     const char* path, const char* base, const uint8_t author[32], void (*done)(void*,int), void* arg,
-    void (*progress)(void*,int,int), void* progress_arg) {
-    if (!capture_download) return __real_media_download_start(inst, group, result, path, base, author, done, arg, progress, progress_arg);
+    void (*progress)(void*,int,int), void* progress_arg, uint64_t order) {
+    if (!capture_download) return __real_media_download_start(inst, group, result, path, base, author, done, arg, progress, progress_arg, order);
     assert(!manual_done && result->num_blocks == 1 && result->file_size == 17 && group && author && progress && progress_arg == arg);
     capture_download = 0; manual_done = done; manual_arg = arg; snprintf(manual_path, sizeof(manual_path), "%s", path); return 0;
 }
@@ -270,6 +271,14 @@ static int manual_probe(sqlite3* db, void* data) {
     assert(!sqlite3_prepare_v2(db, sql, -1, &st, NULL) && sqlite3_step(st) == SQLITE_ROW && sqlite3_column_bytes(st, 0) == 32);
     memcpy(probe->message, sqlite3_column_blob(st, 0), 32); int rc = sqlite3_finalize(st); return rc ? rc : attrs_probe_work(db, probe);
 }
+static void media_snapshot(void* arg, uint64_t id, const struct chat_media_snapshot* s) {
+    unsigned* states = arg;
+    DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "Manual request test id=%llu state=%s path=%s", (unsigned long long)id,
+        chat_media_state_name(s->state), s->path);
+    assert((s->state == CHAT_MEDIA_READY) == (*s->path != 0));
+    *states |= 1u << s->state;
+}
+
 struct media_recovery_fixture {
     const char* channel;
     const char* base;
@@ -336,17 +345,27 @@ static void media_case(struct UTUN_INSTANCE* inst, const char* channel, const ch
     struct media_recovery_fixture recovery = {.channel=channel, .base=chat_core_media_base(inst)};
     db_async_submit(inst->db_worker, "unindex media", DB_ASYNC_WRITE, unindex_media, &recovery, probe_done); drain(inst);
     FILE* wrong = fopen(recovery.path, "wb"); assert(wrong && fwrite("wrong worker body", 1, 17, wrong) == 17 && !fclose(wrong));
+    struct chat_media_ref ref = {0};
+    strcpy(ref.space, manual.channel); memcpy(ref.message, manual.message, 32);
+    unsigned states = 0;
+    struct chat_media_listener listener = {1, media_snapshot, &states};
+    assert(!chat_media_subscribe(inst, &ref, 0, listener));
     unsigned events = download_events; capture_download = 1;
     chat_core_attachment_download(inst, channel, manual.id);
     for (unsigned poll = 0; poll < 500 && !manual_done; poll++) uasync_poll(inst->ua, 1);
     assert(!capture_download && manual_done && download_events == events && !strcmp(manual_path, recovery.path));
     void (*complete)(void*,int) = manual_done; void* complete_arg = manual_arg; manual_done = NULL; manual_arg = NULL;
     complete(complete_arg, -1); assert(download_events == events); drain(inst); assert(download_events == ++events);
+    for (unsigned poll = 0; poll < 500 && !(states & (1u << CHAT_MEDIA_FAILED)); poll++) uasync_poll(inst->ua, 1);
+    assert(states & (1u << CHAT_MEDIA_FAILED));
     assert(!file_io_publish(target, recovery.path));
-    capture_download = 1;
-    chat_core_attachment_download(inst, channel, manual.id);
+    states = 0; capture_download = 1;
+    assert(!chat_media_download(inst, &ref, (struct chat_media_listener){2, media_snapshot, &states}));
     for (unsigned poll = 0; poll < 500 && download_events == events; poll++) uasync_poll(inst->ua, 1);
     assert(capture_download && !manual_done && download_events == events + 1);
+    for (unsigned poll = 0; poll < 500 && !(states & (1u << CHAT_MEDIA_READY)); poll++) uasync_poll(inst->ua, 1);
+    assert((states & (1u << CHAT_MEDIA_READY)) && (states & (1u << CHAT_MEDIA_QUEUED)));
+    chat_media_unsubscribe(inst, listener);
     capture_download = 0;
     db_async_submit(inst->db_worker, "verify recovered media", DB_ASYNC_READ, recovered_media, NULL, probe_done); drain(inst);
     db_async_submit(inst->db_worker, "manual attrs probe", DB_ASYNC_READ, attrs_probe_work, &manual, probe_done); drain(inst);

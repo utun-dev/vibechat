@@ -62,15 +62,18 @@ struct http_proxy_request {
 // Накапливает заголовки из заимствованного data; *used = число принятых байтов, хвост остаётся вызывающему.
 // m первоначально обнулён; 1 = CRLFCRLF получен, 0 = ждать продолжения, <0 = -400/-414/-431.
 int http_proxy_headers_feed(struct http_proxy_message* m, const uint8_t* data, size_t len, size_t* used);
+
 // Однократно после headers_feed==1: проверяет запрос, заполняет обнулённый r и body в m.
 // Обычный запрос требует absolute http:// URL; emit получает origin-form HTTP/1.1 headers.
 // CONNECT проверяет authority и не вызывает emit. 0 = успех, <0 = отрицательный HTTP status.
 int http_proxy_request_parse(struct http_proxy_message* m, struct http_proxy_request* r, http_proxy_emit emit, void* arg);
+
 // Однократно после headers_feed==1; r — исходный запрос, close_client — решение закрыть frontend.
 // Проверяет HEAD/Upgrade, задаёт body, выводит headers в версии клиента. 0 = успех, <0 = -502/-500.
 // Для следующего промежуточного ответа владелец обнуляет m; r сохраняется до final response.
 int http_proxy_response_parse(struct http_proxy_message* m, const struct http_proxy_request* r,
                               int close_client, http_proxy_emit emit, void* arg);
+
 // После parse: передаёт тело из data через emit, *used = принятые байты до точной границы тела.
 // Фильтрует trailers; 1 = DONE, 0 = продолжить, <0 = отрицательный HTTP status.
 // Для HTTP_BODY_EOF возвращает 0, завершение по FIN проверяет владелец. Вывод не откатывается при ошибке.

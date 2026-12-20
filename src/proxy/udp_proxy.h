@@ -63,6 +63,7 @@ struct udp_proxy_ctx {
 // inst/ua должны жить до destroy. 0 = контекст и binding готовы, -1 = ошибка без публикации нового контекста.
 // TCP client/server этот контекст не создают/уничтожают: им владеет instance.
 int udp_proxy_init(struct UTUN_INSTANCE* inst, struct UASYNC* ua);
+
 // Снять binding, отменить таймер, закрыть flows и обнулить inst->udp_proxy; NULL/нет контекста допустимы.
 void udp_proxy_destroy(struct UTUN_INSTANCE* inst);
 

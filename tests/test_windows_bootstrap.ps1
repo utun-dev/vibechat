@@ -272,6 +272,15 @@ try {
         ($script:steps.Count -eq 2 -and $script:steps[0].Command -eq 'bash tools/install_deps_win.sh --gui --check' -and
         $script:steps[-1].Command -eq '(cd tools/chatgui && bash build.sh --installer -j5) 2>&1 | tee build_chatgui.log')
     $script:steps = @()
+    Invoke-WindowsBuild -Repository $repo -GuiOnly -GuiTests -Jobs 5
+    Check 'GUI test option is forwarded to the MSYS2 build script' `
+        ($script:steps[-1].Command -eq '(cd tools/chatgui && bash build.sh --installer -j5 --tests) 2>&1 | tee build_chatgui.log')
+    $script:steps = @()
+    Invoke-WindowsBuild -Repository $repo -GuiOnly
+    $defaultJobs = [Math]::Min(28, [Environment]::ProcessorCount)
+    Check 'Windows defaults to at most 28 available logical processors' `
+        ($script:steps[-1].Command -eq "(cd tools/chatgui && bash build.sh --installer -j$defaultJobs) 2>&1 | tee build_chatgui.log")
+    $script:steps = @()
     Invoke-WindowsBuild -Repository $repo -PrepareOnly
     Check 'prepare-only checks a ready environment offline without building' ($script:steps.Count -eq 1)
     $script:networkFailure = $false

@@ -11,7 +11,32 @@
  } ma_device_notification_type;
  
  typedef struct
-@@ -7543,11 +7545,13 @@
+@@ -7144,6 +7146,7 @@
+         ma_bool8 noDefaultQualitySRC;       /* When set to true, disables the use of AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY. */
+         ma_bool8 noAutoStreamRouting;       /* Disables automatic stream routing. */
+         ma_bool8 noHardwareOffloading;      /* Disables WASAPI's hardware offloading feature. */
++        ma_bool8 captureMinimumPeriod;      /* Запрос минимального событийного периода для exclusive capture. */
+         ma_uint32 loopbackProcessID;        /* The process ID to include or exclude for loopback mode. Set to 0 to capture audio from all processes. Ignored when an explicit device ID is specified. */
+         ma_bool8 loopbackProcessExclude;    /* When set to true, excludes the process specified by loopbackProcessID. By default, the process will be included. */
+     } wasapi;
+@@ -7153,6 +7156,8 @@
+         ma_bool32 noAutoFormat;     /* Opens the ALSA device with SND_PCM_NO_AUTO_FORMAT. */
+         ma_bool32 noAutoChannels;   /* Opens the ALSA device with SND_PCM_NO_AUTO_CHANNELS. */
+         ma_bool32 noAutoResample;   /* Opens the ALSA device with SND_PCM_NO_AUTO_RESAMPLE. */
++        ma_uint32 captureFrameQuantum; /* Размер PCM-кадра для захвата hw: по дедлайну; 0 — обычный захват. */
++        ma_bool32 captureDrain; /* В mmap вычитать весь доступный PCM. captureFrameQuantum задаёт интервал проверки. */
+     } alsa;
+     struct
+     {
+@@ -7497,6 +7502,7 @@
+             ma_proc snd_pcm_mmap_commit;
+             ma_proc snd_pcm_recover;
+             ma_proc snd_pcm_readi;
++            ma_proc snd_pcm_mmap_readi;
+             ma_proc snd_pcm_writei;
+             ma_proc snd_pcm_avail;
+             ma_proc snd_pcm_avail_update;
+@@ -7543,11 +7549,13 @@
              ma_proc pa_context_disconnect;
              ma_proc pa_context_set_state_callback;
              ma_proc pa_context_get_state;
@@ -25,7 +50,7 @@
              ma_proc pa_operation_get_state;
              ma_proc pa_channel_map_init_extend;
              ma_proc pa_channel_map_valid;
-@@ -7563,6 +7567,7 @@
+@@ -7563,6 +7571,7 @@
              ma_proc pa_stream_get_buffer_attr;
              ma_proc pa_stream_set_buffer_attr;
              ma_proc pa_stream_get_device_name;
@@ -33,7 +58,7 @@
              ma_proc pa_stream_set_write_callback;
              ma_proc pa_stream_set_read_callback;
              ma_proc pa_stream_set_suspended_callback;
-@@ -7574,6 +7579,7 @@
+@@ -7574,6 +7583,7 @@
              ma_proc pa_stream_cork;
              ma_proc pa_stream_trigger;
              ma_proc pa_stream_begin_write;
@@ -41,11 +66,40 @@
              ma_proc pa_stream_write;
              ma_proc pa_stream_peek;
              ma_proc pa_stream_drop;
-@@ -11552,6 +11558,17 @@
- #if defined(MINIAUDIO_IMPLEMENTATION) || defined(MA_IMPLEMENTATION)
+@@ -7884,6 +7894,8 @@
+             void* pMappedBufferCapture;
+             ma_uint32 mappedBufferCaptureCap;
+             ma_uint32 mappedBufferCaptureLen;
++            ma_uint64 mappedBufferCaptureQpc; /* WASAPI QPC, 100 ns units. */
++            ma_uint32 mappedBufferCaptureFlags;
+             void* pMappedBufferPlayback;
+             ma_uint32 mappedBufferPlaybackCap;
+             ma_uint32 mappedBufferPlaybackLen;
+@@ -7894,6 +7906,7 @@
+             ma_bool8 noAutoConvertSRC;                              /* When set to true, disables the use of AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM. */
+             ma_bool8 noDefaultQualitySRC;                           /* When set to true, disables the use of AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY. */
+             ma_bool8 noHardwareOffloading;
++            ma_bool8 captureMinimumPeriod;
+             ma_bool8 allowCaptureAutoStreamRouting;
+             ma_bool8 allowPlaybackAutoStreamRouting;
+             ma_bool8 isDetachedPlayback;
+@@ -7945,6 +7958,12 @@
+             int wakeupfdCapture;    /* eventfd for waking up from poll() when the capture device is stopped. */
+             ma_bool8 isUsingMMapPlayback;
+             ma_bool8 isUsingMMapCapture;
++            ma_uint32 captureFrameQuantum;
++            ma_uint64 captureRingFrames; /* Фактическая ёмкость для прямого чтения mmap, 0 — обычные readi. */
++            int captureThreadId; /* Linux TID, published before ma_device_init() returns. */
++            ma_uint32 captureQueuedFrames; /* Заполнение перед первым чтением mmap, 0 при дочитывании остатка. */
++            ma_uint64 captureDeadlineNs;
++            ma_uint64 captureDeadlineProbes, captureDeadlineFrames;
+         } alsa;
+ #endif
+ #ifdef MA_SUPPORT_PULSEAUDIO
+@@ -11553,6 +11572,17 @@
  #ifndef miniaudio_c
  #define miniaudio_c
-+
+ 
 +/* uTun: необязательные наблюдатели, без изменения ABI и поведения аудиотракта. */
 +#ifndef MA_DIAGNOSTIC_EVENT
 +#define MA_DIAGNOSTIC_EVENT(device, kind, stage, value, detail) ((void)0)
@@ -56,10 +110,11 @@
 +#ifndef MA_DIAGNOSTIC_LOG
 +#define MA_DIAGNOSTIC_LOG(log, level, message) ((void)0)
 +#endif
- 
++
  #include <assert.h>
  #include <limits.h>         /* For INT_MAX */
-@@ -13752,6 +13769,7 @@
+ #include <math.h>           /* sin(), etc. */
+@@ -13752,6 +13782,7 @@
          return MA_INVALID_ARGS;
      }
  
@@ -67,7 +122,7 @@
      ma_log_lock(pLog);
      {
          ma_uint32 iLog;
-@@ -20200,6 +20218,14 @@
+@@ -20200,6 +20231,14 @@
  {
      MA_ASSERT(notification.pDevice != NULL);
  
@@ -82,7 +137,7 @@
      if (notification.pDevice->onNotification != NULL) {
          notification.pDevice->onNotification(&notification);
      }
-@@ -20360,6 +20386,7 @@
+@@ -20360,6 +20399,7 @@
  {
      float masterVolumeFactor;
  
@@ -90,7 +145,7 @@
      ma_device_get_master_volume(pDevice, &masterVolumeFactor);  /* Use ma_device_get_master_volume() to ensure the volume is loaded atomically. */
  
      if (pDevice->onData) {
-@@ -20407,6 +20434,7 @@
+@@ -20407,6 +20447,7 @@
              ma_silence_pcm_frames(pFramesOut, frameCount, pDevice->playback.format, pDevice->playback.channels);
          }
      }
@@ -98,7 +153,7 @@
  }
  
  
-@@ -20590,6 +20618,7 @@
+@@ -20590,6 +20631,7 @@
  
          if (framesToProcessInClientFormat == 0) {
              if (ma_pcm_rb_pointer_distance(pRB) == (ma_int32)ma_pcm_rb_get_subbuffer_size(pRB)) {
@@ -106,7 +161,7 @@
                  break;  /* Overrun. Not enough room in the ring buffer for input frame. Excess frames are dropped. */
              }
          }
-@@ -20625,6 +20654,7 @@
+@@ -20625,6 +20667,7 @@
      ma_result result;
      ma_uint8 silentInputFrames[MA_DATA_CONVERTER_STACK_BUFFER_SIZE];
      ma_uint32 totalFramesReadOut = 0;
@@ -114,7 +169,7 @@
  
      MA_ASSERT(pDevice != NULL);
      MA_ASSERT(frameCount > 0);
-@@ -20636,6 +20666,7 @@
+@@ -20636,6 +20679,7 @@
      Sitting in the ring buffer should be captured data from the capture callback in external format. If there's not enough data in there for
      the whole frameCount frames we just use silence instead for the input data.
      */
@@ -122,14 +177,13 @@
      MA_ZERO_MEMORY(silentInputFrames, sizeof(silentInputFrames));
  
      while (totalFramesReadOut < frameCount && ma_device_is_started(pDevice)) {
-@@ -20646,8 +20677,12 @@
+@@ -20646,8 +20690,12 @@
          if (pDevice->playback.inputCacheRemaining > 0) {
              ma_uint64 framesConvertedIn  = pDevice->playback.inputCacheRemaining;
              ma_uint64 framesConvertedOut = (frameCount - totalFramesReadOut);
 -            ma_data_converter_process_pcm_frames(&pDevice->playback.converter, ma_offset_pcm_frames_ptr(pDevice->playback.pInputCache, pDevice->playback.inputCacheConsumed, pDevice->playback.format, pDevice->playback.channels), &framesConvertedIn, pFramesInInternalFormat, &framesConvertedOut);
--
 +            result = ma_data_converter_process_pcm_frames(&pDevice->playback.converter, ma_offset_pcm_frames_ptr(pDevice->playback.pInputCache, pDevice->playback.inputCacheConsumed, pDevice->playback.format, pDevice->playback.channels), &framesConvertedIn, pFramesInInternalFormat, &framesConvertedOut);
-+
+ 
 +            if (result != MA_SUCCESS || (framesConvertedIn == 0 && framesConvertedOut == 0)) {
 +                MA_DIAGNOSTIC_EVENT(pDevice, AUDIO_DIAG_ERROR, AUDIO_DIAG_DUPLEX, 1, result);
 +                break;
@@ -137,7 +191,7 @@
              pDevice->playback.inputCacheConsumed  += framesConvertedIn;
              pDevice->playback.inputCacheRemaining -= framesConvertedIn;
  
-@@ -20662,30 +20697,34 @@
+@@ -20662,30 +20710,34 @@
  
              inputFrameCount = (ma_uint32)pDevice->playback.inputCacheCap;
              result = ma_pcm_rb_acquire_read(pRB, &inputFrameCount, &pInputFrames);
@@ -175,12 +229,9 @@
 -            if (result != MA_SUCCESS) {
 -                return result;  /* Should never happen. */
 -            }
--        }
--    }
--
-+        }
-+    }
-+
+         }
+     }
+ 
 +    if (totalFramesReadOut < frameCount) {
 +        MA_DIAGNOSTIC_EVENT(pDevice, AUDIO_DIAG_UNFILLED, AUDIO_DIAG_DUPLEX, frameCount - totalFramesReadOut, ma_pcm_rb_available_read(pRB));
 +    }
@@ -188,7 +239,206 @@
      return MA_SUCCESS;
  }
  
-@@ -24793,6 +24832,7 @@
+@@ -20861,6 +20913,12 @@
+             {
+                 ma_uint32 periodSizeInFrames = pDevice->capture.internalPeriodSizeInFrames;
+                 ma_uint32 framesReadThisPeriod = 0;
++#ifdef MA_HAS_ALSA
++                if (pDevice->pContext->backend == ma_backend_alsa && pDevice->alsa.captureFrameQuantum != 0) {
++                    ma_uint32 quantum = pDevice->alsa.captureFrameQuantum;
++                    periodSizeInFrames = ma_max(1, periodSizeInFrames / quantum) * quantum;
++                }
++#endif
+                 while (framesReadThisPeriod < periodSizeInFrames) {
+                     ma_uint32 framesRemainingInPeriod = periodSizeInFrames - framesReadThisPeriod;
+                     ma_uint32 framesProcessed;
+@@ -20880,7 +20938,11 @@
+                         break;
+                     }
+ 
++#ifdef MA_AUDIO_TIMING_BEGIN
++                    ma_device_handle_backend_data_callback(pDevice, NULL, capturedDeviceData, framesProcessed);
++#else
+                     ma_device__send_frames_to_client(pDevice, framesProcessed, capturedDeviceData);
++#endif
+ 
+                     framesReadThisPeriod += framesProcessed;
+                 }
+@@ -23562,7 +23624,7 @@
+         ma_IAudioRenderClient_Release((ma_IAudioRenderClient*)pDevice->wasapi.pRenderClient);
+     }
+     if (pDevice->wasapi.pCaptureClient) {
+-        if (pDevice->wasapi.pMappedBufferCapture != NULL) {
++        if (pDevice->wasapi.mappedBufferCaptureCap != 0) {
+             ma_IAudioCaptureClient_ReleaseBuffer((ma_IAudioCaptureClient*)pDevice->wasapi.pCaptureClient, pDevice->wasapi.mappedBufferCaptureCap);
+             pDevice->wasapi.pMappedBufferCapture   = NULL;
+             pDevice->wasapi.mappedBufferCaptureCap = 0;
+@@ -23605,6 +23667,7 @@
+     ma_bool32 noAutoConvertSRC;
+     ma_bool32 noDefaultQualitySRC;
+     ma_bool32 noHardwareOffloading;
++    ma_bool32 captureMinimumPeriod;
+     ma_uint32 loopbackProcessID;
+     ma_bool32 loopbackProcessExclude;
+ 
+@@ -23848,6 +23911,17 @@
+     /* Slightly different initialization for shared and exclusive modes. We try exclusive mode first, and if it fails, fall back to shared mode. */
+     if (shareMode == MA_AUDCLNT_SHAREMODE_EXCLUSIVE) {
+         MA_REFERENCE_TIME bufferDuration = periodDurationInMicroseconds * pData->periodsOut * 10;
++        if (deviceType == ma_device_type_capture && pData->captureMinimumPeriod) {
++            MA_REFERENCE_TIME minimum = 0;
++            hr = ma_IAudioClient_GetDevicePeriod(pData->pAudioClient, NULL, &minimum);
++            if (SUCCEEDED(hr) && minimum > 0) {
++                bufferDuration = minimum;
++                pData->periodsOut = 1;
++                ma_log_postf(ma_context_get_log(pContext), MA_LOG_LEVEL_INFO, "[WASAPI] Exclusive capture requested minimum event period %lld us.", (long long)(minimum / 10));
++            } else {
++                ma_log_postf(ma_context_get_log(pContext), MA_LOG_LEVEL_WARNING, "[WASAPI] Minimum capture period unavailable (hr=0x%08lx); using configured period.", (unsigned long)hr);
++            }
++        }
+ 
+         /*
+         If the periodicity is too small, Initialize() will fail with AUDCLNT_E_INVALID_DEVICE_PERIOD. In this case we should just keep increasing
+@@ -23904,6 +23978,9 @@
+             }
+             goto done;
+         }
++        if (deviceType == ma_device_type_capture && pData->captureMinimumPeriod) {
++            ma_log_postf(ma_context_get_log(pContext), MA_LOG_LEVEL_INFO, "[WASAPI] Exclusive capture accepted event period %lld us.", (long long)(bufferDuration / 10));
++        }
+     }
+ 
+     if (shareMode == MA_AUDCLNT_SHAREMODE_SHARED) {
+@@ -24173,6 +24250,7 @@
+     data.noAutoConvertSRC           = pDevice->wasapi.noAutoConvertSRC;
+     data.noDefaultQualitySRC        = pDevice->wasapi.noDefaultQualitySRC;
+     data.noHardwareOffloading       = pDevice->wasapi.noHardwareOffloading;
++    data.captureMinimumPeriod      = pDevice->wasapi.captureMinimumPeriod;
+     data.loopbackProcessID          = pDevice->wasapi.loopbackProcessID;
+     data.loopbackProcessExclude     = pDevice->wasapi.loopbackProcessExclude;
+     result = ma_device_init_internal__wasapi(pDevice->pContext, deviceType, NULL, &data);
+@@ -24242,6 +24320,7 @@
+     pDevice->wasapi.noAutoConvertSRC       = pConfig->wasapi.noAutoConvertSRC;
+     pDevice->wasapi.noDefaultQualitySRC    = pConfig->wasapi.noDefaultQualitySRC;
+     pDevice->wasapi.noHardwareOffloading   = pConfig->wasapi.noHardwareOffloading;
++    pDevice->wasapi.captureMinimumPeriod  = pConfig->wasapi.captureMinimumPeriod;
+     pDevice->wasapi.loopbackProcessID      = pConfig->wasapi.loopbackProcessID;
+     pDevice->wasapi.loopbackProcessExclude = pConfig->wasapi.loopbackProcessExclude;
+ 
+@@ -24264,6 +24343,7 @@
+         data.noAutoConvertSRC           = pConfig->wasapi.noAutoConvertSRC;
+         data.noDefaultQualitySRC        = pConfig->wasapi.noDefaultQualitySRC;
+         data.noHardwareOffloading       = pConfig->wasapi.noHardwareOffloading;
++        data.captureMinimumPeriod      = pConfig->wasapi.captureMinimumPeriod;
+         data.loopbackProcessID          = pConfig->wasapi.loopbackProcessID;
+         data.loopbackProcessExclude     = pConfig->wasapi.loopbackProcessExclude;
+ 
+@@ -24330,6 +24410,7 @@
+         data.noAutoConvertSRC           = pConfig->wasapi.noAutoConvertSRC;
+         data.noDefaultQualitySRC        = pConfig->wasapi.noDefaultQualitySRC;
+         data.noHardwareOffloading       = pConfig->wasapi.noHardwareOffloading;
++        data.captureMinimumPeriod      = MA_FALSE;
+         data.loopbackProcessID          = pConfig->wasapi.loopbackProcessID;
+         data.loopbackProcessExclude     = pConfig->wasapi.loopbackProcessExclude;
+ 
+@@ -24600,7 +24681,7 @@
+ 
+     if (pDevice->type == ma_device_type_capture || pDevice->type == ma_device_type_duplex || pDevice->type == ma_device_type_loopback) {
+         /* If we have a mapped buffer we need to release it. */
+-        if (pDevice->wasapi.pMappedBufferCapture != NULL) {
++        if (pDevice->wasapi.mappedBufferCaptureCap != 0) {
+             ma_IAudioCaptureClient_ReleaseBuffer((ma_IAudioCaptureClient*)pDevice->wasapi.pCaptureClient, pDevice->wasapi.mappedBufferCaptureCap);
+             pDevice->wasapi.pMappedBufferCapture = NULL;
+             pDevice->wasapi.mappedBufferCaptureCap = 0;
+@@ -24726,6 +24807,12 @@
+ {
+     ma_result result = MA_SUCCESS;
+     ma_uint32 totalFramesProcessed = 0;
++    const ma_bool32 exclusiveEventCapture = pDevice->type == ma_device_type_capture && pDevice->capture.shareMode == ma_share_mode_exclusive;
++
++#ifdef MA_AUDIO_TIMING_WASAPI_CAPTURE_HEAD
++    const ma_bool32 timedCapture = pDevice->noFixedSizedCallback &&
++        (pDevice->type == ma_device_type_capture || pDevice->type == ma_device_type_loopback);
++#endif
+ 
+     /*
+     When reading, we need to get a buffer and process all of it before releasing it. Because the
+@@ -24738,20 +24825,29 @@
+         ma_uint32 framesRemaining = frameCount - totalFramesProcessed;
+ 
+         /* If we have a mapped data buffer, consume that first. */
+-        if (pDevice->wasapi.pMappedBufferCapture != NULL) {
++        if (pDevice->wasapi.mappedBufferCaptureCap != 0) {
+             /* We have a cached data pointer so consume that before grabbing another one from WASAPI. */
+             ma_uint32 framesToProcessNow = framesRemaining;
+             if (framesToProcessNow > pDevice->wasapi.mappedBufferCaptureLen) {
+                 framesToProcessNow = pDevice->wasapi.mappedBufferCaptureLen;
+             }
+ 
+-            /* Now just copy the data over to the output buffer. */
+-            ma_copy_pcm_frames(
+-                ma_offset_pcm_frames_ptr(pFrames, totalFramesProcessed, pDevice->capture.internalFormat, pDevice->capture.internalChannels),
+-                ma_offset_pcm_frames_const_ptr(pDevice->wasapi.pMappedBufferCapture, pDevice->wasapi.mappedBufferCaptureCap - pDevice->wasapi.mappedBufferCaptureLen, pDevice->capture.internalFormat, pDevice->capture.internalChannels),
+-                framesToProcessNow,
+-                pDevice->capture.internalFormat, pDevice->capture.internalChannels
+-            );
++            void* pDst = ma_offset_pcm_frames_ptr(pFrames, totalFramesProcessed, pDevice->capture.internalFormat, pDevice->capture.internalChannels);
++            ma_uint32 offset = pDevice->wasapi.mappedBufferCaptureCap - pDevice->wasapi.mappedBufferCaptureLen;
++#ifdef MA_AUDIO_TIMING_WASAPI_CAPTURE_HEAD
++            if (timedCapture) {
++                ma_uint64 qpc = pDevice->wasapi.mappedBufferCaptureQpc;
++                if ((pDevice->wasapi.mappedBufferCaptureFlags & MA_AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0) qpc = 0;
++                MA_AUDIO_TIMING_WASAPI_CAPTURE_HEAD(qpc, offset, pDevice->capture.internalSampleRate);
++            }
++#endif
++            if ((pDevice->wasapi.mappedBufferCaptureFlags & MA_AUDCLNT_BUFFERFLAGS_SILENT) != 0) {
++                ma_silence_pcm_frames(pDst, framesToProcessNow, pDevice->capture.internalFormat, pDevice->capture.internalChannels);
++            } else {
++                const void* pSrc = ma_offset_pcm_frames_const_ptr(pDevice->wasapi.pMappedBufferCapture, offset,
++                    pDevice->capture.internalFormat, pDevice->capture.internalChannels);
++                ma_copy_pcm_frames(pDst, pSrc, framesToProcessNow, pDevice->capture.internalFormat, pDevice->capture.internalChannels);
++            }
+ 
+             totalFramesProcessed                   += framesToProcessNow;
+             pDevice->wasapi.mappedBufferCaptureLen -= framesToProcessNow;
+@@ -24762,16 +24858,34 @@
+                 pDevice->wasapi.pMappedBufferCapture   = NULL;
+                 pDevice->wasapi.mappedBufferCaptureCap = 0;
+             }
++#ifdef MA_AUDIO_TIMING_WASAPI_CAPTURE_HEAD
++            /* Не объединяем пакеты с разными QPC и флагами в одном callback. */
++            if (timedCapture) break;
++#endif
+         } else {
+             /* We don't have any cached data pointer, so grab another one. */
+             HRESULT hr;
+             DWORD flags = 0;
++            ma_uint64 qpc = 0;
+ 
+-            /* First just ask WASAPI for a data buffer. If it's not available, we'll wait for more. */
+-            hr = ma_IAudioCaptureClient_GetBuffer((ma_IAudioCaptureClient*)pDevice->wasapi.pCaptureClient, (BYTE**)&pDevice->wasapi.pMappedBufferCapture, &pDevice->wasapi.mappedBufferCaptureCap, &flags, NULL, NULL);
++            /* В exclusive один пакет на событие: некоторые драйверы повторно возвращают PCM до следующего сигнала. */
++            if (exclusiveEventCapture) {
++                DWORD waitResult = WaitForSingleObject((HANDLE)pDevice->wasapi.hEventCapture, MA_WASAPI_WAIT_TIMEOUT_MILLISECONDS);
++                if (waitResult != WAIT_OBJECT_0) {
++                    DWORD error = waitResult == WAIT_FAILED ? GetLastError() : 0;
++                    ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[WASAPI] Exclusive capture event wait failed: wait=%lu error=%lu.",
++                        (unsigned long)waitResult, (unsigned long)error);
++                    result = waitResult == WAIT_TIMEOUT ? MA_TIMEOUT : MA_ERROR;
++                    break;
++                }
++                if (ma_device_get_state(pDevice) != ma_device_state_started) break;
++            }
++            hr = ma_IAudioCaptureClient_GetBuffer((ma_IAudioCaptureClient*)pDevice->wasapi.pCaptureClient, (BYTE**)&pDevice->wasapi.pMappedBufferCapture, &pDevice->wasapi.mappedBufferCaptureCap, &flags, NULL, &qpc);
+             if (hr == S_OK) {
+                 /* We got a data buffer. Continue to the next loop iteration which will then read from the mapped pointer. */
+                 pDevice->wasapi.mappedBufferCaptureLen = pDevice->wasapi.mappedBufferCaptureCap;
++                pDevice->wasapi.mappedBufferCaptureQpc = qpc;
++                pDevice->wasapi.mappedBufferCaptureFlags = flags;
+ 
+                 /*
+                 There have been reports that indicate that at times the AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY is reported for every
+@@ -24793,6 +24907,7 @@
  
                  /* Overrun detection. */
                  if ((flags & MA_AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0) {
@@ -196,7 +446,49 @@
                      /* Glitched. Probably due to an overrun. */
  
                      /*
-@@ -24923,6 +24963,7 @@
+@@ -24828,7 +24943,7 @@
+                             }
+ 
+                             flags = 0;
+-                            hr = ma_IAudioCaptureClient_GetBuffer((ma_IAudioCaptureClient*)pDevice->wasapi.pCaptureClient, (BYTE**)&pDevice->wasapi.pMappedBufferCapture, &pDevice->wasapi.mappedBufferCaptureCap, &flags, NULL, NULL);
++                            hr = ma_IAudioCaptureClient_GetBuffer((ma_IAudioCaptureClient*)pDevice->wasapi.pCaptureClient, (BYTE**)&pDevice->wasapi.pMappedBufferCapture, &pDevice->wasapi.mappedBufferCaptureCap, &flags, NULL, &qpc);
+                             if (hr == MA_AUDCLNT_S_BUFFER_EMPTY || FAILED(hr)) {
+                                 /*
+                                 The buffer has been completely emptied or an error occurred. In this case we'll need
+@@ -24856,8 +24971,10 @@
+                         }
+ 
+                         /* If at this point we have a valid buffer mapped, make sure the buffer length is set appropriately. */
+-                        if (pDevice->wasapi.pMappedBufferCapture != NULL) {
++                        if (pDevice->wasapi.mappedBufferCaptureCap != 0) {
+                             pDevice->wasapi.mappedBufferCaptureLen = pDevice->wasapi.mappedBufferCaptureCap;
++                            pDevice->wasapi.mappedBufferCaptureQpc = qpc;
++                            pDevice->wasapi.mappedBufferCaptureFlags = flags;
+                         }
+                     }
+                 }
+@@ -24865,6 +24982,7 @@
+                 continue;
+             } else {
+                 if (hr == MA_AUDCLNT_S_BUFFER_EMPTY || hr == MA_AUDCLNT_E_BUFFER_ERROR) {
++                    if (exclusiveEventCapture) continue;  /* Следующая итерация дождётся нового события. */
+                     /*
+                     No data is available. We need to wait for more. There's two situations to consider
+                     here. The first is normal capture mode. If this times out it probably means the
+@@ -24905,7 +25023,11 @@
+     there's a good chance either an error occurred or the device was stopped mid-read. In this case
+     we'll need to make sure the buffer is released.
+     */
+-    if (totalFramesProcessed < frameCount && pDevice->wasapi.pMappedBufferCapture != NULL) {
++    if (totalFramesProcessed < frameCount && pDevice->wasapi.mappedBufferCaptureCap != 0
++#ifdef MA_AUDIO_TIMING_WASAPI_CAPTURE_HEAD
++        && (!timedCapture || totalFramesProcessed == 0)
++#endif
++    ) {
+         ma_IAudioCaptureClient_ReleaseBuffer((ma_IAudioCaptureClient*)pDevice->wasapi.pCaptureClient, pDevice->wasapi.mappedBufferCaptureCap);
+         pDevice->wasapi.pMappedBufferCapture   = NULL;
+         pDevice->wasapi.mappedBufferCaptureCap = 0;
+@@ -24923,6 +25045,7 @@
  {
      ma_result result = MA_SUCCESS;
      ma_uint32 totalFramesProcessed = 0;
@@ -204,7 +496,7 @@
  
      /* Keep writing to the device until it's stopped or we've consumed all of our input. */
      while (ma_device_get_state(pDevice) == ma_device_state_started && totalFramesProcessed < frameCount) {
-@@ -25009,6 +25050,7 @@
+@@ -25009,6 +25132,7 @@
          *pFramesWritten = totalFramesProcessed;
      }
  
@@ -212,15 +504,348 @@
      return result;
  }
  
-@@ -29869,6 +29911,7 @@
+@@ -28103,6 +28227,10 @@
+ 
+ #include <poll.h>           /* poll(), struct pollfd */
+ #include <sys/eventfd.h>    /* eventfd() */
++#include <sys/syscall.h>    /* SYS_gettid */
++
++#define MA_ALSA_CAPTURE_EARLY_NS 45000
++#define MA_ALSA_CAPTURE_MIN_WAIT_NS 70000
+ 
+ #ifdef MA_NO_RUNTIME_LINKING
+ 
+@@ -28207,6 +28335,7 @@
+ #define MA_SND_CHMAP_BRC                        SND_CHMAP_BRC
+ 
+ /* Open mode flags. */
++#define MA_SND_PCM_NONBLOCK                     SND_PCM_NONBLOCK
+ #define MA_SND_PCM_NO_AUTO_RESAMPLE             SND_PCM_NO_AUTO_RESAMPLE
+ #define MA_SND_PCM_NO_AUTO_CHANNELS             SND_PCM_NO_AUTO_CHANNELS
+ #define MA_SND_PCM_NO_AUTO_FORMAT               SND_PCM_NO_AUTO_FORMAT
+@@ -28315,6 +28444,7 @@
+ #define MA_SND_CHMAP_BRC                       36
+ 
+ /* Open mode flags. */
++#define MA_SND_PCM_NONBLOCK                    0x00000001
+ #define MA_SND_PCM_NO_AUTO_RESAMPLE            0x00010000
+ #define MA_SND_PCM_NO_AUTO_CHANNELS            0x00020000
+ #define MA_SND_PCM_NO_AUTO_FORMAT              0x00040000
+@@ -29229,6 +29359,7 @@
+     int pollDescriptorCount;
+     struct pollfd* pPollDescriptors;
+     int wakeupfd;
++    ma_uint32 captureFrameQuantum = deviceType == ma_device_type_capture ? pConfig->alsa.captureFrameQuantum : 0;
+ 
+     MA_ASSERT(pConfig != NULL);
+     MA_ASSERT(deviceType != ma_device_type_duplex); /* This function should only be called for playback _or_ capture, never duplex. */
+@@ -29236,7 +29367,7 @@
+ 
+     formatALSA = ma_convert_ma_format_to_alsa_format(pDescriptor->format);
+ 
+-    openMode = 0;
++    openMode = captureFrameQuantum != 0 ? MA_SND_PCM_NONBLOCK : 0;
+     if (pConfig->alsa.noAutoResample) {
+         openMode |= MA_SND_PCM_NO_AUTO_RESAMPLE;
+     }
+@@ -29269,17 +29400,9 @@
+         return ma_result_from_errno(-resultALSA);
+     }
+ 
+-    /* MMAP Mode. Try using interleaved MMAP access. If this fails, fall back to standard readi/writei. */
+-    isUsingMMap = MA_FALSE;
+-#if 0   /* NOTE: MMAP mode temporarily disabled. */
+-    if (deviceType != ma_device_type_capture) {    /* <-- Disabling MMAP mode for capture devices because I apparently do not have a device that supports it which means I can't test it... Contributions welcome. */
+-        if (!pConfig->alsa.noMMap) {
+-            if (((ma_snd_pcm_hw_params_set_access_proc)pDevice->pContext->alsa.snd_pcm_hw_params_set_access)(pPCM, pHWParams, MA_SND_PCM_ACCESS_MMAP_INTERLEAVED) == 0) {
+-                pDevice->alsa.isUsingMMap = MA_TRUE;
+-            }
+-        }
+-    }
+-#endif
++    /* Для прямого захвата по дедлайну предпочитаем mmap; иначе используется readi/writei. */
++    isUsingMMap = captureFrameQuantum != 0 && !pConfig->alsa.noMMap && pDevice->pContext->alsa.snd_pcm_mmap_readi != NULL &&
++        ((ma_snd_pcm_hw_params_set_access_proc)pDevice->pContext->alsa.snd_pcm_hw_params_set_access)(pPCM, pHWParams, MA_SND_PCM_ACCESS_MMAP_INTERLEAVED) == 0;
+ 
+     if (!isUsingMMap) {
+         resultALSA = ((ma_snd_pcm_hw_params_set_access_proc)pDevice->pContext->alsa.snd_pcm_hw_params_set_access)(pPCM, pHWParams, MA_SND_PCM_ACCESS_RW_INTERLEAVED);
+@@ -29396,6 +29519,16 @@
+         internalSampleRate = (ma_uint32)sampleRate;
+     }
+ 
++    if (captureFrameQuantum != 0 && (internalSampleRate != pDescriptor->sampleRate ||
++        captureFrameQuantum > MA_DATA_CONVERTER_STACK_BUFFER_SIZE / ma_get_bytes_per_frame(internalFormat, internalChannels))) {
++        ma_free(pHWParams, &pDevice->pContext->allocationCallbacks);
++        ((ma_snd_pcm_close_proc)pDevice->pContext->alsa.snd_pcm_close)(pPCM);
++        ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_WARNING,
++            "[ALSA] Deadline capture unsupported: quantum=%u rate=%u requested=%u channels=%u.",
++            captureFrameQuantum, internalSampleRate, pDescriptor->sampleRate, internalChannels);
++        return MA_FORMAT_NOT_SUPPORTED;
++    }
++
+     /* Periods. */
+     {
+         ma_uint32 periods = pDescriptor->periodCount;
+@@ -29424,6 +29557,14 @@
+         }
+ 
+         internalPeriodSizeInFrames = actualBufferSizeInFrames / internalPeriods;
++        if (captureFrameQuantum != 0 && pConfig->alsa.captureDrain && isUsingMMap) {
++            if (pDevice->pContext->alsa.snd_pcm_mmap_begin && pDevice->pContext->alsa.snd_pcm_mmap_commit &&
++                pDevice->pContext->alsa.snd_pcm_avail_update) {
++                pDevice->alsa.captureRingFrames = actualBufferSizeInFrames;
++            } else {
++                ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_WARNING, "[ALSA] Direct capture mapping unavailable, using mmap_readi.");
++            }
++        }
+     }
+ 
+     /* Apply hardware parameters. */
+@@ -29632,6 +29773,14 @@
+     if (deviceType == ma_device_type_capture) {
+         pDevice->alsa.pPCMCapture         = (ma_ptr)pPCM;
+         pDevice->alsa.isUsingMMapCapture  = isUsingMMap;
++        pDevice->alsa.captureFrameQuantum = captureFrameQuantum;
++        if (captureFrameQuantum != 0) {
++            ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_INFO,
++                "[ALSA] Deadline capture access=%s rate=%u quantum=%u period=%u periods=%u early_us=%d min_wait_us=%d.",
++                pDevice->alsa.captureRingFrames ? "mmap-drain" : isUsingMMap ? "mmap-readi" : "readi",
++                internalSampleRate, captureFrameQuantum, internalPeriodSizeInFrames,
++                internalPeriods, MA_ALSA_CAPTURE_EARLY_NS / 1000, MA_ALSA_CAPTURE_MIN_WAIT_NS / 1000);
++        }
+     } else {
+         pDevice->alsa.pPCMPlayback        = (ma_ptr)pPCM;
+         pDevice->alsa.isUsingMMapPlayback = isUsingMMap;
+@@ -29679,6 +29828,9 @@
+     int resultALSA;
+ 
+     if (pDevice->type == ma_device_type_capture || pDevice->type == ma_device_type_duplex) {
++        pDevice->alsa.captureDeadlineNs = 0;
++        pDevice->alsa.captureDeadlineProbes = 0;
++        pDevice->alsa.captureDeadlineFrames = 0;
+         resultALSA = ((ma_snd_pcm_start_proc)pDevice->pContext->alsa.snd_pcm_start)((ma_snd_pcm_t*)pDevice->alsa.pPCMCapture);
+         if (resultALSA < 0) {
+             ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to start capture device.");
+@@ -29717,6 +29869,10 @@
+     int resultRead;
+ 
+     if (pDevice->type == ma_device_type_capture || pDevice->type == ma_device_type_duplex) {
++        if (pDevice->alsa.captureFrameQuantum != 0) {
++            ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_INFO, "[ALSA] Deadline capture stopped: probes=%llu pcm_frames=%llu.",
++                (unsigned long long)pDevice->alsa.captureDeadlineProbes, (unsigned long long)pDevice->alsa.captureDeadlineFrames);
++        }
+         ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "[ALSA] Dropping capture device...\n");
+         ((ma_snd_pcm_drop_proc)pDevice->pContext->alsa.snd_pcm_drop)((ma_snd_pcm_t*)pDevice->alsa.pPCMCapture);
+         ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "[ALSA] Dropping capture device successful.\n");
+@@ -29839,6 +29995,173 @@
+     return ma_device_wait__alsa(pDevice, (ma_snd_pcm_t*)pDevice->alsa.pPCMPlayback, (struct pollfd*)pDevice->alsa.pPollDescriptorsPlayback, pDevice->alsa.pollDescriptorCountPlayback + 1, POLLOUT); /* +1 to account for the wakeup descriptor. */
+ }
+ 
++static ma_result ma_device_recover_capture__alsa(ma_device* pDevice, ma_snd_pcm_t* pPCM)
++{
++    int resultALSA;
++    ma_device__on_notification(ma_device_notification_init(pDevice, ma_device_notification_type_capture_overrun));
++    resultALSA = ((ma_snd_pcm_recover_proc)pDevice->pContext->alsa.snd_pcm_recover)(pPCM, -EPIPE, MA_TRUE);
++    if (resultALSA >= 0) {
++        resultALSA = ((ma_snd_pcm_start_proc)pDevice->pContext->alsa.snd_pcm_start)(pPCM);
++    }
++    if (resultALSA < 0) {
++        ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to restart capture after overrun: %d.", resultALSA);
++        return ma_result_from_errno(-resultALSA);
++    }
++    return MA_SUCCESS;
++}
++
++static ma_uint64 ma_capture_wait_ns__alsa(ma_uint32 remaining, ma_snd_pcm_sframes_t available, ma_uint32 rate)
++{
++    ma_uint64 missing = remaining - (ma_uint64)ma_clamp(available, 0, (ma_snd_pcm_sframes_t)remaining);
++    ma_uint64 waitNs = (missing * 1000000000 + rate - 1) / rate;
++    return ma_max(waitNs, MA_ALSA_CAPTURE_MIN_WAIT_NS + MA_ALSA_CAPTURE_EARLY_NS) - MA_ALSA_CAPTURE_EARLY_NS;
++}
++
++/* Берём непосредственно из mmap-кольца один непрерывный участок. Копируем в уже выделенный буфер
++ * miniaudio и возвращаем участок драйверу ДО вызова потребителей: они могут задержаться дольше оборота DMA. */
++static ma_snd_pcm_sframes_t ma_capture_mapped__alsa(ma_device* pDevice, void* pFramesOut, ma_uint32 limit)
++{
++    ma_context* context = pDevice->pContext;
++    ma_snd_pcm_t* pcm = (ma_snd_pcm_t*)pDevice->alsa.pPCMCapture;
++    const ma_snd_pcm_channel_area_t* areas = NULL;
++    ma_snd_pcm_uframes_t offset = 0, frames;
++    ma_snd_pcm_sframes_t available, accepted;
++    ma_snd_pcm_mmap_commit_proc commit = (ma_snd_pcm_mmap_commit_proc)context->alsa.snd_pcm_mmap_commit;
++    const ma_uint32 channels = pDevice->capture.internalChannels;
++    const ma_format format = pDevice->capture.internalFormat;
++    const ma_uint32 bits = ma_get_bytes_per_sample(format) * 8;
++    ma_uint32 channel;
++    int result;
++
++    available = ((ma_snd_pcm_avail_update_proc)context->alsa.snd_pcm_avail_update)(pcm);
++    if (available <= 0) return available;
++    frames = ma_min((ma_snd_pcm_uframes_t)available, limit);
++    result = ((ma_snd_pcm_mmap_begin_proc)context->alsa.snd_pcm_mmap_begin)(pcm, &areas, &offset, &frames);
++    if (result < 0) return result;
++    if (frames != 0) {
++        ma_bool32 valid = areas && areas[0].addr && frames <= limit && frames <= (ma_snd_pcm_uframes_t)available &&
++                          offset < pDevice->alsa.captureRingFrames &&
++                          frames <= pDevice->alsa.captureRingFrames - offset;
++        for (channel = 0; valid && channel < channels; ++channel) {
++            valid = areas[channel].addr == areas[0].addr && areas[channel].first == channel * bits && areas[channel].step == channels * bits;
++        }
++        if (!valid) {
++            accepted = commit(pcm, offset, 0);
++            ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Invalid capture mapping offset=%lu count=%lu limit=%u cancel=%ld.",
++                (unsigned long)offset, (unsigned long)frames, limit, (long)accepted);
++            return -EINVAL;
++        }
++        ma_copy_pcm_frames(pFramesOut, ma_offset_pcm_frames_const_ptr(areas[0].addr, offset, format, channels), frames, format, channels);
++    }
++    accepted = commit(pcm, offset, frames);
++    if (accepted > (ma_snd_pcm_sframes_t)frames) {
++        ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Invalid capture commit frames=%lu returned=%ld.",
++            (unsigned long)frames, (long)accepted);
++        return -EIO;
++    }
++    return accepted;
++}
++
++static ma_result ma_device_read_deadline__alsa(ma_device* pDevice, void* pFramesOut, ma_uint32 frameCount, ma_uint32* pFramesRead)
++{
++    const ma_uint32 quantum = pDevice->alsa.captureFrameQuantum, rate = pDevice->capture.internalSampleRate;
++    ma_snd_pcm_t* pPCM = (ma_snd_pcm_t*)pDevice->alsa.pPCMCapture;
++    ma_snd_pcm_avail_proc pcmAvail = (ma_snd_pcm_avail_proc)pDevice->pContext->alsa.snd_pcm_avail;
++    ma_snd_pcm_readi_proc pcmRead = (ma_snd_pcm_readi_proc)(pDevice->alsa.isUsingMMapCapture ?
++        pDevice->pContext->alsa.snd_pcm_mmap_readi : pDevice->pContext->alsa.snd_pcm_readi);
++    ma_uint32 collected = 0;
++#ifdef MA_AUDIO_TIMING_CAPTURE_HEAD
++    ma_uint64 firstNs = 0;
++#endif
++
++    const ma_bool32 drain = pDevice->alsa.captureRingFrames != 0;
++    MA_ASSERT(frameCount > 0 && (drain || frameCount >= quantum));
++    while (ma_device_get_state(pDevice) == ma_device_state_started) {
++        ma_uint64 probeNs;
++        ma_snd_pcm_sframes_t available, count;
++        ma_uint32 remaining = quantum - collected;
++        struct timespec now;
++        if (pDevice->alsa.captureDeadlineNs != 0) {
++            struct timespec deadline;
++            int resultSleep;
++            deadline.tv_sec = (time_t)(pDevice->alsa.captureDeadlineNs / 1000000000);
++            deadline.tv_nsec = (long)(pDevice->alsa.captureDeadlineNs % 1000000000);
++            /* От начала сна до следующей проверки stop проходит не больше одного PCM-кадра и запаса. */
++            resultSleep = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL);
++            if (resultSleep == EINTR) continue;
++            if (resultSleep != 0) {
++                ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Deadline capture sleep failed: %d.", resultSleep);
++                return ma_result_from_errno(resultSleep);
++            }
++            if (ma_device_get_state(pDevice) != ma_device_state_started) break;
++        }
++        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
++            int error = errno;
++            ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Deadline capture clock failed: %d.", error);
++            return ma_result_from_errno(error);
++        }
++        probeNs = (ma_uint64)now.tv_sec * 1000000000 + now.tv_nsec;
++        pDevice->alsa.captureDeadlineProbes += 1;
++        /* snd_pcm_avail обновляет аппаратный указатель между IRQ. В прямом режиме отдаём даже неполный квант. */
++        available = pcmAvail(pPCM);
++        count = available;
++        if (drain && available > 0) {
++            /* Квант ограничивает только время до проверки. Опоздавший поток отдаёт весь накопленный PCM. */
++            count = ma_capture_mapped__alsa(pDevice, pFramesOut, (ma_uint32)ma_min(available, (ma_snd_pcm_sframes_t)frameCount));
++            if (count > 0) {
++                pDevice->alsa.captureQueuedFrames = (pDevice->alsa.captureDeadlineNs || !pDevice->alsa.captureDeadlineFrames) ? (ma_uint32)available : 0;
++                pDevice->alsa.captureDeadlineFrames += (ma_uint32)count;
++                pDevice->alsa.captureDeadlineNs = available > count ? 0 : probeNs + ma_capture_wait_ns__alsa(quantum, 0, rate);
++#ifdef MA_AUDIO_TIMING_CAPTURE_HEAD
++                ma_uint64 ageNs = (ma_uint64)(available - 1) * 1000000000 / rate;
++                MA_AUDIO_TIMING_CAPTURE_HEAD(probeNs > ageNs ? (probeNs - ageNs) / 1000 : 0);
++#endif
++                if (pFramesRead != NULL) *pFramesRead = (ma_uint32)count;
++                return MA_SUCCESS;
++            }
++        } else if (available >= (ma_snd_pcm_sframes_t)remaining) {
++            void* pOutput = ma_offset_pcm_frames_ptr(pFramesOut, collected, pDevice->capture.internalFormat, pDevice->capture.internalChannels);
++            count = pcmRead(pPCM, pOutput, remaining);
++            if (count > 0) {
++#ifdef MA_AUDIO_TIMING_CAPTURE_HEAD
++                if (!collected) {
++                    ma_uint64 ageNs = (ma_uint64)(available - 1) * 1000000000 / rate;
++                    firstNs = probeNs > ageNs ? probeNs - ageNs : 0;
++                }
++#endif
++                collected += (ma_uint32)count;
++                available -= count;
++            }
++        }
++        if (count == -EPIPE) {
++            ma_result result = ma_device_recover_capture__alsa(pDevice, pPCM);
++            if (result != MA_SUCCESS) return result;
++            collected = 0;
++            pDevice->alsa.captureDeadlineNs = 0;
++            continue;
++        }
++        if (count < 0 && count != -EAGAIN && count != -EINTR) {
++            ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Deadline capture %s failed: %d.",
++                available < 0 ? "availability" : "read", (int)count);
++            return ma_result_from_errno((int)-count);
++        }
++
++        /* Остаток лежит в кольце драйвера. При коротком read удерживаем его начало в pFramesOut. */
++        remaining = collected == quantum ? quantum : quantum - collected;
++        pDevice->alsa.captureDeadlineNs = collected == quantum && available >= (ma_snd_pcm_sframes_t)remaining ?
++            0 : probeNs + ma_capture_wait_ns__alsa(remaining, available, rate);
++        if (collected == quantum) {
++            pDevice->alsa.captureDeadlineFrames += quantum;
++#ifdef MA_AUDIO_TIMING_CAPTURE_HEAD
++            MA_AUDIO_TIMING_CAPTURE_HEAD(firstNs / 1000);
++#endif
++            if (pFramesRead != NULL) *pFramesRead = quantum;
++            return MA_SUCCESS;
++        }
++    }
++    return MA_DEVICE_NOT_STARTED;
++}
++
+ static ma_result ma_device_read__alsa(ma_device* pDevice, void* pFramesOut, ma_uint32 frameCount, ma_uint32* pFramesRead)
+ {
+     ma_snd_pcm_sframes_t resultALSA = 0;
+@@ -29850,6 +30173,10 @@
+         *pFramesRead = 0;
+     }
+ 
++    if (pDevice->alsa.captureFrameQuantum != 0) {
++        return ma_device_read_deadline__alsa(pDevice, pFramesOut, frameCount, pFramesRead);
++    }
++
+     while (ma_device_get_state(pDevice) == ma_device_state_started) {
+         ma_result result;
+ 
+@@ -29869,20 +30196,8 @@
                  continue;   /* Try again. */
              } else if (resultALSA == -EPIPE) {
                  ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "EPIPE (read)\n");
-+                ma_device__on_notification(ma_device_notification_init(pDevice, ma_device_notification_type_capture_overrun));
- 
-                 /* Overrun. Recover and try again. If this fails we need to return an error. */
-                 resultALSA = ((ma_snd_pcm_recover_proc)pDevice->pContext->alsa.snd_pcm_recover)((ma_snd_pcm_t*)pDevice->alsa.pPCMCapture, resultALSA, MA_TRUE);
-@@ -29924,6 +29967,7 @@
+-
+-                /* Overrun. Recover and try again. If this fails we need to return an error. */
+-                resultALSA = ((ma_snd_pcm_recover_proc)pDevice->pContext->alsa.snd_pcm_recover)((ma_snd_pcm_t*)pDevice->alsa.pPCMCapture, resultALSA, MA_TRUE);
+-                if (resultALSA < 0) {
+-                    ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to recover device after overrun.");
+-                    return ma_result_from_errno((int)-resultALSA);
+-                }
+-
+-                resultALSA = ((ma_snd_pcm_start_proc)pDevice->pContext->alsa.snd_pcm_start)((ma_snd_pcm_t*)pDevice->alsa.pPCMCapture);
+-                if (resultALSA < 0) {
+-                    ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to start device after underrun.");
+-                    return ma_result_from_errno((int)-resultALSA);
+-                }
+-
++                result = ma_device_recover_capture__alsa(pDevice, (ma_snd_pcm_t*)pDevice->alsa.pPCMCapture);
++                if (result != MA_SUCCESS) return result;
+                 continue;   /* Try reading again. */
+             }
+         }
+@@ -29924,6 +30239,7 @@
                  continue;   /* Try again. */
              } else if (resultALSA == -EPIPE) {
                  ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "EPIPE (write)\n");
@@ -228,7 +853,23 @@
  
                  /* Underrun. Recover and try again. If this fails we need to return an error. */
                  resultALSA = ((ma_snd_pcm_recover_proc)pDevice->pContext->alsa.snd_pcm_recover)((ma_snd_pcm_t*)pDevice->alsa.pPCMPlayback, resultALSA, MA_TRUE);    /* MA_TRUE=silent (don't print anything on error). */
-@@ -30908,11 +30952,13 @@
+@@ -30077,6 +30393,7 @@
+     pContext->alsa.snd_pcm_mmap_commit                    = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->alsa.asoundSO, "snd_pcm_mmap_commit");
+     pContext->alsa.snd_pcm_recover                        = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->alsa.asoundSO, "snd_pcm_recover");
+     pContext->alsa.snd_pcm_readi                          = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->alsa.asoundSO, "snd_pcm_readi");
++    pContext->alsa.snd_pcm_mmap_readi                     = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->alsa.asoundSO, "snd_pcm_mmap_readi");
+     pContext->alsa.snd_pcm_writei                         = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->alsa.asoundSO, "snd_pcm_writei");
+     pContext->alsa.snd_pcm_avail                          = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->alsa.asoundSO, "snd_pcm_avail");
+     pContext->alsa.snd_pcm_avail_update                   = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->alsa.asoundSO, "snd_pcm_avail_update");
+@@ -30214,6 +30531,7 @@
+     pContext->alsa.snd_pcm_mmap_commit                    = (ma_proc)_snd_pcm_mmap_commit;
+     pContext->alsa.snd_pcm_recover                        = (ma_proc)_snd_pcm_recover;
+     pContext->alsa.snd_pcm_readi                          = (ma_proc)_snd_pcm_readi;
++    pContext->alsa.snd_pcm_mmap_readi                     = (ma_proc)snd_pcm_mmap_readi;
+     pContext->alsa.snd_pcm_writei                         = (ma_proc)_snd_pcm_writei;
+     pContext->alsa.snd_pcm_avail                          = (ma_proc)_snd_pcm_avail;
+     pContext->alsa.snd_pcm_avail_update                   = (ma_proc)_snd_pcm_avail_update;
+@@ -30908,11 +31226,13 @@
  typedef void                     (* ma_pa_context_disconnect_proc)             (ma_pa_context* c);
  typedef void                     (* ma_pa_context_set_state_callback_proc)     (ma_pa_context* c, ma_pa_context_notify_cb_t cb, void* userdata);
  typedef ma_pa_context_state_t    (* ma_pa_context_get_state_proc)              (const ma_pa_context* c);
@@ -242,7 +883,7 @@
  typedef ma_pa_operation_state_t  (* ma_pa_operation_get_state_proc)            (const ma_pa_operation* o);
  typedef ma_pa_channel_map*       (* ma_pa_channel_map_init_extend_proc)        (ma_pa_channel_map* m, unsigned channels, ma_pa_channel_map_def_t def);
  typedef int                      (* ma_pa_channel_map_valid_proc)              (const ma_pa_channel_map* m);
-@@ -30927,6 +30973,7 @@
+@@ -30927,6 +31247,7 @@
  typedef const ma_pa_channel_map* (* ma_pa_stream_get_channel_map_proc)         (ma_pa_stream* s);
  typedef const ma_pa_buffer_attr* (* ma_pa_stream_get_buffer_attr_proc)         (ma_pa_stream* s);
  typedef ma_pa_operation*         (* ma_pa_stream_set_buffer_attr_proc)         (ma_pa_stream* s, const ma_pa_buffer_attr* attr, ma_pa_stream_success_cb_t cb, void* userdata);
@@ -250,7 +891,7 @@
  typedef const char*              (* ma_pa_stream_get_device_name_proc)         (const ma_pa_stream* s);
  typedef void                     (* ma_pa_stream_set_write_callback_proc)      (ma_pa_stream* s, ma_pa_stream_request_cb_t cb, void* userdata);
  typedef void                     (* ma_pa_stream_set_read_callback_proc)       (ma_pa_stream* s, ma_pa_stream_request_cb_t cb, void* userdata);
-@@ -30939,6 +30986,7 @@
+@@ -30939,6 +31260,7 @@
  typedef ma_pa_operation*         (* ma_pa_stream_cork_proc)                    (ma_pa_stream* s, int b, ma_pa_stream_success_cb_t cb, void* userdata);
  typedef ma_pa_operation*         (* ma_pa_stream_trigger_proc)                 (ma_pa_stream* s, ma_pa_stream_success_cb_t cb, void* userdata);
  typedef int                      (* ma_pa_stream_begin_write_proc)             (ma_pa_stream* s, void** data, size_t* nbytes);
@@ -258,17 +899,18 @@
  typedef int                      (* ma_pa_stream_write_proc)                   (ma_pa_stream* s, const void* data, size_t nbytes, ma_pa_free_cb_t free_cb, int64_t offset, ma_pa_seek_mode_t seek);
  typedef int                      (* ma_pa_stream_peek_proc)                    (ma_pa_stream* s, const void** data, size_t* nbytes);
  typedef int                      (* ma_pa_stream_drop_proc)                    (ma_pa_stream* s);
-@@ -31126,23 +31174,49 @@
+@@ -31126,23 +31448,49 @@
  }
  #endif
  
+-static ma_result ma_wait_for_operation__pulse(ma_context* pContext, ma_ptr pMainLoop, ma_pa_operation* pOP)
 +#ifndef MA_PULSE_WAIT_TIMEOUT_MS
 +#define MA_PULSE_WAIT_TIMEOUT_MS 1000
 +#endif
 +
 +static ma_result ma_pulse_wait_step(ma_context* pContext, ma_ptr pMainLoop, ma_timer* pTimer, const char* operation)
-+{
-+    int resultPA;
+ {
+     int resultPA;
 +    if (ma_timer_get_time_in_seconds(pTimer) * 1000 >= MA_PULSE_WAIT_TIMEOUT_MS) {
 +        ma_log_postf(ma_context_get_log(pContext), MA_LOG_LEVEL_ERROR,
 +                     "[PulseAudio] %s timed out after %d ms.\n", operation, MA_PULSE_WAIT_TIMEOUT_MS);
@@ -283,9 +925,8 @@
 +    return MA_SUCCESS;
 +}
 +
- static ma_result ma_wait_for_operation__pulse(ma_context* pContext, ma_ptr pMainLoop, ma_pa_operation* pOP)
- {
--    int resultPA;
++static ma_result ma_wait_for_operation__pulse(ma_context* pContext, ma_ptr pMainLoop, ma_pa_operation* pOP)
++{
 +    ma_result result;
 +    ma_timer timer;
      ma_pa_operation_state_t state;
@@ -299,15 +940,13 @@
 +        if (state == MA_PA_OPERATION_DONE) return MA_SUCCESS;
          if (state != MA_PA_OPERATION_RUNNING) {
 -            break;  /* Done. */
--        }
--
++            ma_log_post(ma_context_get_log(pContext), MA_LOG_LEVEL_ERROR, "[PulseAudio] Operation cancelled.\n");
++            return MA_ERROR;
+         }
+ 
 -        resultPA = ((ma_pa_mainloop_iterate_proc)pContext->pulse.pa_mainloop_iterate)((ma_pa_mainloop*)pMainLoop, 1, NULL);
 -        if (resultPA < 0) {
 -            return ma_result_from_pulse(resultPA);
-+            ma_log_post(ma_context_get_log(pContext), MA_LOG_LEVEL_ERROR, "[PulseAudio] Operation cancelled.\n");
-+            return MA_ERROR;
-+        }
-+
 +        result = ma_pulse_wait_step(pContext, pMainLoop, &timer, "wait");
 +        if (result != MA_SUCCESS) {
 +            ((ma_pa_operation_cancel_proc)pContext->pulse.pa_operation_cancel)(pOP);
@@ -315,7 +954,7 @@
          }
      }
  
-@@ -31165,9 +31239,11 @@
+@@ -31165,9 +31513,11 @@
  
  static ma_result ma_wait_for_pa_context_to_connect__pulse(ma_context* pContext, ma_ptr pMainLoop, ma_ptr pPulseContext)
  {
@@ -328,7 +967,7 @@
      for (;;) {
          state = ((ma_pa_context_get_state_proc)pContext->pulse.pa_context_get_state)((ma_pa_context*)pPulseContext);
          if (state == MA_PA_CONTEXT_READY) {
-@@ -31179,10 +31255,8 @@
+@@ -31179,10 +31529,8 @@
              return MA_ERROR;
          }
  
@@ -341,7 +980,7 @@
      }
  
      /* Should never get here. */
-@@ -31191,9 +31265,11 @@
+@@ -31191,9 +31539,11 @@
  
  static ma_result ma_wait_for_pa_stream_to_connect__pulse(ma_context* pContext, ma_ptr pMainLoop, ma_ptr pStream)
  {
@@ -354,7 +993,7 @@
      for (;;) {
          state = ((ma_pa_stream_get_state_proc)pContext->pulse.pa_stream_get_state)((ma_pa_stream*)pStream);
          if (state == MA_PA_STREAM_READY) {
-@@ -31205,10 +31281,8 @@
+@@ -31205,10 +31555,8 @@
              return MA_ERROR;
          }
  
@@ -367,7 +1006,7 @@
      }
  
      return MA_SUCCESS;
-@@ -31382,10 +31456,13 @@
+@@ -31382,10 +31730,13 @@
  
      if (deviceType == ma_device_type_playback) {
          ma_pa_sink_info sinkInfo;
@@ -381,7 +1020,7 @@
  
          if (pIndex != NULL) {
              *pIndex = sinkInfo.index;
-@@ -31394,10 +31471,13 @@
+@@ -31394,10 +31745,13 @@
  
      if (deviceType == ma_device_type_capture) {
          ma_pa_source_info sourceInfo;
@@ -395,7 +1034,7 @@
  
          if (pIndex != NULL) {
              *pIndex = sourceInfo.index;
-@@ -31551,7 +31631,7 @@
+@@ -31551,7 +31905,7 @@
  {
      ma_context_get_device_info_callback_data__pulse* pData = (ma_context_get_device_info_callback_data__pulse*)pUserData;
  
@@ -404,7 +1043,7 @@
          return;
      }
  
-@@ -31588,7 +31668,7 @@
+@@ -31588,7 +31942,7 @@
  {
      ma_context_get_device_info_callback_data__pulse* pData = (ma_context_get_device_info_callback_data__pulse*)pUserData;
  
@@ -413,7 +1052,7 @@
          return;
      }
  
-@@ -31640,6 +31720,7 @@
+@@ -31640,6 +31994,7 @@
      }
  
      result = ma_context_get_default_device_index__pulse(pContext, deviceType, &callbackData.defaultDeviceIndex);
@@ -421,7 +1060,7 @@
  
      if (deviceType == ma_device_type_playback) {
          pOP = ((ma_pa_context_get_sink_info_by_name_proc)pContext->pulse.pa_context_get_sink_info_by_name)((ma_pa_context*)(pContext->pulse.pPulseContext), pDeviceName, ma_context_get_device_info_sink_callback__pulse, &callbackData);
-@@ -31648,7 +31729,8 @@
+@@ -31648,7 +32003,8 @@
      }
  
      if (pOP != NULL) {
@@ -431,7 +1070,7 @@
      } else {
          result = MA_ERROR;
          goto done;
-@@ -31747,6 +31829,7 @@
+@@ -31747,6 +32103,7 @@
      MA_ASSERT(bpf > 0);
  
      frameCount = byteCount / bpf;
@@ -439,7 +1078,7 @@
      framesProcessed = 0;
  
      while (ma_device_get_state(pDevice) == ma_device_state_started && framesProcessed < frameCount) {
-@@ -31756,6 +31839,7 @@
+@@ -31756,6 +32113,7 @@
  
          int pulseResult = ((ma_pa_stream_peek_proc)pDevice->pContext->pulse.pa_stream_peek)(pStream, &pMappedPCMFrames, &bytesMapped);
          if (pulseResult < 0) {
@@ -447,7 +1086,7 @@
              break; /* Failed to map. Abort. */
          }
  
-@@ -31764,12 +31848,25 @@
+@@ -31764,12 +32122,25 @@
              if (pMappedPCMFrames != NULL) {
                  ma_device_handle_backend_data_callback(pDevice, NULL, pMappedPCMFrames, framesMapped);
              } else {
@@ -475,7 +1114,7 @@
                  break;  /* Failed to drop the buffer. */
              }
  
-@@ -31780,6 +31877,7 @@
+@@ -31780,6 +32151,7 @@
              break;
          }
      }
@@ -483,7 +1122,7 @@
  }
  
  static ma_result ma_device_write_to_stream__pulse(ma_device* pDevice, ma_pa_stream* pStream, ma_uint64* pFramesProcessed)
-@@ -31798,6 +31896,7 @@
+@@ -31798,6 +32170,7 @@
  
      deviceState = ma_device_get_state(pDevice);
  
@@ -491,7 +1130,7 @@
      bytesMapped = ((ma_pa_stream_writable_size_proc)pDevice->pContext->pulse.pa_stream_writable_size)(pStream);
      if (bytesMapped != (size_t)-1) {
          if (bytesMapped > 0) {
-@@ -31810,15 +31909,23 @@
+@@ -31810,15 +32183,23 @@
              }
  
              framesMapped = bytesMapped / bpf;
@@ -507,18 +1146,16 @@
              } else {
                  /* Device is not started. Write silence. */
 -                ma_silence_pcm_frames(pMappedPCMFrames, framesMapped, pDevice->playback.format, pDevice->playback.channels);
--            }
--
 +                ma_silence_pcm_frames(pMappedPCMFrames, framesMapped, pDevice->playback.internalFormat, pDevice->playback.internalChannels);
-+            }
-+
+             }
+ 
 +            MA_DIAGNOSTIC_EVENT(pDevice, AUDIO_DIAG_ENTER, AUDIO_DIAG_SUBMIT, framesMapped, 0);
              pulseResult = ((ma_pa_stream_write_proc)pDevice->pContext->pulse.pa_stream_write)(pStream, pMappedPCMFrames, bytesMapped, NULL, 0, MA_PA_SEEK_RELATIVE);
 +            MA_DIAGNOSTIC_EVENT(pDevice, AUDIO_DIAG_LEAVE, AUDIO_DIAG_SUBMIT, framesMapped, pulseResult);
              if (pulseResult < 0) {
                  result = ma_result_from_pulse(pulseResult);
                  goto done;  /* Failed to write data to stream. */
-@@ -31835,6 +31942,10 @@
+@@ -31835,6 +32216,10 @@
      }
  
  done:
@@ -529,7 +1166,7 @@
      if (pFramesProcessed != NULL) {
          *pFramesProcessed = framesProcessed;
      }
-@@ -31850,6 +31961,7 @@
+@@ -31850,6 +32235,7 @@
      ma_uint64 framesProcessed;
      ma_uint32 deviceState;
      ma_result result;
@@ -537,7 +1174,7 @@
  
      MA_ASSERT(pDevice != NULL);
  
-@@ -31866,6 +31978,7 @@
+@@ -31866,6 +32252,7 @@
      MA_ASSERT(bpf > 0);
  
      frameCount = byteCount / bpf;
@@ -545,7 +1182,7 @@
      framesProcessed = 0;
  
      while (framesProcessed < frameCount) {
-@@ -31882,8 +31995,14 @@
+@@ -31882,8 +32269,14 @@
              break;
          }
  
@@ -560,7 +1197,7 @@
  }
  
  static void ma_device_on_suspended__pulse(ma_pa_stream* pStream, void* pUserData)
-@@ -31902,10 +32021,10 @@
+@@ -31902,10 +32295,10 @@
  
      if (suspended == 1) {
          ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "[Pulse] Device suspended state changed. Suspended.\n");
@@ -573,7 +1210,7 @@
      }
  }
  
-@@ -32044,7 +32163,7 @@
+@@ -32044,7 +32437,7 @@
          if (pDescriptorCapture->sampleRate != 0) {
              ss.rate = pDescriptorCapture->sampleRate;
          }
@@ -582,7 +1219,7 @@
  
          if (ma_format_from_pulse(ss.format) == ma_format_unknown) {
              if (ma_is_little_endian()) {
-@@ -32203,7 +32322,7 @@
+@@ -32203,7 +32596,7 @@
              ss.rate = pDescriptorPlayback->sampleRate;
          }
  
@@ -591,7 +1228,7 @@
          if (ma_format_from_pulse(ss.format) == ma_format_unknown) {
              if (ma_is_little_endian()) {
                  ss.format = MA_PA_SAMPLE_FLOAT32LE;
-@@ -32375,6 +32494,10 @@
+@@ -32375,6 +32768,10 @@
          ((ma_pa_stream_unref_proc)pDevice->pContext->pulse.pa_stream_unref)((ma_pa_stream*)pDevice->pulse.pStreamCapture);
      }
  on_error0:
@@ -602,7 +1239,7 @@
      return result;
  }
  
-@@ -32504,8 +32627,24 @@
+@@ -32504,8 +32901,24 @@
      the callbacks deal with it.
      */
      while (ma_device_get_state(pDevice) == ma_device_state_started) {
@@ -627,7 +1264,7 @@
              break;
          }
      }
-@@ -32588,11 +32727,13 @@
+@@ -32588,11 +33001,13 @@
      pContext->pulse.pa_context_disconnect              = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_context_disconnect");
      pContext->pulse.pa_context_set_state_callback      = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_context_set_state_callback");
      pContext->pulse.pa_context_get_state               = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_context_get_state");
@@ -641,7 +1278,7 @@
      pContext->pulse.pa_operation_get_state             = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_operation_get_state");
      pContext->pulse.pa_channel_map_init_extend         = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_channel_map_init_extend");
      pContext->pulse.pa_channel_map_valid               = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_channel_map_valid");
-@@ -32607,6 +32748,7 @@
+@@ -32607,6 +33022,7 @@
      pContext->pulse.pa_stream_get_channel_map          = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_get_channel_map");
      pContext->pulse.pa_stream_get_buffer_attr          = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_get_buffer_attr");
      pContext->pulse.pa_stream_set_buffer_attr          = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_set_buffer_attr");
@@ -649,7 +1286,7 @@
      pContext->pulse.pa_stream_get_device_name          = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_get_device_name");
      pContext->pulse.pa_stream_set_write_callback       = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_set_write_callback");
      pContext->pulse.pa_stream_set_read_callback        = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_set_read_callback");
-@@ -32619,6 +32761,7 @@
+@@ -32619,6 +33035,7 @@
      pContext->pulse.pa_stream_cork                     = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_cork");
      pContext->pulse.pa_stream_trigger                  = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_trigger");
      pContext->pulse.pa_stream_begin_write              = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_begin_write");
@@ -657,7 +1294,7 @@
      pContext->pulse.pa_stream_write                    = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_write");
      pContext->pulse.pa_stream_peek                     = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_peek");
      pContext->pulse.pa_stream_drop                     = (ma_proc)ma_dlsym(ma_context_get_log(pContext), pContext->pulse.pulseSO, "pa_stream_drop");
-@@ -32651,11 +32794,13 @@
+@@ -32651,11 +33068,13 @@
      ma_pa_context_disconnect_proc              _pa_context_disconnect             = pa_context_disconnect;
      ma_pa_context_set_state_callback_proc      _pa_context_set_state_callback     = pa_context_set_state_callback;
      ma_pa_context_get_state_proc               _pa_context_get_state              = pa_context_get_state;
@@ -671,7 +1308,7 @@
      ma_pa_operation_get_state_proc             _pa_operation_get_state            = pa_operation_get_state;
      ma_pa_channel_map_init_extend_proc         _pa_channel_map_init_extend        = pa_channel_map_init_extend;
      ma_pa_channel_map_valid_proc               _pa_channel_map_valid              = pa_channel_map_valid;
-@@ -32670,6 +32815,7 @@
+@@ -32670,6 +33089,7 @@
      ma_pa_stream_get_channel_map_proc          _pa_stream_get_channel_map         = pa_stream_get_channel_map;
      ma_pa_stream_get_buffer_attr_proc          _pa_stream_get_buffer_attr         = pa_stream_get_buffer_attr;
      ma_pa_stream_set_buffer_attr_proc          _pa_stream_set_buffer_attr         = pa_stream_set_buffer_attr;
@@ -679,7 +1316,7 @@
      ma_pa_stream_get_device_name_proc          _pa_stream_get_device_name         = pa_stream_get_device_name;
      ma_pa_stream_set_write_callback_proc       _pa_stream_set_write_callback      = pa_stream_set_write_callback;
      ma_pa_stream_set_read_callback_proc        _pa_stream_set_read_callback       = pa_stream_set_read_callback;
-@@ -32682,6 +32828,7 @@
+@@ -32682,6 +33102,7 @@
      ma_pa_stream_cork_proc                     _pa_stream_cork                    = pa_stream_cork;
      ma_pa_stream_trigger_proc                  _pa_stream_trigger                 = pa_stream_trigger;
      ma_pa_stream_begin_write_proc              _pa_stream_begin_write             = pa_stream_begin_write;
@@ -687,7 +1324,7 @@
      ma_pa_stream_write_proc                    _pa_stream_write                   = pa_stream_write;
      ma_pa_stream_peek_proc                     _pa_stream_peek                    = pa_stream_peek;
      ma_pa_stream_drop_proc                     _pa_stream_drop                    = pa_stream_drop;
-@@ -32713,11 +32860,13 @@
+@@ -32713,11 +33134,13 @@
      pContext->pulse.pa_context_disconnect              = (ma_proc)_pa_context_disconnect;
      pContext->pulse.pa_context_set_state_callback      = (ma_proc)_pa_context_set_state_callback;
      pContext->pulse.pa_context_get_state               = (ma_proc)_pa_context_get_state;
@@ -701,7 +1338,7 @@
      pContext->pulse.pa_operation_get_state             = (ma_proc)_pa_operation_get_state;
      pContext->pulse.pa_channel_map_init_extend         = (ma_proc)_pa_channel_map_init_extend;
      pContext->pulse.pa_channel_map_valid               = (ma_proc)_pa_channel_map_valid;
-@@ -32732,6 +32881,7 @@
+@@ -32732,6 +33155,7 @@
      pContext->pulse.pa_stream_get_channel_map          = (ma_proc)_pa_stream_get_channel_map;
      pContext->pulse.pa_stream_get_buffer_attr          = (ma_proc)_pa_stream_get_buffer_attr;
      pContext->pulse.pa_stream_set_buffer_attr          = (ma_proc)_pa_stream_set_buffer_attr;
@@ -709,7 +1346,7 @@
      pContext->pulse.pa_stream_get_device_name          = (ma_proc)_pa_stream_get_device_name;
      pContext->pulse.pa_stream_set_write_callback       = (ma_proc)_pa_stream_set_write_callback;
      pContext->pulse.pa_stream_set_read_callback        = (ma_proc)_pa_stream_set_read_callback;
-@@ -32744,6 +32894,7 @@
+@@ -32744,6 +33168,7 @@
      pContext->pulse.pa_stream_cork                     = (ma_proc)_pa_stream_cork;
      pContext->pulse.pa_stream_trigger                  = (ma_proc)_pa_stream_trigger;
      pContext->pulse.pa_stream_begin_write              = (ma_proc)_pa_stream_begin_write;
@@ -717,7 +1354,20 @@
      pContext->pulse.pa_stream_write                    = (ma_proc)_pa_stream_write;
      pContext->pulse.pa_stream_peek                     = (ma_proc)_pa_stream_peek;
      pContext->pulse.pa_stream_drop                     = (ma_proc)_pa_stream_drop;
-@@ -43767,6 +43918,7 @@
+@@ -42768,6 +43193,12 @@
+ 
+     MA_ASSERT(pDevice != NULL);
+ 
++#if defined(MA_HAS_ALSA) && defined(SYS_gettid)
++    if (pDevice->pContext->backend == ma_backend_alsa && pDevice->type == ma_device_type_capture && pDevice->alsa.captureFrameQuantum != 0) {
++        pDevice->alsa.captureThreadId = (int)syscall(SYS_gettid);
++    }
++#endif
++
+ #if defined(MA_WIN32) && !defined(MA_XBOX)
+     CoInitializeResult = ma_CoInitializeEx(pDevice->pContext, NULL, MA_COINIT_VALUE);
+ #endif
+@@ -43767,6 +44198,7 @@
  
      result = pContext->callbacks.onDeviceInit(pDevice, pConfig, &descriptorPlayback, &descriptorCapture);
      if (result != MA_SUCCESS) {
@@ -725,7 +1375,7 @@
          ma_event_uninit(&pDevice->startEvent);
          ma_event_uninit(&pDevice->wakeupEvent);
          ma_mutex_uninit(&pDevice->startStopLock);
-@@ -44008,6 +44160,8 @@
+@@ -44008,6 +44440,8 @@
          }
      }
  
@@ -734,7 +1384,7 @@
      MA_ASSERT(ma_device_get_state(pDevice) == ma_device_state_stopped);
      return MA_SUCCESS;
  }
-@@ -44175,6 +44329,7 @@
+@@ -44175,6 +44609,7 @@
          ma_free(pDevice->pContext, &allocationCallbacks);
      }
  
@@ -742,7 +1392,7 @@
      MA_ZERO_OBJECT(pDevice);
  }
  
-@@ -44506,6 +44661,14 @@
+@@ -44506,6 +44941,14 @@
      if (frameCount == 0) {
          return MA_INVALID_ARGS;
      }
@@ -757,7 +1407,7 @@
  
      if (pDevice->type == ma_device_type_duplex) {
          if (pInput != NULL) {
-@@ -44517,22 +44680,17 @@
+@@ -44517,22 +44960,17 @@
          }
      } else {
          if (pDevice->type == ma_device_type_capture || pDevice->type == ma_device_type_loopback) {
@@ -782,3 +1432,4 @@
 +#endif
      return MA_SUCCESS;
  }
+ 

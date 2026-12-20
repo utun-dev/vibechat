@@ -99,6 +99,9 @@ struct chat_devgroup;
 struct chat_clipboard;
 struct chat_invite_build;
 struct chat_local_keys;
+/* Снять отложенные автоповторы после удаления канала channel из inst. */
+void chat_media_forget_channel(struct UTUN_INSTANCE* inst, const char* channel);
+
 struct chat_core_ctx {
     struct chat_invite_build* invite_builds; /* Незавершённые приглашения: chat_join_destroy отменяет/отсоединяет до free cc. */
     uint64_t sync_generation; /* Новая регистрация chat_sync внутри cc; READ callbacks защищены от stop/reinit ABA. */
@@ -118,6 +121,9 @@ struct chat_core_ctx {
     unsigned props_dispatch_depth;    /* снятие props-подписки откладывает free до выхода из вложенных callbacks */
     struct group_avatar* group_avatar; /* Контекст запросов/передач аватарки группы;освобождает group_avatar_destroy. */
     uint64_t              media_cache_bytes;   /* Производный размер уникальных файлов/расшифрованных копий;сверяется полным scan. */
+    void* media_retry_timer; /* Один таймер ближайшего автоповтора вложения. */
+    struct chat_media_watch* media_watches; /* Одноразовые запросы и подписки, только uasync. */
+    struct chat_media_retry* media_retries; /* Ограничитель повторов по группе и медиаобъекту (только uasync). */
     void*                 media_scan; /* Единственный owned SQL snapshot; completion очищает marker без borrowed cc. */
     unsigned              media_scan_pending; /* Объединённые флаги ещё одного полного scan, без неограниченной очереди. */
     uint64_t              media_scan_epoch; /* Меняется при content backfill init/destroy, включая restart при живом общем CC. */
@@ -166,12 +172,15 @@ struct chat_json_rows {
 int chat_json_channels_read(sqlite3* db, size_t capacity, struct chat_json_rows* out);
 int chat_json_members_read(sqlite3* db, const char* channel, size_t capacity, struct chat_json_rows* out);
 int chat_json_messages_read(sqlite3* db, const char* channel, int count, int offset, char* buf, size_t capacity, size_t* length);
+
 /* Читает сообщения перед указанным message_id или последние при before=NULL. */
 int chat_json_messages_page(sqlite3* db, const char* channel, int count, const uint8_t* before, char* buf, size_t capacity, size_t* length);
+
 /* Только uasync: дополнить снимок текущими RAM-статусами; 0/-1, при ошибке buf/length пусты.
  * channel=NULL для списка каналов, канонический ID — для участников; снимок заимствован. */
 int chat_json_rows_render(struct UTUN_INSTANCE* inst, const char* channel, const struct chat_json_rows* rows,
     char* buf, size_t capacity, size_t* length);
+
 /* Освободить весь SQL-снимок, в том числе незавершённый, и обнулить его. */
 void chat_json_rows_free(struct chat_json_rows* rows);
 
@@ -180,6 +189,7 @@ void chat_json_rows_free(struct chat_json_rows* rows);
  * строит только временный результат и возвращает0/-1;при поздней ошибке caller отбрасывает весь результат. */
 int chat_json_strings(sqlite3* db, const char* text, size_t limit,
     int (*visit)(const char* key, const char* value, void* arg), void* arg);
+
 /* Проверить NUL-терминированный текст на корректный UTF-8. Возвращает 1/0. */
 int chat_utf8_valid(const char* text);
 
@@ -220,12 +230,16 @@ struct chat_content_effect {
 };
 /* Внутри WRITE: обработать точную версию и удалить задание при успехе; SQLITE_OK/положительный код. */
 int chat_content_effect_write(sqlite3* db,struct chat_content_effect* effect);
+
 /* После commit: UI/загрузка с проверкой поколения канала; память результата остаётся caller. */
 void chat_content_effect_publish(struct UTUN_INSTANCE* inst,struct chat_content_effect* effect);
+
 /* Uasync перед teardown cc: отменить таймеры, поздние SQL completion отсеивает поколение. */
 void chat_log_effects_stop(struct UTUN_INSTANCE* inst);
+
 /* Учесть также расшифрованные производные файлы и применить общую квоту кеша. */
 void chat_media_cache_enforce(struct UTUN_INSTANCE* inst);
+
 /* Пометить текущие исходящие задачи канала; 1 — удаление продолжит последний completion, 0 — задач нет. */
 int chat_media_defer_channel_delete(struct UTUN_INSTANCE* inst, const char* channel);
 

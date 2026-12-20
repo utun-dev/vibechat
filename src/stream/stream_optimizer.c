@@ -29,6 +29,7 @@
 #define STREAM_LOCAL_RETRY_MS 100
 #define STREAM_STANDBY_PERIOD_MS 5000
 #define STREAM_ACTIVE_REFRESH_MS 20000
+#define STREAM_SELECTION_OPEN_US 750
 
 static uint64_t problem_penalty(const struct stream_metric_snapshot *metrics, int valid);
 static uint64_t quality_penalty(const struct stream_receive_info *info, const struct stream_metric_snapshot *metrics, int valid);
@@ -68,8 +69,7 @@ struct stream_selection {
     uint64_t rescue_until_ms; // Общий срок выбранного аварийного replacement; новые DATA/INFO его не продлевают.
     uint64_t relief_ms, relief_id; // Общий deadline переноса OVERLOAD5с; id предотвращает перезапуск по тому же старому запросу.
     int rescuing, emergency, relieving; // Поиск после паузы/OVERLOAD; replacement принадлежит аварийному переносу.
-    struct stream_path path; // Фактический путь основной DATA последнего прохода; временное перекрытие не добавляет часть.
-    int working; // ACTIVE, есть DATA, метрика живая и закрытие не запрошено.
+    struct stream_path path; // Путь работающей основной DATA последнего прохода. count=0 — не включён в зависимости.
 };
 struct stream_dependency {
     struct stream_address node;
@@ -95,6 +95,7 @@ struct stream_optimizer {
     struct stream_receive_reservation *reservation; // Атомарный минимум k; держится до END/suspend/destroy.
     struct stream_dependency *dependencies; // Буфер n*(STREAM_PATH_MAX-1); сортируется/сворачивается без allocation в tick.
     unsigned dependency_count;
+    int dependencies_dirty; // При сбросе выбранного слота стирается и его предыдущий учитывавшийся путь.
     struct stream_selection_settings settings;
     struct stream_selection_info info;
     struct stream_probe_schedule schedule;
@@ -108,6 +109,7 @@ struct stream_optimizer {
     uint64_t live_key_seq; // Последний запрошенный свежий KEY; один KEY не перезапрашивается из-за того же отставания.
     unsigned priority_run; // После двух приоритетных INFO гарантирован один шаг полного обхода.
     unsigned startup_budget; // Неиспользованные допуски burst32 для появившегося во время bootstrap поставщика.
+    unsigned selection_next; // Первый субпоток следующей порции открытия DATA.
     int media, recovering, draining, startup_complete;
     struct stream_rescue_round *rescues;
     void *rescue_timer;
@@ -178,8 +180,8 @@ static int supplier_selected(struct stream_optimizer *o, struct stream_address p
     for (unsigned sub = 0; sub < o->descriptor.n; sub++) {
         struct STREAM_RECEIVE *handles[] = {o->selected[sub].current, o->selected[sub].replacement};
         for (unsigned i = 0; i < 2; i++) if (handles[i]) {
-            struct stream_receive_info info; stream_receive_get_info(handles[i], &info);
-            if (stream_address_equal(info.peer, peer)) return 1;
+            struct stream_address address; stream_receive_peer(handles[i], &address);
+            if (stream_address_equal(address, peer)) return 1;
         }
     }
     return 0;
@@ -432,10 +434,9 @@ static void probes_schedule(struct stream_optimizer *o, struct STREAM_HANDLE *h,
 static unsigned usage(struct stream_optimizer *o, struct stream_address node, unsigned except) {
     unsigned count = 0;
     for (unsigned sub = 0; sub < o->descriptor.n; sub++) {
-        struct stream_receive_info info;
-        if (sub == except || !o->selected[sub].current) continue;
-        stream_receive_get_info(o->selected[sub].current, &info);
-        if (info.state != STREAM_RECEIVE_CLOSED && stream_address_equal(info.peer, node)) count++;
+        if (sub == except) continue;
+        struct stream_address peer;
+        if (stream_receive_peer(o->selected[sub].current, &peer) != STREAM_RECEIVE_CLOSED && stream_address_equal(peer, node)) count++;
     }
     return count;
 }
@@ -486,17 +487,26 @@ static int dependency_compare(const void *left, const void *right) {
 
 /* Только фактические основные DATA-пути. Автор общий по определению, получателя в проверенном пути нет. */
 static void dependencies_refresh(struct stream_optimizer *o) {
+    uint64_t now = get_time_tb() / 10;
+    for (unsigned sub = 0; sub < o->descriptor.n; sub++) {
+        struct stream_selection *pick = &o->selected[sub]; const struct stream_path *path;
+        stream_receive_get_progress(pick->current, now, &path);
+        unsigned count = path ? path->count : 0;
+        size_t bytes = count * sizeof(pick->path.nodes[0]);
+        if (count == pick->path.count && (!count || !memcmp(pick->path.nodes, path->nodes, bytes))) continue;
+        pick->path.count = count;
+        if (count) memcpy(pick->path.nodes, path->nodes, bytes);
+        o->dependencies_dirty = 1;
+    }
+    if (!o->dependencies_dirty) return;
+    o->dependencies_dirty = 0;
     unsigned entries = 0, working = 0, maximum = 0; struct stream_address worst = {{0}};
     for (unsigned sub = 0; sub < o->descriptor.n; sub++) {
-        struct stream_selection *pick = &o->selected[sub]; struct stream_receive_info info = {0};
-        if (pick->current) stream_receive_get_info(pick->current, &info);
-        pick->working = info.state == STREAM_RECEIVE_ACTIVE && info.blocks && info.metrics_valid
-            && !info.metrics.stopped && !info.close_requested && info.path.count;
-        pick->path = info.path;
-        if (!pick->working) continue;
+        const struct stream_path *path = &o->selected[sub].path;
+        if (!path->count) continue;
         working++;
-        for (unsigned i = 1; i < info.path.count; i++)
-            o->dependencies[entries++] = (struct stream_dependency){.node = info.path.nodes[i], .parts = 1};
+        for (unsigned i = 1; i < path->count; i++)
+            o->dependencies[entries++] = (struct stream_dependency){.node = path->nodes[i], .parts = 1};
     }
     if (entries) qsort(o->dependencies, entries, sizeof(*o->dependencies), dependency_compare);
     o->dependency_count = 0;
@@ -524,8 +534,8 @@ static unsigned dependency_parts(const struct stream_optimizer *o, struct stream
         if (stream_address_cmp(o->dependencies[middle].node, node) < 0) low = middle + 1; else high = middle;
     }
     unsigned count = low < o->dependency_count && stream_address_equal(o->dependencies[low].node, node) ? o->dependencies[low].parts : 0;
-    const struct stream_selection *pick = &o->selected[sub];
-    if (count && pick->working) for (unsigned i = 1; i < pick->path.count; i++) if (stream_address_equal(pick->path.nodes[i], node)) { count--; break; }
+    const struct stream_path *path = &o->selected[sub].path;
+    if (count) for (unsigned i = 1; i < path->count; i++) if (stream_address_equal(path->nodes[i], node)) { count--; break; }
     return count;
 }
 
@@ -580,9 +590,7 @@ static void standby_update(struct stream_optimizer *o, const struct stream_local
     o->standby_ms = now + STREAM_PROBE_PERIOD_MS;
     struct stream_address selected[STREAM_RESCUE_PEERS] = {0}, current[RS_MAX_BLOCKS] = {0};
     unsigned coverage[RS_MAX_BLOCKS] = {0};
-    for (unsigned sub = 0; sub < o->descriptor.n; sub++) if (o->selected[sub].current) {
-        struct stream_receive_info info; stream_receive_get_info(o->selected[sub].current, &info); current[sub] = info.peer;
-    }
+    for (unsigned sub = 0; sub < o->descriptor.n; sub++) stream_receive_peer(o->selected[sub].current, &current[sub]);
     uint64_t seq = local->anchored && local->next ? local->next - 1 : UINT64_MAX;
     for (unsigned i = 0; i < STREAM_RESCUE_PEERS; i++) {
         struct stream_supplier *best = NULL; unsigned best_cover = 0; uint64_t best_score = UINT64_MAX, best_dependence = UINT64_MAX;
@@ -826,8 +834,8 @@ static void rescue_rounds_close(struct stream_optimizer *o) {
 
 static int rescue_uses_peer(struct stream_optimizer *o, struct stream_address node) {
     for (unsigned sub = 0; sub < o->descriptor.n; sub++) if (o->selected[sub].emergency) {
-        struct stream_receive_info info; stream_receive_get_info(o->selected[sub].replacement, &info);
-        if (stream_address_equal(info.peer, node)) return 1;
+        struct stream_address peer; stream_receive_peer(o->selected[sub].replacement, &peer);
+        if (stream_address_equal(peer, node)) return 1;
     }
     for (struct stream_rescue_round *round = o->rescues; round; round = round->next)
         for (unsigned i = 0; i < STREAM_RESCUE_PEERS; i++) if (stream_address_equal(round->nodes[i], node)) return 1;
@@ -1254,6 +1262,8 @@ static unsigned selections_close(struct stream_optimizer *o) {
     stream_receive_unreserve(o->reservation); o->reservation = NULL;
     o->info.subflows = o->info.overlaps = o->info.providers = o->info.protected_by_fec = 0;
     o->dependency_count = o->info.working_parts = o->info.maximum_dependency = 0;
+    o->dependencies_dirty = 0;
+    o->selection_next = 0;
     return closed;
 }
 
@@ -1302,6 +1312,35 @@ int stream_optimizer_configure(struct stream_optimizer *o, const struct stream_s
 }
 
 void stream_optimizer_info(struct stream_optimizer *o, struct stream_selection_info *info) { *info = o->info; }
+
+static int newest_startup_sample(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x < y) - (x > y);
+}
+
+void stream_optimizer_startup_delivery(struct stream_optimizer *o, struct stream_startup_delivery *d) {
+    *d = (struct stream_startup_delivery){0};
+    if (!o || !o->selected) return;
+    d->required = o->descriptor.n - o->descriptor.r;
+    uint64_t samples[RS_MAX_BLOCKS];
+    for (unsigned sub = 0; sub < o->descriptor.n; sub++) {
+        struct stream_startup_queue queue;
+        stream_receive_startup_queue(o->selected[sub].current, &queue);
+        if (stream_direct(&o->descriptor)) d->single = queue;
+        if (!queue.known) continue;
+        d->sampled++;
+        if (queue.frames <= STREAM_STARTUP_MAX_SENDER_FRAMES) samples[d->drained++] = queue.sampled_ms;
+    }
+    if (d->drained < d->required) return;
+    if (d->drained > d->required) {
+        qsort(samples, d->drained, sizeof(*samples), newest_startup_sample);
+        d->drained_ms = samples[d->required - 1];
+    } else {
+        uint64_t oldest = samples[0];
+        for (unsigned i = 1; i < d->required; i++) if (samples[i] < oldest) oldest = samples[i];
+        d->drained_ms = oldest;
+    }
+}
 
 /* Несколько изменений до одного прохода объединяются; новый поставщик получает приоритет в обычном бюджете. */
 void stream_optimizer_roster_changed(struct stream_optimizer *o, struct stream_address peer) {
@@ -1383,8 +1422,8 @@ static int live_supplier(struct stream_optimizer *o, struct stream_supplier *s, 
     enum supplier_status status = supplier_status(o, s, sub, seq, (struct stream_address){{0}}, now);
     if (status == SUPPLIER_READY) return 1;
     if ((status != SUPPLIER_BUSY && status != SUPPLIER_FULL) || !o->selected || !o->selected[sub].current) return 0;
-    struct stream_receive_info current; stream_receive_get_info(o->selected[sub].current, &current);
-    return stream_address_equal(current.peer, s->node) && current.state == STREAM_RECEIVE_ACTIVE;
+    struct stream_address peer;
+    return stream_receive_peer(o->selected[sub].current, &peer) == STREAM_RECEIVE_ACTIVE && stream_address_equal(peer, s->node);
 }
 
 /* Пригодный полный KEY должен быть свежим относительно уже известной публикации, а не часов приёмника. */
@@ -1459,9 +1498,10 @@ static int selections_seek(struct stream_optimizer *o, const struct stream_local
             }
             if (!retain) { stream_receive_close(current); current = NULL; }
         }
+        if (pick->path.count) o->dependencies_dirty = 1;
         *pick = (struct stream_selection){.current = current, .slot = slot, .opened = current != NULL, .opened_ms = now};
     }
-    o->start_seq = key; o->recovering = 0;
+    o->start_seq = key; o->recovering = 0; o->selection_next = 0;
     DEBUG_WARN(DEBUG_CATEGORY_STREAM, "stream KEY jump source=%s floor=%llu key=%llu cause=%s GAP=explicit retained=%u SEEK=%u",
         STREAM_ADDRESS_TEXT(o->descriptor.source), (unsigned long long)local->next, (unsigned long long)key, reason, kept, sought);
     return 1;
@@ -1552,6 +1592,7 @@ void stream_optimizer_tick(struct stream_optimizer *o, struct STREAM_HANDLE *h, 
     for (unsigned sub = o->descriptor.n; sub > 0; sub--) {
         struct stream_selection *pick = &o->selected[sub - 1];
         if (pick->rescuing || pick->replacement || !stream_receive_slot_surplus(pick->slot)) continue;
+        if (pick->path.count) o->dependencies_dirty = 1;
         stream_receive_close(pick->current); stream_receive_slot_close(pick->slot); memset(pick, 0, sizeof(*pick));
     }
     if (now >= o->roster_ms) roster_update(o, h, now);
@@ -1700,14 +1741,26 @@ void stream_optimizer_tick(struct stream_optimizer *o, struct STREAM_HANDLE *h, 
                 (unsigned long long)s->offers[sub].info.key_seq, (unsigned long long)s->offers[sub].info.key_last_seq);
         }
     }
-    for (unsigned sub = 0; sub < o->descriptor.n; sub++) {
-        struct stream_selection *pick = &o->selected[sub]; struct stream_receive_info info = {0};
+    unsigned start = o->selection_next, attempts = 0;
+    uint64_t deadline = get_time_us() + STREAM_SELECTION_OPEN_US;
+    o->selection_next = 0;
+    for (unsigned sub = start; sub < o->descriptor.n; sub++) {
+        struct stream_selection *pick = &o->selected[sub];
         if (pick->rescuing || pick->replacement || (!local.anchored && busy && o->start_seq == UINT64_MAX)) continue;
-        if (pick->current) stream_receive_get_info(pick->current, &info);
+        struct stream_address peer;
+        stream_receive_peer(pick->current, &peer);
         uint64_t seq = local.anchored ? (pick->opened ? local.next : local.start) : o->start_seq;
-        struct stream_supplier *s = supplier_choose(o, sub, seq, info.peer, now);
+        struct stream_supplier *s = supplier_choose(o, sub, seq, peer, now);
         if (!s) { pick->better_ms = 0; pick->better_node = (struct stream_address){{0}}; continue; }
         if (!pick->current) {
+            if (attempts && get_time_us() >= deadline) {
+                o->selection_next = sub;
+                stream_network_wake(stream_network_get(o->inst));
+                DEBUG_DEBUG(DEBUG_CATEGORY_STREAM, "stream DATA opening yielded source=%s attempts=%u next_sub=%u",
+                            STREAM_ADDRESS_TEXT(o->descriptor.source), attempts, sub);
+                break;
+            }
+            attempts++;
             if (!pick->slot) stream_receive_slot_open(h, (uint8_t)sub, &pick->slot);
             if (pick->slot && stream_receive_reserved_open(h, pick->slot, s->node, seq, &pick->current) == STREAM_OK) {
                 pick->opened_ms = now; pick->opened = 1; busy++;
@@ -1724,9 +1777,11 @@ void stream_optimizer_tick(struct stream_optimizer *o, struct STREAM_HANDLE *h, 
             }
             continue;
         }
+        struct stream_receive_info info;
         if ((o->info.phase != STREAM_DELIVERY_LIVE && o->info.phase != STREAM_DELIVERY_CATCHUP)
-            || info.state != STREAM_RECEIVE_ACTIVE || info.close_requested || migrating
-            || now - pick->opened_ms < o->settings.minimum_hold_ms || !improved(o, sub, s, &info, now)) {
+            || migrating || now - pick->opened_ms < o->settings.minimum_hold_ms
+            || stream_receive_get_info(pick->current, &info) != STREAM_OK
+            || info.state != STREAM_RECEIVE_ACTIVE || info.close_requested || !improved(o, sub, s, &info, now)) {
             pick->better_ms = 0; pick->better_node = (struct stream_address){{0}}; continue;
         }
         if (!stream_address_equal(pick->better_node, s->node)) { pick->better_node = s->node; pick->better_ms = now; }
@@ -1781,13 +1836,11 @@ void stream_optimizer_tick(struct stream_optimizer *o, struct STREAM_HANDLE *h, 
             for (unsigned i = 0; i < STREAM_RESCUE_PEERS; i++) if (round->parts[sub].probes[i]) o->info.probes_active++;
     /* Помощь нужна для получения k субпотоков, а не для идеальной защиты n/r; пауза источника не является отказом пути. */
     unsigned active = 0, viable = 0; int newer = 0;
+    uint64_t metrics_now = get_time_tb() / 10;
     for (unsigned sub = 0; sub < o->descriptor.n; sub++) {
-        struct STREAM_RECEIVE *current = o->selected[sub].current;
-        if (!current) continue;
-        struct stream_receive_info info; stream_receive_get_info(current, &info);
-        if (info.state != STREAM_RECEIVE_ACTIVE || info.close_requested) continue;
-        active++;
-        if ((info.blocks && info.metrics_valid && !info.metrics.stopped) || (!info.blocks && info.last_available == UINT64_MAX)) viable++;
+        enum stream_receive_progress progress = stream_receive_get_progress(o->selected[sub].current, metrics_now, NULL);
+        active += progress != STREAM_PROGRESS_INACTIVE;
+        viable += progress == STREAM_PROGRESS_DATA || progress == STREAM_PROGRESS_IDLE;
     }
     for (struct stream_supplier *s = o->suppliers; s; s = s->next)
         if (s->offers) for (unsigned sub = 0; sub < o->descriptor.n; sub++) {

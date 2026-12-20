@@ -152,7 +152,7 @@ void call_jitter_push(struct call_jitter* j, const uint8_t* enc, int len, uint32
     std::memcpy(j->ring[idx], enc, (size_t)len); j->lens[idx] = len; j->count++;
 }
 
-int call_jitter_pull(struct call_jitter* j, int16_t* out, int max_samples) {
+static int jitter_pull(struct call_jitter* j, int16_t* out, int max_samples, bool account) {
     if (!j || !out || max_samples <= 0) return 0;
     int count, reserve, packet_ms, observation_ms;
     { std::lock_guard<std::mutex> lock(j->mtx);
@@ -198,7 +198,7 @@ int call_jitter_pull(struct call_jitter* j, int16_t* out, int max_samples) {
     }
     {
         std::lock_guard<std::mutex> lock(j->mtx);
-        j->timeline.read((unsigned)n);
+        if (account) j->timeline.read((unsigned)n);
         j->processing_ms = (int)std::lround(state.pending / 48); j->tempo_x100 = (int)std::lround(state.tempo * 100);
         j->stable_playback = n == max_samples;
         int headroom = n == max_samples ? (int)((j->count * kFrameSamples + state.pending) / 48) : 0;
@@ -230,6 +230,9 @@ int call_jitter_pull(struct call_jitter* j, int16_t* out, int max_samples) {
     return n;
 }
 
+int call_jitter_pull(struct call_jitter* j, int16_t* out, int max_samples) { return jitter_pull(j, out, max_samples, true); }
+int call_jitter_prepare(struct call_jitter* j, int16_t* out, int max_samples) { return jitter_pull(j, out, max_samples, false); }
+
 void call_jitter_get_diagnostics(struct call_jitter* j, struct call_jitter_diagnostics* out, int reset_events) {
     std::lock_guard<std::mutex> lock(j->mtx);
     *out = j->diagnostics;
@@ -259,13 +262,17 @@ void call_jitter_take_log(struct call_jitter* j, struct call_history_interval* i
     j->history.take_log(*interval, *tx);
 }
 
-void call_jitter_silence(struct call_jitter* j, unsigned samples) {
+void call_jitter_output(struct call_jitter* j, unsigned prefix, unsigned pcm, unsigned suffix) {
     if (!j) return;
     std::lock_guard<std::mutex> lock(j->mtx);
-    j->delay.silence(samples);
+    j->delay.silence(prefix + suffix);
     j->diagnostics.phase_samples = j->delay.stats().phase;
-    j->timeline.silence(samples);
+    j->timeline.silence(prefix);
+    if (pcm) j->timeline.read(pcm);
+    j->timeline.silence(suffix);
 }
+
+void call_jitter_silence(struct call_jitter* j, unsigned samples) { call_jitter_output(j, 0, 0, samples); }
 
 void call_jitter_progress(struct call_jitter* j, uint64_t epoch, uint64_t position, int64_t at_us, int64_t now_us, int measured) {
     if (!j) return;

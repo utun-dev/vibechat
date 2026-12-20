@@ -51,7 +51,7 @@ struct mf_storage {
     struct store_user* users[STORE_USERS];
     struct store_file files[STORE_FILES];
     struct store_upload uploads[STORE_UPLOADS];
-    struct store_receipt receipts[STORE_RECEIPTS];
+    struct store_receipt* receipts; // Резервируется дисковым worker до первого запроса.
 };
 
 static struct store_user* store_user_get(struct mf_storage* s, const uint8_t owner[MF_ADDRESS_SIZE], int create) {
@@ -192,6 +192,12 @@ int mf_storage_initialize(struct mf_storage* s) {
     if (s->init_status != MF_BUSY) return s->init_status;
     uint64_t started = get_time_tb();
     DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "member_files: quota scan started root=%s user_quota=%llu", s->path, (unsigned long long)s->quota);
+    s->receipts = u_calloc(STORE_RECEIPTS, sizeof(*s->receipts));
+    if (!s->receipts) {
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "member_files: replay receipt allocation failed root=%s entries=%u", s->path, STORE_RECEIPTS);
+        s->init_status = MF_IO_ERROR;
+        return s->init_status;
+    }
     int rc = mf_disk_root_open(&s->root, s->path);
     if (rc) goto failed;
     rc = mf_disk_mkdir(&s->root, ".uploads", NULL);
@@ -278,6 +284,7 @@ void mf_storage_destroy(struct mf_storage* s) {
     }
     DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "member_files: storage stopped users=%u", s->user_count);
     store_users_free(s);
+    u_free(s->receipts);
     u_free(s);
 }
 

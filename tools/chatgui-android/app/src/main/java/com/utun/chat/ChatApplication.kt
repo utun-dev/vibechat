@@ -52,7 +52,12 @@ object AppEventHandler : ChatEventCallback {
     fun decideOwnReview(confirmed: Boolean) {
         val shown = _ownReview.value ?: return
         if (shown.waiting) return
-        val accepted = NativeLib.ownJournalReview(if (confirmed) 1 else 2, shown.channel, shown.first, shown.through)
+        val decision = when {
+            !confirmed -> 2
+            shown.conflict -> 3
+            else -> 1
+        }
+        val accepted = NativeLib.ownJournalReview(decision, shown.channel, shown.first, shown.through)
         _ownReview.value = shown.copy(waiting = accepted, failed = !accepted)
     }
 
@@ -150,9 +155,16 @@ object AppEventHandler : ChatEventCallback {
     }
 
     override fun onEvent(type: Int, data: ByteArray?) {
+        if (type == 84 && data != null) when (data.firstOrNull()?.toInt()) {
+            0 -> com.utun.chat.data.Mp3ListenerService.onPacket(data) // Объявление также нужно списку источников в UI.
+            1, 2 -> { com.utun.chat.data.Mp3ListenerService.onPacket(data); return }
+        }
         val sound = if (type == 1 || type == 32) try { messageSoundTarget(type, data) }
             catch (e: Exception) { LogManager.addLog("ERROR", "Events", "Sound event decode failed type=$type: $e"); null } else null
+        val queued = com.utun.chat.data.chatTimeUs()
         if (!mainHandler.post {
+            if (type == 1 || type == 2 || type == 14 || type == 31 || type == 67)
+                com.utun.chat.data.chatTiming { "event type=$type queue_us=${com.utun.chat.data.chatTimeUs() - queued}" }
             fun deliver(owner: String, work: () -> Unit) {
                 try { work() } catch (e: Exception) { LogManager.addLog("ERROR", "Events", "Event handler failed owner=$owner type=$type: $e") }
             }
@@ -179,6 +191,10 @@ object AppEventHandler : ChatEventCallback {
             if (type == 12 || type == 13 || type == 65) deliver("radio call") { com.utun.chat.data.RadioCallController.onEvent(type, data) }
             if (type == 12 || type == 13 || type == 70 || type == 71) deliver("devgroup") { com.utun.chat.data.DevgroupRepository.onEvent(type, data) }
             if (type == 13 || type == 77 || type == 78) deliver("clipboard") { com.utun.chat.data.ClipboardExchange.onEvent(type, data) }
+            if (type == 13 || type == 85) deliver("Video remote") { com.utun.chat.data.VideoRemote.onEvent(type, data) }
+            if (type == 13 || type == 84) deliver("MP3 remote") { com.utun.chat.data.Mp3Remote.onEvent(type, data) }
+            if (type == 13) deliver("MP3 remote stop") { com.utun.chat.data.Mp3RemoteMediaSession.coreStopped() }
+            if (type == 13) deliver("MP3 listener stop") { com.utun.chat.data.Mp3ListenerService.coreStopped() }
             if (type == 13 || type in 61..64) deliver("discovery") { com.utun.chat.data.LocalDiscovery.onEvent(type, data) }
             if (type == 13 || type in 49..50) deliver("member files") { ChatApplication.instance.memberFiles.onEvent(type, data) }
             if (type in listOf(4, 8, 9, 12, 13, 23, 24, 25, 31, 70, AvatarProtocol.GROUP_SNAPSHOT_EVENT) || type in 49..52) {
@@ -228,11 +244,15 @@ class ChatApplication : Application() {
         super.onCreate()
         instance = this
         logManager = LogManager
+        if (BuildConfig.CHAT_PROFILE) {
+            try { android.system.Os.setenv("UTUN_UASYNC_SLOW_MS", "20", true) }
+            catch (e: android.system.ErrnoException) { LogManager.addLog("ERROR", "Timing", "Slow callback setup failed: $e") }
+        }
         configProvider = ConfigProvider(this)
         applicationScope.launch {
-            configProvider.streamLowLatency.collect { low ->
-                com.utun.chat.data.StreamPlayerEngine.lowLatency = low
-                LogManager.addLog("INFO", "stream", "Playback policy lowLatency=$low shared=true")
+            configProvider.streamPlaybackPolicy.collect { policy ->
+                com.utun.chat.data.StreamPlayerEngine.policy = policy
+                LogManager.addLog("INFO", "stream", "Playback policy=$policy shared=true")
             }
         }
         members = MemberRepository()

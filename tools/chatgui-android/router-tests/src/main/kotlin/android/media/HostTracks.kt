@@ -143,12 +143,13 @@ class AudioTimestamp {
     var nanoTime = 0L
 }
 
-object MediaRecorder { object AudioSource { const val VOICE_COMMUNICATION = 7 } }
+object MediaRecorder { object AudioSource { const val VOICE_RECOGNITION = 6; const val VOICE_COMMUNICATION = 7; const val UNPROCESSED = 9 } }
 
 /** Настоящий capture worker блокируется в read до кадра/stop; отказы до/после release независимы. */
-class AudioRecord(source: Int, rate: Int, channels: Int, encoding: Int, size: Int) : AudioRouting {
+class AudioRecord(val audioSource: Int, rate: Int, channels: Int, encoding: Int, size: Int) : AudioRouting {
+    val bufferSizeInFrames = size / 2
     companion object {
-        const val STATE_INITIALIZED = 1; const val RECORDSTATE_RECORDING = 3; const val READ_BLOCKING = 0; const val SUCCESS = 0
+        const val STATE_INITIALIZED = 1; const val RECORDSTATE_RECORDING = 3; const val READ_NON_BLOCKING = 1; const val SUCCESS = 0
         val created = mutableListOf<AudioRecord>()
         var nextFailures = emptySet<String>()
         var nextOnStart: () -> Unit = {}
@@ -178,7 +179,7 @@ class AudioRecord(source: Int, rate: Int, channels: Int, encoding: Int, size: In
         check("release after" !in failures) { "record release failed after effect" }
     }
     fun read(out: ShortArray, offset: Int, count: Int, mode: Int): Int {
-        access("read"); check(mode == READ_BLOCKING)
+        access("read"); check(mode == READ_NON_BLOCKING)
         synchronized(monitor) { if (recordingState == RECORDSTATE_RECORDING) monitor.wait(20) }
         if (recordingState != RECORDSTATE_RECORDING) return -3
         out.fill(1, offset, offset + count); return count

@@ -64,14 +64,17 @@ enum etcp_group_sleep_mode { ETCP_GROUP_SLEEP_SEND, ETCP_GROUP_SLEEP_SKIP, ETCP_
 
 /* Действие для следующего broadcast/multicast этого соединения. В ACTIVE всегда SEND. */
 enum etcp_group_sleep_mode etcp_group_sleep_action(const struct ETCP_CONN* conn);
+
 /* Считать один прошедший проверку входящий пакет. Локальная доставка сюда не попадает. */
 void etcp_group_sleep_received(struct UTUN_INSTANCE* inst);
+
 /* Пересчитать и опубликовать режим после настройки или перехода фазы. */
 void etcp_group_sleep_refresh(struct UTUN_INSTANCE* inst);
 
 // --- перенесены из etcp_connections.c (имена сохранены) ---
 uint16_t negotiate_keepalive(uint8_t my_type, uint16_t my_ka,
                              uint8_t peer_type, uint16_t peer_ka);
+
 void etcp_link_send_keepalive(struct ETCP_LINK* link);
 void start_keepalive_timer(struct ETCP_LINK* link);
 

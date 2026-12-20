@@ -7,8 +7,11 @@
 
 #include "chat_core_priv.h"
 #include "chat_member.h"
+#include "chat_local.h"
+#include "invite_build.h"
 #include "chat_member_read.h"
 #include "chat_event.h"
+#include "chat_headless_control.h"
 #include "member_sync.h"
 #include "../member_files/protocol.h"
 
@@ -234,6 +237,11 @@ static void member_read_request(struct UTUN_INSTANCE* inst, const char* channel,
     if (!cc || !cc->initialized || (!cc->db && !inst->db_worker) || !chat_channel_valid(channel)) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "member READ request: stopped group service or invalid channel"); return;
     }
+    /* TCP выдаёт MEMBERS_CHANGED отдельно. Без GUI ему не нужен снимок для MEMBER_UPDATED. */
+    if (events == MEMBER_READ_UPDATES && chat_headless_control_is_sole_handler(inst)) {
+        DEBUG_TRACE(DEBUG_CATEGORY_CHAT_SYNC, "member display READ skipped ch=%s reason=headless_only", channel);
+        return;
+    }
     for (struct member_read_job* job = cc->member_reads; job; job = job->next) {
         if (memcmp(job->sql.only_ed, ed ? ed : (uint8_t[32]){0}, 32) || strcmp(job->sql.channel, channel)) continue;
         if (refresh || (events & ~job->events)) job->again = 1;
@@ -373,7 +381,8 @@ void chat_core_request_member_rtt_trampoline(void* arg) {
 
 /* ─── node_props_changed callback (BGP-события узла → MEMBER_UPDATED в GUI) ─── */
 
-static void on_member_props_changed(const uint8_t ed[32], const char* channel_id, void* arg) {
+static void on_member_props_changed(const uint8_t ed[32], const char* channel_id, enum member_change change, void* arg) {
+    (void)change;
     struct UTUN_INSTANCE* inst = (struct UTUN_INSTANCE*)arg;
     if (mf_zero(ed, 32)) { DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "member update: missing Ed25519 ch=%s", channel_id); return; }
     member_read_request(inst, channel_id, ed, MEMBER_READ_UPDATES, 1);
@@ -395,6 +404,8 @@ static void member_route_ready(void* arg) {
     while (*pending && *pending != event) pending = &(*pending)->next;
     if (*pending) *pending = event->next;
     member_read_request(event->inst, event->channel, event->ed, MEMBER_READ_UPDATES, 0);
+    const struct chat_invite_build_req* window = event->inst->invite_gui_request;
+    if (window && !strcmp(window->ch_id, event->channel)) chat_local_peers_trampoline(event->inst);
     u_free(event);
 }
 

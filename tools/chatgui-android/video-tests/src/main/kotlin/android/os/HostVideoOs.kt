@@ -62,7 +62,7 @@ object SystemClock {
     fun elapsedRealtime(): Long = System.nanoTime() / 1_000_000
     fun elapsedRealtimeNanos(): Long = System.nanoTime()
 }
-object Build { object VERSION { var SDK_INT = 36 }; object VERSION_CODES { const val UPSIDE_DOWN_CAKE = 34 } }
+object Build { var MODEL = "host"; object VERSION { var SDK_INT = 36; var INCREMENTAL = "test" }; object VERSION_CODES { const val UPSIDE_DOWN_CAKE = 34 } }
 object Process { const val THREAD_PRIORITY_AUDIO = -16; fun setThreadPriority(value: Int) {} }
 class Bundle {
     val values = mutableMapOf<String, Any>()
@@ -78,3 +78,9 @@ class Bundle {
 }
 data class ParcelUuid(val uuid: java.util.UUID)
 interface OutcomeReceiver<R, E : Throwable> { fun onResult(result: R?); fun onError(error: E) }
+
+object Trace {
+    fun isEnabled() = false
+    fun beginSection(name: String) {}
+    fun endSection() {}
+}

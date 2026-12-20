@@ -14,7 +14,7 @@
  *   [2]    flags     uint8_t     0x01=supernode 0x02=admin 0x04=moder 0x08=deleted 0x10=radio 0x20=local radio mute
  *                               0x40=phone status known, 0x80=busy on a call (live BGP hint)
  *   [3-4] rtt       uint16_t LE (средний за 300 мс RTT выбранного пути в 0,1 мс; 0xFFFF=нет данных)
- *   [5]    nat_type  uint8_t     ADDR_TYPE_*
+ *   [5]    nat_type  uint8_t     enum chat_member_nat
  *   [6]    storage   uint8_t
  *   [7-70] name      char[64]   local_nick если задан, иначе node name. \0-padded
  *   [71-102] avatar_server Ed25519, 32 байта; нули — нет аватарки
@@ -56,6 +56,16 @@ extern "C" {
 #define CHAT_MEMBER_FLAG_PHONE_KNOWN 0x40 /* опубликовано состояние телефонной занятости */
 #define CHAT_MEMBER_FLAG_PHONE_BUSY  0x80 /* занят звонком; цвет трубки в интерфейсе */
 
+/* Сводка для интерфейса. Значения 0–6 соответствуют ADDR_TYPE_*, но проверенный EIM
+ * разделён по доступности входа. В node_addresses записывается только исходный тип. */
+enum chat_member_nat {
+    CHAT_NAT_INTERFACE = 0, CHAT_NAT_DIRECT = 1, CHAT_NAT_EIM_OPEN = 2, CHAT_NAT_STRICT = 3,
+    CHAT_NAT_UNKNOWN = 4, CHAT_NAT_DIRECT_FILTERED = 5, CHAT_NAT_EIM_UNTESTED = 6,
+    CHAT_NAT_EIM_PUNCH = 7, CHAT_NAT_DIRECT_UNTESTED = 8, /* Публичный IP узла без проверки входа. */
+    CHAT_NAT_LOCAL = 9, /* Оба конца выбранного IP-линка локальные. */
+    CHAT_NAT_NO_ADDRESS = 255
+};
+
 #define CHAT_MEMBER_DISPLAY_SIZE 314
 #define CHAT_MEMBER_ONLINE_OFF 0
 #define CHAT_MEMBER_SELF_OFF 1
@@ -89,7 +99,7 @@ struct chat_member_display {
     uint8_t  is_self;        /* Совпадение Ed25519 в списке с ключом instance. */
     uint8_t  flags;          /* CHAT_MEMBER_FLAG_*;offline не несёт phone known/busy. */
     uint16_t rtt;            /* Средний за 300мс RTT выбранного пути,0.1мс;UINT16_MAX — неизвестен/насыщен. */
-    uint8_t  nat_type;       /* Агрегированный ADDR_TYPE_* адресов узла;255 — адресов нет. */
+    uint8_t  nat_type;       /* Доступность узла по адресам, enum chat_member_nat. */
     uint8_t  storage;        /* Локальный приоритет хранения,отдельно от подписанной роли. */
     char     name[64];       /* Local nick,имя nodes или начало публичного ключа;до63 байт+NUL. */
     uint8_t avatar_server[32]; /* Ed25519 сервера; нули — ссылки нет. */
@@ -113,6 +123,7 @@ int chat_member_apply_live(struct UTUN_INSTANCE* inst, const char* ch, struct ch
 /* Копирование снимка: src/dst обязательны,caller обеспечивает размеры.
  * Serialize завершает/дополняет NUL поля name/avatar_file;NULL только логируется. */
 void chat_core_serialize_member(const struct chat_member_display* src, uint8_t* dst);
+
 /* Deserialize читает CHAT_MEMBER_DISPLAY_SIZE доступных байт;0/-1 при NULL,длину/семантику полей проверяет caller. */
 int  chat_core_deserialize_member(const uint8_t* src, struct chat_member_display* dst);
 
@@ -147,6 +158,7 @@ void chat_core_toggle_member_radio_mute_trampoline(void* arg);
 /* Только uasync: отложить MEMBER_UPDATED после изменения локального состояния участника.
  * group заимствована на время вызова; повторные события объединяются по группе и Ed25519. */
 void chat_member_state_changed(struct TOPO_GROUP* group, const uint8_t ed[32]);
+
 /* Uasync: после успешного удаления канала отсоединить принятые SQL/route-ответы; channel=NULL — все.
  * Не ждёт worker и не освобождает его данные; done позже освобождает снимок без доступа к прежнему runtime. */
 void chat_member_forget_channel(struct UTUN_INSTANCE* inst, const char* channel);
@@ -164,24 +176,38 @@ struct chat_member_detail_req {
 };
 
 /* Wire LE: request:8, group Ed25519:32, member Ed25519:32, result:1, transport_flags:1, own_tcp:2,
- * hop_count:1, link_count:1, sock_count:1; далее hops:32*, links:94*, socks:48*.
+ * hop_count:1, link_count:1, sock_count:2, chain_rtt:2 (0,1 мс, 65535 неизвестно), connection_id:8, order:10 (для self).
+ * Затем hops:32*, links:109*, socks:70*. Линки первого соседа пути, без пути — прямые к участнику.
+ * Сокеты принадлежат только локальному узлу.
  * transport_flags: bit0=conn_present, bit1=links_up, bit2=initialized; не доступность в группе.
  * hops — Ed25519 на выбранном пути от назначения к первому посреднику; у offline/self пустой.
- * Ошибка содержит только заголовок;INVALID допускает нулевые поля неверного исходного запроса.
- * Счётчики own_tcp и ссылок сокета насыщаются на65535;списки ограничены16 элементами каждый.
+ * Ошибка содержит только заголовок; INVALID допускает нулевые поля неверного исходного запроса.
+ * Счётчики own_tcp и ссылок сокета насыщаются на 65535. До 255 линков (все ненулевые local_link_id), 256 рабочих сокетов и 16 узлов.
  * link: direction:1 (0=unknown,1=out,2=in),state:1,status:1,has_ip:1,local_family:1,local_addr:16,local_port:2,
- *       remote_family:1,remote_addr:16,remote_port:2,socket_name:20,protocol:32. Не-IP не имеет адресов/портов.
- * sock: id:4,port:2,links_up:2,links_down:2,ifname:38. Строки завершаются NUL. */
-#define CHAT_MEMBER_DETAIL_HEADER_SIZE 79
+ *       remote_family:1,remote_addr:16,remote_port:2,socket_name:20,protocol:32,link_id:8,rtt:2,jitter:2,loss:2,ip_hint:1 (0, CHAT_NAT_LOCAL, CHAT_NAT_UNKNOWN или CHAT_NAT_DIRECT_UNTESTED). Не-IP не имеет адресов/портов.
+ * RTT и jitter в 0,1 мс, loss в сотых долях процента. Нет RTT — 0, нет jitter или loss — 65535.
+ * sock: id:4,port:2,links_up:2,links_down:2,ifname:38,family:1 (4/6),protocol:1 (TOPO_PROTO_*),ifIndex:4,IP:16.
+ * Адрес интерфейса в сетевом порядке, включая скрытые из NODEINFO сокеты. Строки завершаются NUL. */
+#define CHAT_MEMBER_DETAIL_RTT_OFF 80
+#define CHAT_MEMBER_DETAIL_CONN_OFF 82
+#define CHAT_MEMBER_DETAIL_ORDER_OFF 90
+#define CHAT_MEMBER_DETAIL_ORDER_SIZE 10
+#define CHAT_MEMBER_DETAIL_HEADER_SIZE 100
 #define CHAT_MEMBER_DETAIL_RESULT_OFF 72
 #define CHAT_MEMBER_DETAIL_HOP_COUNT_OFF 76
 #define CHAT_MEMBER_DETAIL_LINK_COUNT_OFF 77
 #define CHAT_MEMBER_DETAIL_SOCK_COUNT_OFF 78
 #define CHAT_MEMBER_DETAIL_MAX_HOPS 16
-#define CHAT_MEMBER_DETAIL_MAX_LINKS 16
-#define CHAT_MEMBER_DETAIL_MAX_SOCKS 16
-#define CHAT_MEMBER_DETAIL_LINK_SIZE 94
-#define CHAT_MEMBER_DETAIL_SOCK_SIZE 48
+#define CHAT_MEMBER_DETAIL_MAX_LINKS 255
+#define CHAT_MEMBER_DETAIL_MAX_SOCKS 256
+#define CHAT_MEMBER_DETAIL_QUALITY_OFF 94
+#define CHAT_MEMBER_DETAIL_IP_HINT_OFF 108
+#define CHAT_MEMBER_DETAIL_LINK_SIZE 109
+#define CHAT_MEMBER_DETAIL_SOCK_FAMILY_OFF 48
+#define CHAT_MEMBER_DETAIL_SOCK_PROTO_OFF 49
+#define CHAT_MEMBER_DETAIL_SOCK_INDEX_OFF 50
+#define CHAT_MEMBER_DETAIL_SOCK_ADDR_OFF 54
+#define CHAT_MEMBER_DETAIL_SOCK_SIZE 70
 #define CHAT_MEMBER_DETAIL_MAX_SIZE (CHAT_MEMBER_DETAIL_HEADER_SIZE + 32 * CHAT_MEMBER_DETAIL_MAX_HOPS + \
     CHAT_MEMBER_DETAIL_LINK_SIZE * CHAT_MEMBER_DETAIL_MAX_LINKS + CHAT_MEMBER_DETAIL_SOCK_SIZE * CHAT_MEMBER_DETAIL_MAX_SOCKS)
 
@@ -199,13 +225,18 @@ struct chat_member_detail_view {
     uint8_t group[32];                     /* Публичный Ed25519 группы. */
     uint8_t ed[32];                        /* Ed25519 адресата ответа */
     uint8_t result, transport_flags;       /* результат и состояние физического транспорта */
+    uint16_t chain_rtt;                   /* RTT выбранного пути в том же снимке, что hops. */
+    uint64_t connection_id;               /* Вместе с link_id различает смену физического линка. */
     uint16_t own_tcp_active;               /* TCP-соединения self */
-    uint8_t hop_count, link_count, sock_count; /* длины массивов */
+    uint8_t hop_count, link_count;         /* длины пути и списка линков */
+    uint16_t sock_count;                   /* рабочие сокеты устройства */
+    const char* order;                     /* политика self или пустая строка, заимствована из data */
     const uint8_t *hops, *links, *socks;    /* неизменяемые wire-массивы */
 };
 
 /* Проверить весь пакет до применения: 0=успех, -1=ошибка с логом; out при ошибке не меняется. */
 int chat_core_parse_member_detail(const uint8_t* data, size_t len, struct chat_member_detail_view* out);
+
 /* Uasync: принять владение req, прочитать наличие записи через общий DB worker, затем собрать live-диагностику.
  * Ответ сохраняет request/group/node при любой ошибке. После stop/start прежний ответ — UNAVAILABLE.
  * inst должен жить до drain worker; только изолированные :memory: fixtures допускают синхронный fallback. */

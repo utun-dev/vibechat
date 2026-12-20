@@ -25,6 +25,7 @@ public:
     DesktopBle& operator=(const DesktopBle&) = delete;
     void apply(int flags, const char* name); // Обновить политику/имя; повтор с теми же значениями — no-op.
     DesktopBleSnapshot snapshot(); // Вернуть копию состояния и соседей не старше 30 секунд.
+
     ble_transport* transport() const { return m_transport; } // Заимствован только внутри uasync, до выключения.
 
 private:

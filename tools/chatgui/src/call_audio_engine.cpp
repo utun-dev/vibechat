@@ -1,4 +1,5 @@
 #include "call_audio_engine.h"
+#include <chrono>
 #include "sound_manager.h"
 #include "../transport/gui_bridge.h"
 #include "../transport/audio_diagnostics.h"
@@ -23,6 +24,12 @@ CallAudioEngine::CallAudioEngine() {
         setPlaybackDevice(SoundManager::instance()->playbackDevice());
         setCaptureDevice(SoundManager::instance()->captureDevice());
     });
+#ifdef __linux__
+    connect(SoundManager::instance(), &SoundManager::linuxAudioModeChanged, this, [this] {
+        if (!m_captureError.isEmpty()) { m_captureError.clear(); emit captureErrorChanged(); }
+        if (m_active) recoverDevices();
+    });
+#endif
     m_recoveryTimer.setInterval(200);
     connect(&m_recoveryTimer, &QTimer::timeout, this, &CallAudioEngine::recoverDevices);
     connect(SoundManager::instance(), &SoundManager::contextAboutToReset, this, &CallAudioEngine::pauseDevices);
@@ -59,33 +66,20 @@ int CallAudioEngine::start(quint64 callId) {
 }
 
 bool CallAudioEngine::openCapture() {
-    auto* context = SoundManager::instance()->context();
-    if (!context) return false;
-    ma_device_config config = ma_device_config_init(ma_device_type_capture);
-    config.capture.format = ma_format_s16; config.capture.channels = 1; config.sampleRate = CALL_AUDIO_SAMPLE_RATE;
-    config.periodSizeInMilliseconds = 20; // Прежний запрос для остальных платформ/backends.
-    AudioDevice::requestLowLatency(context, config);
-    ma_device_id id;
-    bool selected = SoundManager::deviceId(m_captureId, &id);
-    if (selected) config.capture.pDeviceID = &id;
-    auto callback = [this](const void* in, void*, unsigned frames) { dataCallback(in, nullptr, frames); };
-    auto attempt = [&]() {
-        if (!m_capture.init(context, config, "call-capture", m_callId.load(), callback)) return false;
-        bool aec = chat_setting_get_int(gui_bridge_get_inst(), "aec_enabled", 1) != 0;
-        auto* inst = gui_bridge_get_inst();
-        int ns = chat_setting_get_int(inst, "noise_suppression_enabled", 1) ?
-                 chat_setting_get_int(inst, "noise_suppression_db", SPEEX_NS_DEFAULT_DB) : 0;
-        if (!m_voice.startCapture(1, aec, ns)) { m_capture.close(); return false; }
+    return m_capture.open(m_captureId, AudioCapture::Role::Call, 1, m_callId.load(), [this](int channels, int) {
+        if (!m_voice.startCapture(channels, false, 0)) return false;
         m_voice.setMuted(m_muted.load());
-        if (m_capture.start()) return true;
-        m_voice.stopCapture(); call_audio_reset_io(m_callId.load(), 0);
-        return false;
-    };
-    if (attempt()) return true;
-    if (!selected) return false;
-    DEBUG_WARN(DEBUG_CATEGORY_CALL, "CallAudio: selected input unavailable, trying default");
-    config.capture.pDeviceID = nullptr;
-    return attempt();
+        return true;
+    }, [this] { m_voice.stopCapture(); call_audio_reset_io(m_callId.load(), 0); },
+    [this](const AudioCapture::Frame& frame) {
+        if (frame.lostBefore) m_voice.capture(nullptr, frame.lostBefore, 0, frame.route, true);
+        m_voice.capture(frame.pcm, frame.frames, frame.timeUs, frame.route, frame.missing, frame.gapBefore);
+    }, false, [this](bool ready) {
+        if (ready) return;
+        m_capture.close();
+        m_captureError = QCoreApplication::translate("ChatGui", "Microphone capture was not started.");
+        emit captureErrorChanged();
+    });
 }
 
 void CallAudioEngine::recoverDevices() {
@@ -103,17 +97,9 @@ void CallAudioEngine::recoverDevices() {
         emit captureErrorChanged();
     }
     if (!m_captureError.isEmpty() || m_capture.closing()) return;
-    if (!m_ending && ((m_capture.initialized() && !m_voice.captureRunning()) || m_capture.needsRecovery())) {
-        if (m_capture.resizingBuffer()) m_capture.closeAsync(); else m_capture.close();
-        m_voice.stopCapture();
-        call_audio_reset_io(m_callId.load(), 0); m_capture.retryLater();
-    }
-    if (!m_ending && m_capture.retryReady()) openCapture();
-    if (!m_ending) m_voice.setAecEnabled(chat_setting_get_int(gui_bridge_get_inst(), "aec_enabled", 1) != 0);
     if (!m_ending) {
-        auto* inst = gui_bridge_get_inst();
-        m_voice.setNoiseSuppression(chat_setting_get_int(inst, "noise_suppression_enabled", 1) ?
-                                   chat_setting_get_int(inst, "noise_suppression_db", SPEEX_NS_DEFAULT_DB) : 0);
+        if (m_capture.running() && !m_voice.captureRunning()) m_capture.close();
+        if (m_capture.subscribed()) m_capture.recover(); else openCapture();
     }
 }
 
@@ -125,7 +111,8 @@ void CallAudioEngine::pauseDevices() {
 
 void CallAudioEngine::setMuted(bool muted) {
     if (m_muted.exchange(muted) == muted) return;
-    m_voice.setMuted(muted);
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    m_voice.setMuted(muted, std::chrono::duration_cast<std::chrono::microseconds>(now).count());
     DEBUG_INFO(DEBUG_CATEGORY_CALL, "CallAudio: mute=%d", muted);
 }
 
@@ -139,7 +126,7 @@ void CallAudioEngine::setPlaybackDevice(const QString& id) {
 void CallAudioEngine::setCaptureDevice(const QString& id) {
     if (id == m_captureId) return;
     m_captureId = id;
-    if (!m_capture.closing()) m_capture.close();
+    if (m_capture.closing()) m_capture.closeAsync(); else m_capture.close();
     m_voice.stopCapture(); m_capture.retryNow();
     m_captureError.clear(); emit captureErrorChanged();
     if (m_active) { call_audio_reset_io(m_callId.load(), 0); recoverDevices(); }
@@ -148,7 +135,7 @@ void CallAudioEngine::setCaptureDevice(const QString& id) {
 void CallAudioEngine::beginEnd(quint64 callId) {
     if (!m_active || m_callId != callId || m_ending) return;
     m_ending = true;
-    if (!m_capture.closing()) m_capture.close();
+    if (m_capture.closing()) m_capture.closeAsync(); else m_capture.close();
     m_voice.stopCapture();
     call_audio_begin_end(callId);
     uint64_t generation = m_generation;
@@ -158,8 +145,8 @@ void CallAudioEngine::beginEnd(quint64 callId) {
 void CallAudioEngine::stop() {
     ++m_generation;
     m_active = false;
-    if (AudioCaptureLease::phoneReserved.load()) m_capture.closeAsync();
-    else if (!m_capture.closing()) m_capture.close();
+    if (AudioCaptureLease::phoneReserved.load() || m_capture.closing()) m_capture.closeAsync();
+    else m_capture.close();
     m_voice.stopCapture();
     SoundManager::instance()->detachVoice(&m_voice); m_outputAttached = false;
     m_voice.stop();
@@ -172,6 +159,6 @@ void CallAudioEngine::stop() {
     if (id) DEBUG_INFO(DEBUG_CATEGORY_CALL, "CallAudio: session stopped call=%016llx", (unsigned long long)id);
 }
 
-void CallAudioEngine::dataCallback(const void* in, void*, unsigned int frames) {
-    if (in) m_voice.capture(static_cast<const int16_t*>(in), frames, m_capture.callbackTimeUs(), m_capture.route(), m_capture.captureMissing());
-}
+#ifndef __linux__
+
+#endif

@@ -1455,7 +1455,7 @@ private fun RadioSettingsTab() {
 
 private data class AudioSettingsSnapshot(val voice: VoiceSettings, val bitrate: CallVideoBitrateRange,
                                          val jitterMs: Int, val sound: Boolean, val proximity: Pair<Boolean, Float>,
-                                         val noise: NoiseSuppressionSettings)
+                                         val noise: NoiseSuppressionSettings, val path: com.utun.chat.data.AudioPath)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1469,7 +1469,7 @@ private fun AudioSettingsTab(vm: ChatViewModel) {
         try {
             snapshot = withContext(Dispatchers.IO) { AudioSettingsSnapshot(provider.getVoiceSettings(), provider.getCallVideoBitrateRange(),
                 provider.getInt("chat.call_jitter_max_reserve_ms").coerceIn(500, 2000), provider.getSoundEnabled(),
-                provider.proximitySettings.first(), provider.getNoiseSuppressionSettings()) }
+                provider.proximitySettings.first(), provider.getNoiseSuppressionSettings(), provider.audioPath()) }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { loadFailed = true; provider.changes.reportFailure("load audio settings", e) }
     }
@@ -1484,15 +1484,6 @@ private fun AudioSettingsTab(vm: ChatViewModel) {
         return
     }
 
-    /* Mic test state */
-    var micTesting by remember { mutableStateOf(false) }
-    var micLevel by remember { mutableStateOf(0f) }
-    var micTestFailed by remember { mutableStateOf(false) }
-    var open by remember { mutableStateOf(true) }
-    DisposableEffect(vm.audioRecorder) {
-        onDispose { open = false; vm.audioRecorder.requestMicTestStop() }
-    }
-
     /* Notification sound */
     var soundEnabled by remember { mutableStateOf(settingsSnapshot.sound) }
     val proximitySettings by remember { provider.changes.observe("proximity settings", provider.proximitySettings) }
@@ -1500,17 +1491,10 @@ private fun AudioSettingsTab(vm: ChatViewModel) {
     var proximityThreshold by remember { mutableFloatStateOf(proximitySettings.second) }
     LaunchedEffect(proximitySettings.second) { proximityThreshold = proximitySettings.second }
 
-    LaunchedEffect(micTesting) {
-        try { while (micTesting && vm.audioRecorder.isTesting) { micLevel = NativeLib.voiceGetPeakLevel(); delay(25) } }
-        catch (e: CancellationException) { throw e }
-        catch (e: Exception) { micTestFailed = true; provider.changes.reportFailure("microphone meter", e) }
-        micTesting = false; micLevel = 0f
-    }
-
     /* Codec preset */
     val presets = listOf(stringResource(R.string.codec_low), stringResource(R.string.codec_standard), stringResource(R.string.codec_high))
-    val savedVoiceSettings = settingsSnapshot.voice
-    var preset by remember { mutableStateOf(savedVoiceSettings.preset) }
+    var voice by remember { mutableStateOf(settingsSnapshot.voice) }
+    val preset = voice.preset
     var presetExpanded by remember { mutableStateOf(false) }
 
     var jitterReserveMs by remember { mutableStateOf(settingsSnapshot.jitterMs) }
@@ -1521,19 +1505,9 @@ private fun AudioSettingsTab(vm: ChatViewModel) {
     var videoRangeSaveFailed by remember { mutableStateOf(false) }
 
     /* Все параметры восстанавливаются из одного снимка DataStore. */
-    var compressorOn by remember { mutableStateOf(savedVoiceSettings.compressorEnabled) }
-    var maxGainDb by remember { mutableStateOf(savedVoiceSettings.maxGainDb) }
-    var lookbackMs by remember { mutableStateOf(savedVoiceSettings.lookbackMs) }
-    var lookaheadMs by remember { mutableStateOf(savedVoiceSettings.lookaheadMs) }
-    var riseRate by remember { mutableStateOf(savedVoiceSettings.riseRate) }
-    var targetLevelDb by remember { mutableStateOf(savedVoiceSettings.targetLevelDb) }
-    var gainOnlyOnSpeech by remember { mutableStateOf(savedVoiceSettings.gainOnlyOnSpeech) }
-    var vadMaxGainDb by remember { mutableStateOf(savedVoiceSettings.vadMaxGainDb) }
     var noiseSettings by remember { mutableStateOf(settingsSnapshot.noise) }
-    var noiseDb by remember { mutableIntStateOf(settingsSnapshot.noise.suppressDb) }
     var noiseSaving by remember { mutableStateOf(false) }
-    val applyNoise = { enabled: Boolean, db: Int ->
-        val requested = NoiseSuppressionSettings(enabled, db)
+    val applyNoise: (NoiseSuppressionSettings) -> Unit = { requested ->
         noiseSaving = true
         provider.changes.submit("noise suppression") {
             try {
@@ -1546,13 +1520,12 @@ private fun AudioSettingsTab(vm: ChatViewModel) {
                     NativeLib.setChatSetting("noise_suppression_enabled", if (requested.enabled) "1" else "0")
                     NativeLib.setChatSetting("noise_suppression_db", requested.suppressDb.toString())
                 }
-            } finally { noiseDb = noiseSettings.suppressDb; noiseSaving = false }
+            } finally { noiseSaving = false }
         }
     }
 
-    val apply = {
-        val settings = VoiceSettings(preset, compressorOn, maxGainDb, lookbackMs, lookaheadMs, riseRate, targetLevelDb,
-            gainOnlyOnSpeech, vadMaxGainDb)
+    val applyVoice: (VoiceSettings) -> Unit = { settings ->
+        voice = settings
         provider.changes.submit("voice parameters") {
             provider.saveVoiceSettings(settings)
             vm.setVoicePreset(settings.preset)
@@ -1573,254 +1546,199 @@ private fun AudioSettingsTab(vm: ChatViewModel) {
         modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(stringResource(R.string.noise_suppression), style = MaterialTheme.typography.titleMedium)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.noise_suppression_enable), modifier = Modifier.weight(1f))
-            Switch(checked = noiseSettings.enabled, enabled = !noiseSaving,
-                onCheckedChange = { applyNoise(it, noiseDb) })
-        }
-        Text(stringResource(R.string.noise_suppression_hint), style = MaterialTheme.typography.bodySmall)
-        LabeledSlider(stringResource(R.string.noise_suppression_strength), noiseDb.toFloat(), -40f..-1f, 38, "${noiseDb} dB",
-            { noiseDb = it.roundToInt() }, { applyNoise(noiseSettings.enabled, noiseDb) }, enabled = noiseSettings.enabled && !noiseSaving)
-        HorizontalDivider(Modifier.padding(vertical = 4.dp))
-
-        /* ── Notification sound ── */
-        Text(stringResource(R.string.notification_sound), style = MaterialTheme.typography.titleMedium)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.incoming_message_sound), modifier = Modifier.weight(1f))
-            Switch(checked = soundEnabled, onCheckedChange = {
-                provider.changes.submit("notification sound") {
-                    provider.setSoundEnabled(it); soundEnabled = it; NotificationSound.enabled = it
-                }
-            })
-        }
-
-        HorizontalDivider(Modifier.padding(vertical = 4.dp))
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.use_proximity_sensor), modifier = Modifier.weight(1f))
-            Switch(checked = proximitySettings.first, onCheckedChange = { enabled ->
-                provider.changes.submit("proximity enabled") { provider.setProximityEnabled(enabled) }
-            })
-        }
-        Text(stringResource(R.string.proximity_threshold, proximityThreshold))
-        Slider(
-            value = proximityThreshold,
-            onValueChange = { proximityThreshold = (it * 10).roundToInt() / 10f },
-            valueRange = 0.1f..10f,
-            steps = 98,
-            enabled = proximitySettings.first,
-            onValueChangeFinished = {
-                val threshold = proximityThreshold
-                provider.changes.submit("proximity threshold") {
-                    try { provider.setProximityThreshold(threshold) }
-                    finally { proximityThreshold = proximitySettings.second }
+        val recording by vm.isRecording.collectAsState()
+        AudioPathPanel(settingsSnapshot.path, recording || vm.audioRecorder.isActive(),
+            VoiceControls(voice, noiseSettings, noiseSaving, applyVoice, applyNoise), extra = {
+            val phoneOptions by remember { provider.changes.observe("incoming call preferences", provider.incomingCallOptions) }
+                .collectAsState(initial = List(5) { false })
+            var requestedPhoneOption by rememberSaveable { mutableStateOf<Int?>(null) }
+            var phonePermission by remember { mutableStateOf(PhoneStateMonitor.granted()) }
+            val phonePermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                phonePermission = granted
+                LogManager.addLog(if (granted) "INFO" else "WARN", "PhoneState", "Phone permission result granted=$granted")
+                val option = requestedPhoneOption
+                requestedPhoneOption = null
+                if (granted && option != null) provider.changes.submit("phone permission option") {
+                    provider.setIncomingCallOption(option, true)
                 }
             }
-        )
-        Text(stringResource(R.string.proximity_sensor_hint), style = MaterialTheme.typography.bodySmall)
-
-        HorizontalDivider(Modifier.padding(vertical = 4.dp))
-
-        /* ── Входящие звонки поверх блокировки ── */
-        Text(stringResource(R.string.incoming_calls), style = MaterialTheme.typography.titleMedium)
-        val phoneOptions by remember { provider.changes.observe("incoming call preferences", provider.incomingCallOptions) }
-            .collectAsState(initial = List(5) { false })
-        var requestedPhoneOption by rememberSaveable { mutableStateOf<Int?>(null) }
-        var phonePermission by remember { mutableStateOf(PhoneStateMonitor.granted()) }
-        val phonePermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            phonePermission = granted
-            LogManager.addLog(if (granted) "INFO" else "WARN", "PhoneState", "Phone permission result granted=$granted")
-            val option = requestedPhoneOption
-            requestedPhoneOption = null
-            if (granted && option != null) provider.changes.submit("phone permission option") {
-                provider.setIncomingCallOption(option, true)
+            LifecycleResumeEffect(Unit) {
+                phonePermission = PhoneStateMonitor.granted()
+                onPauseOrDispose { }
             }
-        }
-        LifecycleResumeEffect(Unit) {
-            phonePermission = PhoneStateMonitor.granted()
-            onPauseOrDispose { }
-        }
-        val phoneTitles = listOf(R.string.phone_status_setting, R.string.phone_notify_setting, R.string.phone_reject_setting,
-            R.string.block_incoming_calls, R.string.block_incoming_radio)
-        val phoneDescriptions = listOf(R.string.phone_status_description, R.string.phone_notify_description,
-            R.string.phone_reject_description, R.string.block_incoming_calls_description, R.string.block_incoming_radio_description)
-        for (option in phoneTitles.indices) Row(verticalAlignment = Alignment.CenterVertically) {
-            val selected = phoneOptions[option]
-            val needsPermission = option < 3
-            Column(Modifier.weight(1f)) {
-                Text(stringResource(phoneTitles[option]))
-                Text(stringResource(if (selected && needsPermission && !phonePermission) R.string.phone_status_permission_missing
-                    else phoneDescriptions[option]),
-                    style = MaterialTheme.typography.bodySmall)
+            val phoneTitles = listOf(R.string.phone_status_setting, R.string.phone_notify_setting, R.string.phone_reject_setting,
+                R.string.block_incoming_calls, R.string.block_incoming_radio)
+            val phoneDescriptions = listOf(R.string.phone_status_description, R.string.phone_notify_description,
+                R.string.phone_reject_description, R.string.block_incoming_calls_description, R.string.block_incoming_radio_description)
+            var fsiEnabled by remember { mutableStateOf(IncomingCallManager.canFullScreenIntent()) }
+            LifecycleResumeEffect(Unit) {
+                fsiEnabled = IncomingCallManager.canFullScreenIntent()
+                onPauseOrDispose { }
             }
-            Switch(checked = selected, enabled = requestedPhoneOption == null, onCheckedChange = { value ->
-                if (value && needsPermission && !PhoneStateMonitor.granted()) {
-                    requestedPhoneOption = option
-                    try { phonePermissionLauncher.launch(Manifest.permission.READ_PHONE_STATE) }
-                    catch (e: Exception) { requestedPhoneOption = null; provider.changes.reportFailure("phone permission launch", e) }
-                } else provider.changes.submit("incoming call option") {
-                    provider.setIncomingCallOption(option, value)
+            val colors = MaterialTheme.colorScheme
+            val on = stringResource(R.string.path_on)
+            val off = stringResource(R.string.path_off)
+            Text(stringResource(R.string.path_more), color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.padding(start = 4.dp, top = 8.dp))
+            PathNode(Icons.Default.GraphicEq, R.string.path_profiles, colors.primary,
+                "Opus · ${presets[preset]} · ${stringResource(R.string.milliseconds, jitterReserveMs)}") {
+                ExposedDropdownMenuBox(expanded = presetExpanded, onExpandedChange = { presetExpanded = it }) {
+                    OutlinedTextField(presets[preset], {}, readOnly = true, singleLine = true,
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(presetExpanded) },
+                        modifier = Modifier.menuAnchor().heightIn(min = 40.dp))
+                    ExposedDropdownMenu(presetExpanded, onDismissRequest = { presetExpanded = false }) {
+                        presets.forEachIndexed { i, n ->
+                            DropdownMenuItem(text = { Text(n) }, onClick = { applyVoice(voice.copy(preset = i)); presetExpanded = false })
+                        }
+                    }
                 }
-            })
-        }
-        var fsiEnabled by remember { mutableStateOf(IncomingCallManager.canFullScreenIntent()) }
-        LifecycleResumeEffect(Unit) {
-            fsiEnabled = IncomingCallManager.canFullScreenIntent()
-            onPauseOrDispose { }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth().clickable(
-                enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !fsiEnabled
-            ) {
-                val ctx = ChatApplication.instance
-                try {
-                    val i = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
-                        Uri.parse("package:${ctx.packageName}"))
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    ctx.startActivity(i)
-                } catch (e: Exception) {
-                    provider.changes.reportFailure("open full screen intent settings", e)
-                }
-            },
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(stringResource(R.string.show_over_lock_screen))
-                Text(
-                    when {
-                        Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> stringResource(R.string.always_allowed)
-                        fsiEnabled -> stringResource(R.string.allowed)
-                        else -> stringResource(R.string.disabled_tap_enable)
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (fsiEnabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+                Text(stringResource(R.string.call_max_jitter_reserve), style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.call_jitter_hint, "%.1f".format(jitterReserveMs / 1000.0)))
+                Slider(
+                    value = jitterReserveMs.toFloat(),
+                    onValueChange = { jitterReserveMs = (it / 100).toInt() * 100 },
+                    valueRange = 500f..2000f,
+                    steps = 14,
+                    onValueChangeFinished = {
+                        val reserve = jitterReserveMs
+                        provider.changes.submit("call jitter reserve") {
+                            provider.setValue("chat.call_jitter_max_reserve_ms", reserve.toString())
+                            if (NativeLib.isReady()) NativeLib.setChatSetting("call_jitter_max_reserve_ms", reserve.toString())
+                        }
+                    }
                 )
             }
-        }
-
-        HorizontalDivider(Modifier.padding(vertical = 4.dp))
-
-        /* ── Microphone test ── */
-        Text(stringResource(R.string.microphone_test), style = MaterialTheme.typography.titleMedium)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val lvlPct = micLevel.coerceIn(0f, 1f)
-            LinearProgressIndicator(
-                progress = { lvlPct },
-                modifier = Modifier.weight(1f).height(16.dp),
-                color = when { lvlPct < 0.6f -> Color(0xFF81C784); lvlPct < 0.85f -> Color(0xFFF1C40F); else -> Color(0xFFFFB4AB) },
-                trackColor = MaterialTheme.colorScheme.surfaceVariant,
-            )
-            Button(onClick = {
-                micTestFailed = false
-                if (micTesting) { vm.audioRecorder.requestMicTestStop(); micTesting = false; micLevel = 0f }
-                else {
-                    try {
-                        MicrophonePermission.request("microphone test") {
-                            if (open) {
-                                micTesting = vm.audioRecorder.startMicTest()
-                                micTestFailed = !micTesting; micLevel = 0f
-                                if (micTesting) apply()
+            PathNode(Icons.Default.Videocam, R.string.path_video, colors.primary,
+                stringResource(R.string.call_video_bitrate_range_value, videoMinimum, videoMaximum), pinned = videoRangeSaving) {
+                Text(stringResource(R.string.call_video_bitrate_range_value, videoMinimum, videoMaximum))
+                Text(stringResource(R.string.call_video_bitrate_range_hint), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                RangeSlider(
+                    value = videoMinimum.toFloat()..videoMaximum.toFloat(),
+                    onValueChange = { videoMinimum = it.start.roundToInt(); videoMaximum = it.endInclusive.roundToInt() },
+                    valueRange = 300f..4000f,
+                    steps = 36,
+                    enabled = !videoRangeSaving,
+                    onValueChangeFinished = {
+                        val range = CallVideoBitrateRange(videoMinimum, videoMaximum)
+                        videoRangeSaving = true
+                        videoRangeSaveFailed = false
+                        val request = provider.saveCallVideoBitrateRange(range)
+                        provider.changes.submit("call video bitrate") {
+                            try {
+                                request.await()
+                                if (NativeLib.isReady()) NativeLib.setChatSetting("call_video_bitrate_range_kbps", range.encode())
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) {
+                                videoRangeSaveFailed = true
+                                LogManager.addLog("ERROR", "CallSettings", "Video bitrate range save failed: $range: $e")
+                                throw e
+                            } finally {
+                                videoRangeSaving = false
                             }
                         }
-                    } catch (e: Exception) { micTestFailed = true; provider.changes.reportFailure("microphone test permission", e) }
-                }
-            }) { Text(stringResource(if (micTesting) R.string.stop else R.string.test)) }
-        }
-        if (micTestFailed) Text(stringResource(R.string.media_audio_failed), color = MaterialTheme.colorScheme.error)
-
-        HorizontalDivider(Modifier.padding(vertical = 4.dp))
-
-        /* ── Voice codec quality ── */
-        Text(stringResource(R.string.voice_codec_quality), style = MaterialTheme.typography.titleMedium)
-        ExposedDropdownMenuBox(expanded = presetExpanded, onExpandedChange = { presetExpanded = it }) {
-            OutlinedTextField(presets[preset], {}, readOnly = true, singleLine = true,
-                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(presetExpanded) },
-                modifier = Modifier.menuAnchor().heightIn(min = 40.dp))
-            ExposedDropdownMenu(presetExpanded, onDismissRequest = { presetExpanded = false }) {
-                presets.forEachIndexed { i, n ->
-                    DropdownMenuItem(text = { Text(n) }, onClick = { preset = i; apply(); presetExpanded = false })
-                }
+                    }
+                )
+                if (videoRangeSaveFailed) Text(stringResource(R.string.call_video_bitrate_range_save_failed), color = MaterialTheme.colorScheme.error)
             }
-        }
-
-        HorizontalDivider(Modifier.padding(vertical = 4.dp))
-
-        Text(stringResource(R.string.call_max_jitter_reserve), style = MaterialTheme.typography.titleMedium)
-        Text(stringResource(R.string.call_jitter_hint, "%.1f".format(jitterReserveMs / 1000.0)))
-        Slider(
-            value = jitterReserveMs.toFloat(),
-            onValueChange = { jitterReserveMs = (it / 100).toInt() * 100 },
-            valueRange = 500f..2000f,
-            steps = 14,
-            onValueChangeFinished = {
-                val reserve = jitterReserveMs
-                provider.changes.submit("call jitter reserve") {
-                    provider.setValue("chat.call_jitter_max_reserve_ms", reserve.toString())
-                    if (NativeLib.isReady()) NativeLib.setChatSetting("call_jitter_max_reserve_ms", reserve.toString())
+            PathNode(Icons.Default.PhoneCallback, R.string.incoming_calls, colors.tertiary,
+                stringResource(R.string.path_options, phoneOptions.count { it }, phoneOptions.size)) {
+                for (option in phoneTitles.indices) Row(verticalAlignment = Alignment.CenterVertically) {
+                    val selected = phoneOptions[option]
+                    val needsPermission = option < 3
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(phoneTitles[option]))
+                        Text(stringResource(if (selected && needsPermission && !phonePermission) R.string.phone_status_permission_missing
+                            else phoneDescriptions[option]),
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    }
+                    Switch(checked = selected, enabled = requestedPhoneOption == null, onCheckedChange = { value ->
+                        if (value && needsPermission && !PhoneStateMonitor.granted()) {
+                            requestedPhoneOption = option
+                            try { phonePermissionLauncher.launch(Manifest.permission.READ_PHONE_STATE) }
+                            catch (e: Exception) { requestedPhoneOption = null; provider.changes.reportFailure("phone permission launch", e) }
+                        } else provider.changes.submit("incoming call option") {
+                            provider.setIncomingCallOption(option, value)
+                        }
+                    })
                 }
-            }
-        )
-
-        Text(stringResource(R.string.call_video_bitrate_range), style = MaterialTheme.typography.titleMedium)
-        Text(stringResource(R.string.call_video_bitrate_range_value, videoMinimum, videoMaximum))
-        Text(stringResource(R.string.call_video_bitrate_range_hint), style = MaterialTheme.typography.bodySmall)
-        RangeSlider(
-            value = videoMinimum.toFloat()..videoMaximum.toFloat(),
-            onValueChange = { videoMinimum = it.start.roundToInt(); videoMaximum = it.endInclusive.roundToInt() },
-            valueRange = 300f..4000f,
-            steps = 36,
-            enabled = !videoRangeSaving,
-            onValueChangeFinished = {
-                val range = CallVideoBitrateRange(videoMinimum, videoMaximum)
-                videoRangeSaving = true
-                videoRangeSaveFailed = false
-                val request = provider.saveCallVideoBitrateRange(range)
-                provider.changes.submit("call video bitrate") {
-                    try {
-                        request.await()
-                        if (NativeLib.isReady()) NativeLib.setChatSetting("call_video_bitrate_range_kbps", range.encode())
-                    } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) {
-                        videoRangeSaveFailed = true
-                        LogManager.addLog("ERROR", "CallSettings", "Video bitrate range save failed: $range: $e")
-                        throw e
-                    } finally {
-                        videoRangeSaving = false
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable(
+                        enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !fsiEnabled
+                    ) {
+                        val ctx = ChatApplication.instance
+                        try {
+                            val i = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                Uri.parse("package:${ctx.packageName}"))
+                            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            ctx.startActivity(i)
+                        } catch (e: Exception) {
+                            provider.changes.reportFailure("open full screen intent settings", e)
+                        }
+                    },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.show_over_lock_screen))
+                        Text(
+                            when {
+                                Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> stringResource(R.string.always_allowed)
+                                fsiEnabled -> stringResource(R.string.allowed)
+                                else -> stringResource(R.string.disabled_tap_enable)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (fsiEnabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+                        )
                     }
                 }
             }
-        )
-        if (videoRangeSaveFailed) Text(stringResource(R.string.call_video_bitrate_range_save_failed), color = MaterialTheme.colorScheme.error)
+            PathNode(Icons.Default.Notifications, R.string.path_events, colors.tertiary,
+                "${stringResource(R.string.path_alerts)} · ${if (soundEnabled) on else off}     " +
+                    "${stringResource(R.string.path_sensor)} · ${if (proximitySettings.first) on else off}") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.incoming_message_sound), modifier = Modifier.weight(1f))
+                    Switch(checked = soundEnabled, onCheckedChange = {
+                        provider.changes.submit("notification sound") {
+                            provider.setSoundEnabled(it); soundEnabled = it; NotificationSound.enabled = it
+                        }
+                    })
+                }
 
-        /* ── Voice Compressor ── */
-        Text(stringResource(R.string.voice_compressor), style = MaterialTheme.typography.titleMedium)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.enable_compressor), modifier = Modifier.weight(1f))
-            Switch(checked = compressorOn, onCheckedChange = { compressorOn = it; apply() })
-        }
+                HorizontalDivider(color = colors.outline)
 
-        LabeledSlider(stringResource(R.string.max_gain), maxGainDb.toFloat(), 0f..30f, 30, "${maxGainDb} dB",
-            { maxGainDb = it.toInt() }, { apply() })
-        LabeledSlider(stringResource(R.string.lookback_time), lookbackMs.toFloat(), 50f..500f, 45, stringResource(R.string.milliseconds, lookbackMs),
-            { lookbackMs = it.toInt() }, { apply() })
-        LabeledSlider(stringResource(R.string.lookahead_time), lookaheadMs.toFloat(), 20f..500f, 48, stringResource(R.string.milliseconds, lookaheadMs),
-            { lookaheadMs = it.toInt() }, { apply() })
-        LabeledSlider(stringResource(R.string.rise_rate), riseRate.toFloat(), 2f..10f, 8, "${riseRate} dB/s",
-            { riseRate = it.toInt() }, { apply() })
-        HorizontalDivider()
-        Text(stringResource(R.string.shared_compressor_settings), style = MaterialTheme.typography.titleMedium)
-        Text(stringResource(R.string.shared_compressor_settings_hint), style = MaterialTheme.typography.bodySmall)
-        LabeledSlider(stringResource(R.string.target_level), targetLevelDb.toFloat(), -40f..0f, 40, "${targetLevelDb} dBFS",
-            { targetLevelDb = it.toInt() }, { apply() })
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.compressor_gain_only_on_speech), Modifier.weight(1f))
-            Switch(checked = gainOnlyOnSpeech, onCheckedChange = { gainOnlyOnSpeech = it; apply() })
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.use_proximity_sensor), modifier = Modifier.weight(1f))
+                    Switch(checked = proximitySettings.first, onCheckedChange = { enabled ->
+                        provider.changes.submit("proximity enabled") { provider.setProximityEnabled(enabled) }
+                    })
+                }
+                Text(stringResource(R.string.proximity_threshold, proximityThreshold))
+                Slider(
+                    value = proximityThreshold,
+                    onValueChange = { proximityThreshold = (it * 10).roundToInt() / 10f },
+                    valueRange = 0.1f..10f,
+                    steps = 98,
+                    enabled = proximitySettings.first,
+                    onValueChangeFinished = {
+                        val threshold = proximityThreshold
+                        provider.changes.submit("proximity threshold") {
+                            try { provider.setProximityThreshold(threshold) }
+                            finally { proximityThreshold = proximitySettings.second }
+                        }
+                    }
+                )
+                Text(stringResource(R.string.proximity_sensor_hint), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+        }) { requested, saved ->
+            provider.changes.submit("audio path") {
+                try {
+                    provider.saveAudioPath(requested)
+                    saved(true)
+                } catch (e: Exception) {
+                    saved(false)
+                    throw e
+                }
+            }
         }
-        Text(stringResource(R.string.compressor_gain_only_on_speech_hint), style = MaterialTheme.typography.bodySmall)
-        LabeledSlider(stringResource(R.string.vad_max_gain), vadMaxGainDb.toFloat(), 1f..60f, 58, "$vadMaxGainDb dB",
-            { vadMaxGainDb = it.toInt() }, { apply() })
-        Text(stringResource(R.string.shared_vad_compressor_hint), style = MaterialTheme.typography.bodySmall)
     }
 }
 

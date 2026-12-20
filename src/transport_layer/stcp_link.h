@@ -39,7 +39,9 @@ typedef void (*stcp_server_on_link_cb)(struct stcp_link *link, struct ETCP_SOCKE
 
 struct stcp_server *stcp_server_listen(struct stcp_link_config *cfg, uint16_t port,
                                         stcp_server_on_link_cb on_link, struct ETCP_SOCKET *tcp_sock);
+
 void stcp_link_server_destroy(struct stcp_server *srv);
+
 // Фактический порт слушателя адаптера (включая listen с port=0); 0 при ошибке.
 uint16_t stcp_link_server_get_port(const struct stcp_server *srv);
 
@@ -56,9 +58,11 @@ struct stcp_server *stcp_server_list_find_by_sock(struct UTUN_INSTANCE *inst, co
  * Все уведомления после возврата connect; владелец устанавливает callbacks до следующего poll. */
 struct stcp_link *stcp_link_connect(struct ETCP_LINK *etcp_link,
                                     struct sockaddr_storage *remote_addr, uint16_t port);
+
 /* Сразу отменяет работу и отвязывает владельца; освобождает handle через call_soon, без on_close. */
 void stcp_link_close(struct stcp_link *link);
 int  stcp_link_send(struct stcp_link *link, const uint8_t *data, size_t len);
+
 /* Пакетный путь: готовность собственной TX-очереди адаптера (один ожидающий пакет).
  * send_entry: packet_link_result; только OK передаёт владение. Старый send копирует данные. */
 struct ll_entry;
@@ -66,10 +70,12 @@ int stcp_link_can_send(struct stcp_link *link);
 int stcp_link_send_entry(struct stcp_link *link, struct ll_entry *packet);
 void stcp_link_set_rx_enabled(struct stcp_link *link, int enabled);
 int  stcp_link_is_ready(struct stcp_link *link);
+
 /* 1 — действующее соединение использует REALITY, 0 — обычный STCP либо NULL. Только uasync. */
 int stcp_link_uses_reality(struct stcp_link* link);
 
 struct ETCP_CONN *stcp_link_get_etcp_conn(struct stcp_link *link);
+
 /* Заимствованный физический владелец; NULL после close. Проверять после callback до доступа к ETCP_LINK. */
 struct ETCP_LINK *stcp_link_get_etcp_link(struct stcp_link *link);
 void stcp_link_set_etcp_conn(struct stcp_link *link, struct ETCP_CONN *conn);
@@ -84,6 +90,9 @@ void stcp_link_set_on_close(struct stcp_link *link, void (*cb)(struct stcp_link 
 const uint8_t *stcp_link_get_peer_pubkey(struct stcp_link *link);
 const uint8_t *stcp_link_get_peer_ed25519_pubkey(struct stcp_link *link);
 uint64_t stcp_link_get_peer_reset_id(struct stcp_link *link);
+
+/* Тег, объявленный инициатором входящего STCP; 0 для исходящего или самостоятельного STCP. */
+uint64_t stcp_link_get_peer_path_tag(struct stcp_link *link);
 uint8_t  stcp_link_get_peer_device_type(struct stcp_link *link);
 uint16_t stcp_link_get_peer_keepalive_interval(struct stcp_link *link);
 

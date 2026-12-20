@@ -20,14 +20,18 @@ typealias RadioCompressorSettings = Any
 data class StreamCaptureMode(val camera: String = "0", val width: Int = 640, val height: Int = 480, val fps: Int = 30,
     val minimumFps: Int = 30, val highSpeed: Boolean = false, val codec: String = "host.encoder", val bitrate: Int = 1_000_000,
     val videoCodec: StreamVideoCodec = StreamVideoCodec.H264, val minimumBitrate: Int = 1, val maximumBitrate: Int = 12_000_000,
-    val encoderProfile: Int? = 1, val screen: Boolean = false) {
+    val encoderProfile: Int? = 1, val screen: Boolean = false, val fastCapable: Boolean = false,
+    val singleStripeCapable: Boolean = false, val exposure4msIso: Int? = null, val supportsCbr: Boolean = false,
+    val stripeInput: StreamStripeInput? = null, val fullRate120: Boolean = false,
+    val software: Boolean = false, val regular: Boolean = true, val encoderLevel: Int? = null) {
     val label get() = "${width}x$height@$fps"
     val manualBitrateRange get() = minimumBitrate..maximumBitrate
 }
 object MicrophoneCapture {
-    data class Frame(val pcm: ShortArray, val timeNs: Long, val sequence: Long)
-    class Subscription : AutoCloseable {
+    data class Frame(val pcm: ShortArray, val timeNs: Long, val sequence: Long, val createdNs: Long = System.nanoTime(), val hasCapture: Boolean = true)
+    class Subscription(val lowLatency: Boolean) : AutoCloseable {
         val queue = LinkedBlockingQueue<Frame>()
+        val framePending: Boolean get() = queue.peek() != null
         var failures = emptySet<String>()
         var closed = false
         fun poll(): Any? = queue.poll(20, TimeUnit.MILLISECONDS)
@@ -39,16 +43,17 @@ enum class AudioRoute { EARPIECE, SPEAKER, HEADSET }
 enum class CallPhase { NONE, OUTGOING, RINGING, INCOMING, ACTIVE, ENDED, WAIT_DECISION, PENDING_INCOMING }
 data class HostCallState(val callId: Long, val phase: CallPhase) { val ongoing get() = phase != CallPhase.NONE && phase != CallPhase.ENDED }
 object CallController { var blocked = false; val state = MutableStateFlow<HostCallState?>(null); fun blocksMedia() = blocked }
-object StreamController { private val ids = AtomicLong(100); fun nextId() = ids.incrementAndGet() }
+object StreamController { fun encoderLoss(id: Long, lost: Int, expected: Int, encoderLost: Int) {}
+    private val ids = AtomicLong(100); fun nextId() = ids.incrementAndGet() }
 object MediaAudioController {
     data class State(val switching: Boolean = false)
     val state = MutableStateFlow(State())
     var failures = emptySet<String>()
     val outputs = ConcurrentHashMap.newKeySet<AudioTrack>()
     val subscriptions = ConcurrentLinkedQueue<MicrophoneCapture.Subscription>()
-    fun subscribe(name: String): MicrophoneCapture.Subscription {
+    fun subscribe(name: String, lowLatency: Boolean = false): MicrophoneCapture.Subscription {
         check("subscribe" !in failures)
-        return MicrophoneCapture.Subscription().also { subscriptions.add(it) }
+        return MicrophoneCapture.Subscription(lowLatency).also { subscriptions.add(it) }
     }
     fun attachOutput(track: AudioTrack): AutoCloseable {
         check("attach" !in failures); outputs.add(track)
@@ -62,15 +67,27 @@ object HostStreams {
     val signals = ConcurrentHashMap.newKeySet<Long>()
     val playbacks = ConcurrentHashMap.newKeySet<Long>()
     val playbackAudio = ConcurrentHashMap<Long, Boolean>()
+    val playbackPts = ConcurrentHashMap<Long, Long>()
+    val firstClockPts = AtomicLong(-1)
     val playbackModes = CopyOnWriteArrayList<Boolean>()
     val resyncs = AtomicInteger()
     val audioFeeds = AtomicInteger()
-    val opuses = ConcurrentHashMap.newKeySet<Long>()
+    val audioPackets = CopyOnWriteArrayList<Pair<Long, Byte>>()
+    @Volatile var onAudioEncode: () -> Unit = {}
+    val audioEncoders = ConcurrentHashMap<Long, Boolean>() // true — LC3plus, false — Opus.
     val records = ConcurrentLinkedQueue<ByteArray>()
+    val frames = CopyOnWriteArrayList<Triple<Long, Int, Boolean>>()
+    data class Part(val revision: Long, val width: Int, val height: Int, val count: Int, val lane: Int, val key: Boolean)
+    val parts = CopyOnWriteArrayList<Part>()
+    val deltas = CopyOnWriteArrayList<ByteArray>()
+    @Volatile var stripes = 0
     private val sequence = AtomicLong()
     @Volatile var failures = emptySet<String>()
     @Volatile var audioEnabled = false
+    @Volatile var audioCodec = STREAM_AUDIO_OPUS_STEREO
     @Volatile var status = false
+    @Volatile var liveStartUs = 0L
+    @Volatile var edgeUs = 10_000_000L
     @Volatile var videoRateTarget = 0
     @Volatile var onWait: () -> Unit = {}
     @Volatile var onPull: () -> Unit = {}
@@ -85,12 +102,19 @@ object HostStreams {
         access("playback create")
         return sequence.incrementAndGet().also { playbackAudio[it] = audio; playbacks.add(it); playbackModes.add(audio) }
     }
-    fun closePlayback(handle: Long) { access("playback close"); check(playbacks.remove(handle)); playbackAudio.remove(handle) }
-    fun createOpus(): Long { access("opus create"); return sequence.incrementAndGet().also { opuses.add(it) } }
-    fun closeOpus(handle: Long) { access("opus close"); check(opuses.remove(handle)) }
+    fun closePlayback(handle: Long) {
+        access("playback close"); check(playbacks.remove(handle)); playbackAudio.remove(handle); playbackPts.remove(handle)
+    }
+    fun createAudioEncoder(lc3plus: Boolean): Long {
+        access("audio encoder create"); return sequence.incrementAndGet().also { audioEncoders[it] = lc3plus }
+    }
+    fun closeAudioEncoder(handle: Long) { access("audio encoder close"); check(audioEncoders.remove(handle) != null) }
     fun reset() {
-        ports.clear(); signals.clear(); playbacks.clear(); opuses.clear(); records.clear(); failures = emptySet()
+        deltas.clear(); parts.clear(); stripes = 0
+        ports.clear(); signals.clear(); playbacks.clear(); audioEncoders.clear(); records.clear(); frames.clear(); failures = emptySet()
         playbackAudio.clear(); playbackModes.clear(); resyncs.set(0); audioFeeds.set(0)
-        audioEnabled = false; status = false; videoRateTarget = 0; onWait = {}; onPull = {}
+        playbackPts.clear(); firstClockPts.set(-1); edgeUs = 10_000_000L
+        audioPackets.clear(); onAudioEncode = {}
+        audioEnabled = false; audioCodec = STREAM_AUDIO_OPUS_STEREO; status = false; liveStartUs = 0; videoRateTarget = 0; onWait = {}; onPull = {}
     }
 }

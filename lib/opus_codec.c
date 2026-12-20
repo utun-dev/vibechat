@@ -117,6 +117,15 @@ void opus_codec_decoder_destroy(opus_codec_decoder_t* dec) {
     free(dec);
 }
 
+int opus_codec_decoder_copy(opus_codec_decoder_t* dst, const opus_codec_decoder_t* src) {
+    if (!dst || !src || dst == src || dst->channels != src->channels || dst->sample_rate != src->sample_rate) {
+        DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "opus_codec_decoder_copy: incompatible decoder states");
+        return -1;
+    }
+    memcpy(dst->opus_dec, src->opus_dec, (size_t)opus_decoder_get_size(src->channels));
+    return 0;
+}
+
 int opus_codec_decode(opus_codec_decoder_t* dec, const uint8_t* data, int len,
         int16_t* pcm, int frame_samples) {
     if (!dec || !pcm || frame_samples <= 0) {

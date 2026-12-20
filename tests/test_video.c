@@ -231,11 +231,31 @@ static void check_sentinel(const char* path) {
     assert(!memcmp(bytes, "original", 8)); assert(!fclose(file));
 }
 
+static void test_aac_remux_limit(void) {
+    struct video_info info = {
+        .is_video = 1, .width = 404, .height = 720, .bitrate = 1932054, .is_yuv420p = 1,
+        .codec = "h264", .container = "mov,mp4", .has_audio = 1, .audio_codec = "aac", .audio_bitrate = 128302
+    };
+    assert(!video_needs_transcode(&info));
+    info.audio_bitrate = 129280;
+    assert(!video_needs_transcode(&info));
+    info.audio_bitrate++;
+    assert(video_needs_transcode(&info));
+    info.audio_bitrate = 0;
+    assert(video_needs_transcode(&info));
+    info.audio_bitrate = 128302;
+    info.bitrate = VIDEO_TARGET_MAX_BITRATE + 1;
+    assert(video_needs_transcode(&info));
+    DEBUG_INFO(DEBUG_CATEGORY_VIDEO, "PASS AAC remux tolerance and strict video bitrate limit");
+}
+
 static void prepare(struct UASYNC* ua, struct media_async* owner, const char* src, const char* dst) {
     completed = 0; result_error = 0; memset(&result_info, 0, sizeof(result_info));
-    assert(video_transcode_start(owner, ua, src, dst, done, NULL) == 0);
+    struct ma_progress progress = {0};
+    assert(video_transcode_start_progress(owner, ua, src, dst, done, NULL, &progress) == 0);
     for (unsigned attempt = 0; attempt < 2000 && !completed; attempt++) uasync_poll(ua, 5);
     assert(completed == 1 && !video_transcode_is_active() && video_transcode_get_progress() == -1);
+    if (!result_error) assert(progress.snapshot == ((MA_VIDEO << 8) | 99));
 }
 
 static void same_file(struct UASYNC* ua, struct media_async* owner) {
@@ -441,6 +461,7 @@ int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_INFO);
 #ifdef HAVE_FFMPEG
     video_ffmpeg_init();
+    test_aac_remux_limit();
 #ifdef _WIN32
     snprintf(directory, sizeof(directory), "utun-video-test-%llu", (unsigned long long)get_time_us());
 #else

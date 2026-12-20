@@ -39,7 +39,7 @@ private slots:
         view.resize(600, 180); view.show();
         const QRect row = view.visualRect(model.index(0, 0));
         QVERIFY(row.isValid());
-        const QPoint avatar(row.left() + MessageDelegate::kAvatar / 2, row.bottom() - MessageDelegate::kAvatar / 2);
+        const QPoint avatar(row.left() + 26 + MessageDelegate::kAvatar / 2, row.bottom() - 15 - MessageDelegate::kAvatar / 2);
         QSignalSpy galleries(&delegate, &MessageDelegate::avatarRequested);
 
         QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, avatar);
@@ -200,6 +200,21 @@ private slots:
         }
     }
 
+    void daySeparatorsFollowLocalCalendar() {
+        QStandardItemModel model;
+        const auto midnight = QDateTime(QDate::currentDate(), QTime(0, 0));
+        for (int seconds : {-2, -1, 0, 1}) {
+            auto* item = new QStandardItem;
+            item->setData(midnight.addSecs(seconds).toMSecsSinceEpoch(), MsgRawTimestampRole);
+            item->setData("Alice", MsgAuthorRole); item->setData("Hello", MsgTextRole); item->setData("00:00", MsgTimeRole);
+            model.appendRow(item);
+        }
+        MessageDelegate delegate; QStyleOptionViewItem option; option.font = QApplication::font();
+        auto height = [&](int row) { return delegate.sizeHint(option, model.index(row, 0)).height(); };
+        QVERIFY(height(0) > height(1)); QCOMPARE(height(0), height(2)); QCOMPARE(height(1), height(3));
+        const int first = height(0); model.removeRow(0); QCOMPARE(height(0), first);
+    }
+
     void preparedMediaPaint_data() {
         QTest::addColumn<QString>("type"); QTest::newRow("image") << QString("image/png"); QTest::newRow("video") << QString("video/mp4");
     }
@@ -278,6 +293,7 @@ private slots:
         const QString key(64, 'a');
         message->setData("Which of these desktop options should everyone choose today?\nOption A\nOption B", MsgTextRole);
         message->setData("poll", MsgContentTypeRole); message->setData(outgoing, MsgIsOutgoingRole);
+        QPixmap photo(MessageDelegate::kAvatar, MessageDelegate::kAvatar); photo.fill(Qt::blue); message->setData(photo, MsgAvatarRole);
         message->setData("1001", MsgChannelIdRole); message->setData(key, MsgMessageKeyRole);
         message->setData("Alice", MsgAuthorRole); message->setData("12:34", MsgTimeRole);
         model.appendRow(message);
@@ -776,7 +792,7 @@ private slots:
         QSignalSpy radios(&delegate, &AccountDelegate::radioCallRequested);
         QSignalSpy calls(&delegate, &AccountDelegate::callRequested);
         const QRect row = view.visualRect(model.index(0, 0));
-        const QPoint radio(row.right() - 82, row.center().y()), phone(row.right() - 50, row.center().y());
+        const QPoint radio(row.right() - 88, row.center().y()), phone(row.right() - 64, row.center().y());
         QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, radio);
         QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, phone);
         QCOMPARE(radios.count(), 0); QCOMPARE(calls.count(), 0);
@@ -786,8 +802,8 @@ private slots:
         QCOMPARE(radios.count(), 1); QCOMPARE(qvariant_cast<QModelIndex>(radios.first().first()).row(), 0);
         QCOMPARE(calls.count(), 1); QCOMPARE(qvariant_cast<QModelIndex>(calls.first().first()).row(), 0);
         const QRect own = view.visualRect(model.index(1, 0));
-        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(own.right() - 17, own.center().y()));
-        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(own.right() - 50, own.center().y()));
+        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(own.right() - 40, own.center().y()));
+        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(own.right() - 64, own.center().y()));
         QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(60, row.center().y()));
         QCOMPARE(radios.count(), 1); QCOMPARE(calls.count(), 1);
         QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, radio);
@@ -815,7 +831,7 @@ private slots:
             QPainter painter(&image); delegate.paint(&painter, option, model.index(0, 0)); painter.end();
             int count = 0;
             for (int y = 0; y < image.height(); ++y)
-                for (int x = image.width() - 64; x < image.width() - 36; ++x) count += image.pixelColor(x, y) == color;
+                for (int x = image.width() - 76; x < image.width() - 52; ++x) count += image.pixelColor(x, y) == color;
             return count;
         };
         const int known = CHAT_MEMBER_FLAG_PHONE_KNOWN, busy = CHAT_MEMBER_FLAG_PHONE_BUSY;
@@ -849,7 +865,7 @@ private slots:
         QSignalSpy activated(&delegate, signal);
         const QRect row = view.visualRect(model.index(0, 0));
         const QPoint radio(action == 0 ? row.left() + GroupedMemberModel::DisclosureWidth + 21 :
-            row.right() - (action == 1 ? 82 : action == 2 ? 50 : 18), row.center().y());
+            row.right() - (action == 1 ? 88 : action == 2 ? 64 : 40), row.center().y());
         if (action == 0) {
             QSignalSpy pressed(&view, &QListView::pressed);
             QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, radio);
@@ -882,14 +898,15 @@ private slots:
         });
         const QModelIndex index = model.index(0, 0);
         const QRect row = view.visualRect(index);
-        const QPoint button(row.right() - 18, row.center().y());
+        const QPoint button(row.right() - 40, row.center().y());
         auto colorCount = [&](QRgb color) {
             QImage image(view.viewport()->size(), QImage::Format_RGB32); image.fill(Qt::white);
             QStyleOptionViewItem option; option.initFrom(&view); option.rect = row;
+            option.palette.setColor(QPalette::PlaceholderText, QColor("#9E9E9E"));
             QPainter painter(&image); delegate.paint(&painter, option, index); painter.end();
             int count = 0;
             for (int y = row.top(); y <= row.bottom(); ++y)
-                for (int x = row.right() - 31; x < row.right() - 3; ++x) count += image.pixel(x, y) == color;
+                for (int x = row.right() - 51; x < row.right() - 27; ++x) count += image.pixel(x, y) == color;
             return count;
         };
         QVERIFY(colorCount(QColor("#9E9E9E").rgb()) > 0); // Молчащий участник серый; зелёный означает передачу.
@@ -901,7 +918,7 @@ private slots:
         QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, button);
         QCOMPARE(toggles.count(), 2); QVERIFY(colorCount(QColor("#4CAF50").rgb()) > 0);
         const QRect own = view.visualRect(model.index(1, 0));
-        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(own.right() - 17, own.center().y()));
+        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(own.right() - 40, own.center().y()));
         QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(65, row.center().y()));
         QCOMPARE(toggles.count(), 2); QCOMPARE(radios.count(), 0); QCOMPARE(calls.count(), 0);
         QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, button);

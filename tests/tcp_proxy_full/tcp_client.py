@@ -5,6 +5,7 @@ Connects to host:port with SO_MARK=1, sends N bytes, receives echo, verifies.
 """
 
 import os
+import select
 import socket
 import sys
 import time
@@ -45,42 +46,43 @@ def main():
     if args.sleep_before > 0:
         time.sleep(args.sleep_before)
 
-    try:
-        s.sendall(payload)
-    except OSError as e:
-        print(f"[FAIL] {args.name}: sendall failed: {e}", flush=True)
-        s.close()
-        sys.exit(1)
-
-    if args.half_close:
-        s.shutdown(socket.SHUT_WR)
-
-    if not args.verify and not args.half_close:
-        elapsed = time.monotonic() - t0
-        print(f"[PASS] {args.name}: {args.size} bytes sent in {elapsed:.3f}s "
-              f"({args.size / 1e6 / elapsed:.2f} MB/s)", flush=True)
-        s.close()
-        sys.exit(0)
-
+    # Эхо-сервер отвечает по мере чтения. Если сначала отправить весь файл, оба
+    # сокета могут заполнить окна и навсегда остановиться в sendall.
+    pending = memoryview(payload)
     received = bytearray()
-    expected = args.size
+    expect_echo = args.verify or args.half_close
+    expected = len(payload) if expect_echo else 0
+    deadline = time.monotonic() + args.timeout
     try:
-        while len(received) < expected:
-            chunk = s.recv(min(65536, expected - len(received)))
-            if not chunk:
-                break
-            received += chunk
+        while pending or len(received) < expected:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("deadline expired")
+            read, write, _ = select.select([s] if len(received) < expected else [], [s] if pending else [], [], left)
+            if read:
+                chunk = s.recv(min(65536, expected - len(received)))
+                if not chunk:
+                    raise ConnectionError("unexpected EOF")
+                received += chunk
+            if write:
+                sent = s.send(pending)
+                if not sent:
+                    raise ConnectionError("send returned zero")
+                pending = pending[sent:]
+                if not pending and args.half_close:
+                    s.shutdown(socket.SHUT_WR)
     except OSError as e:
-        print(f"[FAIL] {args.name}: recv error after {len(received)} bytes: {e}", flush=True)
-        s.close()
+        print(f"[FAIL] {args.name}: sent={len(payload)-len(pending)}/{len(payload)} received={len(received)}/{expected} {e}", flush=True)
         sys.exit(1)
+    finally:
+        s.close()
 
-    s.close()
     elapsed = time.monotonic() - t0
 
-    if len(received) != expected:
-        print(f"[FAIL] {args.name}: {len(received)}/{expected} bytes in {elapsed:.3f}s", flush=True)
-        sys.exit(1)
+    if not expect_echo:
+        print(f"[PASS] {args.name}: {args.size} bytes sent in {elapsed:.3f}s "
+              f"({args.size / 1e6 / elapsed:.2f} MB/s)", flush=True)
+        sys.exit(0)
 
     if payload != received:
         for i in range(min(len(payload), len(received))):

@@ -3,6 +3,7 @@
 #include "../db_schema.h"
 #include "../chat/group_info.h"
 #include "../chat/chat_core.h"
+#include "../chat/chat_recovery.h"
 #include "../chat/member_sync.h"
 #include "topo_node.h"
 #include "topo_group.h"
@@ -477,8 +478,9 @@ int topo_node_sqlite_channel_delete_write(sqlite3* db, const char* channel_id) {
         DEBUG_ERROR(DEBUG_CATEGORY_BGP, "channel delete: requires valid arguments and caller WRITE"); return SQLITE_MISUSE;
     }
     struct db_changes_origin source = db_changes_source(db, NULL, 0, "group removal");
-    int rc;
+    int rc = chat_recovery_checkpoint(db, channel_id, 0);
     sqlite3_stmt* st = NULL;
+    if (rc) goto fail;
     char san[65], sql[1024]; sanitize_ch_id(channel_id, san, sizeof(san));
     char name[96];
     snprintf(name, sizeof(name), "peers_%s", san);

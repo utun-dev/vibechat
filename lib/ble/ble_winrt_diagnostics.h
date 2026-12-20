@@ -24,6 +24,7 @@ public:
     /* Интервалы в микросекундах: первое предупреждение через 1s, повтор через 30s. */
     explicit BleWinrtDiagnostics(uint64_t warn_us = 1000000, uint64_t repeat_us = 30000000)
         : warn_after(warn_us), repeat_after(repeat_us) {}
+
     ~BleWinrtDiagnostics() { stop(); }
 
     /* Неудача создания наблюдателя логируется; синхронные begin/end остаются работоспособны. */
@@ -32,12 +33,14 @@ public:
         try { worker = std::thread([this] { watch(); }); }
         catch (const std::exception& e) { DEBUG_ERROR(DEBUG_CATEGORY_DISCOVERY, "BLE WinRT watchdog start failed: %s", e.what()); }
     }
+
     /* Пробуждает независимый поток, не ждёт завершения диагностируемого WinRT-вызова. */
     void stop() {
         { std::lock_guard guard(mutex); stopping = true; }
         changed.notify_one();
         if (worker.joinable()) worker.join();
     }
+
     /* Обрамляет один вызов; исключение сохраняется для существующего обработчика HRESULT. */
     template<typename Fn>
     void run(Context context, const char* phase, const void* object, Fn fn) {
@@ -92,6 +95,7 @@ private:
                        (unsigned long long)call.context.peer, call.context.tid, call.phase,
                        (unsigned long long)(elapsed.count() / 1000), outcome);
     }
+
     /* Только снимок и часы: продолжает диагностировать даже полностью остановившийся uasync. */
     void watch() {
         std::unique_lock lock(mutex);

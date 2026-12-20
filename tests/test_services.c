@@ -8,6 +8,7 @@
 #include "topo_node_sqlite.h"
 #include "route_lib.h"
 #include "etcp.h"
+#include "etcp_connections.h"
 #include "pkt_normalizer.h"
 #include "etcp_router.h"
 #include "media_delivery/media_index.h"
@@ -54,7 +55,7 @@ static void check_monitor_snapshots(struct UTUN_INSTANCE* inst) {
     fixture.connections = queue_new(inst->ua, 16, offsetof(struct conn_queue_entry, x25519), SC_PUBKEY_SIZE, "monitor test"); assert(fixture.connections);
     fixture.chat_event_handler = capture_monitor;
     struct PKTNORM normalizer = { .frag_size = 1400 };
-    struct ETCP_CONN conn = { .instance = &fixture, .peer_node_id = 7, .normalizer = &normalizer };
+    struct ETCP_CONN conn = { .instance = &fixture, .peer_node_id = 7, .normalizer = &normalizer, .diagnostic_id = 77, .max_inflight = 50000 };
     struct ll_entry* entry = queue_entry_new(sizeof(struct conn_queue_entry)); assert(entry);
     struct conn_queue_entry* ce = (struct conn_queue_entry*)entry->data; ce->peer_node_id = 7; ce->conn = &conn;
     assert(!queue_data_put_with_index(fixture.connections, entry));
@@ -68,7 +69,50 @@ static void check_monitor_snapshots(struct UTUN_INSTANCE* inst) {
     for (int i = 0; i < 255; i++) {
         links[i].etcp = &conn; links[i].conn = &socket; links[i].ack_q = ack;
         links[i].remote_addr = socket.interface_addr;
+        links[i].local_link_id = i + 1; links[i].diagnostic_id = 100 + i;
     }
+    assert(!strcmp(bbr_diag_marks(0).text, "none"));
+    assert(!strcmp(bbr_diag_marks(BBR_FWD_QUEUE | BBR_FWD_LOSS).text, "QUEUE+LOSS"));
+    assert(!strcmp(bbr_diag_marks(BBR_FWD_MASK).text, "VALID+QUEUE+LOSS+DRAINED+NOISY"));
+    assert(!strcmp(bbr_diag_marks(BBR_FWD_MASK + 1).text, "unknown"));
+    struct bbr udp = {0}, tcp = {0};
+    bbr_init(&udp); bbr_init(&tcp);
+    udp.mode = BBR_PROBE_BW; udp.cycle_idx = BBR_BW_PROBE_CRUISE;
+    udp.inflight_hi = 33000; udp.bw_hi[0] = BW_UNIT * 4; udp.bw_lo = BW_UNIT * 2;
+    udp.min_rtt_us = 20000; udp.probe_rtt_min_us = 19000;
+    udp.startup_peak_us = 52000; udp.startup_drop_us = 32000;
+    udp.diag_startup_slack_us = 16000; udp.diag_startup_deferred = 1;
+    udp.passive.checked = 16; udp.passive.growth = 8; udp.passive.matched = 4; udp.passive.skipped = 2;
+    udp.passive.reason = "phase";
+    udp.diag_rtt = (struct bbr_rtt_diag){.at_tb = get_time_tb(), .method = "step2", .reason = "above-base",
+        .result = "confirmed", .passive = "need-two-pairs", .base_us = 20000, .jitter_us = 2400, .pct = 75};
+    udp.cwnd_snapshot = (struct bbr_cwnd_snapshot){21000, 42000, 31000, 33000, 31000};
+    udp.udp = (struct bbr_udp_probe){.deadline_tb = get_time_tb() + 600000, .safe_cwnd = 22000, .step_cwnd = 33000,
+        .safe_rate = 800000, .step_rate = 900000};
+    assert(!strcmp(bbr_diag_wait_value(&udp, 0).text, "n/a"));
+    udp.diag_wait = "need-drained-report";
+    assert(!strcmp(bbr_diag_wait_value(&udp, BBR_FWD_VALID | BBR_FWD_DRAINED).text, "VALID+DRAINED"));
+    udp.diag_wait = "forward-delay-us"; udp.diag_value = 1200; udp.diag_limit = 1500;
+    udp.diag_seq = BBR_DIAG_HISTORY + 2;
+    udp.diag_history[1] = (struct bbr_diag_event){.at_tb = 10000, .from = BBR_DIAG_CRUISE, .to = BBR_DIAG_CRUISE_PROBE,
+        .reason = BBR_DIAG_FORWARD_LOSS, .hi_before = UINT32_MAX, .hi_after = 33000, .lo_before = UINT32_MAX, .lo_after = UINT32_MAX,
+        .cwnd_before = 21000, .cwnd_after = 31000, .sample_flight = 30000, .loss_bytes = 900, .loss_threshold = 600,
+        .loss_sources = BBR_LOSS_GAP | BBR_LOSS_RS};
+    links[0].bbr = &udp; links[0].link_status = 1; links[0].inflight_bytes = 20000; links[0].inflight_lim_bytes = 25000;
+    links[0].bbr_nominal_cwnd = 32768; links[0].bbr_model_cwnd = 31000;
+    links[0].bbr_model_pacing = 800000; links[0].bbr_pacing_rate = 850000; links[0].data_rtt_us = 22000;
+    links[1].bbr = &tcp; links[1].is_tcp = 1; tcp.bootstrap_active = 1;
+
+    char bbr_text[ETCP_BBR_METRICS_TEXT_SIZE];
+    assert(etcp_bbr_format_metrics(&links[0], udp.udp.deadline_tb - 432, " | ", bbr_text) > 0);
+    assert(strstr(bbr_text, "probe_remaining_us=43200") && !strchr(bbr_text, '\n'));
+    assert(etcp_bbr_format_metrics(&links[0], udp.udp.deadline_tb, " | ", bbr_text) > 0);
+    assert(strstr(bbr_text, "UDP probe=expired") && strstr(bbr_text, "probe_remaining_us=0"));
+    assert(etcp_bbr_format_metrics(&links[1], 0, " | ", bbr_text) > 0 && !strstr(bbr_text, "UDP "));
+    assert(!etcp_bbr_format_last_event(&links[1], bbr_text) && !bbr_text[0]);
+    tcp.cwnd_snapshot.model_cap = UINT32_MAX;
+    assert(etcp_bbr_format_metrics(&links[1], 0, " | ", bbr_text) > 0 && strstr(bbr_text, "model_cap=unbounded"));
+    tcp.cwnd_snapshot.model_cap = 0;
     debug_level_t saved = g_debug_config.category_levels[DEBUG_CATEGORY_CHAT];
     debug_set_category_level(DEBUG_CATEGORY_CHAT, DEBUG_LEVEL_TRACE);
     const int counts[] = {0, 1, 35, 36, 40, 255};
@@ -82,6 +126,28 @@ static void check_monitor_snapshots(struct UTUN_INSTANCE* inst) {
         monitor_event = 0; chat_core_collect_conn_metrics_trampoline(req);
         assert(monitor_event == CHAT_EVT_CONN_METRICS && strstr(monitor_text, "--- Normalizer ---"));
         assert(!count || (strstr(monitor_text, last_link) && strstr(monitor_text, address.str)));
+        if (count) {
+            assert(strstr(monitor_text, "peer=0000000000000007 conn_gen=77 path=1 link_gen=100"));
+            assert(strstr(monitor_text, "phase=CRUISE_PROBE bootstrap=no") && strstr(monitor_text, "config_cap_B=50000"));
+            assert(strstr(monitor_text, "model_bw_Bps=2000000 max_bw_Bps=4000000") && strstr(monitor_text, "flight_B=20000 applied_cwnd_B=25000"));
+            assert(strstr(monitor_text, "input=21000 target=42000 after_target=31000 model_cap=33000 output=31000"));
+            assert(strstr(monitor_text, "data_rtt_us=22000 data_jitter_us=0 min_rtt_us=20000 probe_min_rtt_us=19000"));
+            assert(strstr(monitor_text, "last_ack_wait=forward-delay-us value=1200 limit=1500"));
+            assert(strstr(monitor_text, "UDP RX relTT shape=unknown profile=no-data"));
+            assert(strstr(monitor_text, "TX STARTUP peak_rtt_us=52000 max_drop_us=32000 max_slack_us=16000 plateau_deferred=yes"));
+            assert(strstr(monitor_text, "checked=16 growth=8 matched=4 skipped=2 last=phase"));
+            assert(strstr(monitor_text, "TX PROBE_RTT method=step2 result=confirmed passive=need-two-pairs reason=above-base"));
+            assert(strstr(monitor_text, "base_us=20000 jitter_us=2400 last_step_pct=75"));
+            assert(strstr(monitor_text, "at_tb=10000 phase=CRUISE->CRUISE_PROBE reason=forward-loss"));
+            assert(strstr(monitor_text, "hi_B=unbounded->33000") && strstr(monitor_text, "loss_B=900/600 source=GAP+RS"));
+        }
+        if (count >= 2) {
+            const char* tcp_text = strstr(monitor_text, "--- LINK#1:");
+            assert(tcp_text && !strstr(tcp_text, "TX PROBE_RTT"));
+            assert(strstr(monitor_text, "state=last-known phase=STARTUP bootstrap=yes"));
+            assert(strstr(monitor_text, "data_rtt_us=n/a data_jitter_us=n/a min_rtt_us=n/a probe_min_rtt_us=n/a"));
+        }
+        if (count >= 3) assert(strstr(monitor_text, "path=3 link_gen=102") && strstr(monitor_text, "BBR=unavailable"));
         if (count >= 35) assert(monitor_length > 8192);
         assert(u_get_allocated_count() == allocated);
         monitor_event = 0; chat_core_collect_status_trampoline(&fixture);
@@ -124,7 +190,7 @@ static void check_client_activity(struct UASYNC* ua) {
 
 /* Pending transit shares the physical connection but belongs to its group. */
 static void pending_transit(struct ETCP_CONN* conn, uint64_t group_id, int* calls) {
-    if (!conn->transit_queues) conn->transit_queues = queue_new(conn->instance->ua, 16, 0, 24, "test_transit");
+    if (!conn->transit_queues) conn->transit_queues = queue_new(conn->instance->ua, 16, 0, 8 + 2 * SC_PUBKEY_SIZE, "test_transit");
     assert(conn->transit_queues);
     struct TRANSIT_QUEUE* transit = (struct TRANSIT_QUEUE*)queue_entry_new(sizeof(*transit) - sizeof(struct ll_entry));
     assert(transit); transit->group_id = group_id; transit->conn = conn;
@@ -220,11 +286,83 @@ static void check_member_snapshots(struct UTUN_INSTANCE* inst, char channels[2][
     }
     chat_event_handler_fn saved_handler = inst->chat_event_handler;
     inst->chat_event_handler = capture_member_detail;
+    /* Удалённый участник не имеет прямого соединения. Измеряем линк до посредника. */
+    struct ETCP_LINK local = {.initialized = 1, .link_state = 3, .link_status = 1, .diagnostic_id = 17,
+        .rtt_last = 70, .timestamp_rtt_us = get_time_us(), .timestamp_jitter_valid = 1, .jitter = 8u << 16};
+    local.loss_history[0].reported_us = get_time_us();
+    local.loss_history[0].lost = 1;
+    local.loss_history_count = local.loss_history_next = 1;
+    relay.links = &local;
+    relay.diagnostic_id = 77;
+
     for (int i = 0; i < 2; i++) {
         struct chat_member_detail_view view = member_diagnostics(inst, groups[i]->group_id, ed, 100 + i);
         assert(view.result == CHAT_MEMBER_DETAIL_OK && view.hop_count == i + 1);
+        assert(view.chain_rtt == (i ? 90 : 30) && view.link_count == i);
+        if (i) {
+            assert(view.connection_id == 77);
+            const uint8_t* metrics = view.links + CHAT_MEMBER_DETAIL_QUALITY_OFF;
+            assert(mf_get64(metrics) == 17 && metrics[8] == 70 && metrics[10] == 8);
+            unsigned percent = (10000 + ETCP_LOSS_WINDOW_PACKETS / 2) / ETCP_LOSS_WINDOW_PACKETS;
+            assert((metrics[12] | (metrics[13] << 8)) == percent);
+        }
         assert(!memcmp(view.hops, ed, 32) && !memcmp(view.hops + i * 32, i ? relay_ed : ed, 32));
     }
+    struct ETCP_SOCKET lan = {0};
+    local.conn = &lan;
+    struct sockaddr_in* own = (struct sockaddr_in*)&lan.interface_addr;
+    struct sockaddr_in* remote = (struct sockaddr_in*)&local.remote_addr;
+    struct sockaddr_in* seen = (struct sockaddr_in*)&local.local_as_seen_by_peer;
+    own->sin_family = remote->sin_family = seen->sin_family = AF_INET;
+    own->sin_port = htons(4000);
+    seen->sin_port = htons(5000);
+    assert(inet_pton(AF_INET, "192.168.1.1", &own->sin_addr) == 1);
+    assert(inet_pton(AF_INET, "192.168.1.2", &remote->sin_addr) == 1);
+    assert(!member_diagnostics(inst, groups[1]->group_id, ed, 104).links[CHAT_MEMBER_DETAIL_IP_HINT_OFF]);
+    local.init_peer_ip_match = 1;
+    assert(member_diagnostics(inst, groups[1]->group_id, ed, 114).links[CHAT_MEMBER_DETAIL_IP_HINT_OFF] == CHAT_NAT_LOCAL);
+    local.init_peer_ip_match = 0;
+    struct TOPO_NODE* neighbor = u_calloc(1, sizeof(*neighbor));
+    assert(neighbor);
+    neighbor->node_id = relay.peer_node_id;
+    memcpy(neighbor->public_key, relay.crypto_ctx.peer_public_key, 32);
+    struct TOPO_ADDR4 advertised = {.protocol = TOPO_PROTO_UDP, .type = TOPO_ADDR_INTERFACE, .addr = {192, 168, 1, 3}};
+    neighbor->v4_addrs = &advertised;
+    assert(topo_node_registry_put(inst->topo_groups, neighbor) == neighbor);
+    assert(!member_diagnostics(inst, groups[1]->group_id, ed, 111).links[CHAT_MEMBER_DETAIL_IP_HINT_OFF]);
+    advertised.addr[3] = 2;
+    assert(member_diagnostics(inst, groups[1]->group_id, ed, 112).links[CHAT_MEMBER_DETAIL_IP_HINT_OFF] == CHAT_NAT_LOCAL);
+    local.init_peer_ip_match = -1;
+    assert(!member_diagnostics(inst, groups[1]->group_id, ed, 115).links[CHAT_MEMBER_DETAIL_IP_HINT_OFF]);
+    local.init_peer_ip_match = 0;
+    advertised.type = TOPO_ADDR_NAT;
+    assert(!member_diagnostics(inst, groups[1]->group_id, ed, 113).links[CHAT_MEMBER_DETAIL_IP_HINT_OFF]);
+    neighbor->v4_addrs = NULL;
+    topo_node_registry_release(inst->topo_groups, neighbor);
+    assert(inet_pton(AF_INET, "8.8.8.8", &remote->sin_addr) == 1);
+    assert(inet_pton(AF_INET, "1.1.1.1", &seen->sin_addr) == 1);
+    assert(member_diagnostics(inst, groups[1]->group_id, ed, 105).links[CHAT_MEMBER_DETAIL_IP_HINT_OFF] == CHAT_NAT_UNKNOWN);
+    own->sin_addr = seen->sin_addr;
+    assert(member_diagnostics(inst, groups[1]->group_id, ed, 106).links[CHAT_MEMBER_DETAIL_IP_HINT_OFF] == CHAT_NAT_DIRECT_UNTESTED);
+    local.conn = NULL;
+    local.timestamp_rtt_us = local.loss_history[0].reported_us = 0;
+    struct chat_member_detail_view stale = member_diagnostics(inst, groups[1]->group_id, ed, 109);
+    assert(stale.link_count == 1);
+    const uint8_t* quality = stale.links + CHAT_MEMBER_DETAIL_QUALITY_OFF;
+    assert(!quality[8] && !quality[9] && quality[10] == 255 && quality[11] == 255 && quality[12] == 255 && quality[13] == 255);
+    detail_reply[quality - detail_reply + 12] = 0;
+    assert(chat_core_parse_member_detail(detail_reply, detail_reply_size, &stale) < 0);
+    struct ETCP_LINK* many = u_calloc(17, sizeof(*many));
+    assert(many);
+    for (unsigned i = 0; i < 17; i++) {
+        many[i].next = i < 16 ? &many[i+1] : NULL;
+        many[i].diagnostic_id = i + 1;
+    }
+    relay.links = many;
+    struct chat_member_detail_view all = member_diagnostics(inst, groups[1]->group_id, ed, 110);
+    assert(all.link_count == 17 && mf_get64(all.links + 16 * CHAT_MEMBER_DETAIL_LINK_SIZE + CHAT_MEMBER_DETAIL_QUALITY_OFF) == 17);
+    relay.links = NULL;
+    u_free(many);
     assert(member_diagnostics(inst, groups[0]->group_id, other_ed, 103).result == CHAT_MEMBER_DETAIL_NOT_MEMBER);
     /* Два Ed25519 с одинаковым локальным числовым индексом не делят карточку или путь. */
     assert(!topo_node_sqlite_member_placeholder_put(inst->topo_sqlite_db, channels[0], 7, other_x, other_ed));
@@ -248,10 +386,37 @@ static void check_member_snapshots(struct UTUN_INSTANCE* inst, char channels[2][
     detail_reply[CHAT_MEMBER_DETAIL_HOP_COUNT_OFF] = saved_count;
     struct chat_member_detail_view valid;
     assert(!chat_core_parse_member_detail(detail_reply, (size_t)detail_reply_size, &valid));
-    if (valid.sock_count) {
-        memset((uint8_t*)valid.socks + 10, 'x', 38);
-        assert(chat_core_parse_member_detail(detail_reply, (size_t)detail_reply_size, &untouched) < 0);
+    assert(!valid.sock_count && !valid.order[0]);
+    /* Локальные сокеты не зависят от публикации NODEINFO. Последний — служебный наблюдатель. */
+    struct ETCP_SOCKET* saved_sockets = inst->etcp_sockets;
+    struct ETCP_SOCKET* sockets = u_calloc(256, sizeof(*sockets));
+    assert(sockets);
+    for (unsigned i = 0; i < 256; i++) {
+        sockets[i].next = i < 255 ? sockets + i + 1 : NULL;
+        sockets[i].sock_id = i;
+        sockets[i].type = CFG_SERVER_TYPE_PRIVATE;
+        sockets[i].netif_index = 1025;
+        sockets[i].is_tcp = i % 2;
+        sockets[i].reality_enabled = i == 1;
+        struct sockaddr_in6* sa = (struct sockaddr_in6*)&sockets[i].interface_addr;
+        sa->sin6_family = AF_INET6;
+        sa->sin6_port = htons(4000 + i);
+        assert(inet_pton(AF_INET6, "fe80::a", &sa->sin6_addr) == 1);
     }
+    inst->etcp_sockets = sockets;
+    valid = member_diagnostics(inst, groups[0]->group_id, inst->my_ed25519_pubkey, 116);
+    assert(valid.sock_count == 256 && valid.order[0]);
+    assert(valid.socks[CHAT_MEMBER_DETAIL_SOCK_INDEX_OFF] == 1 && valid.socks[CHAT_MEMBER_DETAIL_SOCK_INDEX_OFF + 1] == 4);
+    assert(valid.socks[CHAT_MEMBER_DETAIL_SOCK_FAMILY_OFF] == 6 && valid.socks[CHAT_MEMBER_DETAIL_SOCK_ADDR_OFF] == 0xfe);
+    assert(valid.socks[CHAT_MEMBER_DETAIL_SOCK_PROTO_OFF] == TOPO_PROTO_UDP);
+    assert(valid.socks[CHAT_MEMBER_DETAIL_SOCK_SIZE + CHAT_MEMBER_DETAIL_SOCK_PROTO_OFF] == (TOPO_PROTO_TCP | TOPO_PROTO_REALITY));
+    sockets[255].probe_only = 1;
+    valid = member_diagnostics(inst, groups[0]->group_id, inst->my_ed25519_pubkey, 117);
+    inst->etcp_sockets = saved_sockets;
+    u_free(sockets);
+    assert(valid.sock_count == 255);
+    memset((uint8_t*)valid.socks + 10, 'x', 38);
+    assert(chat_core_parse_member_detail(detail_reply, (size_t)detail_reply_size, &untouched) < 0);
     assert(untouched.request_id == 999 && !detail_unscoped_events);
     direct.links_up = 0;
     uint8_t wire[CHAT_MEMBER_DISPLAY_SIZE]; struct chat_member_display snapshot;
@@ -293,6 +458,9 @@ static void check_config_name(struct UASYNC* ua) {
             run < 3 ? "[chatserver]\ngroup_autoconnect=0\nstorage_autoload=0\n" : "");
         struct UTUN_INSTANCE* inst = utun_instance_create_from_str(ua, config); assert(inst);
         assert(utun_core_start(inst) == 0 && chat_service_start(inst) == 0);
+        char expected[MEDIA_PATH_MAX], actual[MEDIA_PATH_MAX];
+        assert(!media_index_path(directory, "media", expected));
+        assert(!media_index_path(chat_core_media_base(inst), "media", actual) && !strcmp(actual, expected));
         if (!run) {
             chat_core_create_channel_auto(inst, "config name 1");
             chat_core_create_channel_auto(inst, "config name 2");
@@ -370,6 +538,13 @@ int main(void) {
     struct TOPO_NODE* identity = topo_node_registry_find(inst->topo_groups, inst->node_id);
     assert(identity && identity->v4_addrs);
     assert(chat_service_start(inst) == 0 && chat_service_start(inst) == 0);
+    /* Без db_path SQLite работает в памяти. Восстановление вложений не должно начинаться от корня диска. */
+    const char* filename = sqlite3_db_filename(db, "main");
+    char base[MEDIA_BASE_MAX];
+    assert(!filename || !*filename);
+    assert(!media_index_get_base(db, base) && !strcmp(base, "."));
+    assert(chat_core_media_base(inst) && !strcmp(chat_core_media_base(inst), base));
+    DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "PASS in-memory chat: no database file, media_base=%s", base);
     check_monitor_snapshots(inst);
     assert(!topo_groups_get_default(inst->topo_groups));
     chat_core_create_channel_auto(inst, "lifecycle");

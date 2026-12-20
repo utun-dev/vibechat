@@ -17,6 +17,7 @@
 #include <QTimer>
 #include <QEvent>
 #include <algorithm>
+#include <chrono>
 #include <memory>
 extern "C" {
 #include "debug_config.h"
@@ -103,6 +104,10 @@ private:
                         if ((candidate.kind == MediaPreviewCache::Kind::Video && !type.startsWith("video/"))
                             || (candidate.kind == MediaPreviewCache::Kind::Image && !type.startsWith("image/"))) continue;
                         if (!result.retryable && self->m_view->visualRect(current->index()).intersects(nearby)) {
+                            if (candidate.kind == MediaPreviewCache::Kind::Video && !result.image.isNull()) {
+                                const auto now = std::chrono::steady_clock::now().time_since_epoch();
+                                current->setData(qint64(std::chrono::duration_cast<std::chrono::milliseconds>(now).count()), MsgVideoPosterTimeRole);
+                            }
                             current->setData(result.image, MsgImagePreviewRole); current->setData(result.image.isNull(), MsgImageErrorRole);
                         }
                     }

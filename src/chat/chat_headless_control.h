@@ -40,7 +40,13 @@ extern "C" {
 /* 0 — запущен/повтор с тем же bind,-1 — отказ с полной очисткой. port=0 выбирает ОС. */
 int  chat_headless_control_init(struct UASYNC* ua, struct UTUN_INSTANCE* inst,
                                  const char* bind_ip, int port);
+
 void chat_headless_control_destroy(struct UTUN_INSTANCE* inst);
+
+/* Uasync. 1, если события принимает только headless TCP без дополнительного обработчика GUI.
+ * При остановке, замене обработчика или отсутствии headless возвращает 0. */
+int chat_headless_control_is_sole_handler(struct UTUN_INSTANCE* inst);
+
 // port=0 при init выбирает ОС; getter возвращает 0 для остановленной службы или при ошибке.
 uint16_t chat_headless_control_get_port(struct UTUN_INSTANCE* inst);
 

@@ -4,6 +4,8 @@
  * Вынесено из chat_core.c для уменьшения размера модуля.
  */
 
+#include "chat_media_priv.h"
+#include "../../lib/chat_timing.h"
 #include "chat_core_priv.h"
 #include "../routing_layer/topo_node_sqlite.h"
 #include "../member_files/protocol.h"
@@ -708,6 +710,83 @@ fail:
 
 /* ─── download completion ─── */
 
+struct chat_media_retry {
+    struct chat_media_retry* next;
+    char channel[65];
+    uint8_t media[16];
+    unsigned active, failures;
+    uint64_t due;
+};
+
+static struct chat_media_retry** md_retry_slot(struct chat_core_ctx* cc, const char* channel, const uint8_t media[16]) {
+    struct chat_media_retry** slot = &cc->media_retries;
+    while (*slot && (strcmp((*slot)->channel, channel) || memcmp((*slot)->media, media, 16))) slot = &(*slot)->next;
+    return slot;
+}
+
+static void chat_media_autodownload_backfill_channel(struct UTUN_INSTANCE* inst, const char* channel);
+static void md_retry_arm(struct UTUN_INSTANCE* inst);
+
+static void md_retry_fire(void* arg) {
+    struct UTUN_INSTANCE* inst = arg;
+    struct chat_core_ctx* cc = CC(inst);
+    cc->media_retry_timer = NULL;
+    uint64_t now = get_time_tb();
+    char channel[65] = {0};
+    unsigned count = 0;
+    int multiple = 0;
+    for (struct chat_media_retry* r = cc->media_retries; r; r = r->next) {
+        if (r->active || !r->due || r->due > now) continue;
+        r->due = 0;
+        if (!count++) strcpy(channel, r->channel);
+        else if (strcmp(channel, r->channel)) multiple = 1;
+    }
+    md_retry_arm(inst);
+    if (!count) return;
+    DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "attachment auto retry due=%u channels=%s", count, multiple ? "multiple" : channel);
+    CHAT_PROFILE(DEBUG_CATEGORY_MEDIA, "retry_fire count=%u", count);
+    /* Повторно проверяем присутствие файла, доступ, возраст, настройки и квоту. */
+    if (multiple) chat_media_autodownload_backfill(inst);
+    else chat_media_autodownload_backfill_channel(inst, channel);
+}
+
+static void md_retry_arm(struct UTUN_INSTANCE* inst) {
+    struct chat_core_ctx* cc = CC(inst);
+    uint64_t due = 0, now = get_time_tb();
+    if (cc->media_retry_timer) uasync_cancel_timeout(inst->ua, cc->media_retry_timer);
+    cc->media_retry_timer = NULL;
+    for (struct chat_media_retry* r = cc->media_retries; r; r = r->next)
+        if (!r->active && r->due && (!due || r->due < due)) due = r->due;
+    if (!due) return;
+    cc->media_retry_timer = uasync_set_timeout(inst->ua, due > now ? due - now : 1, inst, md_retry_fire, "chat_md_retry");
+    if (!cc->media_retry_timer) DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment retry timer allocation failed");
+}
+
+void chat_media_forget_channel(struct UTUN_INSTANCE* inst, const char* channel) {
+    chat_media_changed(inst, channel, NULL, 0, CHAT_MEDIA_MISSING);
+    struct chat_core_ctx* cc = CC(inst);
+    if (!cc) return;
+    struct chat_media_retry** slot = &cc->media_retries;
+    while (*slot) {
+        struct chat_media_retry* r = *slot;
+        if (strcmp(r->channel, channel)) { slot = &r->next; continue; }
+        *slot = r->next; u_free(r);
+    }
+    md_retry_arm(inst);
+}
+
+static int md_retry_begin(struct chat_core_ctx* cc, const char* channel, const uint8_t media[16], int automatic) {
+    struct chat_media_retry** slot = md_retry_slot(cc, channel, media);
+    if (*slot && automatic && ((*slot)->active || (*slot)->failures >= 3 || get_time_tb() < (*slot)->due)) return 1;
+    if (!*slot) {
+        *slot = u_calloc(1, sizeof(**slot));
+        if (!*slot) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment retry allocation failed ch=%s", channel); return -1; }
+        strcpy((*slot)->channel, channel); memcpy((*slot)->media, media, 16);
+    }
+    (*slot)->active++;
+    return 0;
+}
+
 struct md_done_ctx {
     struct UTUN_INSTANCE* inst;
     struct msg_owner owner; /* Frozen namespace incarnation; stop/recreate отвергает поздние download callbacks. */
@@ -720,7 +799,30 @@ struct md_done_ctx {
     char     dest_abs_path[1024];
     char     content_type[32];
     int download_error; /* Замороженный результат передачи для последующей metadata WRITE. */
+    int automatic;      /* Только автоматическая попытка расходует бюджет автоповторов. */
+    uint64_t retry_epoch;
 };
+
+static void md_retry_done(struct md_done_ctx* ctx, int error) {
+    struct chat_core_ctx* cc = CC(ctx->inst);
+    if (!cc || cc->media_scan_epoch != ctx->retry_epoch || (ctx->owner.generation && !msg_owner_current(&ctx->owner))) return;
+    struct chat_media_retry** slot = md_retry_slot(cc, ctx->channel_id, ctx->media_id);
+    struct chat_media_retry* retry = *slot;
+    if (!retry || !retry->active) return;
+    retry->active--;
+    if (!error) { retry->failures = 0; retry->due = 0; }
+    else if (error != -2 && ctx->automatic) {
+        retry->failures = error == -3 ? 3 : retry->failures + 1;
+        retry->due = retry->failures < 3 ? get_time_tb() + (retry->failures == 1 ? 600000 : 3000000) : 0;
+        CHAT_PROFILE(DEBUG_CATEGORY_MEDIA, "retry_gate id=%s failures=%u eligible_tb=%llu rc=%d",
+            PROFILE_UUID(ctx->media_id), retry->failures, (unsigned long long)(retry->failures < 3 ? retry->due : 0), error);
+        DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "attachment auto retry ch=%s media=%02x%02x failures=%u next_tb=%llu rc=%d",
+            ctx->channel_id, ctx->media_id[0], ctx->media_id[1], retry->failures,
+            (unsigned long long)(retry->failures < 3 ? retry->due : 0), error);
+    }
+    if (!retry->active && !retry->failures) { *slot = retry->next; u_free(retry); }
+    md_retry_arm(ctx->inst);
+}
 
 /* Локальный номер не является сетевым ID; асинхронная загрузка сохраняет постоянный ключ из БД. */
 static int msg_read_id(struct chat_core_ctx* cc, const char* channel, int64_t id, uint8_t message_id[32]) {
@@ -764,6 +866,8 @@ static int md_completion_current(void* data) {
 }
 static void md_completion_publish(struct md_done_ctx* ctx) {
     if (!md_completion_current(ctx)) return;
+    CHAT_PROFILE(DEBUG_CATEGORY_MEDIA, "published id=%s local=%lld rc=%d", PROFILE_UUID(ctx->media_id), (long long)ctx->msg_id, ctx->download_error);
+    chat_media_changed(ctx->inst, ctx->channel_id, ctx->message_id, 0, CHAT_MEDIA_OK);
     int err = ctx->download_error;
     if (!err) {
         if (!strcmp(ctx->content_type, ENCRYPTED_ATTACHMENT_TYPE)) {
@@ -784,6 +888,7 @@ static void md_completion_publish(struct md_done_ctx* ctx) {
         /* после докачки — учесть файл в счётчике и применить лимит медиакеша */
         if (!md_completion_current(ctx)) return;
         struct chat_core_ctx* cc = CC(ctx->inst);
+        chat_media_committed(ctx->inst, ctx->channel_id, ctx->message_id, ctx->dest_abs_path);
         cache_bytes_add(cc, ma_file_size(ctx->dest_abs_path));
         chat_media_cache_enforce(ctx->inst);
     } else {
@@ -814,6 +919,7 @@ static int md_completion_work(sqlite3* db, void* data) {
 }
 static void md_completion_done(void* data, const struct db_async_result* result) {
     struct md_done_ctx* ctx = data;
+    if (result->status) chat_media_changed(ctx->inst, ctx->channel_id, ctx->message_id, 0, CHAT_MEDIA_DATABASE);
     if (result->status) DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "download metadata commit failed ch=%s id=%lld status=%d rc=%d: %s",
         ctx->channel_id, (long long)ctx->msg_id, result->status, result->sqlite_code, result->message);
     else md_completion_publish(ctx);
@@ -827,6 +933,7 @@ static void md_download_done_cb(void* arg, int err) {
             .guard=md_completion_current,.work=md_completion_work,.done=md_completion_done,.cleanup=md_completion_free}); return;
     }
     int rc = md_completion_work(CC(ctx->inst)->db, ctx);
+    if (rc) chat_media_changed(ctx->inst, ctx->channel_id, ctx->message_id, 0, CHAT_MEDIA_DATABASE);
     if (!rc) md_completion_publish(ctx);
     else DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "download metadata ch=%s id=%lld rc=%d", ctx->channel_id, (long long)ctx->msg_id, rc);
     u_free(ctx);
@@ -834,7 +941,8 @@ static void md_download_done_cb(void* arg, int err) {
 
 static void md_attachment_done(void* arg, int error, const char* path) {
     struct md_done_ctx* ctx = arg;
-    if (error == -2) { u_free(ctx); return; }
+    md_retry_done(ctx, error);
+    if (error == -2) { chat_media_changed(ctx->inst, ctx->channel_id, ctx->message_id, 0, CHAT_MEDIA_TRANSFER); u_free(ctx); return; }
     if (!error) {
         const char* name = strrchr(path, '/'); name = name ? name + 1 : path;
         snprintf(ctx->dest_relpath, sizeof(ctx->dest_relpath), "%s", name);
@@ -948,9 +1056,10 @@ static int md_start_download_known(struct UTUN_INSTANCE* inst,
                               const char* ch_id, const char* base_filename,
                               uint64_t ts, const uint8_t* author_sig,
                               const uint8_t author[32], int64_t msg_id,
-                              const char* content_type, const uint8_t message[32]) {
+                              const char* content_type, const uint8_t message[32], int automatic) {
     (void)data_len; (void)author;
     struct chat_core_ctx* cc = inst ? CC(inst) : NULL;
+    if (!cc || !cc->initialized) { DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "download without active chat ch=%s", ch_id); return -1; }
     struct media_index_result result;
     if (attachment_manifest_parse(data_str, &result) != 0) return -1;
     struct md_done_ctx* ctx = u_calloc(1, sizeof(*ctx));
@@ -973,17 +1082,23 @@ static int md_start_download_known(struct UTUN_INSTANCE* inst,
     struct attachment_ref ref = {.owner=ATTACHMENT_OWNER_CHAT};
     strcpy(ref.space, ch_id); memcpy(ref.message, ctx->message_id, 32); memcpy(ref.object, result.media_id, 16);
     memcpy(ctx->media_id, ref.object, 16);
+    if (!automatic && attachment_chat_download_promote(inst, &ref)) {
+        media_index_result_free(&result); u_free(ctx); return 0;
+    }
+    int gate = md_retry_begin(cc, ch_id, ref.object, automatic);
+    CHAT_PROFILE(DEBUG_CATEGORY_MEDIA, "request ch=%s id=%s mid=%s bytes=%lld auto=%d gate=%d",
+        ch_id, PROFILE_UUID(ref.object), sc_public_key_hex(ref.message, (char[65]){0}), (long long)result.file_size, automatic, gate);
+    if (gate) { media_index_result_free(&result); u_free(ctx); return gate; }
+    if (automatic && author_sig && chat_core_update_local_attrs(inst, ch_id, ts, author_sig, "{\"md_want\":2}"))
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "cannot persist automatic download ch=%s msg=%lld", ch_id, (long long)msg_id);
+    ctx->automatic = automatic; ctx->retry_epoch = cc->media_scan_epoch;
     DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "chat attachment request ch=%s msg=%lld name=%s blocks=%d size=%lld",
         ch_id, (long long)msg_id, base_filename, result.num_blocks, (long long)result.file_size);
     media_index_result_free(&result);
-    attachment_chat_download(inst, &ref, md_attachment_done, md_download_progress_cb, ctx);
+    chat_media_changed(inst, ch_id, ref.message, 0, CHAT_MEDIA_OK);
+    attachment_chat_download(inst, &ref, automatic ? ATTACHMENT_AUTO : ATTACHMENT_MANUAL, md_attachment_done, md_download_progress_cb, ctx);
     return 0;
 }
-static int md_start_download(struct UTUN_INSTANCE* inst, const char* data, size_t size, const char* channel,
-    const char* filename, uint64_t timestamp, const uint8_t* signature, const uint8_t author[32], int64_t id, const char* type) {
-    return md_start_download_known(inst, data, size, channel, filename, timestamp, signature, author, id, type, NULL);
-}
-
 static int md_auto_download(struct UTUN_INSTANCE* inst,
                               const char* data_str, size_t data_len,
                               const char* ch_id, const char* base_filename,
@@ -998,11 +1113,12 @@ static int md_auto_download(struct UTUN_INSTANCE* inst,
     if (!*p) return 0; p++;
     long long fsize = strtoll(p, (char**)&p, 10);
     if (max_size > 0 && fsize > (long long)max_size) {
+        CHAT_PROFILE(DEBUG_CATEGORY_MEDIA, "skip mid=%s reason=size bytes=%lld", sc_public_key_hex(message, (char[65]){0}), fsize);
         DEBUG_WARN(DEBUG_CATEGORY_GENERAL, "%s: media too large (%lld > %llu bytes), skip auto-download ch=%s file=%s",
                    CC_ID, fsize, (unsigned long long)max_size, ch_id, base_filename);
         return 0;
     }
-    return md_start_download_known(inst, data_str, data_len, ch_id, base_filename, ts, author_sig, author, msg_id, content_type, message) == 0 ? 1 : 0;
+    return md_start_download_known(inst, data_str, data_len, ch_id, base_filename, ts, author_sig, author, msg_id, content_type, message, 1) == 0;
 }
 
 /* ─── db_sync callback ─── */
@@ -1037,6 +1153,9 @@ void chat_content_effect_publish(struct UTUN_INSTANCE* inst,struct chat_content_
     uint64_t generation=chat_core_generation(inst);
     if(!si || db_sync_scope_snapshot(si,&scope)) return;
     struct db_sync_record* r=&e->record;
+    CHAT_PROFILE(DEBUG_CATEGORY_CHAT_SYNC, "message ch=%s mid=%s initial=%d updated=%d",
+        e->channel, sc_public_key_hex(r->message_id, (char[65]){0}), e->initial, e->updated);
+    if (e->deleted || e->updated) chat_media_changed(inst, e->channel, r->message_id, 0, e->deleted ? CHAT_MEDIA_MISSING : CHAT_MEDIA_OK);
     if (e->deleted) attachment_chat_download_cancel(inst, e->channel, r->message_id);
     if(e->notify) {
         db_sync_project_committed(inst,e->channel,r,e->initial,e->updated);
@@ -1060,7 +1179,7 @@ struct message_notice {
     struct UTUN_INSTANCE* inst; /* Только guard/done; work использует собственные поля ниже. */
     uint64_t generation, history_generation, timestamp;
     char channel[65], content_type[32], filename[256];
-    uint8_t message[32], signature[64], author_ed[32];
+    uint8_t message[32], signature[64], author_ed[32], expected[32];
     int initial, fields;
     int64_t id;
     size_t bytes;
@@ -1200,7 +1319,7 @@ struct msg_download_job {
     struct msg_owner owner;
     uint64_t timestamp;
     int64_t id;
-    uint8_t message[32], signature[64], author_ed[32];
+    uint8_t message[32], signature[64], author_ed[32], expected[32];
     char content_type[32], filename[256];
     char* body;
     int encrypted;
@@ -1221,6 +1340,7 @@ static int msg_download_work(sqlite3* db, void* data) {
         !message || sqlite3_column_bytes(st, 3) != 32 || sqlite3_column_type(st, 1) != SQLITE_INTEGER ||
         sqlite3_column_int64(st, 1) <= 0 ||
         sqlite3_column_type(st, 4) != SQLITE_BLOB || sqlite3_column_bytes(st, 4) != 32 || !ed) { rc = SQLITE_CORRUPT; goto done; }
+    if (memcmp(job->expected, (uint8_t[32]){0}, 32) && memcmp(job->expected, message, 32)) { rc = SQLITE_NOTFOUND; goto done; }
     job->timestamp = (uint64_t)sqlite3_column_int64(st, 1);
     memcpy(job->message, message, 32); memcpy(job->signature, signature, 64); memcpy(job->author_ed, ed, 32);
     int fields_error; int fields = msg_media_fields_ex(db, json, (size_t)size, NULL,
@@ -1241,47 +1361,55 @@ static void msg_download_done(void* data, const struct db_async_result* result) 
     struct msg_download_job* job = data;
     if (result->status) DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "manual download request ch=%s id=%lld status=%d rc=%d: %s",
         job->owner.channel, (long long)job->id, result->status, result->sqlite_code, result->message);
-    if (result->status || !msg_download_guard(job)) return;
+    if (result->status || !msg_download_guard(job)) {
+        chat_media_changed(job->owner.inst, job->owner.channel, job->expected, 0, CHAT_MEDIA_DATABASE); return;
+    }
     struct UTUN_INSTANCE* inst = job->owner.inst;
     if (job->encrypted) {
         chat_attachment_observe_committed(inst, job->owner.channel); if (!msg_download_guard(job)) return;
-        if (chat_attachment_want(inst, job->owner.channel, job->message) || !msg_download_guard(job)) return;
+        if (chat_attachment_want(inst, job->owner.channel, job->message) || !msg_download_guard(job)) goto failed;
     }
     extract_base_filename(job->body, job->filename, sizeof(job->filename));
-    if (chat_core_update_local_attrs(inst, job->owner.channel, job->timestamp, job->signature, "{}")) return;
-    md_start_download_known(inst, job->body, strlen(job->body), job->owner.channel, job->filename,
-        job->timestamp, job->signature, job->author_ed, job->id, job->content_type, job->message);
+    if (chat_core_update_local_attrs(inst, job->owner.channel, job->timestamp, job->signature, "{\"md_want\":1}")) goto failed;
+    if (!md_start_download_known(inst, job->body, strlen(job->body), job->owner.channel, job->filename,
+        job->timestamp, job->signature, job->author_ed, job->id, job->content_type, job->message, 0)) return;
+failed:
+    DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "Manual request failed ch=%s id=%lld", job->owner.channel, (long long)job->id);
+    chat_media_changed(inst, job->owner.channel, job->message, 0, CHAT_MEDIA_TRANSFER);
 }
 static void msg_download_free(void* data) { struct msg_download_job* job = data; u_free(job->body); u_free(job); }
 
-void chat_core_attachment_download(struct UTUN_INSTANCE* inst, const char* channel_id, int64_t msg_id) {
+int chat_media_request_group(struct UTUN_INSTANCE* inst, const char* channel_id, int64_t msg_id, const uint8_t expected[32]) {
     struct chat_core_ctx* cc = inst ? CC(inst) : NULL;
     if (cc && cc->initialized && db_async_can_write(inst->db_worker)) {
         struct msg_owner owner;
-        if (msg_id <= 0 || msg_owner_capture(&owner, inst, channel_id)) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "manual download invalid active namespace/id"); return; }
+        if (msg_id <= 0 || msg_owner_capture(&owner, inst, channel_id)) {
+            DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "manual download invalid active namespace/id"); return -1;
+        }
         struct msg_download_job* job = u_calloc(1, sizeof(*job));
-        if (!job) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "manual download request allocation failed"); return; }
+        if (!job) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "manual download request allocation failed"); return -1; }
         job->owner = owner; job->id = msg_id;
+        if (expected) memcpy(job->expected, expected, 32);
         db_async_run(inst->db_worker, &(struct db_async_task){.name="message-download",.mode=DB_ASYNC_WRITE,.data=job,
-            .guard=msg_download_guard,.work=msg_download_work,.done=msg_download_done,.cleanup=msg_download_free}); return;
+            .guard=msg_download_guard,.work=msg_download_work,.done=msg_download_done,.cleanup=msg_download_free}); return 0;
     }
     if (!cc || !cc->initialized || !chat_channel_valid(channel_id) || msg_id <= 0 || !cc->db || !sqlite3_get_autocommit(cc->db)) {
-        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "manual media download: invalid state/arguments or external transaction"); return;
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "manual media download: invalid state/arguments or external transaction"); return -1;
     }
     char tbl[CHAT_HISTORY_SELECT_MAX]; chat_history_select(channel_id, tbl, sizeof(tbl));
     char sql[256];
-    snprintf(sql, sizeof(sql), "SELECT data, timestamp, author_signature, accepted_key FROM %s WHERE id=?", tbl);
+    snprintf(sql, sizeof(sql), "SELECT data, timestamp, author_signature, accepted_key, message_id FROM %s WHERE id=?", tbl);
     sqlite3_stmt* st = NULL;
     if (sqlite3_prepare_v2(cc->db, sql, -1, &st, NULL) != SQLITE_OK) {
         DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "%s: download sql prep failed ch=%s", CC_ID, channel_id);
-        return;
+        return -1;
     }
     int read = sqlite3_bind_int64(st, 1, (sqlite3_int64)msg_id);
     if (read == SQLITE_OK) read = sqlite3_step(st);
     if (read != SQLITE_ROW) {
         DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "%s: download msg not found ch=%s id=%lld", CC_ID, channel_id, (long long)msg_id);
         sqlite3_finalize(st);
-        return;
+        return -1;
     }
     const uint8_t* jdata = sqlite3_column_text(st, 0);
     int jlen = sqlite3_column_bytes(st, 0);
@@ -1289,16 +1417,21 @@ void chat_core_attachment_download(struct UTUN_INSTANCE* inst, const char* chann
     const uint8_t* sig_blob = (const uint8_t*)sqlite3_column_blob(st, 2);
     int sig_len = sqlite3_column_bytes(st, 2);
     const uint8_t* ed = sqlite3_column_blob(st, 3);
+    const uint8_t* key = sqlite3_column_blob(st, 4);
+    if (!key || sqlite3_column_bytes(st, 4) != 32 || (expected && memcmp(expected, key, 32))) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "Manual download: stale message ch=%s id=%lld", channel_id, (long long)msg_id);
+        sqlite3_finalize(st); return -1;
+    }
     if (!jdata || jlen <= 0 || jlen > DB_SYNC_MESSAGE_MAX || !sig_blob || sig_len != 64 ||
         sqlite3_column_type(st, 3) != SQLITE_BLOB || sqlite3_column_bytes(st, 3) != 32 || !ed) {
         DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "%s: download bad msg data ch=%s id=%lld", CC_ID, channel_id, (long long)msg_id);
         sqlite3_finalize(st);
-        return;
+        return -1;
     }
 
     char* body = NULL; char content_type[32], ignored_filename[256];
     int fields = msg_media_fields(cc->db, (const char*)jdata, (size_t)jlen, NULL, &body, content_type, ignored_filename);
-    if (fields) { sqlite3_finalize(st); return; }
+    if (fields) { sqlite3_finalize(st); return -1; }
     size_t bi = strlen(body); char body_storage[DB_SYNC_MESSAGE_MAX + 1];
     memcpy(body_storage, body, bi + 1); u_free(body); body = body_storage;
 
@@ -1306,30 +1439,34 @@ void chat_core_attachment_download(struct UTUN_INSTANCE* inst, const char* chann
     extract_base_filename(body, base_filename, sizeof(base_filename));
 
     uint8_t author_sig[64], author_ed[32]; memcpy(author_sig, sig_blob, 64); memcpy(author_ed, ed, 32);
-    uint8_t message[32]; int encrypted_attachment = !strcmp(content_type, ENCRYPTED_ATTACHMENT_TYPE);
+    uint8_t message[32]; memcpy(message, key, 32);
+    int encrypted_attachment = !strcmp(content_type, ENCRYPTED_ATTACHMENT_TYPE);
     if (encrypted_attachment) {
-        int observed = msg_read_id(cc, channel_id, msg_id, message) ? -1 :
-            chat_attachment_observe(inst, channel_id, message, ed, (const char*)jdata, (size_t)jlen);
+        int observed = chat_attachment_observe(inst, channel_id, message, ed, (const char*)jdata, (size_t)jlen);
         if (observed) {
             DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "manual encrypted download: cannot index manifest ch=%s result=%d", channel_id, observed);
             if (observed == -1) media_queue_channel_backfill(inst, channel_id);
-            sqlite3_finalize(st); return;
+            sqlite3_finalize(st); return -1;
         }
     }
     int final_rc = sqlite3_finalize(st);
     if (final_rc != SQLITE_OK) {
-        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "manual media download: history finalize failed ch=%s rc=%d", channel_id, final_rc); return;
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "manual media download: history finalize failed ch=%s rc=%d", channel_id, final_rc); return -1;
     }
 
-    if (encrypted_attachment && chat_attachment_want(inst, channel_id, message)) return;
+    if (encrypted_attachment && chat_attachment_want(inst, channel_id, message)) return -1;
 
     /* сбрасываем пометку «файл есть»: файл мог быть вычищен кешем, а local_attrs ещё "fl".
        по завершении md_download_done_cb снова запишет st=fl (успех) или st=er (ошибка). */
-    chat_core_update_local_attrs(inst, channel_id, (uint64_t)db_ts, author_sig, "{}");
+    chat_core_update_local_attrs(inst, channel_id, (uint64_t)db_ts, author_sig, "{\"md_want\":1}");
 
     DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "%s: manual download ch=%s id=%lld ct=%s file=%s",
                CC_ID, channel_id, (long long)msg_id, content_type, base_filename);
-    md_start_download(inst, body, bi, channel_id, base_filename, (uint64_t)db_ts, author_sig, author_ed, msg_id, content_type);
+    return md_start_download_known(inst, body, bi, channel_id, base_filename, (uint64_t)db_ts, author_sig, author_ed, msg_id, content_type, message, 0);
+}
+
+void chat_core_attachment_download(struct UTUN_INSTANCE* inst, const char* channel_id, int64_t msg_id) {
+    chat_media_request_group(inst, channel_id, msg_id, NULL);
 }
 
 static void chat_core_attachment_download_trampoline_impl(void* arg) {
@@ -1452,10 +1589,12 @@ finish:
 /* ─── Докачка недостающего медиа + вычистка старых файлов (единый проход) ─── */
 
 struct bf_entry {
+    int wanted; // 1 — ручная загрузка, 2 — уже начатая автоматическая, -1 — отмена.
     uint64_t ts_ms;
     char     full_path[1536];
     int64_t  claimed_size;      /* размер из тела сообщения */
     int64_t  actual_size;       /* >0 — файл на диске */
+    uint8_t  media_id[16], content_hash[32]; /* Идентификаторы частичного кеша. */
     uint8_t author_ed[32];
     int64_t  msg_id;
     char     ch_id[65];
@@ -1468,6 +1607,17 @@ struct bf_entry {
     size_t   body_len;
 };
 
+static int bf_download(struct UTUN_INSTANCE* inst, const struct bf_entry* e) {
+    if (e->wanted <= 0)
+        return md_auto_download(inst, e->body, e->body_len, e->ch_id, e->base_filename,
+                                e->ts_ms, e->author_sig, e->author_ed, e->msg_id, e->content_type, e->message);
+    struct chat_media_retry* retry = *md_retry_slot(CC(inst), e->ch_id, e->media_id);
+    if (retry && retry->active) return 0;
+    DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "resuming saved download ch=%s msg=%lld", e->ch_id, (long long)e->msg_id);
+    return !md_start_download_known(inst, e->body, e->body_len, e->ch_id, e->base_filename,
+        e->ts_ms, e->author_sig, e->author_ed, e->msg_id, e->content_type, e->message, e->wanted == 2);
+}
+
 struct bf_list { struct bf_entry* items; int count, cap; };
 
 static int bf_cmp_ts_desc(const void* a, const void* b) {
@@ -1476,6 +1626,14 @@ static int bf_cmp_ts_desc(const void* a, const void* b) {
     if (x->ts_ms > y->ts_ms) return -1;
     if (x->ts_ms < y->ts_ms) return 1;
     return 0;
+}
+
+/* Сначала небольшие вложения. Порядок вытеснения существующих файлов не меняется. */
+static int bf_cmp_download(const void* a, const void* b) {
+    const struct bf_entry* x = a;
+    const struct bf_entry* y = b;
+    int small_x = x->claimed_size <= MEDIA_AUTO_SMALL_BYTES, small_y = y->claimed_size <= MEDIA_AUTO_SMALL_BYTES;
+    return small_x == small_y ? bf_cmp_ts_desc(a, b) : small_y - small_x;
 }
 
 /* Собирает медиасообщения (presence + размеры + контекст докачки). only_ch_id != NULL — только этот канал. */
@@ -1491,9 +1649,10 @@ static int bf_collect_sql(sqlite3* db, const uint8_t self[32], const char* media
         if (only_ch_id && strcmp(only_ch_id, ch_id) != 0) continue;
         char tbl[CHAT_HISTORY_SELECT_MAX]; chat_history_select(ch_id, tbl, sizeof(tbl));
 
-        char sql[256];
+        char sql[CHAT_HISTORY_SELECT_MAX + 192];
         snprintf(sql, sizeof(sql),
-            "SELECT id, timestamp, data, author_signature, local_attrs, message_id, accepted_key FROM %s", tbl);
+            "SELECT id, timestamp, data, author_signature, local_attrs, message_id, accepted_key,"
+            "json_extract(nullif(local_attrs,''),'$.md_want') FROM %s", tbl);
         sqlite3_stmt* ms = NULL;
         int mrc = sqlite3_prepare_v2(db, sql, -1, &ms, NULL);
         if (mrc != SQLITE_OK) { sqlite3_finalize(ms); failed = mrc; break; }
@@ -1581,9 +1740,11 @@ static int bf_collect_sql(sqlite3* db, const uint8_t self[32], const char* media
             if (slot >= 0) u_free(e->body);
             memset(e, 0, sizeof(*e));
             e->ts_ms = ts;
+            e->wanted = sqlite3_column_int(ms, 7);
             snprintf(e->full_path, sizeof(e->full_path), "%s", full_path);
             e->claimed_size = result.file_size;
             e->actual_size = actual;
+            memcpy(e->media_id, result.media_id, 16); memcpy(e->content_hash, result.content_hash, 32);
             memcpy(e->author_ed, ed, sizeof(e->author_ed));
             e->msg_id = msg_id;
             e->encrypted = encrypted_attachment;
@@ -1665,7 +1826,7 @@ void chat_media_autodownload_backfill(struct UTUN_INSTANCE* inst) {
                 present++;
             } else {
                 if (remove(e->full_path) == 0) {
-                    cache_bytes_sub(cc, e->actual_size);
+                    chat_media_evicted(inst, e->full_path); cache_bytes_sub(cc, e->actual_size);
                     evicted++; evicted_bytes += (uint64_t)e->actual_size;
                     DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "%s: cache evict: %s ts=%llu size=%lld",
                                CC_ID, e->full_path, (unsigned long long)e->ts_ms, (long long)e->actual_size);
@@ -1674,11 +1835,10 @@ void chat_media_autodownload_backfill(struct UTUN_INSTANCE* inst) {
                 }
             }
         } else {
-            if (!autoload || !memcmp(e->author_ed, inst->my_ed25519_pubkey, 32)) { skipped++; continue; }
-            if (e->ts_ms < cutoff_ms) { skipped++; continue; }
+            if (e->wanted < 0 || (!autoload && !e->wanted) || !memcmp(e->author_ed, inst->my_ed25519_pubkey, 32)) { skipped++; continue; }
+            if (!e->wanted && e->ts_ms < cutoff_ms) { skipped++; continue; }
             if (limit > 0 && used + (uint64_t)e->claimed_size > limit) { skipped++; continue; }
-            if (md_auto_download(inst, e->body, e->body_len, e->ch_id, e->base_filename,
-                                 e->ts_ms, e->author_sig, e->author_ed, e->msg_id, e->content_type, e->message)) {
+            if (bf_download(inst, e)) {
                 downloaded++;
                 used += (uint64_t)e->claimed_size;
             } else {
@@ -1699,12 +1859,12 @@ release:
 }
 
 /* Докачка медиа одного канала после завершения его chat_sync.
-   Порядок — от последних сообщений назад (список сортируется desc по ts). */
-void chat_media_autodownload_backfill_channel(struct UTUN_INSTANCE* inst, const char* ch_id) {
+   В каждой размерной категории сначала новые сообщения. */
+static void chat_media_autodownload_backfill_channel(struct UTUN_INSTANCE* inst, const char* ch_id) {
     struct chat_core_ctx* cc = inst ? CC(inst) : NULL;
     if (cc && db_async_can_write(inst->db_worker)) {
         if (!chat_channel_valid(ch_id)) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "channel backfill invalid channel"); return; }
-        media_scan_submit(inst, MEDIA_SCAN_BACKFILL, ch_id); return;
+        media_scan_submit(inst, MEDIA_SCAN_BACKFILL | MEDIA_SCAN_LIMIT, ch_id); return;
     }
     if (!cc || !cc->initialized || !cc->db || !inst || !ch_id || !ch_id[0]) return;
 
@@ -1721,18 +1881,17 @@ void chat_media_autodownload_backfill_channel(struct UTUN_INSTANCE* inst, const 
     struct bf_list list = {0};
     int collected = bf_collect(cc, media_base, ch_id, &list);
     if (collected) { media_queue_channel_backfill(inst, ch_id); goto release; }
-    if (list.count > 1) qsort(list.items, (size_t)list.count, sizeof(struct bf_entry), bf_cmp_ts_desc);
+    if (list.count > 1) qsort(list.items, (size_t)list.count, sizeof(struct bf_entry), bf_cmp_download);
 
     uint64_t used = cc->media_cache_bytes;
     int downloaded = 0, skipped = 0;
     for (int i = 0; i < list.count; i++) {
         struct bf_entry* e = &list.items[i];
         if (e->actual_size > 0) continue;
-        if (!autoload || !memcmp(e->author_ed, inst->my_ed25519_pubkey, 32)) { skipped++; continue; }
-        if (e->ts_ms < cutoff_ms) { skipped++; continue; }
+        if (e->wanted < 0 || (!autoload && !e->wanted) || !memcmp(e->author_ed, inst->my_ed25519_pubkey, 32)) { skipped++; continue; }
+        if (!e->wanted && e->ts_ms < cutoff_ms) { skipped++; continue; }
         if (limit > 0 && used + (uint64_t)e->claimed_size > limit) { skipped++; continue; }
-        if (md_auto_download(inst, e->body, e->body_len, e->ch_id, e->base_filename,
-                             e->ts_ms, e->author_sig, e->author_ed, e->msg_id, e->content_type, e->message)) {
+        if (bf_download(inst, e)) {
             downloaded++;
             used += (uint64_t)e->claimed_size;
         } else {
@@ -1869,6 +2028,10 @@ static int cache_file_cmp_ts(const void* a, const void* b) {
     if (x->ts_ms > y->ts_ms) return 1;
     return 0;
 }
+static int cache_file_cmp_path(const void* a, const void* b) {
+    const struct cache_file* x = a; const struct cache_file* y = b;
+    return strcmp(x->full_path, y->full_path);
+}
 
 static int cache_rel_add(struct cache_rel_list* l, const char* rel) {
     if (l->count == l->cap) {
@@ -1916,12 +2079,50 @@ static int cache_file_collect_cb(const struct media_msg_file* f, void* arg) {
     return fsz > 0 ? cache_file_add((struct cache_file_list*)arg, f->full_path, f->ts_ms, fsz) : 0;
 }
 
+static int cache_blocks_read(sqlite3* db, const char* base, struct cache_file_list* files) {
+    sqlite3_stmt* st = NULL;
+    const char* query = "SELECT location FROM media_preparations WHERE location GLOB 'media/*/.blocks-v1/*/*.blk'";
+    int rc = sqlite3_prepare_v2(db, query, -1, &st, NULL);
+    if (!rc) while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const char* loc = (const char*)sqlite3_column_text(st, 0);
+        char path[MEDIA_PATH_MAX]; struct file_io_info info;
+        if (!loc || media_index_path(base, loc, path)) { rc = SQLITE_CORRUPT; break; }
+        int found = file_io_inspect(path, 0, &info);
+        if (found < 0) { rc = SQLITE_IOERR; break; }
+        if (!found && info.type == FILE_IO_REGULAR && info.size > 0 &&
+            cache_file_add(files, path, info.modified_ms, media_download_cached_bytes(path, info.size))) {
+            rc = SQLITE_NOMEM; break;
+        }
+    }
+    int final = sqlite3_finalize(st); if (rc == SQLITE_DONE) rc = final;
+    if (rc) DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "block cache snapshot failed rc=%d", rc);
+    return rc;
+}
+
+static uint64_t cache_block_bytes(const struct cache_file_list* files, const char* base, const struct bf_entry* entry) {
+    if (!files->count) return 0;
+    char path[MEDIA_PATH_MAX];
+    if (media_index_block_path(base, entry->ch_id, entry->media_id, entry->content_hash, 0, (const uint8_t[16]){0}, path)) return 0;
+    size_t prefix = (size_t)(strrchr(path, '/') - path + 1);
+    int lo = 0, hi = files->count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (strncmp(files->files[mid].full_path, path, prefix) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    uint64_t total = 0;
+    for (int i = lo; i < files->count && !strncmp(path, files->files[i].full_path, prefix); i++)
+        if (files->files[i].size > 0) total += (uint64_t)files->files[i].size;
+    return total > (uint64_t)entry->claimed_size ? (uint64_t)entry->claimed_size : total;
+}
+
 /* Фактическая сумма размеров файлов, соответствующих сообщениям. */
 static int chat_media_cache_scan_sum(struct chat_core_ctx* cc, uint64_t* out) {
     char media_base[MEDIA_BASE_MAX];
     if (media_index_get_base(cc->db, media_base)) return -1;
     struct cache_file_list files = {0};
-    if (chat_media_foreach_media_message(cc->db, (ATTACHMENTS(cc->inst) && ATTACHMENTS(cc->inst)->attachment_initialized), media_base, cache_file_collect_cb, &files)) {
+    if (chat_media_foreach_media_message(cc->db, (ATTACHMENTS(cc->inst) && ATTACHMENTS(cc->inst)->attachment_initialized),
+        media_base, cache_file_collect_cb, &files) || cache_blocks_read(cc->db, media_base, &files)) {
         u_free(files.files); return -1;
     }
     uint64_t sum = 0;
@@ -2035,8 +2236,12 @@ static int media_scan_work(sqlite3* db, void* data) {
     struct media_scan_job* job = data; int rc = SQLITE_OK;
     if (job->flags & (MEDIA_SCAN_REGISTER | MEDIA_SCAN_BACKFILL)) rc = bf_collect_sql(db, job->self, job->base,
         job->channel[0] ? job->channel : NULL, !!(job->flags & MEDIA_SCAN_REGISTER), &job->backfill);
-    if (!rc && (job->flags & (MEDIA_SCAN_LIMIT | MEDIA_SCAN_RECONCILE)))
+    if (!rc && (job->flags & (MEDIA_SCAN_LIMIT | MEDIA_SCAN_RECONCILE | MEDIA_SCAN_BACKFILL))) {
         rc = chat_media_foreach_media_message(db, job->attachments, job->base, cache_file_collect_cb, &job->files);
+        if (!rc) rc = cache_blocks_read(db, job->base, &job->files);
+        if (!rc && (job->flags & MEDIA_SCAN_BACKFILL) && job->files.count > 1)
+            qsort(job->files.files, (size_t)job->files.count, sizeof(job->files.files[0]), cache_file_cmp_path);
+    }
     if (!rc && (job->flags & MEDIA_SCAN_ORPHANS)) {
         rc = chat_media_foreach_media_message(db, job->attachments, job->base, cache_rel_collect_cb, &job->references);
         if (!rc) rc = cache_protected_read(db, job->attachments, job->base, &job->references);
@@ -2050,7 +2255,7 @@ static void media_scan_done(void* data, const struct db_async_result* result) {
     if (!media_scan_current(job)) return;
     if (result->status) { media_queue_full_backfill(job->inst); return; }
     struct chat_core_ctx* cc = media_scan_owner(job);
-    if (job->flags & (MEDIA_SCAN_LIMIT | MEDIA_SCAN_RECONCILE)) {
+    if (job->flags & (MEDIA_SCAN_LIMIT | MEDIA_SCAN_RECONCILE | MEDIA_SCAN_BACKFILL)) {
         uint64_t total = 0;
         for (int i = 0; i < job->files.count; i++) if (job->files.files[i].size > 0) total += (uint64_t)job->files.files[i].size;
         if (cc->media_cache_bytes != total) DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "media cache snapshot counter=%llu actual=%llu",
@@ -2062,9 +2267,15 @@ static void media_scan_done(void* data, const struct db_async_result* result) {
                 struct cache_file* file = &job->files.files[i];
                 if (attachment_group_path_busy(job->inst, file->full_path)) continue;
                 int removed = file_io_remove_orphan(file->full_path);
-                if (removed > 0) { cache_bytes_sub(cc, file->size); DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "media cache evicted path=%s bytes=%lld", file->full_path, (long long)file->size); }
+                if (removed > 0) {
+                    chat_media_evicted(job->inst, file->full_path); cache_bytes_sub(cc, file->size);
+                    DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "media cache evicted path=%s bytes=%lld",
+                        file->full_path, (long long)file->size); file->size = 0;
+                }
                 else if (removed < 0) DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "media cache eviction failed path=%s", file->full_path);
             }
+            if ((job->flags & MEDIA_SCAN_BACKFILL) && job->files.count > 1)
+                qsort(job->files.files, (size_t)job->files.count, sizeof(job->files.files[0]), cache_file_cmp_path);
         }
     }
     if (job->flags & MEDIA_SCAN_ORPHANS) {
@@ -2076,7 +2287,11 @@ static void media_scan_done(void* data, const struct db_async_result* result) {
             DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "media orphan snapshot walk rc=%d removed=%d bytes=%llu", rc, walk.removed, (unsigned long long)walk.removed_bytes);
         }
     }
-    if (job->backfill.count > 1) qsort(job->backfill.items, (size_t)job->backfill.count, sizeof(job->backfill.items[0]), bf_cmp_ts_desc);
+    if (job->backfill.count > 1) qsort(job->backfill.items, (size_t)job->backfill.count, sizeof(job->backfill.items[0]), bf_cmp_download);
+    if (job->flags & MEDIA_SCAN_BACKFILL)
+        CHAT_PROFILE(DEBUG_CATEGORY_MEDIA, "scan rows=%d auto=%d used=%llu quota=%llu max=%llu cutoff=%llu", job->backfill.count, job->autoload,
+            (unsigned long long)cc->media_cache_bytes, (unsigned long long)job->limit,
+            (unsigned long long)job->inst->config->global.chatserver_storage_unit_size, (unsigned long long)job->cutoff);
     uint64_t used = cc->media_cache_bytes; unsigned downloaded = 0, present = 0;
     for (int i = 0; i < job->backfill.count; i++) {
         struct bf_entry* entry = &job->backfill.items[i];
@@ -2087,12 +2302,22 @@ static void media_scan_done(void* data, const struct db_async_result* result) {
             if (entry->actual_size > 0) chat_attachment_downloaded(job->inst, entry->ch_id, entry->message, 0);
             if (!media_scan_entry_current(job, entry->ch_id)) continue;
         }
-        if (entry->actual_size > 0) { present++; continue; }
-        if (!(job->flags & MEDIA_SCAN_BACKFILL) || !job->autoload || !memcmp(entry->author_ed, job->inst->my_ed25519_pubkey, 32) || entry->ts_ms < job->cutoff ||
-            (job->limit && (used >= job->limit || (uint64_t)entry->claimed_size > job->limit - used))) continue;
-        if (md_auto_download(job->inst, entry->body, entry->body_len, entry->ch_id, entry->base_filename, entry->ts_ms,
-            entry->author_sig, entry->author_ed, entry->msg_id, entry->content_type, entry->message)) {
-            used += (uint64_t)entry->claimed_size; downloaded++;
+        if (entry->actual_size > 0) present++;
+        if (!(job->flags & MEDIA_SCAN_BACKFILL)) continue;
+        const char* skip = NULL;
+        if (entry->actual_size > 0) skip = "present";
+        else if (entry->wanted < 0) skip = "cancelled";
+        else if (!entry->wanted && !job->autoload) skip = "disabled";
+        else if (!memcmp(entry->author_ed, job->inst->my_ed25519_pubkey, 32)) skip = "own";
+        else if (!entry->wanted && entry->ts_ms < job->cutoff) skip = "age";
+        uint64_t needed = !skip && job->limit ? (uint64_t)entry->claimed_size - cache_block_bytes(&job->files, job->base, entry) : 0;
+        if (job->limit && needed && (used >= job->limit || needed > job->limit - used)) skip = "quota";
+        if (skip) {
+            CHAT_PROFILE(DEBUG_CATEGORY_MEDIA, "skip id=%s reason=%s", PROFILE_UUID(entry->media_id), skip);
+            continue;
+        }
+        if (bf_download(job->inst, entry)) {
+            used += needed; downloaded++;
         }
     }
     DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "media SQL scan committed flags=%u rows=%d present=%u started=%u", job->flags, job->backfill.count, present, downloaded);
@@ -2228,14 +2453,15 @@ void chat_media_cache_enforce(struct UTUN_INSTANCE* inst) {
     if (media_index_get_base(cc->db, media_base)) return;
 
     struct cache_file_list files = {0};
-    if (chat_media_foreach_media_message(cc->db, (ATTACHMENTS(inst) && ATTACHMENTS(inst)->attachment_initialized), media_base, cache_file_collect_cb, &files)) { u_free(files.files); return; }
+    if (chat_media_foreach_media_message(cc->db, (ATTACHMENTS(inst) && ATTACHMENTS(inst)->attachment_initialized),
+        media_base, cache_file_collect_cb, &files) || cache_blocks_read(cc->db, media_base, &files)) { u_free(files.files); return; }
     if (files.count > 1) qsort(files.files, (size_t)files.count, sizeof(struct cache_file), cache_file_cmp_ts);
 
     int deleted = 0; uint64_t deleted_bytes = 0;
     for (int i = 0; i < files.count && cc->media_cache_bytes > limit; i++) {
         if (files.files[i].size <= 0 || attachment_group_path_busy(inst, files.files[i].full_path)) continue;
         if (remove(files.files[i].full_path) == 0) {
-            cache_bytes_sub(cc, files.files[i].size);
+            chat_media_evicted(inst, files.files[i].full_path); cache_bytes_sub(cc, files.files[i].size);
             deleted++; deleted_bytes += (uint64_t)files.files[i].size;
             DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "%s: cache evict: %s ts=%llu size=%lld",
                        CC_ID, files.files[i].full_path,
@@ -2293,6 +2519,7 @@ static void media_channel_backfill_timer_cb(void* arg) {
     if (!cc) return;
     cc->media_channel_backfill_timer = NULL;
     char channels[CHAT_MEDIA_BACKFILL_CHANNELS][sizeof(cc->media_channel_backfill[0])]; int count = cc->media_channel_backfill_pending;
+    CHAT_PROFILE(DEBUG_CATEGORY_MEDIA, "backfill_fire count=%d", count);
     memcpy(channels, cc->media_channel_backfill, (size_t)count * sizeof(channels[0]));
     cc->media_channel_backfill_pending = 0;
     for (int i = 0; i < count; i++) chat_media_autodownload_backfill_channel(inst, channels[i]);
@@ -2311,6 +2538,7 @@ static void media_queue_channel_backfill(struct UTUN_INSTANCE* inst, const char*
     }
     snprintf(cc->media_channel_backfill[cc->media_channel_backfill_pending++], sizeof(cc->media_channel_backfill[0]), "%s", ch_id);
 schedule:
+    CHAT_PROFILE(DEBUG_CATEGORY_MEDIA, "backfill_queue ch=%s pending=%d", ch_id, cc->media_channel_backfill_timer != NULL);
     if (!cc->media_channel_backfill_timer) cc->media_channel_backfill_timer = uasync_set_timeout(inst->ua, 20000, inst,
         media_channel_backfill_timer_cb, "chat_md_chbl");
     if (!cc->media_channel_backfill_timer) DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "media backfill: channel timer allocation failed ch=%s", ch_id);
@@ -2349,6 +2577,11 @@ void chat_media_startup_backfill_destroy(struct UTUN_INSTANCE* inst) {
     chat_log_effects_stop(inst);
     if (cc->media_scan_epoch != UINT64_MAX) cc->media_scan_epoch++;
     cc->media_scan = NULL; cc->media_scan_pending = 0; /* Job owns its results; поздний cleanup не трогает новый scan. */
+    if (cc->media_retry_timer) uasync_cancel_timeout(inst->ua, cc->media_retry_timer);
+    cc->media_retry_timer = NULL;
+    while (cc->media_retries) {
+        struct chat_media_retry* retry = cc->media_retries; cc->media_retries = retry->next; u_free(retry);
+    }
     db_sync_remove_done_cbk(inst, media_startup_backfill_done_cb, inst);
     db_sync_remove_done_cbk(inst, media_channel_backfill_done_cb, inst);
     if (cc->media_backfill_timer) {

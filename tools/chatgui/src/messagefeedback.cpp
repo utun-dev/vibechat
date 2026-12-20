@@ -1,4 +1,5 @@
 #include "messagelist.h"
+#include "chat_style.h"
 #include "messagedelegate.h"
 #include "chatview.h"
 #include "inputbar.h"
@@ -62,12 +63,16 @@ QWidget* MessageList::createReactionStrip(QMenu* menu, const QString& channel, c
     for (const auto& value : m_feedback.value(messageId).value("reactions").toArray())
         if (value.toObject().value("mine").toBool()) mine.insert(value.toObject().value("id").toInt());
     auto* scroll = new ReactionScrollArea(menu); auto* content = new QWidget;
+    content->setObjectName("reactionChoices");
     scroll->setObjectName("reactionStrip"); content->installEventFilter(scroll);
     auto* row = new QHBoxLayout(content); row->setContentsMargins(4, 4, 4, 4); row->setSpacing(2);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded); scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scroll->setFrameShape(QFrame::NoFrame); scroll->setFixedSize(qMin(560, qMax(240, m_view->viewport()->width() - 32)), 52);
     scroll->horizontalScrollBar()->setSingleStep(24);
-    scroll->setStyleSheet("QScrollArea#reactionStrip { background: palette(window); border: 1px solid palette(mid); border-radius: 8px; }"
+    scroll->setStyleSheet("QScrollArea#reactionStrip { background: palette(window); border: none; }"
+        "QScrollArea#reactionStrip QWidget#reactionChoices { background: palette(window); }"
+        "QScrollArea#reactionStrip QToolButton { border: none; background: transparent; border-radius: 8px; }"
+        "QScrollArea#reactionStrip QToolButton:hover, QScrollArea#reactionStrip QToolButton:checked { background: palette(midlight); }"
         "QScrollArea#reactionStrip QScrollBar:horizontal { height: 4px; background: transparent; margin: 0 8px; }"
         "QScrollArea#reactionStrip QScrollBar::handle:horizontal { background: palette(mid); border-radius: 2px; min-width: 24px; }"
         "QScrollArea#reactionStrip QScrollBar::handle:horizontal:hover { background: palette(highlight); }"
@@ -117,12 +122,12 @@ void MessageList::showMessageMenu(const QModelIndex& index, const QPoint& global
     auto* reactions = createReactionStrip(menu, channel, id); blocks->addWidget(reactions);
     auto* commands = new QMenu(panel); commands->setObjectName("messageCommands"); commands->setWindowFlags(Qt::Widget);
     commands->setStyleSheet("QMenu#messageCommands { background: palette(window); border: 1px solid palette(mid); border-radius: 8px; padding: 4px; }"
-        "QMenu#messageCommands::item { padding: 7px 16px; }");
+        "QMenu#messageCommands::item { padding: 7px 16px 7px 28px; }");
     blocks->addWidget(commands, 0, Qt::AlignLeft);
     auto* content = new QWidgetAction(menu); content->setDefaultWidget(panel); menu->addAction(content);
     connect(commands, &QMenu::triggered, menu, &QMenu::close);
     const QPersistentModelIndex target(index);
-    connect(commands->addAction(feedbackText("Copy")), &QAction::triggered, this, [this, target, channel, id] {
+    connect(commands->addAction(ChatStyle::icon(ChatStyle::Copy, palette().text().color()), feedbackText("Copy")), &QAction::triggered, this, [this, target, channel, id] {
         if (!target.isValid() || channel != m_currentChannelId || target.data(MsgMessageKeyRole).toString() != id) {
             GUI_WARN("message menu: copy target unavailable ch=%s message=%s", qPrintable(channel), qPrintable(id)); return;
         }
@@ -130,7 +135,7 @@ void MessageList::showMessageMenu(const QModelIndex& index, const QPoint& global
         QApplication::clipboard()->setText(formatted ? formatted->text : target.data(MsgTextRole).toString());
         GUI_DEBUG("message menu: copied ch=%s message=%s", qPrintable(channel), qPrintable(id));
     });
-    connect(commands->addAction(feedbackText("Reply")), &QAction::triggered, this, [this, channel, id] { replyToMessage(channel, id); });
+    connect(commands->addAction(ChatStyle::icon(ChatStyle::Reply, palette().text().color()), feedbackText("Reply")), &QAction::triggered, this, [this, channel, id] { replyToMessage(channel, id); });
     if (!index.data(MsgIsOutgoingRole).toBool()) addMessageEditActions(commands, index);
     commands->setFixedWidth(qMin(reactions->width() - 24, qMax(180, commands->sizeHint().width())));
     commands->setFixedHeight(commands->sizeHint().height());

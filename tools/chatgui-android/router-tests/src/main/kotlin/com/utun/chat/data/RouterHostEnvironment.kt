@@ -9,10 +9,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 /** Минимальная поверхность Telecom; Bluetooth lifecycle не создаёт настоящую Connection. */
 class UtunConnection {
+    @Volatile var held = false
     var onRouteChanged: ((AudioRoute) -> Unit)? = null
     var onEndpointsChanged: (() -> Unit)? = null
     var confirmedRoute: AudioRoute? = null
     var headsetAvailable: Boolean? = null
+    var bluetoothAvailable: Boolean? = null
+    var earpieceAvailable: Boolean? = null
     val routeRequests = mutableListOf<AudioRoute>()
     var failRoute = false
     fun routeTo(route: AudioRoute) {
@@ -48,7 +51,7 @@ object NativeLib {
         callAudioCommands.add("stop" to 0L)
         check("stop" !in callAudioFailures) { "native call audio stop failed" }
     }
-    fun callAudioFeed(id: Long, samples: ShortArray, muted: Boolean, ptsUs: Long): Boolean { onCallFeed(); return true }
+    fun callAudioFeed(id: Long, samples: ShortArray, mask: ByteArray, ptsUs: Long, meter: FloatArray?): Boolean { onCallFeed(); return true }
     fun callAudioPull(id: Long, samples: ShortArray) = 0
     fun callAudioClock(id: Long, nowUs: Long, snapshot: LongArray): Boolean { snapshot[0] = 1; return true }
     fun callAudioDiagnostics(id: Long, snapshot: LongArray) = false
@@ -103,7 +106,7 @@ object NativeLib {
         if (result in 1..out.size) out.fill(7, 0, result)
         return result
     }
-    fun radioAudioFeed(group: String, samples: ShortArray): Boolean {
+    fun radioAudioFeed(group: String, samples: ShortArray, prepared: Boolean = false): Boolean {
         onRadioFeed(group)
         radioFeeds.add(group)
         check("feed" !in radioFailures) { "native feed failed" }
@@ -141,11 +144,11 @@ object NativeLib {
         check("end" !in radioFailures) { "native end failed" }
         radioTx = false
     }
-    data class LocalInvite(val peer: String, val request: Long, val link: String)
+    data class LocalInvite(val peer: String, val request: Long, val link: String, val window: Long = 0L)
     val localInvites = mutableListOf<LocalInvite>()
     var sendLocal: (LocalInvite) -> Boolean = { true }
-    fun sendLocalInvite(peer: ByteArray, request: Long, link: String): Boolean {
-        val call = LocalInvite(peer.toHexString(), request, link)
+    fun sendLocalInvite(peer: ByteArray, request: Long, link: String, window: Long): Boolean {
+        val call = LocalInvite(peer.toHexString(), request, link, window)
         localInvites.add(call)
         return sendLocal(call)
     }
@@ -274,5 +277,21 @@ class HostConfigProvider {
     fun joinWorkers() {
         val snapshot = synchronized(workers) { workers.toList() }
         snapshot.forEach { it.join(2_000); check(!it.isAlive) { "config worker did not finish" } }
+    }
+}
+
+
+/* Хост проверяет упорядочивание/владение, а реальный DSP и Android PCM — MediaAudioProbe. */
+internal object AndroidMicDsp {
+    fun preferredSource(manager: android.media.AudioManager): Int? = null
+    fun verifiedSource(record: android.media.AudioRecord) = false
+    class Input(channels: Int, lowLatency: Boolean = false) : AutoCloseable {
+        fun process(frame: MicrophoneCapture.Frame, route: Int): MicrophoneCapture.Frame? = frame
+        override fun close() {}
+    }
+    class Output : AutoCloseable {
+        fun accepted(track: android.media.AudioTrack, pcm: ShortArray, offset: Int, count: Int) {}
+        fun publish(route: Int, type: Int, timeUs: Long, pcm: ShortArray, offset: Int, count: Int) {}
+        override fun close() {}
     }
 }

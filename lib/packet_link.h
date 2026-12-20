@@ -29,12 +29,16 @@ struct packet_link_callbacks {
 };
 /* Снимок без callbacks/изменения очередей; NULL возвращает TERMINATED/CLOSED. */
 struct packet_link_state packet_link_get_state(const struct packet_link* link);
+
 /* Неизменное направление из скопированного описания драйвера; NULL возвращает UNKNOWN. */
 enum packet_link_direction packet_link_get_direction(const struct packet_link* link);
+
 /* Целый извлечённый из очереди entry: OK передаёт владение, любой отказ оставляет его вызывающему. */
 int packet_link_send(struct packet_link* link, struct ll_entry* packet);
+
 /* Включить/приостановить received; нижний модуль сам ограничивает накопление. Изначально RX выключен. */
 void packet_link_set_rx_enabled(struct packet_link* link, int enabled);
+
 /* Отменить события и остановить реализацию; освобождение ждёт активные обработчики. NULL допустим. */
 void packet_link_close(struct packet_link* link);
 #ifdef __cplusplus

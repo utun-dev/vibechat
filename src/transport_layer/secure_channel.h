@@ -68,21 +68,27 @@ struct secure_channel {
 // Функции инициализации
 sc_status_t sc_init_ctx(sc_context_t *ctx, struct SC_MYKEYS *mykeys);
 sc_status_t sc_generate_keypair(struct SC_MYKEYS *keys);
+
 /* Единая идентичность устройства или CHAT-группы. Секрет на диске — seed Ed25519.
  * Восстановить из seed или сгенерировать seed с нулевым битом знака публичного Ed25519.
  * x/x_private/ed — выходы по 32 байта. SC_OK при успехе, иначе SC_ERR_*.
  * Из некорректного seed/при отказе crypto идентичность не публиковать. */
 sc_status_t sc_identity_from_seed(const uint8_t seed[32], uint8_t x[32], uint8_t x_private[32], uint8_t ed[32]);
 sc_status_t sc_identity_generate(uint8_t x[32], uint8_t x_private[32], uint8_t ed[32], uint8_t seed[32]);
+
 /* Создать только поля для конфигурации: публичный X25519 и seed Ed25519. Возврат SC_OK/SC_ERR_*. */
 sc_status_t sc_identity_generate_config(uint8_t public_x[32], uint8_t seed[32]);
+
 /* Загрузить seed и сверить X25519 из HEX-конфига. Выходы действительны только при SC_OK. */
 sc_status_t sc_identity_load(const char* public_hex, const char* seed_hex, struct SC_MYKEYS* keys, uint8_t ed[32], uint8_t seed[32]);
+
 /* Получить X25519 из канонического Ed25519. При SC_ERR_* выход x сохраняется. scope задаёт контекст лога. */
 sc_status_t sc_identity_public_x(const char* scope, const uint8_t ed[32], uint8_t x[32]);
+
 /* Получить канонический Ed25519 устройства из его публичного X25519 и проверить связь ключей.
  * scope задаёт контекст лога. При SC_ERR_* выход ed сохраняется. */
 sc_status_t sc_identity_public_ed(const char* scope, const uint8_t x[32], uint8_t ed[32]);
+
 /* По публичным данным проверить канонический Ed25519 и соответствие X25519.
  * scope — контекст диагностики. SC_ERR_AUTH_FAILED означает недействительную привязку. */
 sc_status_t sc_identity_check(const char* scope, const uint8_t x[32], const uint8_t ed[32]);
@@ -124,7 +130,9 @@ struct sc_stream_state {
 /* Производный ключ, соль отправителя и направление задают CTR IV. state — нулевой или после cleanup. */
 sc_status_t sc_stream_init(const uint8_t session_key[SC_SESSION_KEY_SIZE], struct sc_stream_state *state,
                            uint32_t stream_id, const uint8_t salt[SC_PUBKEY_ENC_SALT_SIZE]);
+
 sc_status_t sc_stream_xor(struct sc_stream_state *state, uint8_t *data, size_t data_len);
+
 /* XOR участка на абсолютном offset без изменения key. Буфер принадлежит caller; SC_OK/SC_ERR_*.
  * Допускает невыровненные участки; каждый вызов имеет свой EVP-контекст. Не переиспользовать TX-диапазоны. */
 sc_status_t sc_stream_xor_at(const struct sc_stream_key *key, uint64_t offset, uint8_t *data, size_t len);
@@ -148,23 +156,29 @@ struct sc_stream_sign_state {
  * повторный init активного state возвращает SC_ERR_INVALID_ARG. Оба init: SC_OK / отрицательный SC_ERR_*.
  * Подпись использует seed Ed25519 устройства; ключ нужен только на время init. */
 sc_status_t sc_stream_sign_init(const uint8_t seed[32], struct sc_stream_sign_state *state);
+
 /* ed25519_pubkey — обязательный бинарный ключ[32], копируется OpenSSL во внутренний ресурс state. */
 sc_status_t sc_stream_sign_verify_init(struct sc_stream_sign_state *state, const uint8_t *ed25519_pubkey);
+
 /* Добавляет data[len] в активный state; len=0 — no-op, допускает NULL. SC_OK / отрицательный SC_ERR_*.
  * При ошибке EVP update владелец должен вызвать cleanup; продолжение хеширования не гарантируется. */
 sc_status_t sc_stream_sign_update(struct sc_stream_sign_state *state, const uint8_t *data, size_t len);
+
 /* sig_len задаёт capacity sig_out (не менее 64), при успехе получает длину 64. SC_OK / отрицательный SC_ERR_*.
  * NULL аргументы, недостаточная capacity и неверный режим оставляют state и выходные буферы без изменений.
  * После начала финализации освобождает sign state при любом результате; sig_out/sig_len действительны при SC_OK. */
 sc_status_t sc_stream_sign_final(struct sc_stream_sign_state *state, uint8_t *sig_out, size_t *sig_len);
+
 /* Проверяет sig[sig_len] для накопленного хеша в режиме verify; обычная подпись имеет длину 64.
  * SC_OK / отрицательный SC_ERR_*; NULL аргументы/неверный режим сохраняют state,
  * после начала финализации state освобождается при любом результате, включая неверную подпись. */
 sc_status_t sc_stream_sign_verify(struct sc_stream_sign_state *state, const uint8_t *sig, size_t sig_len);
+
 /* Освобождает ресурсы и обнуляет все поля; допускает NULL, пустой state и повторные вызовы. */
 void sc_stream_sign_cleanup(struct sc_stream_sign_state *state);
 
 sc_status_t sc_ed25519_sign(const uint8_t privkey[32], const uint8_t* msg, size_t msg_len, uint8_t sig_out[64]);
+
 /* Проверить raw Ed25519 подпись: SC_OK — верна, SC_ERR_AUTH_FAILED — не совпала;
  * SC_ERR_CRYPTO — отказ allocation/init/операции, SC_ERR_INVALID_ARG — NULL вход.
  * Ошибку операции нельзя трактовать как доказательство повреждения подписанных данных. */

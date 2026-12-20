@@ -15,7 +15,7 @@ static struct UASYNC* ua;
 static struct dummynet* dn;
 static socket_t peers[2];
 static struct sockaddr_in proxy;
-static unsigned received[2];
+static unsigned received[2], check_fifo;
 static uint64_t bytes[2], last_rx[2];
 static uint8_t seen[2][512];
 static int fail_delay, fail_shaper, fail_packet, fail_delay_arg, fail_send;
@@ -52,9 +52,14 @@ void* __wrap_uasync_add_socket_t(struct UASYNC* loop, socket_t fd, socket_t_call
 
 void* __real_uasync_set_timeout(struct UASYNC*, int, void*, timeout_callback_t, const char*);
 void* __wrap_uasync_set_timeout(struct UASYNC* loop, int delay, void* arg, timeout_callback_t fn, const char* name) {
-    if ((fail_delay && !strcmp(name, "dummynet_delay")) || (fail_shaper && !strcmp(name, "dummynet_shaper")) ||
-        (fail_freeze && !strcmp(name, "dummynet_freeze"))) return NULL;
+    if (fail_freeze && !strcmp(name, "dummynet_freeze")) return NULL;
     return __real_uasync_set_timeout(loop, delay, arg, fn, name);
+}
+
+void* __real_uasync_set_timeout_at_us(struct UASYNC*, uint64_t, void*, timeout_callback_t, const char*);
+void* __wrap_uasync_set_timeout_at_us(struct UASYNC* loop, uint64_t at, void* arg, timeout_callback_t fn, const char* name) {
+    if ((fail_delay && !strcmp(name, "dummynet_delay")) || (fail_shaper && !strcmp(name, "dummynet_shaper"))) return NULL;
+    return __real_uasync_set_timeout_at_us(loop, at, arg, fn, name);
 }
 
 struct ll_entry* __real_queue_entry_new_from_pool(struct memory_pool*);
@@ -78,8 +83,8 @@ ssize_t __wrap_socket_sendto(socket_t fd, const void* data, size_t size, const s
         unsigned side = ((const struct sockaddr_in*)addr)->sin_port == htons(socket_get_bound_port(peers[1])) ? 0 : 1;
         freeze_last_send = get_time_us();
         uint64_t service = freeze_last_send - s.paused_us;
-        // При 80 кбит/с каждый пакет требует 100 мс активной работы; допускаем 2 мс точности таймеров.
-        CHECK(service + 2000 >= freeze_tx_clock[side] + 100000);
+        // При 80 кбит/с каждый пакет требует 106,6 мс активной работы; допускаем 2 мс точности таймеров.
+        CHECK(service + 2000 >= freeze_tx_clock[side] + 106600);
         freeze_tx_clock[side] = service; freeze_tx_count[side]++; freeze_last_paused = s.paused_us;
     }
     return __real_socket_sendto(fd, data, size, addr, len);
@@ -116,6 +121,10 @@ static void poll_channels(int timeout) {
         while ((n = socket_recvfrom(peers[i], data, sizeof(data), NULL, NULL)) >= 0) {
             CHECK(n >= 4);
             unsigned seq = data[0] | (data[1] << 8); CHECK(seq < 512 && !seen[i][seq]);
+            if (check_fifo && seq != received[i]) {
+                DEBUG_ERROR(DEBUG_CATEGORY_DEBUG, "Fixed delay changed UDP order peer=%d expected=%u actual=%u", i, received[i], seq);
+                CHECK(seq == received[i]);
+            }
             seen[i][seq] = 1;
             for (ssize_t p = 2; p < n; p++) CHECK(data[p] == (uint8_t)(seq + p));
             received[i]++; bytes[i] += n; last_rx[i] = get_time_us();
@@ -147,7 +156,8 @@ static void teardown(void) {
 
 /* Пачка уже лежит в kernel socket до poll: приём не должен ограничиваться одним пакетом за событие. */
 static void receive_batch(void) {
-    setup(8000, 0, 64);
+    setup(8000, 2, 64);
+    check_fifo = 1;
     CHECK(!dummynet_set_mode(dn, 0, DUMMYNET_HOLD));
     for (unsigned seq = 0; seq < 32; seq++) {
         uint8_t data[128]; data[0] = seq; data[1] = 0;
@@ -160,8 +170,9 @@ static void receive_batch(void) {
     CHECK(!dummynet_set_mode(dn, 0, DUMMYNET_RUN));
     run_for(50);
     CHECK(received[1] == 32 && bytes[1] == 32 * 128);
+    check_fifo = 0;
     teardown();
-    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "PASS UDP receive batch: 32 queued datagrams in one poll, complete delivery");
+    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "PASS UDP receive batch: 32 queued datagrams in one poll, FIFO delivery with fixed delay");
 }
 
 static void bandwidth(unsigned bw) {
@@ -172,7 +183,12 @@ static void bandwidth(unsigned bw) {
         total += len;
         send_packet(0, seq, len); send_packet(1, seq, len);
     }
-    uint64_t expected = total * 8000 / bw + 20000, end = start + expected + 2000000;
+    // Независимый эталон для IPv4 UDP без VLAN, пакеты больше Ethernet minimum.
+    uint64_t line = total + 256 * (8 + 20 + 14 + 4 + 8 + 12);
+    CHECK(etcp_ethernet_frame_bytes(1500) == 1518 && etcp_ethernet_line_bytes(1500) == 1538);
+    CHECK(etcp_ethernet_line_bytes(28) == 84 && etcp_ethernet_line_bytes(46) == 84 && etcp_ethernet_line_bytes(47) == 85);
+    CHECK(etcp_ethernet_line_bytes(IP_UDP_OVERHEAD_V6 + 1000) == 1086);
+    uint64_t expected = line * 8000 / bw + 20000, end = start + expected + 2000000;
     while ((received[0] < 256 || received[1] < 256) && get_time_us() < end) poll_channels(10);
     for (int i = 0; i < 2; i++) {
         uint64_t elapsed = last_rx[i] - start;
@@ -181,10 +197,26 @@ static void bandwidth(unsigned bw) {
         CHECK(received[i] == 256 && bytes[i] == total);
         CHECK(elapsed * 100 >= expected * 95 && elapsed * 100 <= expected * 105 + 5000);
         const struct dummynet_stats* stats = dummynet_get_stats(dn, 1-i);
+        CHECK(stats->sent_line_bytes == line && stats->recv_line_bytes == line);
         CHECK(stats->sent_bytes == total && !stats->queue_size && !stats->lost && !stats->dropped);
         CHECK(stats->max_queue_delay_us <= elapsed && stats->max_queue_delay_us >= expected - 40000);
     }
     teardown();
+}
+
+// Стоимость пропавшего в сети кадра сохраняется, даже когда приёмник не получил ни одного байта.
+static void loss_after_shaper(void) {
+    setup(80, 0, 8);
+    CHECK(!dummynet_set_direction(dn, 0, 0, 0, 80, 8, 1000, "127.0.0.1", socket_get_bound_port(peers[1])));
+    for (unsigned i = 0; i < 3; i++) send_packet(0, i, 1000);
+    run_for(260);
+    const struct dummynet_stats* s = dummynet_get_stats(dn, 0);
+    CHECK(s->lost == 2 && s->queue_size == 1 && s->serialized_line_bytes == 2132);
+    run_for(110);
+    CHECK(s->lost == 3 && !s->sent && !s->dropped && !s->queue_size && !received[1]);
+    CHECK(s->serialized_packets == 3 && s->serialized_line_bytes == 3198 && s->recv_line_bytes == 3198);
+    teardown();
+    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "PASS 100%% loss after shaper, three frames cost 3198 line bytes at 80 kbit/s");
 }
 
 static void hold_drop(void) {
@@ -259,7 +291,7 @@ static void packet_bounds(void) {
     CHECK(socket_sendto(peers[0], large, 0, (struct sockaddr*)&proxy, sizeof(proxy)) == 0);
     test_clock_run_for(ua, 50);
     CHECK(socket_recvfrom(peers[1], large, sizeof(large), NULL, NULL) == 0);
-    CHECK(stats->recv == 3 && stats->sent == 1 && !stats->sent_bytes);
+    CHECK(stats->recv == 3 && stats->sent == 1 && !stats->sent_bytes && stats->sent_line_bytes == 84);
     teardown();
     DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "PASS UDP boundaries: oversized packets discarded intact, zero-byte packet delivered");
 }
@@ -302,10 +334,10 @@ static void microfreezes(void) {
     while ((received[0] < 128 || received[1] < 128) && get_time_us() < end) poll_channels(10);
     CHECK(received[0] == 128 && received[1] == 128 && freeze_tx_count[0] == 128 && freeze_tx_count[1] == 128);
     uint64_t elapsed = get_time_us() - freeze_first_us;
-    CHECK(elapsed >= 12800000 + freeze_last_paused - 2000 && elapsed <= 12800000 + freeze_last_paused + 50000);
+    CHECK(elapsed >= 13644800 + freeze_last_paused - 2000 && elapsed <= 13644800 + freeze_last_paused + 50000);
     measure_freezes = 0;
     CHECK(!dummynet_get_freeze_stats(dn, &s) && s.events[0] > 50 && s.events[1] && s.overlaps && s.paused_us > 500000);
-    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "FREEZE calibration elapsed_us=%llu work_us=12800000 paused_us=%llu events=%llu/%llu overlaps=%llu",
+    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "FREEZE calibration elapsed_us=%llu work_us=13644800 paused_us=%llu events=%llu/%llu overlaps=%llu",
                (unsigned long long)elapsed, (unsigned long long)freeze_last_paused, (unsigned long long)s.events[0],
                (unsigned long long)s.events[1], (unsigned long long)s.overlaps);
     // Ожидаем действующую паузу: отключение должно выпустить очередь, не оставить отменённые callbacks.
@@ -434,6 +466,7 @@ int main(int argc, char** argv) {
     CHECK(socket_platform_init() == 0);
     size_t baseline = u_get_allocated_count();
     if (argc == 1) {
+        loss_after_shaper(); CHECK(u_get_allocated_count() == baseline);
         bandwidth(2000); CHECK(u_get_allocated_count() == baseline);
         bandwidth(8000); CHECK(u_get_allocated_count() == baseline);
         hold_drop(); CHECK(u_get_allocated_count() == baseline);

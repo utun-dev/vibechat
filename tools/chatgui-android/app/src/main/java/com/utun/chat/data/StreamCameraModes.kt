@@ -6,16 +6,24 @@ import android.hardware.camera2.CameraManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.os.Build
+import org.utunlab.cameragpu.Raw60
 
-/** Кандидат режима камеры/Surface encoder: codec — аппаратное имя, videoCodec — wire ID/MIME.
+/** Кандидат режима камеры/Surface encoder: codec — имя MediaCodec, videoCodec — wire ID/MIME.
  * minimumFps/fps задают AE range, highSpeed требует constrained session; bitrate/границы — бит/с.
+ * regular — обычная публикация, singleStripeCapable — немедленная отправка целого кадра.
+ * stripeInput — вход четырёх кодеров. null, если нет четырёх экземпляров или не поддерживается размер полосы.
+ * encoderLevel — объявленный уровень для старых OMX-кодеров, которые отвергают профиль без уровня.
  * Наличие capability ещё требует реального запуска encoder/camera владельцем захвата. */
 data class StreamCaptureMode(val camera: String, val width: Int, val height: Int, val fps: Int,
                              val minimumFps: Int, val highSpeed: Boolean, val codec: String, val bitrate: Int,
                              val videoCodec: StreamVideoCodec = StreamVideoCodec.H264,
                              val minimumBitrate: Int = 1, val maximumBitrate: Int = Int.MAX_VALUE,
-                             val encoderProfile: Int? = videoCodec.profile, val screen: Boolean = false) {
-    val label get() = "${width}×${height} · $fps fps"
+                             val encoderProfile: Int? = videoCodec.profile, val screen: Boolean = false, val fastCapable: Boolean = false,
+                             val singleStripeCapable: Boolean = false, val exposure4msIso: Int? = null, val supportsCbr: Boolean = false,
+                             val stripeInput: StreamStripeInput? = null, val fullRate120: Boolean = false,
+                             val software: Boolean = false, val regular: Boolean = true, val encoderLevel: Int? = null) {
+    val label get() = "${width}×${height} · $fpsLabel fps"
+    val codecLabel get() = if (software) "${videoCodec.label} · CPU" else videoCodec.label
     val manualBitrateRange get() = minimumBitrate..minOf(maximumBitrate, 12_000_000)
 }
 data class StreamCamera(val id: String, val lens: LensOption, val modes: List<StreamCaptureMode>)
@@ -50,36 +58,91 @@ object StreamCameraModes {
                     for (size in map.highSpeedVideoSizes.orEmpty()) {
                         if (size !in output || size.width > 1920 || size.height > 1080) continue
                         for (rate in map.getHighSpeedVideoFpsRangesFor(size)) {
-                            if (rate.lower == rate.upper && rate.upper in listOf(120, 240))
+                            // Эта сборка LineageOS перезапускает CamX до первого кадра даже с одним выходом и AE.
+                            if (Build.MODEL == "CPH2749" && Build.VERSION.INCREMENTAL == "fdc0b2de65" && lens.cameraId == "0" &&
+                                size.width == 1280 && size.height == 720 && rate.lower == 120 && rate.upper == 120) {
+                                LogManager.addLog("WARN", "video", "skipping camera 0 720p120 on CPH2749 fdc0b2de65: CamX provider abort")
+                                continue
+                            }
+                            if (rate.lower == rate.upper && (rate.upper == 240 || (rate.upper == 120 && Build.VERSION.SDK_INT >= 29))) {
                                 add(codecs, modes, lens.cameraId, false, size.width, size.height, rate.upper, rate.lower, true)
+                                if (rate.upper == 120)
+                                    add(codecs, modes, lens.cameraId, false, size.width, size.height, 120, 120, true, fullRate120 = true)
+                            }
                         }
                     }
                 }
                 if (modes.isEmpty()) { LogManager.addLog("WARN", "video", "camera has no compatible live modes id=${lens.cameraId}"); null }
-                else StreamCamera(lens.cameraId, lens, modes.distinct().sortedWith(compareBy({ it.videoCodec.id }, { it.fps }, { it.width * it.height })))
+                else {
+                    val manual = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)?.contains(CameraCharacteristics.CONTROL_AE_MODE_OFF) == true
+                    val iso = if (manual && c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.contains(4_000_000L) == true)
+                        c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.clamp(1200) else null
+                    LogManager.addLog("INFO", "video", "camera=${lens.cameraId} aeOff=$manual fixed4msIso=$iso")
+                    val rawSizes = c.streamRawSizes(lens.cameraId)
+                    val raw = rawSizes.isNotEmpty() &&
+                        c.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) in 0..3 &&
+                        c.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN) != null &&
+                        c.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) != null
+                    val raw60 = raw && rawSizes.any { Raw60.supported(lens.cameraId, it) }
+                    LogManager.addLog("INFO", "video", "camera=${lens.cameraId} stripe inputs 720p30 RAW=$raw fixed720p60 RAW=$raw60")
+                    StreamCamera(lens.cameraId, lens, modes.map { mode ->
+                        mode.copy(exposure4msIso = if (!mode.highSpeed || mode.gpuHighSpeed) iso else null,
+                            stripeInput = mode.stripeSource(raw, raw60))
+                    }.distinct().sortedWith(compareBy({ it.videoCodec.id }, { it.fps }, { it.width * it.height })))
+                }
             } catch (e: Exception) { LogManager.addLog("ERROR", "video", "camera mode enumeration id=${lens.cameraId}: ${e.message}"); null }
         }.sortedBy { when (it.lens.type) { LensType.MAIN -> 0; LensType.SELFIE -> 1; else -> 2 } }
     }
 
     private fun add(codecs: List<MediaCodecInfo>, modes: MutableList<StreamCaptureMode>, cameraId: String,
-                    screen: Boolean, width: Int, height: Int, fps: Int, lower: Int, highSpeed: Boolean) {
+                    screen: Boolean, width: Int, height: Int, fps: Int, lower: Int, highSpeed: Boolean, fullRate120: Boolean = false) {
+        val outputFps = if (fullRate120) fps else streamOutputFps(fps)
         for (type in StreamVideoCodec.values()) {
+            var needRegular = true
+            var needSingle = !screen && type != StreamVideoCodec.H266 && width >= 16 && height >= 16 && width % 2 == 0 && height % 2 == 0
+            var needFour = needSingle && height >= 64 && (!highSpeed || Build.VERSION.SDK_INT >= 29)
             for (codec in codecs) {
                 try {
                     if (codec.supportedTypes.none { it.equals(type.mime, true) }) continue
-                    if (highSpeed && Build.VERSION.SDK_INT >= 29 && !codec.isHardwareAccelerated) continue
+                    val hardware = Build.VERSION.SDK_INT >= 29 && codec.isHardwareAccelerated
+                    val allowCpu = type == StreamVideoCodec.VP9 || type == StreamVideoCodec.AV1
+                    if (highSpeed && Build.VERSION.SDK_INT >= 29 && !hardware && !allowCpu) continue
                     val caps = codec.getCapabilitiesForType(type.mime)
                     val video = caps.videoCapabilities ?: continue
                     val profile = type.encoderProfile(caps.profileLevels.map { it.profile }.toIntArray())
-                    if (!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) ||
-                        !video.areSizeAndRateSupported(width, height, fps.toDouble())) continue
-                    val bitrate = (width.toLong() * height * fps / 14).coerceIn(512_000L, 16_000_000L).toInt()
+                    if (!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) continue
+                    val full = video.areSizeAndRateSupported(width, height, outputFps.toDouble())
+                    val regular = needRegular && full && (!highSpeed || hardware || Build.VERSION.SDK_INT < 29)
+                    val bitrate = (width.toLong() * height * outputFps / 14).coerceIn(512_000L, 16_000_000L).toInt()
+                    val hardwareAvc = type == StreamVideoCodec.H264 && hardware
+                    val fast = regular && hardwareAvc &&
+                        !highSpeed && fps == 60 && minOf(width, height) == 720 && maxOf(width, height) == 1280 &&
+                        (profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline ||
+                            profile == MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline)
+                    val cbr = caps.encoderCapabilities?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true
+                    val lowLatency = profile != null && (profile == type.profile ||
+                        (type == StreamVideoCodec.H264 && profile == MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline))
+                    val single = needSingle && full && lowLatency && (!highSpeed || hardware || Build.VERSION.SDK_INT < 29)
+                    val four = needFour && lowLatency && caps.maxSupportedInstances >= 4 && (0 until 4).all { lane ->
+                        val rows = stripeHeight(height, lane)
+                        rows >= 16 && video.areSizeAndRateSupported(width, rows, outputFps.toDouble())
+                    }
+                    if (!regular && !single && !four) continue
+                    val level = if (Build.VERSION.SDK_INT < 29) caps.profileLevels
+                        .filter { it.profile == profile && it.level > 0 }.maxOfOrNull { it.level } else null
                     modes.add(StreamCaptureMode(cameraId, width, height, fps, lower, highSpeed, codec.name,
-                        video.bitrateRange.clamp(bitrate), type, video.bitrateRange.lower, video.bitrateRange.upper, profile, screen))
+                        video.bitrateRange.clamp(bitrate), type, video.bitrateRange.lower, video.bitrateRange.upper, profile, screen, fast, single,
+                        supportsCbr = cbr, stripeInput = if (four) StreamStripeInput.GPU else null, fullRate120 = fullRate120,
+                        software = Build.VERSION.SDK_INT >= 29 && !hardware, regular = regular, encoderLevel = level))
                     LogManager.addLog("INFO", "video", "capture mode camera=$cameraId screen=$screen ${width}x$height fps=$lower..$fps " +
-                        "highSpeed=$highSpeed type=${type.label} encoder=${codec.name} profile=$profile bitrate=${modes.last().bitrate} " +
-                        "range=${video.bitrateRange} achievable=${video.getAchievableFrameRatesFor(width, height)}")
-                    break
+                        "highSpeed=$highSpeed outputFps=$outputFps type=${type.label} hardware=$hardware regular=$regular single=$single " +
+                        "fourStripes=$four instances=${caps.maxSupportedInstances} encoder=${codec.name} profile=$profile level=$level " +
+                        "bitrate=${modes.last().bitrate} " +
+                        "range=${video.bitrateRange} achievable=${if (full) video.getAchievableFrameRatesFor(width, height) else null}")
+                    if (regular) needRegular = false
+                    if (single) needSingle = false
+                    if (four) needFour = false
+                    if (!needRegular && !needSingle && !needFour) break
                 } catch (e: Exception) { LogManager.addLog("WARN", "video", "codec probe ${codec.name}: ${e.message}") }
             }
         }
@@ -97,13 +160,19 @@ object StreamCameraModes {
         return modes
     }
 
+    fun fastScreenMode(portrait: Boolean): StreamCaptureMode? {
+        val modes = mutableListOf<StreamCaptureMode>()
+        add(encoders(), modes, "", true, if (portrait) 720 else 1280, if (portrait) 1280 else 720, 60, 60, false)
+        return modes.firstOrNull { it.fastCapable }
+    }
+
     /** Сохранить codec, если он доступен; затем размер/FPS либо тот же размер с меньшей FPS.
      * Fallback: 720p30, затем обычный режим с максимумом FPS/площади, затем первый; пустой список даёт null. */
     fun choose(modes: List<StreamCaptureMode>, previous: StreamCaptureMode? = null): StreamCaptureMode? {
         val preferred = modes.filter { it.videoCodec == (previous?.videoCodec ?: StreamVideoCodec.H264) }
         if (preferred.isNotEmpty() && preferred.size != modes.size) return choose(preferred, previous)
         if (previous != null) {
-            modes.firstOrNull { it.width == previous.width && it.height == previous.height && it.fps == previous.fps }?.let { return it }
+            modes.firstOrNull { it.width == previous.width && it.height == previous.height && it.fps == previous.fps && it.fullRate120 == previous.fullRate120 }?.let { return it }
             modes.filter { it.width == previous.width && it.height == previous.height && it.fps <= previous.fps }
                 .maxByOrNull { it.fps }?.let { return it }
         }

@@ -15,8 +15,10 @@ class StreamScreenCursor {
 public:
     // screen — выбранный живой монитор, владение не передаётся; ошибка открытия логируется, draw вернёт false.
     explicit StreamScreenCursor(QScreen* screen);
+
     // Освободить служебные ресурсы после завершения draw; X11 содержит QWindow и требует GUI-поток.
     ~StreamScreenCursor();
+
     // Изменить paintable frame в исходном размере экрана; Windows также проверяет точное совпадение размеров.
     // true — обработано, включая отсутствие видимого курсора в кадре; false — ошибка с логом video.
     // Ранний успех без рисования сохраняет frame, включая его devicePixelRatio.

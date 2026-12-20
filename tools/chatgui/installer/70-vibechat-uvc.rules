@@ -1,0 +1,3 @@
+# Прямой UVC-доступ для локального пользователя к поддерживаемым USB-камерам.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0bda", ATTR{idProduct}=="5844", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="15aa", ATTR{idProduct}=="1555", TAG+="uaccess"

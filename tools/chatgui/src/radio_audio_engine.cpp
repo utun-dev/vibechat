@@ -64,13 +64,20 @@ RadioAudioEngine* RadioAudioEngine::instance() {
     return engine;
 }
 
-RadioAudioEngine::RadioAudioEngine() {
+RadioAudioEngine::RadioAudioEngine()
+    : m_voice([this](bool tx, const int16_t* pcm, unsigned frames, int channels) {
+        if (!m_spectrum.accepts(tx)) return;
+        // На выходе только копируем RX. Проверка TX под блокировкой ядра выполняется исключительно в capture worker.
+        if (tx && !radio_audio_transmitting()) return;
+        m_spectrum.push(tx, pcm, frames, channels, RadioSpectrum::nowUs());
+    }) {
     m_captureId = SoundManager::instance()->captureDevice();
     m_playbackId = SoundManager::instance()->playbackDevice();
     connect(SoundManager::instance(), &SoundManager::devicesChanged, this, [this]() {
         auto* manager = SoundManager::instance();
         if (m_captureId != manager->captureDevice()) {
             m_captureId = manager->captureDevice();
+            if (m_transmitting) m_spectrum.reset();
             if (m_capture.closing()) m_capture.closeAsync(); else m_capture.close();
             m_captureError.clear();
             emit stateChanged();
@@ -78,9 +85,16 @@ RadioAudioEngine::RadioAudioEngine() {
         if (m_playbackId != manager->playbackDevice()) {
             m_playbackId = manager->playbackDevice();
             manager->detachVoice(&m_voice); m_outputAttached = false;
+            if (!m_transmitting) m_spectrum.reset();
         }
         recoverDevices();
     });
+#ifdef __linux__
+    connect(SoundManager::instance(), &SoundManager::linuxAudioModeChanged, this, [this] {
+        if (!m_captureError.isEmpty()) { m_captureError.clear(); emit stateChanged(); }
+        recoverDevices();
+    });
+#endif
     m_recoveryTimer.setInterval(100);
     connect(&m_recoveryTimer, &QTimer::timeout, this, &RadioAudioEngine::recoverDevices);
     connect(SoundManager::instance(), &SoundManager::contextAboutToReset, this, &RadioAudioEngine::pauseDevices);
@@ -272,24 +286,29 @@ int RadioAudioEngine::start(const QString& group) {
 }
 
 void RadioAudioEngine::openCapture() {
+#ifndef __linux__
     if (!SoundManager::instance()->context()) return;
+#endif
     m_capture.open(m_captureId, AudioCapture::Role::Radio, m_wantStereo ? 2 : 1, m_groupId.load(), [this](int channels, int) {
         m_captureChannels = channels;
         if (radio_audio_capture_start(m_groupId.load(), channels, autoEnabled() ? autoMode() : RADIO_AUTO_OFF) != 0) {
             DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "RadioAudio: core capture start failed ch=%d mode=%d", channels, autoMode());
             return false;
         }
-        auto* inst = gui_bridge_get_inst();
-        int ns = chat_setting_get_int(inst, "noise_suppression_enabled", 1) ?
-                 chat_setting_get_int(inst, "noise_suppression_db", SPEEX_NS_DEFAULT_DB) : 0;
-        if (!m_voice.startCapture(channels, chat_setting_get_int(inst, "radio_aec_enabled", 1) != 0, ns)) {
+        if (!m_voice.startCapture(channels, false, 0)) {
             DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "RadioAudio: capture worker start failed ch=%d", channels);
             radio_audio_capture_stop(); return false;
         }
         if (m_talking) m_voice.setPtt(true);
         return true;
     }, [this] { m_voice.stopCapture(); radio_audio_capture_stop(); },
-    [this](const AudioCapture::Frame& frame) { captureCallback(frame); });
+    [this](const AudioCapture::Frame& frame) { captureCallback(frame); }, false, [this](bool ready) {
+        if (ready) return;
+        m_capture.close();
+        m_captureError = QCoreApplication::translate("ChatGui", "Microphone capture was not started.");
+        m_buttonTalking = m_hotkeyTalking = false; updateTalking();
+        updateState(); emit stateChanged();
+    });
 }
 
 void RadioAudioEngine::recoverDevices() {
@@ -306,10 +325,6 @@ void RadioAudioEngine::recoverDevices() {
     if (!m_captureError.isEmpty() || m_capture.closing()) { updateState(); return; }
     if (m_capture.running() && !m_voice.captureRunning()) m_capture.close();
     if (!m_capture.subscribed()) openCapture(); else m_capture.recover();
-    m_voice.setAecEnabled(chat_setting_get_int(gui_bridge_get_inst(), "radio_aec_enabled", 1) != 0);
-    auto* inst = gui_bridge_get_inst();
-    m_voice.setNoiseSuppression(chat_setting_get_int(inst, "noise_suppression_enabled", 1) ?
-                               chat_setting_get_int(inst, "noise_suppression_db", SPEEX_NS_DEFAULT_DB) : 0);
     updateState();
 }
 
@@ -331,6 +346,7 @@ void RadioAudioEngine::updateState() {
     bool transmitting = m_active && radio_audio_transmitting();
     if (capture == m_captureAvailable && automatic == m_autoAvailable && transmitting == m_transmitting && blocked == m_autoBlocked) return;
     m_captureAvailable = capture; m_autoAvailable = automatic; m_transmitting = transmitting; m_autoBlocked = blocked;
+    m_spectrum.setTransmitting(transmitting);
     if (!capture) setPttLatched(false, m_active ? "microphone-unavailable" : "radio-stopped");
     DEBUG_INFO(DEBUG_CATEGORY_RADIO, "RadioAudio: state group=%016llx capture=%d auto_requested=%d mode=%d ready=%d blocked=%d TX=%d manual=%d",
                (unsigned long long)m_groupId.load(), capture, autoEnabled(), autoMode(), automatic, blocked, transmitting, m_talking.load());
@@ -340,7 +356,7 @@ void RadioAudioEngine::updateState() {
 void RadioAudioEngine::pauseDevices() {
     m_capture.close();
     SoundManager::instance()->detachVoice(&m_voice); m_outputAttached = false;
-    m_voice.resetPlayback();
+    m_voice.resetPlayback(); m_spectrum.reset();
     updateState();
 }
 
@@ -349,7 +365,7 @@ void RadioAudioEngine::stop() {
     m_recoveryTimer.stop();
     if (AudioCaptureLease::phoneReserved.load() || m_capture.closing()) m_capture.closeAsync(); else m_capture.close();
     SoundManager::instance()->detachVoice(&m_voice); m_outputAttached = false;
-    m_voice.stop();
+    m_voice.stop(); m_spectrum.reset();
     m_microphone.release();
     uint64_t group = m_groupId.exchange(0); m_groupKey.clear();
     bool talking = m_talking.exchange(false);
@@ -406,5 +422,6 @@ void RadioAudioEngine::updateTalking() {
 }
 
 void RadioAudioEngine::captureCallback(const AudioCapture::Frame& frame) {
-    m_voice.capture(frame.pcm, frame.frames, frame.timeUs, frame.route, frame.missing);
+    if (frame.lostBefore) m_voice.capture(nullptr, frame.lostBefore, 0, frame.route, true);
+    m_voice.capture(frame.pcm, frame.frames, frame.timeUs, frame.route, frame.missing, frame.gapBefore);
 }

@@ -1,8 +1,13 @@
-// Linux: регистрация приложения в меню/desktop portal и пользовательский XDG Autostart.
+// Системный заголовок окна, открытие конфигурации, регистрация приложения и автозапуск в Linux.
 #pragma once
 #include <QString>
 
 class QWidget;
+class QMainWindow;
+// Создаёт шапку для размещения над содержимым главного окна. Возвращает nullptr, если цвет
+// применён к системному заголовку. Вызвать один раз до первого показа в GUI-потоке.
+QWidget* createWindowCaption(QMainWindow& window);
+
 // Открывает INI в редакторе платформы. При ошибке показывает путь в окне parent.
 void openConfigurationEditor(const QString& configPath, QWidget* parent);
 

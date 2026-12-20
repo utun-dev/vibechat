@@ -48,8 +48,10 @@ struct db_sync_record {
 };
 /* Uasync: скопировать параметры регистрации без SQL. 0/-1. */
 int db_sync_scope_snapshot(struct DB_SYNC_INSTANCE* si, struct db_sync_scope* out);
+
 /* Uasync: зарезервировать время и сохранить параметры регистрации. 0/-1. */
 int db_sync_record_reserve(struct DB_SYNC_INSTANCE* si, struct db_sync_scope* scope, struct db_sync_record* record);
+
 /* message_id v5: SHA256 времени, Ed25519 автора, nonce и поколения допуска с привязкой к ключам группы.
  * group — локальный номер для проверки аргументов. 0/-1; без SQL. */
 int db_sync_message_id(uint64_t timestamp, const uint8_t author[32],
@@ -59,10 +61,13 @@ int db_sync_message_id(uint64_t timestamp, const uint8_t author[32],
 
 // Создать контекст и учесть db_sync_enabled из конфига. 0/-1.
 int  db_sync_init(struct UTUN_INSTANCE* inst);
+
 // Включить ранее созданный модуль независимо от флага конфига. Повтор допустим; 0/-1.
 int db_sync_enable(struct UTUN_INSTANCE* inst);
+
 // Отменить таймеры/обмен, снять обработчики; общую SQLite не закрывает.
 void db_sync_destroy(struct UTUN_INSTANCE* inst);
+
 /* Uasync перед media drain: остановить таймеры/новую работу и позднюю публикацию без SQL/освобождения SI.
  * Повтор допустим; db_sync_enable снимает quiesce при следующем запуске чат-сервиса. */
 void db_sync_quiesce(struct UTUN_INSTANCE* inst);
@@ -70,15 +75,20 @@ void db_sync_quiesce(struct UTUN_INSTANCE* inst);
 /* SQL-результат подготовки CHAT, без runtime-указателей. */
 struct db_sync_bootstrap {
     char channel[65]; /* Полный ключ группы. */
+    uint8_t wait_own; /* При JOIN удерживать неподписанные команды ещё до первого READY. */
 };
 /* SQL-owner: проверить тип группы и подготовить регистрацию. Возвращает код SQLite. */
 int db_sync_instance_prepare(struct sqlite3* db, const char* channel, struct db_sync_bootstrap* out);
+
 /* Uasync после commit: зарегистрировать подготовленную группу. NULL при отказе. */
 struct DB_SYNC_INSTANCE* db_sync_instance_activate(struct UTUN_INSTANCE* inst, const struct db_sync_bootstrap* prepared);
+
 // Остановить сверку группы и освободить её runtime.
 void                     db_sync_instance_remove(struct DB_SYNC_INSTANCE* si);
+
 // Заимствованный указатель по group_id; действителен до remove/destroy, NULL если нет.
 struct DB_SYNC_INSTANCE* db_sync_instance_find(struct UTUN_INSTANCE* inst, uint64_t group_id);
+
 // Локальный индекс маршрутизации. Возвращает 0 при si==NULL.
 uint64_t db_sync_instance_group_id(struct DB_SYNC_INSTANCE* si);
 const char* db_sync_instance_channel(struct DB_SYNC_INSTANCE* si);
@@ -87,17 +97,23 @@ const char* db_sync_instance_channel(struct DB_SYNC_INSTANCE* si);
 /* SQL/WRITE: ACK проекции конкретной версии от текущего допущенного пира; SQLITE_OK/код. */
 int db_sync_journal_ack_write(struct sqlite3* db,const char* channel,const uint8_t self[32],const uint8_t message[32],uint64_t ver,const uint8_t peer[32]);
 void db_sync_journal_synchronized(struct UTUN_INSTANCE* inst,const char* channel,const uint8_t peer[32]);
-/* Uasync: при READY откладываем асинхронные команды до сверки собственной головы. */
-void db_sync_own_begin(struct UTUN_INSTANCE* inst, const char* channel);
-void db_sync_own_finish(struct UTUN_INSTANCE* inst, const char* channel);
+
+/* Uasync: отдельная сверка при каждом READY. peer — ключ Ed25519 подключённого узла.
+ * После COMMIT передать результат проверки записи SQLite, потеря соединения успехом не считается. */
+void db_sync_own_begin(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t peer[32]);
+void db_sync_own_finish(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t peer[32], int status);
+/* confirmed=1 — после последней страницы продолжить очередь, когда все проверки завершены.
+ * confirmed=0 — отменить неподписанные действия в конфликтующей группе. */
+void db_sync_own_decision(struct UTUN_INSTANCE* inst, const char* channel, int confirmed);
 void db_sync_own_peer_down(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t peer[32]);
 int db_sync_own_syncing(struct UTUN_INSTANCE* inst, const char* channel);
 int db_sync_own_checked(struct UTUN_INSTANCE* inst, const char* channel);
 /* Отложить личную запись до конца начальной сверки. 1 — callback сохранён, 0 — можно выполнить,
- * -1 — очередь недоступна. Callback получает resume=0 при удалении группы или остановке. */
+ * -1 — очередь недоступна. Callback получает resume=0 при отмене, обрыве сверки или конфликте. */
 typedef void (*db_sync_own_write_fn)(void* arg, int resume);
 int db_sync_own_defer(struct UTUN_INSTANCE* inst, const char* channel, db_sync_own_write_fn run, void* arg);
 int db_sync_journal_send(struct UTUN_INSTANCE* inst,const char* channel,const uint8_t peer[32],uint8_t type,const uint8_t* data,size_t size);
+
 /* Runtime/noSQL: опубликовать уже committed строку потребителям, без старой сетевой рассылки. */
 void db_sync_project_committed(struct UTUN_INSTANCE* inst,const char* channel,const struct db_sync_record* record,int initial,int updated);
 

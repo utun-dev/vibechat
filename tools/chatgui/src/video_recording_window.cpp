@@ -36,9 +36,10 @@ QString text(const char* value) { return QCoreApplication::translate("ChatGui", 
 using namespace CaptureControls;
 }
 VideoRecordingWindow::VideoRecordingWindow(const QString& target, const QString& recipient, quint64 generation, const QByteArray& reply,
-                                         const QString& settings, const QString& card, QWidget* parent, const QByteArray& quote)
+                                         const QString& settings, VideoRecordingEngine::MicSettingsReader readMic,
+                                         const QString& card, QWidget* parent, const QByteArray& quote)
     : QWidget(parent, Qt::Window), m_target(target), m_card(card), m_generation(generation), m_reply(reply), m_quote(quote),
-      m_engine(new VideoRecordingEngine(this)), m_player(new VideoPlayerEngine(this)) {
+      m_engine(new VideoRecordingEngine(readMic, this)), m_player(new VideoPlayerEngine(this)) {
     setAttribute(Qt::WA_DeleteOnClose); setWindowTitle(text("Record video")); resize(940, 650);
     m_saved = QJsonDocument::fromJson(settings.toUtf8()).object(); m_jobs.setMaxThreadCount(1);
     auto* layout = new QVBoxLayout(this);
@@ -159,7 +160,8 @@ StreamPublishConfig VideoRecordingWindow::selection() const {
     c.video.bitrate = value(m_bitrate).toInt(); c.automaticBitrate = !c.video.bitrate;
     if (c.automaticBitrate) c.video.bitrate = std::clamp(c.video.width * c.video.height * c.video.fps / 11, 250000, 16000000);
     c.video.maxQp = c.video.codec <= 2 && value(m_qp).toInt() ? value(m_qp).toInt() : -1;
-    c.adaptiveQp = c.video.maxQp >= 0 && m_adaptive->isChecked(); c.audio = value(m_microphone).isValid();
+    c.adaptiveQp = c.video.maxQp >= 0 && m_adaptive->isChecked();
+    c.audioInput = value(m_microphone).isValid() ? StreamAudioInput::Microphone : StreamAudioInput::None;
     c.startMuted = m_mute->isChecked(); c.showCursor = m_cursor->isChecked(); return c;
 }
 void VideoRecordingWindow::refreshSources() {
@@ -246,8 +248,8 @@ void VideoRecordingWindow::saveSettings() {
     m_saved = {{"source",QString::fromLatin1(c.source.id.toBase64())}, {"kind",int(c.source.kind)},
         {"width",c.video.width},{"height",c.video.height},{"fps",c.video.fps},{"codec",c.video.codec},
         {"bitrate",value(m_bitrate).toInt()},{"qp",value(m_qp).toInt()},{"rotation",c.video.rotation},
-        {"audio",c.audio},{"cursor",c.showCursor},{"adaptive",c.adaptiveQp},{"muted",c.startMuted}};
-    if (c.audio) {
+        {"audio",c.hasAudio()},{"cursor",c.showCursor},{"adaptive",c.adaptiveQp},{"muted",c.startMuted}};
+    if (c.hasAudio()) {
         auto* sound = SoundManager::instance(); auto id = value(m_microphone).toString();
         if (id != sound->captureDevice()) { sound->setDevices(sound->playbackDevice(), id); emit microphoneChanged(id); }
     }

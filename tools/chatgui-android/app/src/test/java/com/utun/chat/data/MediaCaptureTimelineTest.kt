@@ -9,6 +9,72 @@ class MediaCaptureTimelineTest {
         MicrophoneCapture.Frame(ShortArray(1920) { value.toShort() }, time, sequence, generation = epoch)
     private fun pull(timeline: MediaCaptureTimeline) = timeline.pull(timeline.deadlineNs)
 
+    @Test fun lowLatencyAlignsFirstBlockToHardwareAndDoesNotWaitForAnotherTenMs() {
+        val timeline = MediaCaptureTimeline(origin)
+        timeline.reset(1, lowLatency = true)
+        val first = origin + 107_125_000L
+        repeat(150) { index ->
+            val start = first + index * 10_000_000L
+            val pcm = ShortArray(960) { (it + index).toShort() }
+            assertTrue(timeline.offer(MicrophoneCapture.Frame(pcm, start, index * 480L, generation = 1)))
+            assertEquals(start + 10_000_000L, timeline.deadlineNs)
+            val out = pull(timeline)
+            assertEquals(start, out.timeNs)
+            assertEquals(5142L + index * 480, out.sequence)
+            assertArrayEquals(pcm, out.pcm)
+        }
+        assertEquals(0L, timeline.silentFrames)
+        assertEquals(0L, timeline.lateFrames)
+    }
+
+    @Test fun changingBlockSizeKeepsTheSharedGridAndRejectsLateAudioFromThePreviousRoute() {
+        val timeline = MediaCaptureTimeline(origin)
+        timeline.reset(1)
+        assertTrue(timeline.offer(frame(origin, 1)))
+        pull(timeline)
+        timeline.reset(2, lowLatency = true)
+        assertFalse(timeline.offer(frame(origin + 20_000_000, 2)))
+        val pcm = ShortArray(960) { 3 }
+        assertTrue(timeline.offer(MicrophoneCapture.Frame(pcm, origin + 25_000_000, 0, generation = 2)))
+        val first = pull(timeline)
+        assertEquals(origin + 20_000_000, first.timeNs)
+        assertEquals(960L, first.sequence)
+        assertArrayEquals(ShortArray(480) + pcm.copyOf(480), first.pcm)
+        timeline.reset(3)
+        assertEquals(origin + 40_000_000 + MediaCaptureTimeline.RESERVE_NS, timeline.deadlineNs)
+        assertEquals(1440L, pull(timeline).sequence)
+    }
+
+    @Test fun readyPcmNeedsNoExtraReserveButMissingInputKeepsItsDeadline() {
+        val timeline = MediaCaptureTimeline(origin)
+        timeline.reset(1)
+        repeat(100) { index ->
+            val start = origin + index * MediaCaptureTimeline.PERIOD_NS
+            val end = start + MediaCaptureTimeline.PERIOD_NS
+            assertEquals(end + MediaCaptureTimeline.RESERVE_NS, timeline.deadlineNs)
+            assertTrue(timeline.offer(frame(start, 42)))
+            assertEquals(end, timeline.deadlineNs)
+            val output = timeline.pull(end + 25_000_000L)
+            assertEquals(start, output.timeNs)
+            assertEquals(index * 960L, output.sequence)
+            assertTrue(output.pcm.all { it == 42.toShort() })
+        }
+        assertEquals(0L, timeline.missingFrames)
+    }
+
+    @Test fun partialBlockWaitsForNextPacketAndResetCancelsReadiness() {
+        val timeline = MediaCaptureTimeline(origin)
+        timeline.reset(1)
+        assertTrue(timeline.offer(frame(origin + 10_000_000, 1)))
+        assertEquals(origin + 20_000_000, timeline.deadlineNs)
+        pull(timeline)
+        assertEquals(origin + 40_000_000 + MediaCaptureTimeline.RESERVE_NS, timeline.deadlineNs)
+        assertTrue(timeline.offer(frame(origin + 30_000_000, 2)))
+        assertEquals(origin + 40_000_000, timeline.deadlineNs)
+        timeline.reset(2)
+        assertEquals(origin + 40_000_000 + MediaCaptureTimeline.RESERVE_NS, timeline.deadlineNs)
+    }
+
     @Test fun captureMarkerDistinguishesHardwareSilenceFromStartupGapsAndRouteReplacement() {
         val timeline = MediaCaptureTimeline(origin)
         timeline.reset(1)

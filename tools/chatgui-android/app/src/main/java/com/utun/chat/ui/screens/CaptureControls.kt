@@ -1,5 +1,8 @@
 package com.utun.chat.ui.screens
 
+import android.app.Activity
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -9,9 +12,11 @@ import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -31,10 +36,32 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.PopupProperties
 import com.utun.chat.R
+import com.utun.chat.data.LogManager
 import com.utun.chat.data.StreamOrientation
 import java.text.NumberFormat
 
 internal enum class CaptureIconShape { CAMERA, CHIP, GAUGE, SCREEN }
+
+/** Сохраняет расположение кнопок до выхода из камеры или звонка, включая системный автоповорот. */
+@Composable
+internal fun LockCameraOrientation(category: String) {
+    val context = LocalContext.current
+    DisposableEffect(context) {
+        val activity = generateSequence(context) { (it as? ContextWrapper)?.baseContext }.filterIsInstance<Activity>().firstOrNull()
+        val previous = activity?.requestedOrientation
+        if (activity == null) LogManager.addLog("WARN", category, "Cannot lock orientation without activity")
+        else try {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            LogManager.addLog("INFO", category, "Window orientation locked previous=$previous")
+        } catch (e: Exception) { LogManager.addLog("ERROR", category, "Cannot lock orientation: $e") }
+        onDispose {
+            if (activity != null && previous != null && activity.requestedOrientation != previous) try {
+                activity.requestedOrientation = previous
+                LogManager.addLog("INFO", category, "Window orientation restored=$previous")
+            } catch (e: Exception) { LogManager.addLog("ERROR", category, "Cannot restore orientation=$previous: $e") }
+        }
+    }
+}
 
 /** Положительный bitrate в бит/с отображается в десятичных k/M; дробь до 10 M и разделитель берутся из locale. */
 @Composable
@@ -76,10 +103,10 @@ internal fun CaptureControlButton(description: String, enabled: Boolean = true, 
 
 /** Различимые силуэты камеры, микросхемы, шкалы скорости и экрана содержат текущие значения. */
 @Composable
-internal fun CaptureValueIcon(shape: CaptureIconShape, value: String, detail: String? = null, front: Boolean = false) {
+internal fun CaptureValueIcon(shape: CaptureIconShape, value: String, detail: String? = null, front: Boolean = false, modifier: Modifier = Modifier) {
     val frame = LocalContentColor.current
     val accent = MaterialTheme.colorScheme.primary.copy(alpha = frame.alpha)
-    Box(Modifier.size(40.dp, 36.dp), contentAlignment = Alignment.Center) {
+    Box(modifier.size(40.dp, 36.dp), contentAlignment = Alignment.Center) {
         Canvas(Modifier.matchParentSize()) {
             val w = size.width; val h = size.height
             val stroke = Stroke(1.5.dp.toPx(), cap = StrokeCap.Round)
@@ -162,15 +189,15 @@ internal fun CaptureOptionItem(label: String, active: Boolean, onClick: () -> Un
 @Composable
 internal fun CaptureOrientationControl(orientation: StreamOrientation?, displayDegrees: Int, front: Boolean,
                                        enabled: Boolean, expanded: Boolean, properties: PopupProperties,
-                                       onExpandedChange: (Boolean) -> Unit, onChange: (StreamOrientation) -> Unit) {
+                                       onExpandedChange: (Boolean) -> Unit, onChange: (StreamOrientation) -> Unit, iconModifier: Modifier = Modifier) {
     val auto = orientation == StreamOrientation.AUTO
     val degrees = orientation?.degrees?.takeIf { it >= 0 } ?: 0
     fun top(turn: Int) = if (front) (displayDegrees - turn + 360) % 360 else (turn - displayDegrees + 360) % 360
     val label = if (auto) stringResource(R.string.stream_orientation_auto) else stringResource(R.string.stream_orientation, degrees)
     Box {
         CaptureControlButton(label, enabled, onClick = { onExpandedChange(!expanded) }) {
-            if (auto) Icon(Icons.Filled.ScreenRotation, contentDescription = null, modifier = Modifier.size(32.dp))
-            else CaptureRotationMark(top(degrees), degrees)
+            if (auto) Icon(Icons.Filled.ScreenRotation, contentDescription = null, modifier = iconModifier.size(32.dp))
+            else CaptureRotationMark(top(degrees), degrees, iconModifier)
         }
         DropdownMenu(expanded = expanded && enabled, properties = properties, onDismissRequest = { onExpandedChange(false) }) {
             CaptureMenuHeader(stringResource(R.string.stream_orientation_title))
@@ -188,7 +215,7 @@ internal fun CaptureOrientationControl(orientation: StreamOrientation?, displayD
 
 /** Активное ребро выделено сплошной полосой и треугольником; угол сдвинут от маркера внутрь кадра. */
 @Composable
-private fun CaptureRotationMark(top: Int, degrees: Int) {
+private fun CaptureRotationMark(top: Int, degrees: Int, labelModifier: Modifier = Modifier) {
     val frame = LocalContentColor.current
     val marker = MaterialTheme.colorScheme.primary.copy(alpha = frame.alpha)
     Box(Modifier.size(40.dp, 36.dp), contentAlignment = Alignment.Center) {
@@ -208,7 +235,8 @@ private fun CaptureRotationMark(top: Int, degrees: Int) {
         }
         val x = when (top) { 90 -> (-2).dp; 270 -> 2.dp; else -> 0.dp }
         val y = when (top) { 0 -> 2.dp; 180 -> (-2).dp; else -> 0.dp }
-        Text("${degrees}°", Modifier.offset(x, y), fontSize = 10.sp, lineHeight = 12.sp,
+        // Рамка указывает верх записываемого кадра даже при ручном выборе угла. Поворачиваем только число.
+        Text("${degrees}°", Modifier.offset(x, y).then(labelModifier), fontSize = 10.sp, lineHeight = 12.sp,
             fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
     }
 }

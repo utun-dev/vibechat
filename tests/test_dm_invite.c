@@ -284,8 +284,11 @@ int main(void) {
     struct DB_SYNC_INSTANCE* history_a = db_sync_instance_find(nodes[0], target);
     struct DB_SYNC_INSTANCE* history_b = db_sync_instance_find(nodes[1], target);
     deadline = get_time_tb() + 100000;
-    while (!history_agrees(history_a, history_b) && get_time_tb() < deadline) test_clock_poll(ua, 100);
+    /* Равенство корней возможно до завершения обратного прохода и проверки личной цепочки A. */
+    while ((!history_agrees(history_a, history_b) || !db_sync_own_checked(nodes[0], target_id) ||
+            !db_sync_own_checked(nodes[1], target_id)) && get_time_tb() < deadline) test_clock_poll(ua, 100);
     CHECK(history_agrees(history_a, history_b), "received personal journals have the same Merkle root");
+    CHECK(db_sync_own_checked(nodes[0], target_id) && db_sync_own_checked(nodes[1], target_id), "both own journals verified before disconnect");
     struct TOPO_GROUP* target_group = topo_groups_find(nodes[1]->topo_groups, target);
     struct ETCP_CONN* shared_conn = instance_find_conn(nodes[1], nodes[0]->node_id);
     CHECK(target_group && shared_conn && topo_group_peer_ready(target_group, nodes[0]->node_id), "target session is READY");
@@ -298,10 +301,11 @@ int main(void) {
     snprintf(offline.channel_id, sizeof(offline.channel_id), "%s", target_id);
     snprintf(offline.content_type, sizeof(offline.content_type), "text");
     offline.data = (uint8_t*)missed; offline.data_len = (uint32_t)strlen(missed);
-    chat_core_submit_message(nodes[0], &offline);
+    CHECK(!chat_core_submit_message(nodes[0], &offline), "inviter saves the missed message while target is disconnected");
     CHECK(!topo_group_new_conn(target_group, shared_conn), "restart target session on shared transport");
     deadline = get_time_tb() + 100000;
-    while (chat_core_count(nodes[1], target_id) != 6 && get_time_tb() < deadline) test_clock_poll(ua, 100);
+    while ((chat_core_count(nodes[1], target_id) != 6 || !db_sync_own_checked(nodes[1], target_id)) && get_time_tb() < deadline)
+        test_clock_poll(ua, 100);
     CHECK(ready_events == 1 && chat_core_count(nodes[1], target_id) == 6 &&
           !chat_core_get_messages_json(nodes[1], target_id, 10, 0, messages, sizeof(messages), &length) && strstr(messages, missed),
           "new READY session resumes history and receives the missed message");
@@ -311,7 +315,7 @@ int main(void) {
     snprintf(message.channel_id, sizeof(message.channel_id), "%s", target_id);
     snprintf(message.content_type, sizeof(message.content_type), "text");
     message.data = (uint8_t*)text; message.data_len = (uint32_t)strlen(text);
-    chat_core_submit_message(nodes[1], &message);
+    CHECK(!chat_core_submit_message(nodes[1], &message), "joined client saves the reply after the new READY check");
     deadline = get_time_tb() + 100000;
     while (chat_core_count(nodes[0], target_id) != 7 && get_time_tb() < deadline) test_clock_poll(ua, 100);
     CHECK(!chat_core_get_messages_json(nodes[0], target_id, 10, 0, messages, sizeof(messages), &length) && strstr(messages, text),

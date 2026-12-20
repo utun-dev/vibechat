@@ -297,6 +297,35 @@ static void block_worker(struct fixture* f) {
 static void release_worker(void) {
     pthread_mutex_lock(&pause_mutex); released = 1; pthread_cond_signal(&pause_cond); pthread_mutex_unlock(&pause_mutex);
 }
+/* Если запись второго узла отклонена, первый тоже откатывается. Повтор учитывает новые замеры обоих. */
+static void batch_rollback_checks(void) {
+    struct fixture f; fixture_init(&f);
+    sqlite3* db = NULL;
+    assert(!sqlite3_open(":memory:", &db) && !seed(db, NULL));
+    f.inst.topo_sqlite_db = db;
+    assert(!sqlite3_exec(db, "CREATE TRIGGER reject_second BEFORE UPDATE OF rtt ON nodes"
+        " WHEN (SELECT count(*) FROM rtt_audit WHERE kind=0)=1 BEGIN SELECT RAISE(ABORT,'second node'); END", NULL, NULL, NULL));
+    unsigned timers = f.inst.ua->timer_alloc_count;
+    sample(&f, 0, 100);
+    test_clock_run_for(f.inst.ua, 4000);
+    const uint8_t x[32] = {8};
+    topo_node_rtt_probe_sample(&f.inst, x, 500, &f.links[0].remote_addr);
+    assert(f.inst.ua->timer_alloc_count == timers + 1);
+    test_clock_run_for(f.inst.ua, 6100);
+    assert(f.inst.rtt_pending && !scalar(db, "SELECT COUNT(*) FROM rtt_audit"));
+    assert(!sqlite3_exec(db, "DROP TRIGGER reject_second", NULL, NULL, NULL));
+    sample(&f, 0, 300);
+    topo_node_rtt_probe_sample(&f.inst, x, 900, &f.links[0].remote_addr);
+    test_clock_run_for(f.inst.ua, 10100);
+    assert(!f.inst.rtt_pending && scalar(db, "SELECT COUNT(*) FROM rtt_audit WHERE kind=0") == 2);
+    assert(scalar(db, "SELECT rtt FROM nodes WHERE node_id=7") == 200);
+    assert(scalar(db, "SELECT rtt FROM nodes WHERE node_id=8") == 700);
+    assert(scalar(db, "SELECT COUNT(*) FROM node_addresses WHERE rtt=200") == 2);
+    assert(scalar(db, "SELECT COUNT(*) FROM node_addresses WHERE rtt=700") == 1);
+    fixture_free(&f);
+    DEBUG_INFO(DEBUG_CATEGORY_BGP, "PASS shared RTT timer, atomic rollback and retry of both nodes and their endpoints");
+}
+
 static void asynchronous_checks(void) {
     struct fixture f; fixture_init(&f);
     char directory[512] = "/tmp/utun-rtt-XXXXXX", path[600]; assert(!test_mkdtemp(directory));
@@ -315,11 +344,17 @@ static void asynchronous_checks(void) {
     assert(!f.inst.rtt_pending);
     DEBUG_INFO(DEBUG_CATEGORY_BGP, "PASS frozen async snapshots, updates during SQL, no concurrent WRITE and one-second interval after commit");
 
-    block_worker(&f); sample(&f, 0, 900); test_clock_run_for(f.inst.ua, 10100);
+    block_worker(&f); sample(&f, 0, 900);
+    topo_node_rtt_probe_sample(&f.inst, (const uint8_t[32]){8}, 400, &f.links[0].remote_addr);
+    test_clock_run_for(f.inst.ua, 10100);
+    assert(db_async_pending(f.inst.db_worker) == 2); /* Блокирующая задача и один WRITE на два узла. */
+    topo_node_rtt_probe_sample(&f.inst, (const uint8_t[32]){9}, 250, &f.links[0].remote_addr);
+    test_clock_run_for(f.inst.ua, 10100);
+    assert(db_async_pending(f.inst.db_worker) == 2);
     topo_node_rtt_stop(&f.inst); assert(!f.inst.rtt_pending);
     memset(f.links, 0, sizeof(f.links)); f.conn.links = NULL; /* SQL не использует runtime линков. */
-    release_worker(); drain(&f); inspect_worker(&f, 900, 3);
-    DEBUG_INFO(DEBUG_CATEGORY_BGP, "PASS stopped collector and removed links with a queued WRITE");
+    release_worker(); drain(&f); inspect_worker(&f, 900, 4);
+    DEBUG_INFO(DEBUG_CATEGORY_BGP, "PASS stopped collector and removed links with one queued WRITE for two peers");
     fixture_free(&f); assert(!remove(path) && !rmdir(directory));
 }
 
@@ -366,7 +401,7 @@ int main(void) {
     debug_config_init();
     debug_set_level(DEBUG_LEVEL_WARN); debug_set_category_level(DEBUG_CATEGORY_BGP, DEBUG_LEVEL_DEBUG);
     test_clock_init(1000); size_t before = u_get_allocated_count();
-    runtime_average_checks(); memory_checks(); asynchronous_checks(); readonly_worker_checks();
+    runtime_average_checks(); memory_checks(); batch_rollback_checks(); asynchronous_checks(); readonly_worker_checks();
     assert(u_get_allocated_count() == before); test_clock_finish();
     puts("PASS node RTT: node/endpoint averages, timers, async snapshots, rollback and teardown"); return 0;
 }

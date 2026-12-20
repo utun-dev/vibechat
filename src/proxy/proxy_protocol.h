@@ -87,8 +87,10 @@ struct proxy_flow {
 /* Только uasync. Проверка выполняется до копирования сообщения. */
 /* Заимствовать точный адрес настроенного exit для исходящей команды; NULL без соответствующего клиента. */
 int tcp_proxy_client_send_check(struct UTUN_INSTANCE* inst, const uint8_t peer[32], uint8_t cmd);
+
 void tcp_proxy_client_schedule(struct tcp_proxy_client* client, struct proxy_tx_task* task, int kind,
                                void (*run)(void*), void* arg);
+
 void tcp_proxy_client_cancel_open(struct proxy_flow* flow);
 void tcp_proxy_client_cancel_flow(struct proxy_flow* flow);
 

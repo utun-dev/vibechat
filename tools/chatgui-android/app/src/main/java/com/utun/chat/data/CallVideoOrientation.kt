@@ -1,5 +1,11 @@
 package com.utun.chat.data
 
+/** Угол значков относительно окна камеры. Выбираем ближайший эквивалент, чтобы 0 ↔ 270° занимало четверть оборота. */
+internal fun captureIconRotation(deviceDegrees: Int, displayDegrees: Int, current: Float): Float {
+    val target = -deviceDegrees - displayDegrees
+    return target + 360f * kotlin.math.round((current - target) / 360f)
+}
+
 /** Угол OrientationEventListener: 90° означает левое ребро сверху, независимо от экрана.
  * Первый достоверный отсчёт принимается сразу; далее 60° гистерезис и 250 мс устойчивости.
  * observe/confirm вызываются одним worker с монотонными nowMs; неизвестный angle сбрасывает только кандидата.

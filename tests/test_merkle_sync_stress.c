@@ -218,14 +218,14 @@ static unsigned free_port(void) {
 /* Отдельное ядро и SQLite :memory:, без чата, TUN и фонового автоподключения групп. */
 static void create_node(int index) {
     struct node* n = &test.nodes[index];
-    struct SC_MYKEYS keys;
-    /* Фиксированные тестовые ключи сохраняют роли leader/follower между прогонами. */
-    for (int i = 0; i < 32; i++) keys.private_key[i] = (uint8_t)(49 + index * 47 + i * 13);
-    CHECK(sc_compute_public_key_from_private(keys.private_key, keys.public_key) == SC_OK);
+    /* В INI хранится seed Ed25519. Фиксированные канонические ключи сохраняют роли между прогонами. */
+    static const uint8_t seeds[3][32] = {{3}, {4}, {7}};
+    uint8_t x[32], x_private[32], ed[32];
+    CHECK(sc_identity_from_seed(seeds[index], x, x_private, ed) == SC_OK);
     char private_key[65], public_key[65], config[1024];
     for (int i = 0; i < 32; i++) {
-        snprintf(private_key + 2 * i, 3, "%02x", keys.private_key[i]);
-        snprintf(public_key + 2 * i, 3, "%02x", keys.public_key[i]);
+        snprintf(private_key + 2 * i, 3, "%02x", seeds[index][i]);
+        snprintf(public_key + 2 * i, 3, "%02x", x[i]);
     }
     n->port = free_port();
     snprintf(config, sizeof(config), "[global]\nmy_private_key=%s\nmy_public_key=%s"

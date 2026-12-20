@@ -31,11 +31,13 @@ class MediaAudioProbeActivity : Activity() {
 class MediaAudioProbe : Instrumentation() {
     private var mediaOutput = false
     private var startup = false
+    private var aec = false
     private var micSource: Int? = null
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         mediaOutput = arguments?.getString("output") == "media"
         startup = arguments?.getString("startup") == "1"
+        aec = arguments?.getString("aec") == "1"
         micSource = arguments?.getString("micSource")?.toInt()?.also { require(it in 0..3) }
         start()
     }
@@ -46,6 +48,7 @@ class MediaAudioProbe : Instrumentation() {
         var track: AudioTrack? = null
         var output: AutoCloseable? = null
         var writer: Thread? = null
+        val reference = AndroidMicDsp.Output()
         val writing = java.util.concurrent.atomic.AtomicBoolean(true)
         val writerFailure = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
         var saved: MediaAudioProfile? = null
@@ -73,13 +76,35 @@ class MediaAudioProbe : Instrumentation() {
             track = sink
             output = MediaAudioController.attachOutput(sink)
             sink.play()
+            val manager = targetContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val supportsRaw = AndroidMicDsp.supportsRaw(manager)
+            val chosenSource = AndroidMicDsp.preferredSource(manager)
+            if (aec) NativeLib.setDebugLevel("aec", "debug")
+            android.util.Log.i("MediaAudioProbe", "echo probe=$aec rawSupported=$supportsRaw source=$chosenSource usage=$usage")
             writer = Thread({
                 try {
-                    val silence = ShortArray(960)
+                    val pcm = ShortArray(960)
+                    var sequence = 0
+                    var random = 17
+                    var offset = pcm.size
                     while (writing.get()) {
-                        val written = sink.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
+                        if (offset == pcm.size) {
+                            if (aec) for (i in 0 until 480) {
+                                val burst = if (sequence / 480 % 21 < 3) 9000 else 2400
+                                for (ch in 0..1) {
+                                    random = random * 1664525 + 1013904223
+                                    pcm[2 * i + ch] = (((random ushr 16) - 32768) * burst / 32768).toShort()
+                                }
+                            }
+                            sequence += 480
+                            offset = 0
+                        }
+                        val mode = if (aec) AudioTrack.WRITE_BLOCKING else AudioTrack.WRITE_NON_BLOCKING
+                        val written = sink.write(pcm, offset, pcm.size - offset, mode)
                         check(written >= 0) { "AudioTrack write failed rc=$written" }
-                        Thread.sleep(10)
+                        if (aec) reference.accepted(sink, pcm, offset, written)
+                        offset += written
+                        if (!aec || written == 0) Thread.sleep(if (written == 0) 3 else 10)
                     }
                 } catch (e: Exception) {
                     if (writing.get()) {
@@ -139,15 +164,27 @@ class MediaAudioProbe : Instrumentation() {
                 android.util.Log.i("MediaAudioProbe", "profile verified=$profile frames=$count state=${MediaAudioController.state.value}")
             }
             // Непрерывный аппаратный участок длиннее окна диагностической сводки PCM clock.
+            var processedFrames = 0
+            if (aec) AndroidMicDsp.beginProbe()
             repeat(300) {
                 val a = frame(second)
                 check(a.timeNs == previous + 20_000_000L) { "Steady capture PTS discontinuity" }
                 previous = a.timeNs
                 var b = frame(first)
                 while (b.sequence < a.sequence) b = frame(first)
-                check(a.sequence == b.sequence && a.pcm.contentEquals(b.pcm)) { "Steady consumers differ" }
+                check(a.sequence == b.sequence && a.pcm.contentEquals(b.pcm) && a.prepared == b.prepared) { "Steady consumers differ" }
+                if (a.prepared) processedFrames++
             }
-            android.util.Log.i("MediaAudioProbe", "steady hardware capture verified frames=300")
+            android.util.Log.i("MediaAudioProbe", "steady hardware capture verified frames=300 aec_frames=$processedFrames")
+            if (aec) {
+                val (blocks, pairs, locked, peak) = AndroidMicDsp.endProbe().toList()
+                android.util.Log.i("MediaAudioProbe", "aec timing blocks=$blocks stereo_pairs=$pairs locked=$locked peak_corr=${peak / 10000.0}")
+                if (chosenSource != null && mediaOutput) {
+                    check(processedFrames > 280) { "Live microphone DSP not used: $processedFrames / 300" }
+                    check(blocks > 0 && pairs * 4 > blocks * 3) { "Insufficient AudioTrack render pairs: $pairs / $blocks" }
+                    check(locked > 0) { "FFT did not lock onto playback. Check speaker volume. peak_corr=${peak / 10000.0}" }
+                }
+            }
             first.close(); radio = null
             val next = frame(second)
             check(next.timeNs == previous + 20_000_000L) { "Closing radio interrupted stream capture" }
@@ -227,6 +264,7 @@ class MediaAudioProbe : Instrumentation() {
                 check(writer?.isAlive != true) { "Output writer still running; track/route owners remain attached" }
             }
             if (writer?.isAlive != true) {
+                cleanup("reference") { reference.close() }
                 cleanup("output route") { output?.close() }
                 cleanup("output release") { track?.release() }
                 cleanup("media idle") { MediaAudioController.awaitIdle() }
@@ -242,7 +280,7 @@ class MediaAudioProbe : Instrumentation() {
             if (interrupted) Thread.currentThread().interrupt()
         }
         finish(if (problem == null) 0 else 1, Bundle().apply {
-            putString("result", problem?.toString() ?: "Shared PCM, CAMCORDER, output route and continuous PTS verified")
+            putString("result", problem?.toString() ?: "Shared PCM, output route and continuous PTS verified")
         })
     }
 

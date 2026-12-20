@@ -48,4 +48,30 @@ class VideoZoomStateTest {
         assertEquals(Offset.Zero, zoom.offset)
         assertEquals(2f, zoom.scale)
     }
+
+    @Test fun fileCanShrinkToFitBottomAndSidePanels() {
+        val zoom = VideoZoomState()
+        val limit = fileMinimumScale(video, viewport, 180f, 0f, 216f)
+        assertEquals(.8f, limit, .0001f)
+        zoom.constrain(video, viewport, limit)
+        assertEquals(1f, zoom.scale)
+        zoom.transform(center, Offset(50f, 80f), .1f, video, viewport)
+        assertEquals(limit, zoom.scale)
+        assertEquals(Offset.Zero, zoom.offset)
+        assertEquals(.75f, fileMinimumScale(viewport, viewport, 600f, 0f, 40f))
+    }
+
+    @Test fun minimumFollowsPanelSizeAndRotationWithoutChangingMagnifiedVideo() {
+        val zoom = VideoZoomState()
+        zoom.constrain(video, viewport, .9f)
+        zoom.transform(center, Offset.Zero, .5f, video, viewport)
+        val portrait = Size(1080f, 2400f)
+        val limit = fileMinimumScale(portrait, portrait, 0f, 120f, 600f)
+        zoom.constrain(portrait, portrait, limit)
+        assertEquals(.7f, zoom.scale, .0001f)
+        zoom.transform(center, Offset.Zero, 2f, portrait, portrait)
+        zoom.constrain(portrait, portrait, 1f)
+        assertEquals(1.4f, zoom.scale, .0001f)
+        assertEquals(1f, fileMinimumScale(Size(1080f, 608f), portrait, 0f, 120f, 600f))
+    }
 }

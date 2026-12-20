@@ -66,12 +66,16 @@ static int member_option(const char *key, const char *value, void *arg) {
         parse->seen |= 1;
         if (!value[0]) return 0;
         const char *p = value;
-        unsigned n, r, size, audio;
+        unsigned n, r, size, audio, max_k, parity8;
         if (member_hex(&p, &parse->state.source.source_epoch) != STREAM_OK || *p++ != ':'
             || member_decimal(&p, 255, &n) != STREAM_OK || *p++ != ':'
             || member_decimal(&p, 254, &r) != STREAM_OK || *p++ != ':'
-            || member_decimal(&p, RS_MAX_BLOCK_SIZE, &size) != STREAM_OK || *p++ != ':'
-            || member_decimal(&p, 1, &audio) != STREAM_OK || *p) return -1;
+            || member_decimal(&p, STREAM_DIRECT_SIZE, &size) != STREAM_OK || *p++ != ':'
+            || member_decimal(&p, 1, &audio) != STREAM_OK || *p++ != ':'
+            || member_decimal(&p, ETCP_RS_MAX_K, &max_k) != STREAM_OK || *p++ != ':'
+            || member_decimal(&p, 5, &parity8) != STREAM_OK || *p) return -1;
+        parse->state.rs_limits = (struct etcp_rs_limits){max_k, parity8};
+        if (!etcp_rs_limits_valid(parse->state.rs_limits)) return -1;
         parse->state.source.n = (uint8_t)n;
         parse->state.source.r = (uint8_t)r;
         parse->state.source.block_size = (uint16_t)size;
@@ -137,8 +141,15 @@ int stream_member_format(const struct stream_member_state *state, char source[MS
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "member format invalid state"); return STREAM_ERR_ARGUMENT;
     }
     char encoded_source[MS_USERINFO_MAX + 1] = "", encoded_subscriptions[MS_USERINFO_MAX + 1] = "";
-    if (state->published) snprintf(encoded_source, sizeof(encoded_source), "%016llx:%u:%u:%u:%d",
-        (unsigned long long)state->source.source_epoch, state->source.n, state->source.r, state->source.block_size, state->audio_enabled);
+    struct etcp_rs_limits rs = state->rs_limits;
+    if (!rs.max_k && !rs.parity8) rs = etcp_rs_stream_default();
+    if (state->published && !etcp_rs_limits_valid(rs)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "member format invalid RS limits K=%u R8=%u", rs.max_k, rs.parity8);
+        return STREAM_ERR_ARGUMENT;
+    }
+    if (state->published) snprintf(encoded_source, sizeof(encoded_source), "%016llx:%u:%u:%u:%d:%u:%u",
+        (unsigned long long)state->source.source_epoch, state->source.n, state->source.r, state->source.block_size,
+        state->audio_enabled, rs.max_k, rs.parity8);
     size_t used = 0;
     for (size_t i = 0; i < state->count; i++) {
         const struct stream_subscription_key *entry = &state->subscriptions[i];

@@ -12,13 +12,19 @@ SRC_DIR="$BUILD_DIR/src"
 INSTALL_DIR="$BUILD_DIR/install"
 JOBS=$(nproc 2>/dev/null || echo 4)
 AMF_HEADERS_VERSION="${AMF_HEADERS_VERSION:-1.5.3}"
-FFMPEG_PROFILE_MARKER="$INSTALL_DIR/share/utun-chatgui-ffmpeg-minimal-v8"
-
 case "$(uname -s)" in
     Linux)                      PLATFORM=linux ;;
     MINGW*|MSYS*|CYGWIN*)       PLATFORM=windows ;;
     *) echo "Unsupported platform: $(uname -s)"; exit 1 ;;
 esac
+
+FFMPEG_VERSION=7.1.2
+FFMPEG_PROFILE=utun-chatgui-ffmpeg-minimal-v11
+if [ "$PLATFORM" = windows ]; then
+    FFMPEG_VERSION=8.1.4
+    FFMPEG_PROFILE=utun-chatgui-ffmpeg-windows-8.1.4-v5
+fi
+FFMPEG_PROFILE_MARKER="$INSTALL_DIR/share/$FFMPEG_PROFILE"
 
 log()  { echo "[FFmpeg] $1"; }
 die()  { echo "[FFmpeg] ERROR: $1" >&2; exit 1; }
@@ -218,14 +224,14 @@ if [ "$PLATFORM" = "windows" ] && [ ! -f "$INSTALL_DIR/include/AMF/core/Factory.
 fi
 
 FFMPEG_SRC="$SRC_DIR/ffmpeg"
-if [ ! -d "$FFMPEG_SRC" ]; then
-    log "Download FFmpeg 7.1.2..."
-    FFMPEG_TARBALL="$SRC_DIR/ffmpeg-7.1.2.tar.xz"
+if [ ! -f "$FFMPEG_SRC/RELEASE" ] || [ "$(cat "$FFMPEG_SRC/RELEASE")" != "$FFMPEG_VERSION" ]; then
+    log "Download FFmpeg $FFMPEG_VERSION..."
+    FFMPEG_TARBALL="$SRC_DIR/ffmpeg-$FFMPEG_VERSION.tar.xz"
     if [ ! -f "$FFMPEG_TARBALL" ]; then
         for url in \
-            "https://ffmpeg.org/releases/ffmpeg-7.1.2.tar.xz" \
-            "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n7.1.2.tar.gz"; do
-            curl -L --retry 3 -o "$FFMPEG_TARBALL" "$url" 2>&1 && break
+            "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz" \
+            "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n$FFMPEG_VERSION.tar.gz"; do
+            curl -fL --retry 3 -o "$FFMPEG_TARBALL" "$url" 2>&1 && break
             log "Download from $url failed, trying next..."
             rm -f "$FFMPEG_TARBALL"
         done
@@ -233,16 +239,29 @@ if [ ! -d "$FFMPEG_SRC" ]; then
         log "Download OK ($(du -h "$FFMPEG_TARBALL" | cut -f1))"
     fi
     log "Extract FFmpeg..."
-    mkdir -p "$FFMPEG_SRC"
-    tar -xf "$FFMPEG_TARBALL" -C "$FFMPEG_SRC" --strip-components=1
+    rm -rf "$FFMPEG_SRC.new"
+    mkdir -p "$FFMPEG_SRC.new"
+    tar -xf "$FFMPEG_TARBALL" -C "$FFMPEG_SRC.new" --strip-components=1
+    [ "$(cat "$FFMPEG_SRC.new/RELEASE")" = "$FFMPEG_VERSION" ] || die "Unexpected FFmpeg archive version"
+    rm -rf "$FFMPEG_SRC"
+    mv "$FFMPEG_SRC.new" "$FFMPEG_SRC"
     rm -f "$FFMPEG_TARBALL"
 fi
 
-cd "$SRC_DIR/ffmpeg"
-AMF_QP_PATCH="$SCRIPT_DIR/patches/ffmpeg-7.1.2-amf-live-qp.patch"
+cd "$FFMPEG_SRC"
+AMF_LIVE_PATCH="$SCRIPT_DIR/patches/ffmpeg-7.1.2-amf-live-qp.patch"
+if [ "$PLATFORM" = windows ]; then AMF_LIVE_PATCH="$SCRIPT_DIR/patches/ffmpeg-8.1.4-amf-live.patch"; fi
 if ! grep -q 'utun_qp_applied' libavcodec/amfenc.c; then
-    log "Apply live AMF QP ceiling support..."
-    patch --batch --forward -p1 < "$AMF_QP_PATCH" || die "Failed to apply live AMF QP ceiling patch"
+    log "Apply AMF live encoder support for FFmpeg $FFMPEG_VERSION..."
+    patch --batch --forward -p1 < "$AMF_LIVE_PATCH" || die "Failed to apply live AMF encoder patch"
+fi
+if [ "$PLATFORM" = windows ] && ! grep -q 'utun_async_output' libavcodec/amfenc_hevc.c; then
+    log "Enable nonblocking HEVC output for Direct USB..."
+    patch --batch --forward -p1 < "$SCRIPT_DIR/patches/ffmpeg-8.1.4-amf-hevc-output.patch" || die "Failed to apply HEVC output patch"
+fi
+if [ "$PLATFORM" = windows ] && ! grep -Fq 'if (av_log_get_level() >= AV_LOG_TRACE)' libavcodec/dxva2.c; then
+    log "Limit full DXVA format enumeration to FFmpeg trace logging..."
+    patch --batch --forward -p1 < "$SCRIPT_DIR/patches/ffmpeg-8.1.4-dxva-trace.patch" || die "Failed to apply DXVA trace patch"
 fi
 log "Configure FFmpeg..."
 
@@ -261,19 +280,19 @@ CONFIGURE_ARGS=(
     # hevc_metadata подключает HEVC CBS parser, необходимый также для trace_headers.
     --enable-bsf=h264_mp4toannexb --enable-bsf=hevc_mp4toannexb --enable-bsf=trace_headers --enable-bsf=hevc_metadata
     --disable-programs --disable-doc --disable-avdevice
-    --disable-avfilter --disable-postproc --disable-muxers --enable-muxer=matroska
+    --disable-avfilter --disable-muxers --enable-muxer=matroska --enable-muxer=mp4
     --disable-ffprobe --disable-ffplay --disable-ffmpeg --disable-debug --enable-optimizations
 )
 
 if [ "$PLATFORM" = "windows" ]; then
     CONFIGURE_ARGS+=(--extra-libs="-lpthread -lm")
 else
-    CONFIGURE_ARGS+=(--extra-libs="-lpthread -lm -ldl")
+    CONFIGURE_ARGS+=(--disable-postproc --extra-libs="-lpthread -lm -ldl")
 fi
 
-DECODERS=(h264 hevc av1 vp8 vp9 mpeg4 mpeg2video mpeg1video mjpeg h263 msmpeg4v3 wmv1 wmv2 vc1
+DECODERS=(h264 hevc av1 libaom_av1 vp8 vp9 mpeg4 mpeg2video mpeg1video mjpeg h263 msmpeg4v3 wmv1 wmv2 vc1
     aac mp3 opus vorbis flac ac3 eac3 alac wmav1 wmav2 pcm_s16le pcm_s24le pcm_s32le pcm_u8 pcm_f32le)
-ENCODERS=(mjpeg libx264 libx265 libvpx_vp9 libaom_av1 h264_nvenc hevc_nvenc av1_nvenc
+ENCODERS=(aac mjpeg libx264 libx265 libvpx_vp9 libaom_av1 h264_nvenc hevc_nvenc av1_nvenc
     h264_qsv hevc_qsv vp9_qsv av1_qsv)
 
 for decoder in "${DECODERS[@]}"; do CONFIGURE_ARGS+=("--enable-decoder=$decoder"); done
@@ -282,15 +301,17 @@ for encoder in "${ENCODERS[@]}"; do CONFIGURE_ARGS+=("--enable-encoder=$encoder"
 if [ "$PLATFORM" = "windows" ]; then
     CONFIGURE_ARGS+=(
         --enable-amf --enable-d3d11va
-        # FFmpeg 7.1.2 добавляет dxva2_h264/hevc.o только по legacy-флагам; файлы содержат также d3d11va2.
         --enable-hwaccel=h264_d3d11va --enable-hwaccel=hevc_d3d11va
         --enable-hwaccel=h264_d3d11va2 --enable-hwaccel=hevc_d3d11va2
+        --enable-hwaccel=vp9_d3d11va --enable-hwaccel=av1_d3d11va
+        --enable-hwaccel=vp9_d3d11va2 --enable-hwaccel=av1_d3d11va2
         --enable-encoder=h264_amf --enable-encoder=hevc_amf --enable-encoder=av1_amf
     )
 else
     CONFIGURE_ARGS+=(
         --enable-vaapi
-        --enable-hwaccel=h264_vaapi --enable-hwaccel=hevc_vaapi
+        --enable-hwaccel=h264_vaapi --enable-hwaccel=hevc_vaapi --enable-hwaccel=mjpeg_vaapi
+        --enable-hwaccel=vp9_vaapi --enable-hwaccel=av1_vaapi
         --enable-encoder=h264_vaapi --enable-encoder=hevc_vaapi
         --enable-encoder=vp9_vaapi --enable-encoder=av1_vaapi
     )
@@ -300,19 +321,28 @@ fi
 
 grep -Eq '^#define CONFIG_CBS_H265 1$' config.h || die "FFmpeg configure did not enable the HEVC header parser"
 grep -Eq '^#define CONFIG_TRACE_HEADERS_BSF 1$' config_components.h || die "FFmpeg configure did not enable trace_headers"
+for component in MP4_MUXER LIBX264_ENCODER AAC_ENCODER MOV_DEMUXER H264_DECODER AAC_DECODER; do
+    grep -Eq "^#define CONFIG_${component} 1$" config_components.h || die "Video attachments require CONFIG_$component; check config.log"
+done
+log "Video attachments enabled: MP4 input/output, H.264 and AAC decoding, libx264 and AAC encoding"
+for component in LIBVPX_VP9_ENCODER LIBAOM_AV1_ENCODER VP9_DECODER LIBAOM_AV1_DECODER; do
+    grep -Eq "^#define CONFIG_${component} 1$" config_components.h || die "Low latency streaming requires CONFIG_$component; check config.log"
+done
+log "VP9 and AV1 encoders and software decoders enabled"
 grep -Eq '^#define CONFIG_MJPEG_ENCODER 1$' config_components.h || die "FFmpeg configure did not enable MJPEG encoder required for video previews"
 log "MJPEG encoder enabled for first-frame JPEG previews"
 grep -Eq '^#define CONFIG_MATROSKA_MUXER 1$' config_components.h || die "FFmpeg configure did not enable Matroska recording"
 log "Matroska muxer enabled for desktop video recording"
 if [ "$PLATFORM" = "windows" ]; then
-    grep -Eq '^#define CONFIG_H264_D3D11VA_HWACCEL 1$' config_components.h || die "H.264 D3D11VA implementation object unavailable"
-    grep -Eq '^#define CONFIG_HEVC_D3D11VA_HWACCEL 1$' config_components.h || die "HEVC D3D11VA implementation object unavailable"
-    grep -Eq '^#define CONFIG_H264_D3D11VA2_HWACCEL 1$' config_components.h || die "H.264 D3D11VA device decoder unavailable"
-    grep -Eq '^#define CONFIG_HEVC_D3D11VA2_HWACCEL 1$' config_components.h || die "HEVC D3D11VA device decoder unavailable"
+    ACCELERATORS=(D3D11VA D3D11VA2)
 else
-    grep -Eq '^#define CONFIG_H264_VAAPI_HWACCEL 1$' config_components.h || die "H.264 VAAPI decoder unavailable"
-    grep -Eq '^#define CONFIG_HEVC_VAAPI_HWACCEL 1$' config_components.h || die "HEVC VAAPI decoder unavailable"
+    ACCELERATORS=(VAAPI)
 fi
+for codec in H264 HEVC VP9 AV1; do
+    for accelerator in "${ACCELERATORS[@]}"; do
+        grep -Eq "^#define CONFIG_${codec}_${accelerator}_HWACCEL 1$" config_components.h || die "$codec $accelerator decoder unavailable"
+    done
+done
 
 if [ "$PLATFORM" = "windows" ]; then
     for encoder in CONFIG_H264_AMF_ENCODER CONFIG_HEVC_AMF_ENCODER; do

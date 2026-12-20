@@ -9,7 +9,7 @@ import android.os.Build
 import java.util.concurrent.locks.LockSupport
 
 /**
- * Один AudioRecord, 48 kHz, кадры 20 мс stereo (mono дублируется в два канала).
+ * Один AudioRecord, 48 kHz, кадры 20 мс stereo или 10 мс для LC3plus (mono дублируется в два канала).
  * Владелец закрывает reader перед сменой маршрута, вне accept/failed/confirmed callbacks.
  * NON_BLOCKING read позволяет остановиться и при отказе stop; отсутствие полного кадра ограничено deadline.
  * Публикуется только PCM выбранного, не silenced входа со свежим monotonic timestamp.
@@ -18,8 +18,10 @@ import java.util.concurrent.locks.LockSupport
 internal class AndroidMicrophoneCapture private constructor(
     private val record: AudioRecord, private val input: AudioDeviceInfo, private val generation: Long,
     private val accept: (MicrophoneCapture.Frame) -> Boolean, private val failed: (Exception) -> Unit,
-    private val confirmed: () -> Unit, private val nowNs: () -> Long
+    private val confirmed: () -> Unit, private val nowNs: () -> Long, private val raw: Boolean, private val renderRoute: Int,
+    private val lowLatency: Boolean
 ) : AutoCloseable {
+    class RawInputFailure(cause: Exception) : IllegalStateException("Capture without platform effects failed", cause)
     @Volatile private var running = true
     private val worker = Thread(::read, "media-microphone")
     private val closeLock = Any()
@@ -35,8 +37,10 @@ internal class AndroidMicrophoneCapture private constructor(
          */
         fun open(input: AudioDeviceInfo, voice: Boolean, stereo: Boolean, micSource: Int, generation: Long,
                  accept: (MicrophoneCapture.Frame) -> Boolean, failed: (Exception) -> Unit,
-                 confirmed: () -> Unit, nowNs: () -> Long = System::nanoTime): AndroidMicrophoneCapture {
-            val source = if (voice) MediaRecorder.AudioSource.VOICE_COMMUNICATION else when (micSource) {
+                 confirmed: () -> Unit, nowNs: () -> Long = System::nanoTime, softwareSource: Int? = null, renderRoute: Int = 0,
+                 lowLatency: Boolean = false): AndroidMicrophoneCapture {
+            val rawSource = if (input.type == AudioDeviceInfo.TYPE_BUILTIN_MIC) softwareSource else null
+            val legacySource = if (voice) MediaRecorder.AudioSource.VOICE_COMMUNICATION else when (micSource) {
                 1 -> MediaRecorder.AudioSource.MIC
                 2 -> MediaRecorder.AudioSource.UNPROCESSED
                 3 -> MediaRecorder.AudioSource.CAMCORDER
@@ -45,7 +49,9 @@ internal class AndroidMicrophoneCapture private constructor(
             val masks = if (stereo && !voice) intArrayOf(AudioFormat.CHANNEL_IN_STEREO, AudioFormat.CHANNEL_IN_MONO)
                 else intArrayOf(AudioFormat.CHANNEL_IN_MONO)
             var failure: Exception? = null
-            for (mask in masks) {
+            val sources = if (rawSource != null && legacySource != rawSource) intArrayOf(rawSource, legacySource)
+                else intArrayOf(legacySource)
+            for (source in sources) for (mask in masks) {
                 var record: AudioRecord? = null
                 try {
                     val min = AudioRecord.getMinBufferSize(48000, mask, AudioFormat.ENCODING_PCM_16BIT)
@@ -57,8 +63,9 @@ internal class AndroidMicrophoneCapture private constructor(
                     record.startRecording()
                     check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "AudioRecord did not start" }
                     LogManager.addLog("INFO", "media_audio", "capture opened generation=$generation input=${input.id}/${input.type} " +
-                        "name=${input.productName} source=$source channels=${record.channelCount} rate=48000")
-                    return AndroidMicrophoneCapture(record, input, generation, accept, failed, confirmed, nowNs).also { it.worker.start() }
+                        "name=${input.productName} source=$source channels=${record.channelCount} rate=48000 lowLatency=$lowLatency")
+                    return AndroidMicrophoneCapture(record, input, generation, accept, failed, confirmed, nowNs,
+                        rawSource != null && source == rawSource, renderRoute, lowLatency).also { it.worker.start() }
                 } catch (e: Exception) {
                     failure = e
                     LogManager.addLog("WARN", "media_audio", "capture open failed input=${input.id} mask=$mask: $e")
@@ -74,24 +81,30 @@ internal class AndroidMicrophoneCapture private constructor(
     }
 
     private fun read() {
+        var dsp: AndroidMicDsp.Input? = null
         try {
             val stamp = AudioTimestamp()
             val channels = record.channelCount
+            val block = if (lowLatency) 480 else 960
+            val pollNs = if (lowLatency) 2_000_000L else 5_000_000L
+            val processing = AndroidMicDsp.Input(channels, lowLatency).also { dsp = it }
             var total = 0L
             var validSince = 0L
             var ready = false
+            var dspConfirmed = false
             var lateSince = 0L
             var timestampMissingSince = 0L
             val startedNs = nowNs()
             val deadline = startedNs + 5_000_000_000L
             var reportedSignal = false
             var reportAtMs = 0L
+            var latencyReportNs = 0L
             var lastFrameNs = nowNs()
             try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) } catch (e: Exception) {
                 LogManager.addLog("WARN", "media_audio", "capture audio priority unavailable input=${input.id}: $e")
             }
             while (running) {
-                val pcm = ShortArray(960 * channels)
+                val pcm = ShortArray(block * channels)
                 var used = 0
                 val before = record.routedDevice?.id
                 while (running && used < pcm.size) {
@@ -105,13 +118,14 @@ internal class AndroidMicrophoneCapture private constructor(
                     check(count >= 0 && count <= pcm.size - used && count % channels == 0) {
                         "AudioRecord read=$count input=${input.id} remaining=${pcm.size - used} channels=$channels"
                     }
-                    if (count == 0) LockSupport.parkNanos(this, 5_000_000L) else used += count
+                    if (count == 0) LockSupport.parkNanos(this, pollNs) else used += count
                 }
                 if (!running) break
                 lastFrameNs = nowNs()
-                val first = total; total += 960
+                val first = total; total += block
                 val actual = record.routedDevice?.id
-                val silenced = Build.VERSION.SDK_INT >= 29 && record.activeRecordingConfiguration?.isClientSilenced == true
+                val config = if (Build.VERSION.SDK_INT >= 29) record.activeRecordingConfiguration else null
+                val silenced = config?.isClientSilenced == true
                 val valid = before == input.id && actual == input.id && !silenced
                 if (!valid) {
                     if (ready) error("Microphone route lost selected=${input.id} actual=$actual silenced=$silenced")
@@ -145,14 +159,34 @@ internal class AndroidMicrophoneCapture private constructor(
                     continue
                 }
                 timestampMissingSince = 0
-                val stereo = if (channels == 2) pcm else ShortArray(1920) { pcm[it / 2] }
-                val accepted = accept(MicrophoneCapture.Frame(stereo, time, first, generation = generation))
+                if (raw && !dspConfirmed) {
+                    if (config == null && !AndroidMicDsp.verifiedSource(record.audioSource, null) && elapsedMs < 500) continue
+                    check(AndroidMicDsp.verifiedSource(record.audioSource, config)) {
+                        "Android did not confirm a clean input: source=${record.audioSource} input=$actual " +
+                            "trackEffects=${if (Build.VERSION.SDK_INT >= 29) config?.effects?.map { it.name } else null} " +
+                            "clientEffects=${if (Build.VERSION.SDK_INT >= 29) config?.clientEffects?.map { it.name } else null}"
+                    }
+                    dspConfirmed = true
+                    LogManager.addLog("INFO", "aec", "raw media microphone source=${record.audioSource} input=$actual output=$renderRoute")
+                }
+                val captured = MicrophoneCapture.Frame(pcm, time, first, generation = generation, prepared = dspConfirmed)
+                val filtered = if (dspConfirmed) processing.process(captured, renderRoute) ?: continue else captured
+                val stereo = if (channels == 2) filtered.pcm else ShortArray(block * 2) { filtered.pcm[it / 2] }
+                val accepted = accept(filtered.copy(pcm = stereo))
                 if (!accepted) {
                     if (lateSince == 0L) lateSince = nowNs()
                     check(nowNs() - lateSince < 1_000_000_000L) { "Microphone PCM exceeds capture reserve input=${input.id}" }
                     continue
                 }
                 lateSince = 0
+                if (lowLatency && now >= latencyReportNs) {
+                    // При обработке с упреждением filtered относится к предыдущему блоку микрофона.
+                    val offered = nowNs()
+                    LogManager.addLog("DEBUG", "media_audio", "microphone latency generation=$generation frames=$block " +
+                        "adcToReadUs=${(lastFrameNs - time) / 1000} dspDelayUs=${(time - filtered.timeNs) / 1000} " +
+                        "readToOfferUs=${(offered - lastFrameNs) / 1000} adcToOfferUs=${(offered - filtered.timeNs) / 1000}")
+                    latencyReportNs = offered + 5_000_000_000L
+                }
                 if (!ready) {
                     ready = true
                     LogManager.addLog("INFO", "media_audio", "capture confirmed generation=$generation input=$actual timeNs=$time")
@@ -163,11 +197,11 @@ internal class AndroidMicrophoneCapture private constructor(
             if (running) {
                 running = false
                 LogManager.addLog("ERROR", "media_audio", "capture failed generation=$generation input=${input.id}: $e")
-                try { failed(e) } catch (callback: Exception) {
+                try { failed(if (raw) RawInputFailure(e) else e) } catch (callback: Exception) {
                     LogManager.addLog("ERROR", "media_audio", "capture failure callback threw input=${input.id}: $callback")
                 }
             }
-        }
+        } finally { dsp?.close() }
     }
 
     override fun close() {

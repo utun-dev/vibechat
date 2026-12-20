@@ -18,6 +18,7 @@
 #include "../../src/chat/chat_core.h"
 #include "../../src/chat/chat_event.h"
 #include "../../src/chat/chat_sync.h"
+#include "../../src/chat/group_policy.h"
 #include "../../src/chat/invite_build.h"
 #include "../../src/chat/invite_link.h"
 #include "../../src/stream/stream_priv.h"
@@ -25,6 +26,8 @@
 #include "../../src/routing_layer/nat_detection.h"
 #include "../../src/transport_layer/stun_nat.h"
 #include "../../src/routing_layer/route_ping.h"
+#include "../../src/routing_layer/etcp_router.h"
+#include "../../src/routing_layer/topo_group_connect.h"
 #include "../../src/routing_layer/topo_node_sqlite.h"
 #include "../../src/transport_layer/node_conn_direct.h"
 #include "../../src/transport_layer/etcp.h"
@@ -33,6 +36,7 @@
 #define LAB_STREAMS 4
 #define LAB_HISTOGRAM 60001
 #define LAB_PAYLOAD_HEADER 72
+#define LAB_ROUTE_SVC 0xf0
 
 struct lab_stream {
     struct STREAM_HANDLE *handle;
@@ -54,6 +58,8 @@ struct lab {
     unsigned nat_handle_count, nat_record_count;
     void *cpu_timer;
     uint64_t cpu_until_ns; // Ограниченный реальный вычислительный груз в uasync; метрики ядра не подменяются.
+    struct { uint64_t serial, ns; uint8_t src[32]; } probes[256]; // serial=0 сообщает о закрытии канала
+    unsigned probe_count;
     int errors;
 };
 static volatile sig_atomic_t stopping;
@@ -309,7 +315,8 @@ static void statistics(struct lab *lab, uint64_t id, int loads) {
                    selection.working_parts, selection.maximum_dependency);
             struct stream_local local;
             int path_separator = 0;
-            if (stream_local_get(lab->inst, &info.descriptor, &local) == STREAM_OK) {
+            int have_local = stream_local_get(lab->inst, &info.descriptor, &local) == STREAM_OK;
+            if (have_local) {
                 for (uint8_t sub = 0; sub < info.descriptor.n; sub++) {
                     uint64_t first, last;
                     struct stream_path path;
@@ -331,6 +338,19 @@ static void statistics(struct lab *lab, uint64_t id, int loads) {
                 }
             }
             printf("]");
+            /* Подписанная граница может прийти задолго до события END у потребителя. */
+            if (have_local && local.finished) printf(",\"signed_last\":%" PRIu64, local.last);
+            if (have_local && !stream->publisher && stream->started && !stream->ends &&
+                (!local.finished || (local.last != UINT64_MAX && stream->next <= local.last))) {
+                int missing = 0;
+                printf(",\"missing_at_next\":[");
+                for (uint8_t sub = 0; sub < info.descriptor.n; sub++) {
+                    const uint8_t *wire; size_t length; uint64_t actual;
+                    if (stream_buffer_read(local.buffer, stream->next, sub, &wire, &length, &actual) != STREAM_OK)
+                        printf("%s%u", missing++ ? "," : "", sub);
+                }
+                printf("]");
+            }
         }
         printf("}");
     }
@@ -468,6 +488,93 @@ static int nat_command(struct lab *lab, const char *json, const char *operation,
     reply(id, result); return 1;
 }
 
+/* Контрольная кодограмма проходит настоящий CHAT-канал роутера, включая открытие и повторы. */
+static void route_received(struct ETCP_CONN *conn, struct ll_entry *packet) {
+    struct lab *lab = active_lab;
+    uint64_t group = 0;
+    if (packet->len >= ROUTER_SVC_HDR_SIZE) memcpy(&group, packet->dgram + ROUTER_SVC_GROUP_OFF, sizeof(group));
+    int closed = packet->len == ROUTER_SVC_HDR_SIZE;
+    if (!conn || conn->instance != lab->inst || group != lab->group || (!closed && packet->len != ROUTER_SVC_HDR_SIZE + sizeof(uint64_t))
+        || lab->probe_count >= sizeof(lab->probes) / sizeof(*lab->probes)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "route probe invalid group=%" PRIu64 " bytes=%u pending=%u", group, packet->len, lab->probe_count);
+        lab->errors++;
+    } else {
+        unsigned i = lab->probe_count++;
+        lab->probes[i].ns = now_ns();
+        memcpy(lab->probes[i].src, packet->dgram + ROUTER_SVC_SRC_ED_OFF, 32);
+        if (closed) {
+            lab->probes[i].serial = 0;
+            DEBUG_INFO(DEBUG_CATEGORY_STREAM, "route probe channel closed peer=%s", sc_public_key_hex(lab->probes[i].src, (char[65]){0}));
+        } else {
+            memcpy(&lab->probes[i].serial, packet->dgram + ROUTER_SVC_HDR_SIZE, sizeof(uint64_t));
+            DEBUG_DEBUG(DEBUG_CATEGORY_STREAM, "route probe received serial=%" PRIu64, lab->probes[i].serial);
+        }
+    }
+    queue_dgram_free(packet);
+    queue_entry_free(packet);
+}
+
+/* Один проход uasync. Разделяем живой транспорт, READY группы, первый хоп сервиса и объявленный путь транзита. */
+static void route_state(struct lab *lab, uint64_t id) {
+    struct UTUN_INSTANCE *inst = lab->inst;
+    struct TOPO_GROUP *g = topo_groups_find(inst->topo_groups, lab->group);
+    printf("{\"id\":%" PRIu64 ",\"rc\":0,\"self\":\"%016" PRIx64 "\",\"ns\":%" PRIu64
+           ",\"loops\":%" PRIu64 ",\"path_errors\":%" PRIu64 ",\"short_misses\":%" PRIu64 ",\"unsafe_tx\":%" PRIu64
+           ",\"prevented\":%" PRIu64 ",\"detours\":%" PRIu64 ",\"recovery\":%d,\"errors\":%d,\"links\":[",
+           id, inst->node_id, now_ns(), inst->router_loop_drops, inst->router_path_errors, inst->router_short_misses,
+           inst->router_unsafe_tx, inst->router_loop_prevented, inst->router_loop_detours, g && g->recovery, lab->errors);
+    int count = 0;
+    for (struct ll_entry *e = inst->connections->head; e; e = e->next) {
+        struct ETCP_CONN *c = ((struct conn_queue_entry *)e->data)->conn;
+        if (c && c->links_up && !c->close_requested && c->state != 2 && c->peer_node_id)
+            printf("%s[\"%016" PRIx64 "\",%d]", count++ ? "," : "", c->peer_node_id, g && topo_group_connection_ready(g, c));
+    }
+    printf("],\"routes\":{");
+    count = 0;
+    for (struct ll_entry *e = g && g->nodes ? g->nodes->head : NULL; e; e = e->next) {
+        struct TOPO_GROUP_NODE *node = (struct TOPO_GROUP_NODE *)e;
+        if (node == g->local_node) continue;
+        const struct TOPO_NODEPATH *path = topo_node_best_path(node);
+        if (!path) continue;
+        struct ETCP_ROUTER_PATH first = etcp_router_get_path(inst, g->group_id, node->node_id, LAB_ROUTE_SVC);
+        printf("%s\"%016" PRIx64 "\":[\"%016" PRIx64 "\",\"%016" PRIx64 "\"", count++ ? "," : "",
+               node->node_id, first.next_hop_node_id, path->conn->peer_node_id);
+        for (int i = path->hop_count - 1; i >= 0; i--) printf(",\"%016" PRIx64 "\"", path->hops[i].id);
+        printf("]");
+    }
+    printf("},\"denied\":[");
+    count = 0;
+    for (struct ll_entry *e = g && g->nodes ? g->nodes->head : NULL; e; e = e->next) {
+        struct TOPO_GROUP_NODE *node = (struct TOPO_GROUP_NODE *)e;
+        if (node == g->local_node) continue;
+        if (!node->identity || !group_policy_member_key_allowed(inst, g->channel_id, node->identity->public_key, node->ed25519, 1)
+            || !topo_group_chat_key_allowed(inst, g->group_id, node->ed25519))
+            printf("%s\"%016" PRIx64 "\"", count++ ? "," : "", node->node_id);
+    }
+    printf("],\"alternatives\":{");
+    count = 0;
+    for (struct ll_entry *e = g && g->nodes ? g->nodes->head : NULL; e; e = e->next) {
+        struct TOPO_GROUP_NODE *node = (struct TOPO_GROUP_NODE *)e;
+        const struct TOPO_NODEPATH *best = topo_node_best_path(node);
+        if (!best || best->hop_count <= 1 || queue_entry_count(node->paths) < 2) continue;
+        printf("%s\"%016" PRIx64 "\":[", count++ ? "," : "", node->node_id);
+        int n = 0;
+        for (struct ll_entry *i = node->paths->head; i; i = i->next) {
+            const struct TOPO_NODEPATH *path = (const struct TOPO_NODEPATH *)i;
+            struct ETCP_CONN *via = path->conn;
+            if (path == best || !via || !via->links_up || via->close_requested) continue;
+            printf("%s[%u,\"%016" PRIx64 "\"]", n++ ? "," : "", path->hop_count, via->peer_node_id);
+        }
+        printf("]");
+    }
+    printf("},\"received\":[");
+    for (unsigned i = 0; i < lab->probe_count; i++)
+        printf("%s[%" PRIu64 ",%" PRIu64 ",\"%s\"]", i ? "," : "", lab->probes[i].serial, lab->probes[i].ns,
+               sc_public_key_hex(lab->probes[i].src, (char[65]){0}));
+    lab->probe_count = 0;
+    printf("]}\n");
+}
+
 static void command(struct lab *lab, const char *json) {
     uint64_t id = 0, value = 0;
     char operation[32];
@@ -475,6 +582,27 @@ static void command(struct lab *lab, const char *json) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "lab: invalid RPC"); reply(id, -1); return;
     }
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "lab: RPC id=%" PRIu64 " op=%s", id, operation);
+    if (!strcmp(operation, "route_init")) { reply(id, etcp_router_bind(lab->inst, LAB_ROUTE_SVC, route_received)); return; }
+    if (!strcmp(operation, "route_state")) { route_state(lab, id); return; }
+    if (!strcmp(operation, "route_connect") || !strcmp(operation, "route_probe")) {
+        struct TOPO_GROUP *g = topo_groups_find(lab->inst->topo_groups, lab->group);
+        uint8_t ed[32];
+        char hex[65];
+        if (!g || json_flat_get(json, "peer", hex, sizeof(hex)) || strlen(hex) != 64 || sc_hex_to_binary(hex, ed, 32)) {
+            DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "missing route group or invalid peer"); reply(id, -1); return;
+        }
+        if (!strcmp(operation, "route_connect")) { reply(id, topo_group_connect_node_once(g, ed)); return; }
+        if (number(json, "serial", &value) || !value) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "invalid probe serial"); reply(id, -1); return; }
+        struct ll_entry *packet = ll_alloc_lldgram(1 + sizeof(value));
+        if (!packet) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "probe allocation failed"); reply(id, -1); return; }
+        packet->dgram[0] = LAB_ROUTE_SVC;
+        memcpy(packet->dgram + 1, &value, sizeof(value));
+        packet->len = 1 + sizeof(value);
+        int rc = etcp_route_send_key(lab->inst, g->group_id, ed, packet, 0, 0);
+        if (rc) DEBUG_WARN(DEBUG_CATEGORY_STREAM, "route probe rejected serial=%" PRIu64 " peer=%s rc=%d", value, hex, rc);
+        reply(id, rc ? 2 : 0);
+        return;
+    }
     if (!strcmp(operation, "stats")) { number(json, "loads", &value); statistics(lab, id, value != 0); return; }
     if (!strcmp(operation, "quit")) { stopping = 1; reply(id, 0); return; }
     if (!strcmp(operation, "cpu")) {

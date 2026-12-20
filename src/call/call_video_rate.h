@@ -44,9 +44,11 @@ struct call_video_rate {
 
 /* Сбросить историю к now_us; NULL диагностируется и игнорируется. */
 void call_video_rate_init(struct call_video_rate *rate, uint64_t now_us);
+
 /* Атомарная настройка min:max в десятичных кбит/с, 300 <= min <= max <= 4000.
  * На ошибке выходные значения не меняются; результат 0/-1. */
 int call_video_rate_parse_range(const char *text, uint32_t *minimum_bps, uint32_t *maximum_bps);
+
 /* 0 — результат получен, -1 — недопустимый снимок (состояние и result не меняются).
  * target != applied — рекомендация, не подтверждение применения. Pending запрещает новую команду. */
 int call_video_rate_step(struct call_video_rate *rate, const struct call_video_rate_sample *sample,

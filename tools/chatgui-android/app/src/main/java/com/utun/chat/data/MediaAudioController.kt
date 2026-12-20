@@ -121,7 +121,7 @@ internal open class MediaAudioSession(private val io: ScheduledExecutorService =
     }
 
     /** Не открывает микрофон из UI. Вызывается реальным владельцем захвата с RECORD_AUDIO. */
-    fun subscribe(name: String): MicrophoneCapture.Subscription = synchronized(inputLock) {
+    fun subscribe(name: String, lowLatency: Boolean = false): MicrophoneCapture.Subscription = synchronized(inputLock) {
         check(!closed && !closing) {
             LogManager.addLog("ERROR", "media_audio", "capture rejected consumer=$name closing=$closing closed=$closed")
             "Media audio session closing/closed"
@@ -133,7 +133,7 @@ internal open class MediaAudioSession(private val io: ScheduledExecutorService =
             shared = MicrophoneCapture(device, { level, message -> LogManager.addLog(level, "media_audio", message) },
                 released = { refresh() }, changed = { refresh() })
         }
-        shared!!.subscribe(name)
+        shared!!.subscribe(name, lowLatency)
     }
 
     /** Регистрация завершается до play, удаление — до release. Не вызывается из main или io. */
@@ -316,9 +316,11 @@ internal open class MediaAudioSession(private val io: ScheduledExecutorService =
             val current = shared?.takeUnless { it.closed }
             current to bridge?.takeIf { current != null }
         }
-        // После подключения эфира сохраняем CAMCORDER до последней подписки, без разрыва оставшейся рации.
+        // После подключения эфира сохраняем stereo-профиль до последней подписки.
+        // CAMCORDER остаётся fallback, если вход без системных эффектов недоступен.
         if (capture == null || capture.names.contains("stream")) camcorderCapture = capture
         val publishing = capture != null && capture === camcorderCapture
+        val lowLatency = capture?.shortBlocks == true
         val stereo = publishing || app.configProvider.getRadioCaptureStereo()
         val wiredSink = devices.any { it.isSink && isWired(it.type) }
         val configuredSource = app.configProvider.getRadioMicSource()
@@ -355,7 +357,7 @@ internal open class MediaAudioSession(private val io: ScheduledExecutorService =
             MediaAudioProfile.WIRED -> router.wiredInputDevice() ?: router.builtinMicDevice()
             else -> router.btInputDevice()
         }
-        val key = listOf(owned, active, input?.id, output?.id, voice, stereo, micSource, capture)
+        val key = listOf(owned, active, input?.id, output?.id, voice, stereo, micSource, capture, lowLatency)
         mutable.value = mutable.value.copy(preferred = preferred, active = active, wiredAvailable = wired,
             bluetoothAvailable = bluetooth, inputName = if (capture == null) null else mutable.value.inputName,
             notice = when {
@@ -364,7 +366,7 @@ internal open class MediaAudioSession(private val io: ScheduledExecutorService =
                 else -> null
             })
         if (!force && key == routeKey) { confirm(); return }
-        invalidateAttempt()
+        invalidateAttempt(targetBridge, lowLatency)
         val epoch = generation
         inputReady = capture == null
         record?.close(); record = null
@@ -378,16 +380,26 @@ internal open class MediaAudioSession(private val io: ScheduledExecutorService =
         }
         LogManager.addLog("INFO", "media_audio", "apply generation=$epoch preferred=$preferred active=$active " +
             "input=${input?.id}/${input?.type} output=${output?.id}/${output?.type} voice=$voice voicePlayback=$voicePlayback " +
-            "stereo=$stereo users=${capture?.names} outputs=${outputs.size}")
+            "stereo=$stereo lowLatency=$lowLatency users=${capture?.names} outputs=${outputs.size}")
         wantedOutput = output
         wantedInputName = if (capture != null) input?.productName?.toString() else null
         routeAvailable = output != null && (active != MediaAudioProfile.BLUETOOTH || isBluetooth(output.type))
         for (track in outputs.keys) check(track.setPreferredDevice(output)) { "Output rejected session=${track.audioSessionId} device=${output?.id}" }
         if (capture != null && input != null) {
+            val useSoftwareSource = input.id !in rawUnavailable && (publishing || micSource == 0 || micSource == 2)
             record = AndroidMicrophoneCapture.open(input, voice, stereo, micSource, epoch,
                 accept = { frame -> targetBridge?.offer(frame) == true },
-                failed = { error -> enqueue { if (generation == epoch) recover(error) } },
-                confirmed = { enqueue { if (generation == epoch) { inputReady = true; confirm() } } })
+                failed = { error -> enqueue {
+                    if (generation == epoch) {
+                        if (error is AndroidMicrophoneCapture.RawInputFailure && rawUnavailable.add(input.id)) {
+                            LogManager.addLog("WARN", "aec", "raw input failed device=${input.id}; restoring system source: $error")
+                            try { reconcile(force = true) } catch (fallback: Exception) { recover(fallback) }
+                        } else recover(error)
+                    }
+                } },
+                confirmed = { enqueue { if (generation == epoch) { inputReady = true; confirm() } } },
+                softwareSource = if (useSoftwareSource) AndroidMicDsp.preferredSource(am) else null, renderRoute = output?.id ?: 0,
+                lowLatency = lowLatency)
         } else if (capture != null && active != MediaAudioProfile.BLUETOOTH) error("Selected microphone unavailable profile=$active")
         routeKey = key
         ensureTimeout()
@@ -423,11 +435,11 @@ internal open class MediaAudioSession(private val io: ScheduledExecutorService =
         LogManager.addLog("INFO", "media_audio", "profile loaded=$preferred")
     }
 
-    private fun invalidateAttempt() {
+    private fun invalidateAttempt(target: InputBridge? = synchronized(inputLock) { bridge }, lowLatency: Boolean? = null) {
         confirmationTimeout?.cancel(false); confirmationTimeout = null
         ++generation
         routeKey = null; inputReady = false; routeAvailable = false
-        synchronized(inputLock) { bridge }?.reset(generation)
+        target?.reset(generation, lowLatency)
     }
 
     private fun ensureTimeout() {
@@ -447,6 +459,8 @@ internal open class MediaAudioSession(private val io: ScheduledExecutorService =
         }, if (mutable.value.active == MediaAudioProfile.BLUETOOTH) 30 else 6, TimeUnit.SECONDS)
         confirmationTimeout = task
     }
+
+    private val rawUnavailable = mutableSetOf<Int>() // Media worker; built-in routes with failed UNPROCESSED readers.
 
     private fun releaseHardware() {
         var failure: Exception? = null
@@ -497,9 +511,13 @@ internal open class MediaAudioSession(private val io: ScheduledExecutorService =
         private var reportNs = 0L
         override val channels = 2
         override val inputId: Int? get() = null
-        fun reset(epoch: Long) = synchronized(lock) { timeline.reset(epoch) }
+        fun reset(epoch: Long, lowLatency: Boolean?) = synchronized(lock) {
+            if (lowLatency == null) timeline.reset(epoch) else timeline.reset(epoch, lowLatency)
+            lock.notifyAll()
+        }
         fun offer(frame: MicrophoneCapture.Frame): Boolean = synchronized(lock) {
             val accepted = timeline.offer(frame)
+            if (accepted) lock.notifyAll() // Полный блок можно отдать до истечения резерва.
             if (timeline.lateFrames / 50 != reportedLate / 50 || (timeline.lateFrames > 0 && reportedLate == 0L)) {
                 reportedLate = timeline.lateFrames
                 LogManager.addLog("WARN", "media_audio", "late microphone PCM blocks=$reportedLate generation=${timeline.generation}")
@@ -515,6 +533,7 @@ internal open class MediaAudioSession(private val io: ScheduledExecutorService =
                     if (now - reportNs >= 5_000_000_000L || (reportedMissing == 0L && timeline.missingFrames > 0)) {
                         val level = if (timeline.missingFrames > reportedMissing) "WARN" else "DEBUG"
                         LogManager.addLog(level, "media_audio", "PCM clock generation=${timeline.generation} " +
+                            "ageUs=${(now - frame.timeNs) / 1000} captured=${frame.hasCapture} " +
                             "jitterMaxUs=${timeline.timestampJitterMaxNs / 1000} jumps=${timeline.timestampJumps} ratePpm=${timeline.ratePpm} " +
                             "missingFrames=${timeline.missingFrames} silenceFrames=${timeline.silentFrames} lateBlocks=${timeline.lateFrames}")
                         reportedMissing = timeline.missingFrames; reportNs = now

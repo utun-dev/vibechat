@@ -15,6 +15,7 @@ struct connection_order {
 static inline unsigned connection_order_protocol(unsigned protocol) {
     return (protocol & 4) ? 4 : ((protocol & 2) ? 1 : 2);
 }
+
 static inline int connection_order_parse(const char* text, struct connection_order* out) {
     struct connection_order p = { {0, 0, 0}, 0, 0, 0 };
     unsigned seen = 0;

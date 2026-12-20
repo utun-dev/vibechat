@@ -1,3 +1,4 @@
+#include "chat_timing.h"
 #include "db_async.h"
 #include "u_async.h"
 #include "ll_queue.h"
@@ -22,6 +23,7 @@ struct db_job {
     uint64_t id;
     char name[48];
     int opening, completed, fatal;
+    uint64_t queued_us, dispatch_us, start_us, done_us, commit_us, cpu_us; /* Часы очереди и worker. Ноль при отключённой диагностике. */
     struct db_async_tx* tx;     /* Живёт до итогового callback; worker читает только неизменный id для лога. */
     enum tx_action tx_action; /* BEGIN/STEP/COMMIT/ROLLBACK; назначается до передачи worker. */
     int tx_ended;              /* Worker закрыл транзакцию, либо отказ произошёл до BEGIN. */
@@ -39,7 +41,17 @@ struct db_async_tx {
     int begun, finished;
     char name[48];
 };
+/* Только поток uasync. Редкие имена сверх лимита попадают в последнюю строку. */
+struct db_cost {
+    char name[48];
+    unsigned count, errors, peak;
+    unsigned long long wait, worst, wake, work, cpu, commit, post, callback;
+};
+
 struct db_async {
+    struct db_cost costs[48];
+    unsigned kinds;
+    uint64_t since_us;
     struct UASYNC* ua;
     struct ll_queue* queue;
     struct db_job* active;      /* Только uasync; остаётся до доставки done. */
@@ -55,6 +67,10 @@ struct db_async {
     db_async_work_fn check;
     void (*idle)(sqlite3* db);
     unsigned limit, pending;
+#ifdef UTUN_CHAT_PROFILE
+    uint64_t member_since, member_wait, member_sql, member_post; /* Суммы в мкс на потоке uasync. */
+    unsigned member_reads;
+#endif
     uint64_t next_id;
     int create, readonly, closing, failed, delivering, pumping, stopping, close_code, close_pending;
     struct db_async_result failure;
@@ -80,7 +96,9 @@ static void sql_error(struct db_job* j, sqlite3* db, int code, const char* stage
         (unsigned long long)j->id, j->name, stage, extended, detail, j->fatal);
 }
 static int execute(struct db_job* j, sqlite3* db, const char* query, const char* stage) {
+    uint64_t start = j->queued_us && !strcmp(query, "COMMIT") ? get_time_us() : 0;
     int rc = sqlite3_exec(db, query, NULL, NULL, NULL);
+    if (start) j->commit_us = get_time_us() - start;
     if (rc != SQLITE_OK) sql_error(j, db, rc, stage);
     return rc;
 }
@@ -255,10 +273,20 @@ static void* worker(void* arg) {
         if (d->stopping && !d->slot) break;
         struct db_job* j = d->slot; d->slot = NULL;
         pthread_mutex_unlock(&d->mutex);
+        uint64_t cpu = 0;
+        if (j->queued_us) {
+            j->start_us = get_time_us();
+            if (uasync_thread_cpu_ns(&cpu)) cpu = UINT64_MAX;
+        }
         if (j->opening) { if (open_database(j, &db)) j->fatal = 1; }
         else if (j->tx) run_transaction(j, db);
         else run_job(j, db);
         if (!j->opening && d->idle && sqlite3_get_autocommit(db)) d->idle(db);
+        if (j->queued_us) {
+            uint64_t end;
+            if (cpu != UINT64_MAX && !uasync_thread_cpu_ns(&end) && end >= cpu) j->cpu_us = (end - cpu) / 1000;
+            j->done_us = get_time_us();
+        }
         pthread_mutex_lock(&d->mutex);
         j->completed = 1;
         uasync_post_reserved(d->ua, j->completion);
@@ -279,6 +307,52 @@ static void* worker(void* arg) {
     return NULL;
 }
 
+static uint64_t profile_start(void) {
+#ifndef UTUN_CHAT_PROFILE
+    if (!debug_should_output(DEBUG_LEVEL_DEBUG, DEBUG_CATEGORY_DB_CHANGES)) return 0;
+#endif
+    return get_time_us();
+}
+
+/* wait — до передачи worker, wake — до пробуждения. post заканчивается при входе в finish.
+ * Время SQL включает COMMIT и ожидание CPU. Суммы wait разных заявок перекрываются. */
+static void profile_flush(struct db_async* d, uint64_t now) {
+    for (unsigned i = 0; i < d->kinds; i++) {
+        struct db_cost* c = d->costs + i;
+        DEBUG_DEBUG(DEBUG_CATEGORY_DB_CHANGES,
+            "DB window t=%llu span_us=%llu job=%s n=%u errors=%u peak=%u wait_us=%llu max_wait_us=%llu wake_us=%llu "
+            "work_us=%llu cpu_us=%llu commit_us=%llu post_us=%llu callback_us=%llu",
+            (unsigned long long)now, (unsigned long long)(now - d->since_us), c->name, c->count, c->errors, c->peak,
+            c->wait, c->worst, c->wake, c->work, c->cpu, c->commit, c->post, c->callback);
+    }
+    d->kinds = 0;
+}
+
+static struct db_cost* profile_record(struct db_job* j, uint64_t now) {
+    struct db_async* d = j->owner;
+    unsigned i = 0, last = sizeof(d->costs) / sizeof(*d->costs) - 1;
+    if (!d->kinds) d->since_us = j->dispatch_us;
+    while (i < d->kinds && i < last && strcmp(d->costs[i].name, j->name)) i++;
+    struct db_cost* c = d->costs + i;
+    if (i == d->kinds) {
+        d->kinds++;
+        memset(c, 0, sizeof(*c));
+        snprintf(c->name, sizeof(c->name), "%s", i == last ? "other" : j->name);
+    }
+    uint64_t wait = j->dispatch_us - j->queued_us;
+    c->count++;
+    if (j->result.status) c->errors++;
+    if (d->pending > c->peak) c->peak = d->pending;
+    if (wait > c->worst) c->worst = wait;
+    c->wait += wait;
+    c->wake += j->start_us - j->dispatch_us;
+    c->work += j->done_us - j->start_us;
+    c->cpu += j->cpu_us;
+    c->commit += j->commit_us;
+    c->post += now - j->done_us;
+    return c;
+}
+
 static struct db_job* reserve(db_async_done_fn done, void* data, const char* name) {
     struct db_job* j = (struct db_job*)queue_entry_new(sizeof(*j) - sizeof(j->entry));
     if (j) { memset((char*)j + sizeof(j->entry), 0, sizeof(*j) - sizeof(j->entry)); j->completion = u_calloc(1, sizeof(*j->completion)); }
@@ -286,12 +360,15 @@ static struct db_job* reserve(db_async_done_fn done, void* data, const char* nam
         if (j) queue_entry_free(&j->entry);
         DEBUG_ERROR(DEBUG_CATEGORY_SYS, "db_async request/completion allocation failed name=%s", name); return NULL;
     }
+    j->queued_us = profile_start();
     j->done = done; j->data = data; snprintf(j->name, sizeof(j->name), "%s", name);
     j->completion->callback = completed; j->completion->arg = j; return j;
 }
 
 static void finish(struct db_job* j) {
     struct db_async* d = j->owner;
+    uint64_t entered = j->done_us ? get_time_us() : 0;
+    struct db_cost* cost = entered && debug_should_output(DEBUG_LEVEL_DEBUG, DEBUG_CATEGORY_DB_CHANGES) ? profile_record(j, entered) : NULL;
     if (d->active == j) d->active = NULL;
     if (j->fatal) { d->failed = 1; d->failure = j->result; }
     db_async_done_fn done = j->done; db_async_cleanup_fn cleanup = j->cleanup;
@@ -313,6 +390,26 @@ static void finish(struct db_job* j) {
             }
         }
     } else d->pending--;
+#ifdef UTUN_CHAT_PROFILE
+    uint64_t now = get_time_us();
+    if (j->done_us && !strcmp(j->name, "member-display")) {
+        if (!d->member_reads) d->member_since = j->queued_us;
+        d->member_reads++;
+        d->member_wait += j->start_us - j->queued_us;
+        d->member_sql += j->done_us - j->start_us;
+        d->member_post += now - j->done_us;
+        if (now - d->member_since >= 1000000) {
+            CHAT_PROFILE(DEBUG_CATEGORY_SYS, "members_db n=%u span=%llu wait=%llu sql=%llu post=%llu", d->member_reads,
+                (unsigned long long)(now - d->member_since), (unsigned long long)d->member_wait,
+                (unsigned long long)d->member_sql, (unsigned long long)d->member_post);
+            d->member_reads = 0;
+            d->member_wait = d->member_sql = d->member_post = 0;
+        }
+    } else if (j->done_us && (now - j->queued_us >= 5000 || strstr(j->name, "message") || strstr(j->name, "download")))
+        CHAT_PROFILE(DEBUG_CATEGORY_SYS, "db wait=%llu sql=%llu commit=%llu post=%llu pending=%u job=%s",
+            (unsigned long long)(j->start_us - j->queued_us), (unsigned long long)(j->done_us - j->start_us),
+            (unsigned long long)j->commit_us, (unsigned long long)(now - j->done_us), d->pending, j->name);
+#endif
     DEBUG_DEBUG(DEBUG_CATEGORY_SYS, "db_async finished job=%llu name=%s status=%d sqlite=%d pending=%u",
         (unsigned long long)j->id, j->name, result.status, result.sqlite_code, d->pending);
     u_free(j->completion); queue_entry_free(&j->entry);
@@ -330,6 +427,11 @@ static void finish(struct db_job* j) {
         tx->done(tx->data, &result);
         if (tx->control) { u_free(tx->control->completion); queue_entry_free(&tx->control->entry); }
         u_free(tx);
+    }
+    if (cost) {
+        uint64_t end = get_time_us();
+        cost->callback += end - entered;
+        if (end - d->since_us >= 5000000 || (d->closing && !d->pending)) profile_flush(d, end);
     }
     d->delivering--;
     pump(d);
@@ -356,6 +458,7 @@ static void pump(struct db_async* d) {
             }
             j = tx->step;
             if (!j && tx->ending) {
+                tx->control->queued_us = profile_start(); /* control зарезервирован ещё до BEGIN. */
                 j = tx->control; j->tx_action = tx->ending; j->mode = tx->mode; j->id = ++d->next_id;
                 if (tx->ending == TX_ABORT) j->result = tx->failure;
                 snprintf(j->name, sizeof(j->name), "%.32s/%s", tx->name, tx->ending == TX_COMMIT ? "commit" : "rollback");
@@ -400,6 +503,7 @@ static void pump(struct db_async* d) {
         }
         DEBUG_DEBUG(DEBUG_CATEGORY_SYS, "db_async dispatch job=%llu name=%s mode=%d pending=%u",
             (unsigned long long)j->id, j->name, j->mode, d->pending);
+        if (j->queued_us) j->dispatch_us = get_time_us();
         pthread_mutex_lock(&d->mutex); d->slot = j; pthread_cond_signal(&d->condition); pthread_mutex_unlock(&d->mutex);
         break;
     }
@@ -613,6 +717,7 @@ static void closed(void* arg) {
         result_set(&result, DB_ASYNC_SQL, d->close_code, sqlite3_errstr(d->close_code));
         DEBUG_ERROR(DEBUG_CATEGORY_SYS, "db_async asynchronous close failed file=%s rc=%d", d->filename, d->close_code);
     } else DEBUG_INFO(DEBUG_CATEGORY_SYS, "db_async asynchronously closed file=%s jobs=%llu", d->filename, (unsigned long long)d->next_id);
+    if (d->kinds) profile_flush(d, get_time_us());
     queue_free(d->queue); u_free(d->filename); u_free(d);
     done(data, &result);
 }
@@ -650,5 +755,6 @@ int db_async_destroy(struct db_async* d) {
     int close_code = d->close_code;
     DEBUG_INFO(DEBUG_CATEGORY_SYS, "db_async closed file=%s jobs=%llu close_rc=%d", d->filename,
         (unsigned long long)d->next_id, close_code);
+    if (d->kinds) profile_flush(d, get_time_us());
     queue_free(d->queue); u_free(d->filename); u_free(d->close_reserved); u_free(d); return close_code;
 }

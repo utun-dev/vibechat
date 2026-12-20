@@ -46,6 +46,7 @@ public:
         }
 #endif
     }
+
     ~CallVideoWake() {
 #ifdef _WIN32
         if (timer) CloseHandle(timer);
@@ -54,6 +55,7 @@ public:
         for (int fd : pipefd) if (fd >= 0) close(fd);
 #endif
     }
+
     bool valid() const {
 #ifdef _WIN32
         return event && (!timerRequired || timer);
@@ -61,6 +63,7 @@ public:
         return pipefd[0] >= 0 && pipefd[0] < FD_SETSIZE;
 #endif
     }
+
     unsigned takeError() { return error.exchange(0); }
 #ifdef _WIN32
     HANDLE nativeHandle() const { return event; }
@@ -74,7 +77,9 @@ public:
         if (read(pipefd[0], bytes, sizeof(bytes)) < 0 && errno != EAGAIN) error.store(errno);
 #endif
     }
+
     uint64_t ticket() const { return serial.load(std::memory_order_acquire); }
+
     void notify() {
         serial.fetch_add(1, std::memory_order_release);
 #ifdef _WIN32
@@ -86,6 +91,7 @@ public:
         }
 #endif
     }
+
     void wait(int64_t deadline, uint64_t expected) {
         const int64_t remaining = deadline - call_video_playout_now_us();
         if (remaining <= 0 || ticket() != expected) return;

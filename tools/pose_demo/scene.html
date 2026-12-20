@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Пара в 3D</title>
+<style>
+:root {color-scheme:dark;--bg:#0e1218;--panel:#161c25;--ink:#eef3f8;--sub:#a4b1c2;--line:#2c3542;--accent:#69e3cb;--b:#ffa768}
+* {box-sizing:border-box}
+body {margin:0;color:var(--ink);background:var(--bg);font:14px/1.45 system-ui,sans-serif}
+main {max-width:1800px;margin:auto;padding:0 clamp(12px,2.4vw,48px) 20px}
+header,.row,nav,.controls,.group,.stats>div {display:flex;align-items:center;gap:12px}
+header {min-height:76px;justify-content:space-between}
+h1,h2,p {margin:0}
+h1 {display:flex;align-items:center;gap:12px;font-size:21px;font-weight:650;letter-spacing:-.6px}
+h1 svg {width:32px;height:32px;color:var(--accent)}
+h2 {font-size:15px;font-weight:590}
+button,select {font:inherit;color:inherit;background:transparent;border:0;border-radius:8px;cursor:pointer}
+button {display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 13px;white-space:nowrap;transition:background .12s}
+button:hover,select:hover {background:#ffffff10;color:white}
+button:focus-visible,select:focus-visible,input:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+button:active {transform:translateY(1px)}
+button[aria-pressed=true] {background:#303c4a;color:white}
+[hidden] {display:none!important}
+svg {fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;width:20px;height:20px;vertical-align:middle}
+.symbols {position:absolute;width:0;height:0;overflow:hidden}
+nav,.group {color:var(--sub);padding:4px;gap:2px;background:#111720ee;border:1px solid var(--line);border-radius:11px}
+nav {background:var(--panel)}
+nav button {padding:7px 18px;font-weight:540}
+.group button {font-size:13px;font-weight:510;padding:6px 12px}
+.icon {padding:9px;color:#c4cfda}
+.workspace {display:grid;grid-template-columns:minmax(0,1.93fr) minmax(345px,1fr);gap:16px;min-height:470px}
+.stage,aside,.controls {border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--panel)}
+.stage {position:relative;background:radial-gradient(ellipse at 50% 40%,#202c39 0,#151d28 65%,#131a23 100%);height:clamp(500px,calc(100dvh - 220px),1120px)}
+.stage:fullscreen {width:100%;height:100%;border-radius:0}
+#orbit {display:block;width:100%;height:100%;touch-action:none;cursor:grab;outline-offset:-3px}
+#orbit:active {cursor:grabbing}
+.toolbar {position:absolute;top:16px;left:16px;right:16px;display:flex;justify-content:space-between;align-items:flex-start;pointer-events:none}
+.toolbar>* {pointer-events:auto}
+.tools {display:flex;gap:5px}
+.tools .icon,.zoom {background:#111720dc;border:1px solid var(--line)}
+.tools .icon[aria-pressed=true] {color:var(--accent)}
+.zoom {display:flex;position:absolute;bottom:16px;right:16px;border-radius:10px;align-items:center}
+.zoom span {text-align:center;min-width:49px;color:var(--sub);font-variant-numeric:tabular-nums;font-size:12px}
+.tip {position:absolute;bottom:25px;left:50%;transform:translateX(-50%);pointer-events:none;font-size:13px;color:var(--sub);white-space:nowrap}
+#noPose {position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);padding:10px 16px;border-radius:9px;background:#10171ed9;pointer-events:none}
+aside {display:flex;flex-direction:column;min-width:0}
+.row {justify-content:space-between;gap:10px}
+.pad {padding:0 20px}
+.source {height:55px;flex-shrink:0;gap:6px}
+.source h2 {margin-right:auto}
+#project {padding:6px 10px;color:var(--sub);font-size:13px;border:1px solid #364252}
+#project[aria-pressed=true] {background:#335752;color:#adf8e9}
+.video {position:relative;display:grid;place-items:center;min-height:160px;flex:1;background:#080b0f}
+video,#overlay {position:absolute;width:100%;height:100%;object-fit:contain;inset:0}
+#overlay {pointer-events:none}
+#camera {position:absolute;bottom:9px;right:9px}
+#camera button,#views button {font-variant-numeric:tabular-nums;padding:5px 11px}
+.options {flex-wrap:wrap}
+#views button {padding:5px 9px}
+#camera button[aria-pressed=true],#views button[aria-pressed=true] {background:#335752;color:#adf8e9}
+.info {padding:17px 20px 19px;display:flex;flex-direction:column;gap:14px}
+.legend {display:flex;align-items:center;gap:18px;font-size:14px;font-weight:550}
+.dot {display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--accent);margin-right:7px}
+.legend span+span .dot {background:var(--b)}
+#center {font-size:12px;color:var(--sub);text-align:right}
+.rule {height:1px;background:var(--line)}
+.stats {display:flex;flex-direction:column;gap:8px;color:#bac6d4;font-size:13px}
+.stats>div {gap:9px}
+.stats strong {color:#ebf0f5;font-weight:560;font-variant-numeric:tabular-nums;margin-left:auto}
+.swatch {height:8px;width:8px;margin:0 2px;background:#d7e2ee;border-radius:50%}
+.outline {background:transparent;border:1.5px solid #d7e2ee}
+.dash {background:transparent;height:0;border-top:2px dashed #a3aebb;border-radius:0;width:12px;margin:0}
+.note {color:var(--sub);font-size:13px}
+.controls {margin-top:16px;gap:12px;min-height:77px;padding:14px 18px}
+.transport {display:flex;gap:6px}
+#play {background:var(--accent);color:#08231e;border-radius:50%;width:41px;height:41px}
+#play:hover {background:#9dfbe7}
+.time {color:var(--sub);font-variant-numeric:tabular-nums;white-space:nowrap;font-size:13px;min-width:113px;text-align:center}
+#now {color:white}
+#seek {--p:0%;flex:1;min-width:80px;height:5px;cursor:pointer;border:0;margin:13px 5px;appearance:none;border-radius:10px;
+ background:linear-gradient(to right,var(--accent) var(--p),#3b4655 var(--p))}
+#seek::-webkit-slider-thumb {appearance:none;height:14px;width:14px;border:0;border-radius:50%;background:var(--accent)}
+#seek::-moz-range-thumb {height:14px;width:14px;border:0;border-radius:50%;background:var(--accent)}
+select {padding:7px 9px;border:1px solid #364252;background:var(--panel);font-size:13px}
+#marks {max-width:180px}
+footer {padding:12px 2px 0;color:#8996a9;font-size:12px}
+#notice {position:fixed;inset:auto 10% 12%;padding:14px;z-index:5;background:#4b2224;color:white;border:1px solid #9a5c5e;border-radius:10px}
+@media(min-width:1000px) and (min-height:860px) {
+  .info {gap:18px;padding:22px 24px}
+  .stats {gap:13px;font-size:14px}
+}
+@media(max-width:1110px) {
+  .tip {display:none}
+  .workspace {grid-template-columns:minmax(0,1.65fr) minmax(330px,1fr)}
+  .toolbar {top:10px;left:10px;right:10px}
+  .group button {padding:6px 9px}
+  .controls {gap:6px;padding:11px}
+}
+@media(max-width:875px) {
+  main {padding:0 10px 14px}
+  header {min-height:62px}
+  .workspace {grid-template-columns:1fr;gap:10px}
+  .stage {height:clamp(410px,56dvh,670px)}
+  aside {display:grid;grid-template-columns:1fr 1fr}
+  .source {height:46px}
+  .video {grid-column:1;min-height:164px}
+  .info {grid-column:2;grid-row:1/3;gap:11px;padding:15px}
+  .controls {margin-top:10px;flex-wrap:wrap}
+  #marks {max-width:138px}
+  footer {font-size:11px}
+}
+@media(max-width:620px) {
+  h1 {font-size:17px;gap:6px}
+  h1 svg {width:24px}
+  nav button {font-size:12px;padding:6px 8px}
+  .stage {height:clamp(370px,54dvh,540px)}
+  .toolbar {left:6px;right:6px;top:7px}
+  .group {padding:3px}
+  .group button {font-size:11.5px;padding:6px 6px}
+  .tools {gap:3px}
+  .tools .icon {padding:7px}
+  .tools svg {width:16px;height:16px}
+  .zoom {right:10px;bottom:10px}
+  .zoom .icon {padding:6px}
+  aside {display:flex}
+  .video {min-height:0;aspect-ratio:16/9;flex:auto;width:100%}
+  .info {padding:14px}
+  .stats {gap:6px}
+  .source {height:44px;padding:0 14px}
+  .controls {padding:8px 10px 12px;justify-content:space-between;gap:5px}
+  #seek {order:-1;flex:0 0 calc(100% - 10px)}
+  .transport {gap:1px}
+  .transport .icon {padding:6px}
+  #play {width:36px;height:36px}
+  #marks {max-width:100%;flex:1}
+  .time {font-size:12px;min-width:95px}
+  .workspace {display:contents}
+  main {display:flex;flex-direction:column}
+  aside {order:3;margin-top:10px}
+  .controls {order:2}
+  footer {order:4;flex-direction:column;align-items:flex-start!important}
+  footer>span:first-child {display:none}
+}
+</style>
+</head>
+<body>
+<svg class="symbols" aria-hidden="true">
+<defs>
+<symbol id="i-rotate" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2.5 7M3 4v7h7"/></symbol>
+<symbol id="i-grid" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM9 4v16m6 0V4M3 12h18"/></symbol>
+<symbol id="i-full" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4v16l13-8Z" fill="currentColor"/></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14m8-14v14"/></symbol>
+<symbol id="i-back" viewBox="0 0 24 24"><path d="M5 5v14m14 0L9 12l10-7z"/></symbol>
+<symbol id="i-step" viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7z"/></symbol>
+<symbol id="i-sound" viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4zM16 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12"/></symbol>
+<symbol id="i-mute" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zm13 1 5 5m-5 0 5-5"/></symbol>
+<symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14m-7-7v14"/></symbol>
+</defs>
+</svg>
+<main>
+<header>
+<h1><svg viewBox="0 0 32 32"><path d="m16 2 13 7.5v13L16 30 3 22.5v-13Z M3 9.5 16 17l13-7.5M16 17v13"/><circle cx="16" cy="17" r="3" fill="currentColor"/></svg>Пара в 3D</h1>
+<nav id="clips" aria-label="Записи"></nav>
+</header>
+<div class="workspace">
+<section class="stage" id="stage" aria-label="Вращаемая сцена">
+<canvas id="orbit" tabindex="0" aria-label="Вращайте сцену мышью или пальцем, масштаб меняется колесом или щипком"></canvas>
+<div class="toolbar">
+<div class="group" id="poses" aria-label="Ракурс">
+<button data-pose="0" title="Объёмный вид (R)">Объём</button>
+<button data-pose="1" title="Спереди (1)">Спереди</button>
+<button data-pose="2" title="Сбоку (2)">Сбоку</button>
+<button data-pose="3" title="Сверху (3)">Сверху</button>
+</div>
+<div class="tools">
+<button id="grid" class="icon" title="Сетка и оси (G)" aria-label="Сетка и оси" aria-pressed="true"><svg><use href="#i-grid"/></svg></button>
+<button id="full" class="icon" title="На весь экран (F)" aria-label="На весь экран"><svg><use href="#i-full"/></svg></button>
+</div></div>
+<span id="noPose" hidden>Пара не найдена</span>
+<div class="zoom">
+<button id="minus" class="icon" aria-label="Отдалить"><svg><use href="#i-minus"/></svg></button>
+<button id="reset" title="Сбросить вид (R)" class="icon"><span id="scale">100%</span></button>
+<button id="plus" class="icon" aria-label="Приблизить"><svg><use href="#i-plus"/></svg></button>
+</div>
+<p class="tip">Вращайте мышью · Масштаб колесом</p>
+</section>
+<aside>
+<div class="row pad source"><h2>Исходное видео</h2>
+<button id="project" aria-pressed="false" title="Показать проекцию 3D на видео (V)">Проекция</button>
+<button class="icon" id="audio" aria-label="Звук" title="Звук"><svg><use href="#i-mute"/></svg></button>
+</div>
+<div class="video">
+<video id="video" muted playsinline preload="auto"></video>
+<canvas id="overlay" hidden aria-hidden="true"></canvas>
+<div id="camera" class="group" aria-label="Показать камеру"></div>
+</div>
+<div class="info">
+<div class="row"><div class="legend"><span><i class="dot"></i>A</span><span><i class="dot"></i>B</span></div>
+<span id="center"></span></div>
+<div class="rule"></div>
+<div class="row options"><h2 id="mode">Одна камера</h2><div class="group" id="views" aria-label="Число камер для расчёта"></div></div>
+<div class="stats">
+<div><i class="swatch"></i>По нескольким камерам<strong id="tri">0</strong></div>
+<div><i class="swatch outline"></i>По одной камере<strong id="mono">0</strong></div>
+<div><i class="swatch dash"></i>Короткий прогноз<strong id="pred">0</strong></div>
+</div>
+<p class="note" id="note"></p>
+</div>
+</aside>
+</div>
+<section class="controls" aria-label="Управление воспроизведением">
+<div class="transport">
+<button id="prev" class="icon" aria-label="Кадр назад" title="Кадр назад (←)"><svg><use href="#i-back"/></svg></button>
+<button id="play" aria-label="Воспроизвести" title="Пуск или пауза (пробел)"><svg><use href="#i-play"/></svg></button>
+<button id="next" class="icon" aria-label="Кадр вперёд" title="Кадр вперёд (→)"><svg><use href="#i-step"/></svg></button>
+</div>
+<span class="time"><span id="now">0:00.00</span> / <span id="end">0:00</span></span>
+<input id="seek" type="range" min="0" value="0" step="1" aria-label="Кадр сцены">
+<select id="marks" aria-label="Перейти к моменту"></select>
+<select id="speed" aria-label="Скорость воспроизведения">
+<option value="0.25">0,25×</option><option value="0.5">0,5×</option><option value="0.75">0,75×</option>
+<option value="1" selected>1×</option><option value="1.5">1,5×</option><option value="2">2×</option>
+</select>
+</section>
+<footer class="row"><span>Пробел — пауза · ← → — по кадрам · 1 2 3 — ракурс · R — сброс</span><span id="credit"></span></footer>
+</main>
+<div role="alert" id="notice" hidden></div>
+<script id="data" type="application/json">__POSE_DATA__</script>
+<script>
+__SCENE_JS__
+</script>
+</body>
+</html>

@@ -124,13 +124,22 @@ int __wrap_etcp_route_send_key(struct UTUN_INSTANCE* inst, uint64_t group, const
 int __wrap_etcp_route_send(struct UTUN_INSTANCE* inst, uint64_t group, uint64_t node, struct ll_entry* entry, int force, int mode) {
     assert(pthread_equal(loop_thread, pthread_self()) && group == 7 && force && mode == ROUTER_FLAG_SIGNED);
     assert(__atomic_load_n(&commits, __ATOMIC_SEQ_CST));
-    size_t offset = entry->dgram[0] == ETCP_RT_ID_DM ? 2 : 2 + MB_RECIPIENT_SIZE;
+    int offer = entry->dgram[0] == ETCP_RT_ID_DM_MAILBOX && entry->dgram[1] == MB_OFFER;
+    size_t offset = entry->dgram[0] == ETCP_RT_ID_DM || offer ? 2 : 2 + MB_RECIPIENT_SIZE;
     if (offset > 2) assert(!memcmp(entry->dgram + 2, peer_ed, MB_RECIPIENT_SIZE));
     uint64_t seq; memcpy(&seq, entry->dgram + offset + 8, 8);
-    assert(seq && seq <= PACKETS && entry->len == offset + packets[seq - 1].size);
-    assert(!memcmp(entry->dgram + offset, packets[seq - 1].body, packets[seq - 1].size));
-    if (entry->dgram[0] == ETCP_RT_ID_DM) { assert(node == peer); sent++; }
-    else { assert(node == 99); if (entry->dgram[1] == MB_PUT) put_count++; else { assert(entry->dgram[1] == MB_MEDIA_REQUEST); stores++; } }
+    assert(seq && seq <= PACKETS);
+    if (offer) {
+        uint8_t hash[32]; SHA256(packets[seq - 1].body, packets[seq - 1].size, hash);
+        assert(node == 99 && entry->len == 2 + MB_STORED_SIZE && !memcmp(entry->dgram + 2, packets[seq - 1].body, 16));
+        assert(!memcmp(entry->dgram + 2 + MB_STORED_RECIPIENT_OFF, peer_ed, 32));
+        assert(!memcmp(entry->dgram + 2 + MB_STORED_HASH_OFF, hash, 32)); put_count++;
+    } else {
+        assert(entry->len == offset + packets[seq - 1].size);
+        assert(!memcmp(entry->dgram + offset, packets[seq - 1].body, packets[seq - 1].size));
+        if (entry->dgram[0] == ETCP_RT_ID_DM) { assert(node == peer); sent++; }
+        else { assert(node == 99 && entry->dgram[1] == MB_MEDIA_REQUEST); stores++; }
+    }
     queue_dgram_free(entry); queue_entry_free(entry);
     if (stop_send == 1) { stop_send = 0; dm_core_destroy(inst); }
     else if (stop_send == 2) { stop_send = 0; dm_mailbox_destroy(inst); }

@@ -11,11 +11,14 @@
 #include <QCoreApplication>
 
 inline QRectF kanbanBubble(const QRectF& slot) { return slot.adjusted(6, 6, -6, -6); }
+
 inline QPainterPath kanbanRounded(const QRectF& rect, qreal radius = 6) {
     QPainterPath path; path.addRoundedRect(rect, radius, radius); return path;
 }
+
 // Половины двух контуров по 1px плюс свободный зазор 3px между ними.
 inline QPainterPath kanbanSelection(const QRectF& bubble) { return kanbanRounded(bubble.adjusted(-5, -5, 5, 5), 11); }
+
 // Фон пузыря: 90% обычного фона темы и 10% цвета контура.
 inline QColor kanbanFill(const QPalette& palette, const QColor& color) {
     QColor base = palette.alternateBase().color(), tint = color.isValid() ? color : palette.mid().color();
@@ -27,6 +30,7 @@ inline KanbanDash kanbanDash(const QPainterPath& path) {
     qreal length = path.length(); int repeats = qMax(1, qRound(length / 14.0));
     return {repeats, (length - repeats * 8.0) / repeats};
 }
+
 inline void kanbanDrawDash(QPainter& painter, const QPainterPath& path, const QColor& color) {
     QPen pen(color, 2); pen.setCapStyle(Qt::FlatCap);
     KanbanDash dash = kanbanDash(path);
@@ -35,14 +39,17 @@ inline void kanbanDrawDash(QPainter& painter, const QPainterPath& path, const QC
     }
     painter.setPen(pen); painter.setBrush(Qt::NoBrush); painter.drawPath(path);
 }
+
 inline void kanbanTextDocument(QTextDocument& doc, const QString& text, const QFont& font, qreal width) {
     doc.setDefaultFont(font); doc.setDocumentMargin(0); doc.setPlainText(text);
     QTextOption option; option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere); doc.setDefaultTextOption(option);
     doc.setTextWidth(qMax(1.0, width));
 }
+
 inline int kanbanTextHeight(const QString& text, const QFont& font, qreal width) {
     QTextDocument doc; kanbanTextDocument(doc, text, font, width); return qCeil(doc.size().height());
 }
+
 inline void kanbanDrawText(QPainter& painter, const QString& text, const QFont& font, const QPalette& palette, const QRectF& rect) {
     QTextDocument doc; kanbanTextDocument(doc, text, font, rect.width());
     QAbstractTextDocumentLayout::PaintContext context; context.palette = palette;
@@ -63,5 +70,6 @@ inline QString kanbanDueText(qint64 due, qint64 now) {
     }
     return delta < 0 ? QStringLiteral("−") + text : text;
 }
+
 // Место под нижнюю строку и зазор до основного текста.
 inline int kanbanFooterHeight(const QFont& font) { return qMax(22, QFontMetrics(font).height()) + 6; }

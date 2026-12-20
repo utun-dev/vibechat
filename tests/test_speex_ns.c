@@ -98,10 +98,33 @@ static void recording(int channels, int frames) {
     speex_ns_destroy(ns); speex_ns_destroy(reference);
 }
 
+static void camera_packets(int rate, int channels) {
+    const int frame = rate / 100 * channels, total = frame * 6;
+    struct speex_ns* ns = speex_ns_create_pcm(rate, channels, rate / 100, SPEEX_NS_LIVE_DB);
+    struct speex_ns* direct = speex_ns_create_pcm(rate, channels, rate / 100, SPEEX_NS_LIVE_DB);
+    assert(ns && direct);
+    int16_t actual[total], expected[total];
+    memset(expected, 0, sizeof(expected));
+    for (int i = 0; i < total; ++i) actual[i] = (i * 333 % 32000) - 16000;
+    memcpy(expected + frame, actual, (size_t)(total - frame) * sizeof(*actual));
+    for (int offset = frame; offset < total; offset += frame)
+        assert(!speex_ns_process_frame(direct, expected + offset, frame));
+    for (int offset = 0; offset < total;) {
+        int take = ((offset * 13 % 701) + 1) * channels;
+        if (take > total - offset) take = total - offset;
+        assert(!speex_ns_process_delayed(ns, actual + offset, take));
+        offset += take;
+    }
+    assert(!memcmp(expected, actual, sizeof(actual)));
+    if (channels == 2) assert(speex_ns_process_delayed(ns, actual, 3) < 0);
+    speex_ns_destroy(ns); speex_ns_destroy(direct);
+}
+
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_INFO);
     size_t baseline = u_get_allocated_count();
     bypass(); noise_and_stereo();
+    camera_packets(44100, 1); camera_packets(44100, 2); camera_packets(48000, 2);
     const int lengths[] = {1, 120, 959, 960, 961, 2345};
     for (int channels = 1; channels <= 2; ++channels)
         for (unsigned i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) recording(channels, lengths[i]);

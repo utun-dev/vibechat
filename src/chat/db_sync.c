@@ -18,9 +18,11 @@
 #include "../../lib/platform_compat.h"
 #include <string.h>
 
+enum { OWN_OFFLINE, OWN_CHECKING, OWN_CHECKED };
 struct SI_PEER {
     uint8_t ed[32];
     uint8_t sound_on;
+    uint8_t own; /* Состояние проверки за текущее подключение, повторный MEMBERS не запускает её заново. */
 };
 struct own_write {
     db_sync_own_write_fn run;
@@ -32,7 +34,8 @@ struct DB_SYNC_INSTANCE {
     uint64_t group_id, last_timestamp_ms, generation;
     char ns[65];
     uint8_t enabled;
-    uint8_t own_syncing, own_checked; /* Проверка головы после READY и первая проверка этого запуска. */
+    uint8_t own_syncing, own_checked; /* Запрет до первой сверки после JOIN и при каждом новом READY. */
+    unsigned own_pending; /* Сколько подключённых пиров ещё не проверили личную цепочку. */
     unsigned own_write_count;
     struct own_write *own_write_first, *own_write_last; /* Команды ждут окончания проверки или отмены группы. */
     unsigned holds;
@@ -166,17 +169,27 @@ void db_sync_remove_done_cbk(struct UTUN_INSTANCE* inst, db_sync_done_fn fn, voi
         if (!e->removed && e->fn == fn && e->arg == arg) { e->removed = 1; break; }
     db_done_sweep(db);
 }
-void db_sync_own_begin(struct UTUN_INSTANCE* inst, const char* channel) {
-    /* Синхронный API завершает команды и их callbacks до возврата вызывающему. */
-    if (!db_async_can_write(inst->db_worker)) return;
+/* Сверка с одним пиром не завершает проверку другого. */
+void db_sync_own_begin(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t peer[32]) {
     struct DB_SYNC_INSTANCE* si = si_find(inst, channel);
-    if (!si || si->own_syncing || si->own_checked) return;
+    if (!si) return;
+    struct SI_PEER* p = si_peer_add(si, peer);
+    if (p && p->own != OWN_OFFLINE) return;
     si->own_syncing = 1;
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "own journal check started ch=%s", channel);
+    si->own_checked = 0;
+    if (!p) return;
+    p->own = OWN_CHECKING;
+    si->own_pending++;
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "own journal check started ch=%s peer=%s pending=%u",
+        channel, sc_public_key_hex(peer, (char[65]){0}), si->own_pending);
 }
 int db_sync_own_defer(struct UTUN_INSTANCE* inst, const char* channel, db_sync_own_write_fn run, void* arg) {
     struct DB_SYNC_INSTANCE* si = si_find(inst, channel);
     if (!si || !si->own_syncing) return 0;
+    if (!db_async_can_write(inst->db_worker)) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "own journal not verified, synchronous write refused ch=%s", channel);
+        return -1;
+    }
     struct own_write* write = si->own_write_count < 64 ? u_calloc(1, sizeof(*write)) : NULL;
     if (!write) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "own journal write queue unavailable ch=%s count=%u", channel, si->own_write_count);
@@ -188,10 +201,12 @@ int db_sync_own_defer(struct UTUN_INSTANCE* inst, const char* channel, db_sync_o
     else si->own_write_first = write;
     si->own_write_last = write;
     si->own_write_count++;
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "unsigned CHAT action queued ch=%s count=%u", channel, si->own_write_count);
     return 1;
 }
 static void launch_own_writes(struct DB_SYNC_INSTANCE* si, int resume) {
     struct own_write* pending = si->own_write_first;
+    if (pending) DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "unsigned CHAT actions ch=%s count=%u resume=%d", si->ns, si->own_write_count, resume);
     si->own_write_first = si->own_write_last = NULL;
     si->own_write_count = 0;
     while (pending) {
@@ -201,31 +216,62 @@ static void launch_own_writes(struct DB_SYNC_INSTANCE* si, int resume) {
         pending = next;
     }
 }
-void db_sync_own_finish(struct UTUN_INSTANCE* inst, const char* channel) {
+/* Выдача номеров и подпись только теперь, по актуальной голове, в порядке поступления команд. */
+void db_sync_own_decision(struct UTUN_INSTANCE* inst, const char* channel, int confirmed) {
     struct DB_SYNC_INSTANCE* si = si_find(inst, channel);
-    if (!si || (!si->own_syncing && si->own_checked)) return;
+    if (!si || (confirmed && si->own_syncing)) return;
+    si->holds++;
+    if (confirmed) member_sync_audit_invitation(inst, channel, NULL);
+    if (si->enabled) launch_own_writes(si, confirmed);
+    db_release(si);
+}
+/* Публикуется только после COMMIT. При ожидании решения очередь остаётся неподписанной. */
+void db_sync_own_finish(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t peer[32], int status) {
+    struct DB_SYNC_INSTANCE* si = si_find(inst, channel);
+    struct SI_PEER* p = si ? si_peer_find(si, peer) : NULL;
+    if (!p || p->own == OWN_OFFLINE || si->own_checked) return;
+    if (p->own == OWN_CHECKING) {
+        p->own = OWN_CHECKED;
+        si->own_pending--;
+    }
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "own journal checked ch=%s peer=%s remaining=%u status=%d queued=%u",
+        channel, sc_public_key_hex(peer, (char[65]){0}), si->own_pending, status, si->own_write_count);
+    if (si->own_pending || status == SQLITE_BUSY_RECOVERY) return;
     si->own_syncing = 0;
     si->own_checked = 1;
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "own journal check committed ch=%s", channel);
     si->holds++;
-    member_sync_audit_invitation(inst, channel, NULL);
-    if (si->enabled) launch_own_writes(si, 1);
+    if (status != SQLITE_BUSY) db_sync_own_decision(inst, channel, status == SQLITE_OK);
     if (si->enabled) chat_event_post_access_changed(inst, si->ns);
     db_release(si);
 }
 void db_sync_own_peer_down(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t peer[32]) {
     struct DB_SYNC_INSTANCE* si = si_find(inst, channel);
-    if (!si || (!si->own_syncing && !si->own_checked)) return;
-    struct TOPO_GROUP* group = topo_groups_find(inst->topo_groups, si->group_id);
-    for (struct ll_entry* it = group && group->senders_list ? group->senders_list->head : NULL; it; it = it->next) {
-        struct ETCP_CONN* conn = ((struct TOPO_GROUP_CONN_ITEM*)it->data)->conn;
-        if (conn && memcmp(conn->peer_ed25519_pubkey, peer, 32) && topo_group_connection_ready(group, conn) &&
-            db_sync_journal_can_run(inst, channel, conn)) return;
+    struct SI_PEER* p = si ? si_peer_find(si, peer) : NULL;
+    if (!p || p->own == OWN_OFFLINE) return;
+    int interrupted = p->own == OWN_CHECKING;
+    p->own = OWN_OFFLINE;
+    if (!si->own_syncing) {
+        for (int i = 0; i < si->peer_count; i++) if (si->peers[i].own == OWN_CHECKED) return;
+        si->own_checked = 0;
+        return;
     }
+    if (interrupted) si->own_pending--;
+    DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "own journal check interrupted ch=%s peer=%s pending=%u queued=%u",
+        channel, sc_public_key_hex(peer, (char[65]){0}), si->own_pending, si->own_write_count);
+    if (si->own_pending) return;
+    for (int i = 0; i < si->peer_count; i++) {
+        if (si->peers[i].own != OWN_CHECKED) continue;
+        struct ETCP_CONN* conn = instance_find_conn_by_ed(inst, si->peers[i].ed);
+        if (!db_sync_journal_can_run(inst, channel, conn)) continue;
+        /* Если последняя проверка оборвалась, перечитать актуальный статус с другим пиром.
+         * При уже проверенной короткой копии дождаться изменения её головы. */
+        if (interrupted) chat_log_peer_ready(inst, channel, si->peers[i].ed);
+        return;
+    }
+    /* Нет источника для продолжения. Команды не подписываем. SQL-запрет восстановления
+     * остаётся в БД, а в обычной группе сохраняется возможность работы без сети. */
     si->own_syncing = 0;
-    si->own_checked = 0;
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "own journal check deferred: group has no READY peer ch=%s", channel);
-    launch_own_writes(si, 1);
+    launch_own_writes(si, 0);
 }
 int db_sync_own_syncing(struct UTUN_INSTANCE* inst, const char* channel) {
     struct DB_SYNC_INSTANCE* si = si_find(inst, channel);
@@ -240,7 +286,6 @@ void db_sync_journal_synchronized(struct UTUN_INSTANCE* inst, const char* channe
     if (!si || si->db_sync->quiescing) return;
     struct DB_SYNC* db = si->db_sync;
     si->holds++;
-    db_sync_own_finish(inst, channel);
     db->dispatch_depth++;
     for (struct db_sync_done_cbk_entry* e = db->done_cbks; e && si->enabled; e = e->next)
         if (!e->removed) e->fn(si, peer, e->arg);
@@ -404,6 +449,7 @@ struct DB_SYNC_INSTANCE* db_sync_instance_activate(struct UTUN_INSTANCE* inst, c
     if (!si) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "history table allocation"); return NULL; }
     if (db->generation == UINT64_MAX) { u_free(si); DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "history generation exhausted"); return NULL; }
     si->db_sync = db; si->group_id = group_id; si->generation = ++db->generation; si->enabled = 1;
+    si->own_syncing = prepared->wait_own;
     strcpy(si->ns, prepared->channel);
     db->instances[db->instance_count++] = si;
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "CHAT journal attached ch=%s generation=%llu", si->ns, (unsigned long long)si->generation);

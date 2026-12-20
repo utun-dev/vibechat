@@ -13,6 +13,7 @@ extern "C" {
 
 void config_error_clear(void); /* Начать новую операцию в текущем потоке. */
 const char *config_error_text(void); /* Заимствованный UTF-8, пустой при отсутствии ошибок. */
+
 /* Место первой ошибки разбора в исходном файле. option может быть пустым; line=0 вне строки. */
 void config_error_set_location(int line, const char *option);
 int config_error_line(void);

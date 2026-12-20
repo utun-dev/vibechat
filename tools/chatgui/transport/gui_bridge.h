@@ -77,6 +77,7 @@ void gui_bridge_set_uasync(struct UASYNC* ua);
  * Начатый callback завершается до остановки poll; отмена post_uasync_* не вызывает fn.
  * Специализированные API (member_edit.h, member_files_*) доставляют результат отмены в GUI. */
 void gui_bridge_set_inst(struct UTUN_INSTANCE* inst);
+
 /* GUI: зарегистрировать собственный READONLY handle только как идентификатор текущего профиля.
  * Worker его не использует для SQL; NULL снимает reader перед его закрытием в GUI. */
 void gui_bridge_set_reader(struct sqlite3* reader);
@@ -92,14 +93,17 @@ void gui_bridge_post(int event_type, const uint8_t* data, int data_len);
  * При отказе/остановке fn не вызывается, arg остаётся владельцу; ошибка постановки логируется.
  * Владелец обеспечивает жизнь arg до callback/отмены. Для malloc-команд использовать owned_fn. */
 void gui_bridge_post_uasync_fn(void (*fn)(void*), void* arg);
+
 /* Передать отдельный u_malloc/u_calloc-блок arg: 0 — мост принял владение, callback обязан освободить arg;
  * отмена до callback освобождает его мостом. -1 — arg остаётся вызывающему. Вложенные ресурсы не освобождаются. */
 int gui_bridge_post_uasync_owned_fn(void (*fn)(void*), void* arg);
+
 /* Один u_malloc-блок команды ядру; binding — адрес её поля inst внутри arg.
  * Проверка running, запись inst и enqueue выполняются под mutex. GUI не читает instance.
  * 0 передаёт владение: fn освобождает arg после исполнения, мост — при отмене.
  * -1 оставляет блок вызывающему для u_free; вложенные ресурсы этим API не поддерживаются. */
 int gui_bridge_post_bound_fn(void (*fn)(void*), void* arg, struct UTUN_INSTANCE** binding);
+
 /* Скачать вложение канала: полный Ed25519 группы в channel, msg_id>0.
  * Копия/привязка/владение принадлежат мосту. 0 — запрос принят, -1 — отказ с логом без heap-обязательств GUI. */
 int gui_bridge_download_attachment(const char* channel, int64_t msg_id);
@@ -131,6 +135,7 @@ enum gui_setting_target { GUI_SETTING_UI_STATE, GUI_SETTING_CHAT };
  * 0 — принято (не подтверждение записи/валидации ядром), -1 — отказ с логом, память за вызывающим не остаётся.
  * При отмене запрос освобождает мост, после исполнения — trampoline. INI-файл эта функция не меняет. */
 int gui_bridge_post_setting(enum gui_setting_target target, const char* key, const char* value);
+
 /* Скопировать name (включая пустое, в пределах update_my_name_arg::name) и поставить обновление текущему ядру.
  * Владение и результат — как у post_setting; строка/форма вызывающего после возврата больше не нужны. */
 int gui_bridge_update_name(const char* name);
@@ -141,9 +146,11 @@ int gui_bridge_update_name(const char* name);
  * При -1 результата нет: вызывающий освобождает req и сам сообщает об отказе своему composer. */
 struct chat_msg_submit;
 int gui_bridge_submit_message(struct chat_msg_submit* req);
+
 /* PM-текст с request_id: привязка/владение/отмена и MSG_SUBMITTED как у канального composer. */
 struct dm_send_req;
 int gui_bridge_submit_dm_message(struct dm_send_req* req);
+
 /* Подготовка вложения: тот же контракт результата, но отмена также освобождает PCM/compressor/временный source
  * и сообщает MSG_SUBMITTED(false). При -1 caller вызывает attachment_send_discard(req). */
 struct attachment_send_req;
@@ -191,6 +198,7 @@ void gui_bridge_set_status_refresh_cb(gui_status_refresh_fn cb);
 /* Секундное среднее CPU uasync, 0..100; callback выполняется в GUI-потоке. */
 typedef void (*gui_cpu_load_fn)(int percent);
 void gui_bridge_set_cpu_load_cb(gui_cpu_load_fn cb);
+int gui_bridge_connection_count(void); // Число записей ETCP в последнем срезе CPU, при остановке 0.
 int gui_bridge_request_cpu_load(void); // 1 = запрос поставлен в очередь; 0 = ядро недоступно/ошибка
 
 /* Callback для завершения загрузки медиа-аттача */
@@ -216,6 +224,7 @@ void gui_bridge_set_conn_metrics_cb(gui_conn_metrics_fn cb);
 
 /* Независимый канал графиков, callback в GUI-потоке; формат — chat_network_stats.h. */
 void gui_bridge_set_network_stats_cb(gui_conn_metrics_fn cb);
+
 /* Под mutex привязать запрос к running-ядру. 1 — принят (*request_id заполнен), 2 — предыдущий ещё выполняется,
  * 0 — ядро недоступно, -1 — ошибка с логом. Не более одного запроса до ответа/отключения ядра. */
 int gui_bridge_request_network_stats(uint64_t* request_id);
@@ -246,7 +255,7 @@ void gui_bridge_set_admin_key_received_cb(gui_admin_key_received_fn cb);
 
 /* Готовая invite-ссылка: link — заимствованный NUL-terminated UTF-8; пустая строка при ошибке, детали в логе. */
 /* result — результат invite_build; link заимствован на время вызова и содержит строку только при успехе. */
-typedef void (*gui_invite_link_ready_fn)(const char* ch_id, int ch_id_len, uint64_t request_id, int result, const char* link);
+typedef void (*gui_invite_link_ready_fn)(const char* ch_id, int ch_id_len, uint64_t request_id, int result, const uint8_t selected[32], const char* link);
 void gui_bridge_set_invite_link_ready_cb(gui_invite_link_ready_fn cb);
 
 /* Callback: список достижимых узлов-кандидатов для invite — data: [auto_node_id:8][count:2][node_id:8]* */
@@ -297,6 +306,7 @@ void gui_bridge_set_call_connection_cb(gui_call_connection_fn cb);
  * group_id — канал, source — Ed25519 говорящего, on — 1=начал / 0=закончил. */
 typedef void (*gui_radio_talk_fn)(const uint8_t group[32], const uint8_t source[32], uint8_t on);
 void gui_bridge_set_radio_talk_cb(gui_radio_talk_fn cb);
+
 /* На старте локального аудио разрешает Ed25519 в индекс маршрута. 0 при отказе/остановке. */
 uint64_t gui_bridge_radio_route(const char* channel);
 
@@ -321,14 +331,18 @@ void gui_bridge_set_dm_conv_updated_cb(gui_dm_conv_updated_fn cb);
 typedef void (*gui_dm_messages_fn)(const uint8_t* data, int len);
 void gui_bridge_set_dm_messages_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_dm_members_cb(gui_dm_messages_fn cb); // CHAT_EVT_DM_MEMBERS, полный снимок текущего поколения.
+
 /* CHAT_EVT_DM_INVITE_RESULT: коррелированный результат отправки приглашения. */
 void gui_bridge_set_dm_invite_result_cb(gui_dm_messages_fn cb);
+
 /* Запрос локального удаления из GUI: 0=поставлен в uasync, -1=отказ до постановки.
  * conv_id — десятичный ID, generation/request_id ненулевые; callback получает CHAT_EVT_DM_DELETE_RESULT в GUI. */
 int gui_bridge_delete_dm(const char* conv_id, uint64_t generation, uint64_t request_id);
 void gui_bridge_set_dm_delete_result_cb(gui_dm_messages_fn cb);
+
 /* CHAT_EVT_DM_START_RESULT: request/conv/generation:8 native + success:1. */
 void gui_bridge_set_dm_start_result_cb(gui_dm_messages_fn cb);
+
 /* Файловый браузер: wire-ответы и прогресс общих передач, в GUI-потоке. */
 void gui_bridge_set_member_files_response_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_member_files_transfer_cb(gui_dm_messages_fn cb);
@@ -342,26 +356,40 @@ struct mf_transfer_request;
 int gui_bridge_member_files_request(const uint8_t group[32], const uint8_t server[32], const struct mf_message* message);
 int gui_bridge_self_ed(uint8_t ed[32]);
 int gui_bridge_member_files_transfer(const struct mf_transfer_request* request);
+
 /* Запросить отмену ID у текущего ядра; id=0 ничего не делает. 0 — принято/no-op, -1 — отказ с логом.
  * Память команды принадлежит мосту. Итог операции приходит по её RESPONSE/TRANSFER, отдельного ответа cancel нет. */
 int gui_bridge_member_files_cancel(uint64_t id);
 void gui_bridge_set_avatar_result_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_group_avatar_result_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_group_policy_result_cb(gui_dm_messages_fn cb);
+
 /* Снимок/результат rename: request:8LE, group Ed25519:32 + JSON, callback выполняется в GUI-потоке. */
 void gui_bridge_set_group_info_result_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_group_leave_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_own_review_cb(gui_dm_messages_fn cb);
+
 /* Kanban changed: group Ed25519:32; result: request:8LE, group Ed25519:32 + JSON, GUI thread. */
 void gui_bridge_set_kanban_cb(gui_dm_messages_fn cb);
+
 /* Опросы/реакции: адресное изменение и коррелированный ответ команды, в GUI-потоке. */
 void gui_bridge_set_feedback_changed_cb(gui_dm_messages_fn cb);
+
 /* Изменение локальных запросов/ключей вложения, без секретных данных. */
 void gui_bridge_set_attachment_keys_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_devgroup_result_cb(gui_dm_messages_fn cb);
+
 /* События clipboard в GUI-потоке; payload описан в chat_clipboard.h/chat_event.h. */
 void gui_bridge_set_clipboard_received_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_clipboard_result_cb(gui_dm_messages_fn cb);
+
+/* VIDEO_REMOTE с peer=NULL уведомляет свои устройства об открытии или закрытии плеера.
+ * MP3-события в GUI, wire и lane из chat_mp3.h. Send копирует данные; 0 — принято в очередь uasync. */
+/* Адресные события видеопульта. Снять обработчик через nullptr. */
+void gui_bridge_set_video_remote_cb(gui_dm_messages_fn cb);
+void gui_bridge_set_mp3_player_cb(gui_dm_messages_fn cb);
+int gui_bridge_mp3_send(int lane, const uint8_t* group, const uint8_t* peer, const uint8_t* payload, int size, uint64_t session);
+
 /* Копирует снимок;0=queued,-1=отказ. group=0 и peer=NULL — свои устройства, иначе участник. applied принимает CHAT_CLIPBOARD_EVENT_HEADER. */
 int gui_bridge_send_clipboard(uint64_t request, int type, const uint8_t* data, size_t size, const uint8_t group[32], const uint8_t peer[32]);
 int gui_bridge_clipboard_applied(const uint8_t* header, int success);
@@ -369,21 +397,26 @@ struct chat_clipboard_source;
 /* Одной командой регистрирует локальные immutable snapshots и рассылает только manifest. */
 int gui_bridge_offer_clipboard_files(uint64_t request, const struct chat_clipboard_source* sources, size_t count,
     const uint8_t* manifest, size_t size, const uint8_t group[32], const uint8_t peer[32]);
+
 /* Thread-safe из provider ОС;0=queued,done придёт ровно один раз в uasync/потоке отмены моста.
  * При -1 callback не вызывается. Аргументы копируются, arg живёт до callback. */
 int gui_bridge_fetch_clipboard_file(const uint8_t group[32], const uint8_t peer[32], const uint8_t object[16], uint64_t size,
     const char* destination, void (*done)(void*, int), void* arg);
+
 void gui_bridge_set_feedback_result_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_msg_submitted_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_msg_updated_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_radio_mute_result_cb(gui_dm_messages_fn cb);
+
 /* CHAT_EVT_RADIO_CALL: id:8LE, group/member Ed25519:32, state/reason/incoming:1, GUI-поток. */
 void gui_bridge_set_radio_call_cb(gui_dm_messages_fn cb);
 void gui_bridge_set_stream_sources_cb(gui_dm_messages_fn cb);
+
 /* Переключить локальное приглушение участника. 0 — поставлено в uasync; -1 — ядро/аргументы/память недоступны.
  * channel_id и ed — полные ключи группы и участника; результат приходит через RADIO_MUTE_RESULT. */
 int gui_bridge_toggle_member_radio_mute(const char* channel_id, const uint8_t ed[32]);
-/* CHAT_EVT_ATTACHMENT_PREPARATION: target + job UUID + state. */
+
+/* CHAT_EVT_ATTACHMENT_PREPARATION: target + job UUID + stage + percent + state. */
 void gui_bridge_set_attachment_preparation_cb(gui_dm_messages_fn cb);
 
 /* uTun nodeinfo callback — registered via utun_add_nodeinfo_cbk, called from uasync thread */

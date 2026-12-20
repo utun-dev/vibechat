@@ -247,7 +247,8 @@ void utun_bridge_radio_talk_end(uint64_t group_id);
        Результат приходит событиями CHAT_EVT_INVITE_CANDIDATES / CHAT_EVT_INVITE_LINK_READY. ── */
 /* 0 — принято worker, -1 — ошибка аргументов/памяти/готовности, события не будет. */
 int utun_bridge_request_invite_candidates(const char* channel_id);
-int utun_bridge_request_invite_link(const char* channel_id, const uint8_t target[32], uint64_t request_id);
+int utun_bridge_request_invite_link(const char* channel_id, const uint8_t target[32], uint64_t request_id,
+    const uint8_t recipient[33]);
 
 /* Применить уровень синхронно: пустая/NULL category → общий уровень, иначе имя из debug_config. */
 

@@ -41,7 +41,7 @@ static int test_media_stream(const uint8_t key1[32], const uint8_t key2[32], con
     }
     rewind(src);
     uint64_t reported_size = 0;
-    if (media_encrypt_stream(key1, author, id, src, cipher, &reported_size, hash) != 0 || reported_size != size) {
+    if (media_encrypt_stream(key1, author, id, src, cipher, &reported_size, hash, NULL, 0) != 0 || reported_size != size) {
         failed = 1;
         goto done;
     }

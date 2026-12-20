@@ -20,6 +20,8 @@ internal class StreamDecodePump<F : StreamDecodePump.Frame>(
         private set
     var firstOutputPts: Long? = null
         private set
+    var decodedPts = -1L
+        private set
     var lastInputPts = -1L
         private set
     var inputCount = 0L
@@ -54,8 +56,8 @@ internal class StreamDecodePump<F : StreamDecodePump.Frame>(
     }
 
     /** Выход проверяется перед каждым входом. Свободный input buffer берут лишь для готового кадра. */
-    fun step(position: Long, now: Long) {
-        drain(position, now)
+    fun step(position: Long, now: Long, immediate: Boolean = false, ready: Long = -1) {
+        drain(position, now, immediate, ready)
         if (output != null || ended) return
         val frame = input
         if (frame != null) {
@@ -63,11 +65,11 @@ internal class StreamDecodePump<F : StreamDecodePump.Frame>(
             if (!submit(frame)) return
             if (lastInputPts >= 0) framePeriodUs = (frame.pts - lastInputPts).coerceIn(1, 1_000_000)
             lastInputPts = frame.pts; lastInputAt = now; inputCount++; submitted.addLast(frame.pts); input = null
-            drain(position, now)
+            drain(position, now, immediate, ready)
         }
     }
 
-    private fun drain(position: Long, now: Long) {
+    private fun drain(position: Long, now: Long, immediate: Boolean, ready: Long) {
         repeat(8) {
             if (ended) return
             if (output == null) {
@@ -75,6 +77,7 @@ internal class StreamDecodePump<F : StreamDecodePump.Frame>(
                 output = next
                 if (!next.empty) {
                     if (firstOutputPts == null) firstOutputPts = next.pts
+                    decodedPts = next.pts
                     // Опустевший хвост не уменьшает измеренный защитный запас текущего decoder.
                     outputCount++; decoderLeadUs = maxOf(decoderLeadUs, lastInputPts - next.pts)
                     while (submitted.isNotEmpty() && submitted.first <= next.pts) submitted.removeFirst()
@@ -82,8 +85,8 @@ internal class StreamDecodePump<F : StreamDecodePump.Frame>(
                 waitingSince = now
             }
             val next = output!!
-            if (!next.empty && next.pts > position) return
-            val render = !next.empty && next.pts >= position - 100000
+            if (!next.empty && !immediate && next.pts > position) return
+            val render = !next.empty && next.pts >= if (immediate) ready - 2 * framePeriodUs else position - 100000
             release(next, render); output = null
             if (!next.empty) { if (render) shown++ else discarded++ }
             if (next.eos) { ended = true; submitted.clear() }

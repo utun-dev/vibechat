@@ -953,7 +953,9 @@ void etcpmon_client_add_to_history(struct etcpmon_client* client, struct etcpmon
         struct etcpmon_link_metrics* l = &client->last_links[0];
         h->values[GRAPH_METRIC_INFLIGHT_BYTES][idx] = (float)l->inflight_bytes;
         h->values[GRAPH_METRIC_INFLIGHT_LIM][idx]   = (float)l->inflight_lim_bytes;
-        h->values[GRAPH_METRIC_MIN_RTT][idx]        = l->bbr_min_rtt_us / 1000.f;
+        /* В истории используем точные мкс. Ноль в графике означает пропуск. */
+        if (l->bbr_min_rtt_tb != ETCPMON_NO_MIN_RTT && l->bbr_min_rtt_us != UINT32_MAX)
+            h->values[GRAPH_METRIC_MIN_RTT][idx] = l->bbr_min_rtt_us / 1000.f;
         h->values[GRAPH_METRIC_BW_HI][idx]          = (float)l->bbr_bw_hi;
         h->values[GRAPH_METRIC_PACING_RATE][idx]    = (float)l->bbr_pacing_rate;
         h->values[GRAPH_METRIC_BW_LO][idx]          = (float)l->bbr_bw_lo;

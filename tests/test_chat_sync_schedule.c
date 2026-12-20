@@ -455,7 +455,7 @@ static struct db_async_tx* recovery_block_queue(struct fixture* f, struct recove
     *block = (struct recovery_block){0};
     struct db_async_tx* tx = db_tx_begin(f->inst->db_worker, "hold INFO guard", DB_ASYNC_READ,
         recovery_block_ready, recovery_block_done, block);
-    assert(tx); recovery_wait(f, &block->ready); return tx;
+    assert(tx); return tx;
 }
 
 static int recovery_send_info(void* arg, uint64_t handle, const uint8_t* frame, size_t size) {
@@ -528,6 +528,7 @@ static void test_recovery_write(void) {
     struct db_async_tx* tx = recovery_block_queue(&f, &block);
     recovery_receive_info(&f, 0, 101);
     assert(cs->join.phase == CS_JOIN_ACCEPT_WRITE && !cs->join_timer && db_async_pending(f.inst->db_worker) == 2);
+    recovery_wait(&f, &block.ready);
     assert(!sqlite3_exec(disk, "BEGIN IMMEDIATE", NULL, NULL, NULL));
     db_tx_commit(tx); recovery_wait(&f, NULL);
     assert(block.done && cs->join.accept_retry && !cs->join_timer && !cs->recovery && !recovery_events);
@@ -551,10 +552,18 @@ static void test_recovery_write(void) {
     assert(!cs->recovery && recovery_events == 1 && recovery_result == CHAT_CONNECT_CANCELLED);
     recovery_events = 0;
 
+    /* Занимаем оба места до первого poll, пока фоновые задачи не получили очередь. */
     tx = recovery_block_queue(&f, &block); ready = 0;
     db_async_submit(f.inst->db_worker, "fill INFO queue", DB_ASYNC_DIRECT, recovery_nowait, &ready, recovery_flag);
+    assert(db_async_pending(f.inst->db_worker) == 2);
+    // Синхронный отказ до guard не вызывает повтор из самого completion.
+    int started = f.inst->group_started;
+    f.inst->group_started = 1;
+    assert(!cs_refresh_channels(cs) && !cs->refresh_running && db_async_pending(f.inst->db_worker) == 2);
+    f.inst->group_started = started;
     recovery_receive_info(&f, 1, 102);
     assert(cs->join.accept_retry && !cs->join_timer && !recovery_events);
+    recovery_wait(&f, &block.ready);
     db_tx_commit(tx); recovery_wait(&f, NULL); assert(block.done && ready);
     run_ms(&f, 110); recovery_wait(&f, NULL);
     assert(cs->join.phase == CS_JOIN_WAIT_READY && cs->join_timer && cs->recovery && !recovery_events);

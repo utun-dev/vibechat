@@ -1,0 +1,23 @@
+<resources>
+    <string name="vr_title">Video remote</string>
+    <string name="vr_compressor">Audio compressor</string>
+    <string name="vr_max_gain">Maximum gain</string>
+    <string name="vr_db">%1$d dB</string>
+    <string name="vr_off">Off</string>
+    <string name="vr_frames">Frame strip</string>
+    <string name="vr_frame">Frame %1$s</string>
+    <string name="vr_prev">Previous</string>
+    <string name="vr_selected">To marker</string>
+    <string name="vr_next">Next</string>
+    <string name="vr_repeat">Repeat</string>
+    <string name="vr_remove">Delete marker at %1$s?</string>
+    <string name="vr_wait">Connecting to the player…</string>
+    <string name="vr_failed">Action unavailable. Player state refreshed.</string>
+    <string name="vr_previous_video">Previous video</string>
+    <string name="vr_next_video">Next video</string>
+    <string name="vr_back1">Previous frame</string>
+    <string name="vr_forward1">Next frame</string>
+    <string name="vr_speed">Speed</string>
+    <string name="vr_mute">Mute or restore volume</string>
+    <string name="vr_bookmarks">Markers</string>
+</resources>

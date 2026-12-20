@@ -8,7 +8,7 @@ class MediaExtractor {
     var released = false
     var formats = listOf(MediaFormat().apply {
         values[MediaFormat.KEY_MIME] = "video/avc"; values[MediaFormat.KEY_WIDTH] = 1280; values[MediaFormat.KEY_HEIGHT] = 720
-    })
+    }, MediaFormat().apply { values[MediaFormat.KEY_MIME] = MediaFormat.MIMETYPE_AUDIO_AAC })
     init { created.add(this) }
     val trackCount: Int get() = formats.size
     fun setDataSource(path: String) { check("source" !in failures) { "Track source rejected" } }

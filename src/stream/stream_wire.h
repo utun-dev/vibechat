@@ -36,7 +36,7 @@ extern "C" {
 #define STREAM_DATA_HEAD_SIZE 8 /* После пути: последняя известная PTS публикации этой эпохи, UINT64_MAX — неизвестно. */
 #define STREAM_TELEMETRY_PERIOD_MS 200
 #define STREAM_TELEMETRY_STALE_MS 400
-#define STREAM_TELEMETRY_ROW_SIZE 57
+#define STREAM_TELEMETRY_ROW_SIZE 71
 
 enum stream_command {
     STREAM_CMD_INFO_REQ = 1, STREAM_CMD_INFO_RESP, STREAM_CMD_SUBSCRIBE, STREAM_CMD_ACCEPT,
@@ -63,7 +63,7 @@ struct stream_path {
     struct stream_address nodes[STREAM_PATH_MAX]; // Порядок от источника до текущего отправителя/владельца
     uint8_t count;                  // 1..32; validate отдельно проверяет адреса и концы пути
 };
-/* Подсказка источника для учёта кадров без сборки FEC; только диагностика, не управление воспроизведением.
+/* Подсказка источника для учёта кадров без сборки FEC; не заменяет проверенный индекс медиа.
  * started — начала кадров в пачке; continuation исключает повторный учёт кадра на границе пачек. */
 struct stream_frame_timing {
     uint64_t first_frame, last_frame, // IDs первого/последнего видео, включая продолженный кадр
@@ -73,14 +73,21 @@ struct stream_frame_timing {
         audio_us;                   // Суммарная длительность аудио, 0..320000 мкс
     uint8_t valid,                   // 0 требует нулей во всех остальных полях
         video,                      // Пачка содержит видеоматериал
-        continuation;               // Первый кадр начался в предшествующей пачке
+        continuation,               // Первый кадр начался в предшествующей пачке
+        low_latency;                // В пачке есть видео с прямой отправкой полос (включая одну полосу).
 };
-enum stream_telemetry_flags { STREAM_TELEMETRY_KNOWN = 1, STREAM_TELEMETRY_STALE = 2, STREAM_TELEMETRY_DOWN = 4 };
+enum stream_telemetry_flags {
+    STREAM_TELEMETRY_KNOWN = 1, STREAM_TELEMETRY_STALE = 2, STREAM_TELEMETRY_DOWN = 4,
+    STREAM_TELEMETRY_JITTER = 8, STREAM_TELEMETRY_ORDER_KNOWN = 16, STREAM_TELEMETRY_ORDERED = 32, STREAM_TELEMETRY_LOSS = 64,
+    STREAM_TELEMETRY_FRAMES_KNOWN = 128 // Достоверность числа кадров независима от длительности очереди.
+};
 struct stream_telemetry_row {
     struct stream_address node;
     uint64_t buffered_us, sample; // Узел, длительность очереди материала и номер его измерения
     uint32_t frames, age_ms;          // Кадры и накопленный возраст измерения; пересылка его не обнуляет
-    uint8_t flags;                   // KNOWN, STALE, DOWN; неизвестное значение отличается от нуля
+    uint32_t rtt_min_us, rtt_max_us, jitter_us; // Для перехода к следующему узлу; RTT=0 до первого свежего замера.
+    uint16_t loss_permille;          // Доля завершённых попыток по GAP/RTO за окно отправителя.
+    uint8_t flags;                   // Валидность очереди, jitter, order, loss и состояние строки.
 };
 struct stream_telemetry {
     struct stream_telemetry_row rows[STREAM_PATH_MAX]; // Фактический stream-путь до отправителя включительно
@@ -89,15 +96,20 @@ struct stream_telemetry {
 };
 /* Записать ровно STREAM_FRAME_TIMING_SIZE байтов. Подсказка не подписана и не заменяет media index. */
 void stream_frame_timing_write(uint8_t *wire, const struct stream_frame_timing *timing);
+
 /* Проверить первые 48 байтов (length >= 48), флаги, резерв и согласованность полей: OK/ERR_FORMAT. */
 int stream_frame_timing_read(const uint8_t *wire, size_t length, struct stream_frame_timing *timing);
+
 /* Записать и вернуть 1+count*STREAM_TELEMETRY_ROW_SIZE байтов; received_ms не передаётся. */
 size_t stream_telemetry_write(uint8_t *wire, const struct stream_telemetry *telemetry);
+
 /* Требует точной длины, проверяет флаги/адреса/диапазоны: OK/ERR_FORMAT. received_ms в выходе равен 0. */
 int stream_telemetry_read(const uint8_t *wire, size_t length, struct stream_telemetry *telemetry);
+
 /* Прибавить неотрицательное now_ms-received_ms с насыщением age_ms, обновить received_ms;
  * возраст >= 400 мс выставляет STALE, ранее выставленные флаги сохраняются. */
 void stream_telemetry_age(struct stream_telemetry *telemetry, uint64_t now_ms);
+
 /* Сумма buffered_us с насыщением UINT64_MAX, включая STALE/DOWN; только выбор худшего реального пути. */
 uint64_t stream_telemetry_total(const struct stream_telemetry *telemetry);
 struct stream_message {
@@ -114,21 +126,29 @@ struct stream_message {
  * descriptor.group_key заполняется из сети, локальный group_id присваивает диспетчер группы.
  * Payload, receiver_epoch, handle и subblock разбирает диспетчер конкретной команды. */
 int stream_wire_parse(const uint8_t *wire, size_t length, struct stream_message *message);
+
 /* Записать 100 байтов заголовка из descriptor.group_key; group_id, payload/length и FEC-поля descriptor не используются. */
 void stream_wire_header(uint8_t *wire, const struct stream_message *message);
+
 /* Путь без нулей/повторов, начинается источником и заканчивается отправителем; forbidden не входит в него. */
 int stream_path_validate(const struct stream_path *path, struct stream_address source, struct stream_address sender, struct stream_address forbidden);
+
 /* Прочитать count и IDs из начала wire, used=1+8*count: OK/ERR_FORMAT. Проверка значений IDs — через validate. */
 int stream_path_parse(const uint8_t *wire, size_t length, struct stream_path *path, size_t *used);
+
 /* Записать и вернуть 1+8*count байтов. */
 size_t stream_path_write(uint8_t *wire, const struct stream_path *path);
+
 /* Записать 49 байтов: флаг valid и шесть uint64; числа пишутся также при valid=0. */
 void stream_metric_write(uint8_t *wire, const struct stream_metric_snapshot *snapshot, int valid);
+
 /* Указатели ненулевые, доступны 49 байтов; проверяет флаги, числа копирует без интерпретации: OK/ERR_FORMAT. */
 int stream_metric_read(const uint8_t *wire, struct stream_metric_snapshot *snapshot, int *valid);
+
 /* Подписать Ed25519 private key: domain+group/source/epoch+last, затем подпись, всего 130 байтов.
  * last=UINT64_MAX — пустой поток. OK/ERR_ARGUMENT/ERR_CRYPTO; при crypto-ошибке wire уже изменён. */
 int stream_end_sign(const struct stream_descriptor *descriptor, uint64_t last, const uint8_t key[32], uint8_t wire[STREAM_END_SIZE]);
+
 /* Проверить точный размер, ключ запуска и подпись Ed25519 public key; last меняется только при OK.
  * Любая ошибка, включая аргументы, возвращает ERR_SIGNATURE; FEC-поля descriptor не подписаны END. */
 int stream_end_verify(const struct stream_descriptor *descriptor, const uint8_t key[32], const uint8_t *wire, size_t length,

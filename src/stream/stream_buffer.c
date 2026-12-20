@@ -1,11 +1,17 @@
 #include <string.h>
+#include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 #include "../../lib/debug_config.h"
 #include "../../lib/mem.h"
 #include "../../lib/u_async.h"
 #include "stream_buffer.h"
+#include "stream_latency.h"
 
 #define STREAM_SLOT_NONE UINT32_MAX
+#define STREAM_BUFFER_SEGMENT_BYTES (256u * 1024u)
 
 struct stream_cached_path { uint8_t count; struct stream_address nodes[]; };
 
@@ -20,6 +26,7 @@ struct stream_cached_slot {
 struct stream_cached_batch {
     struct stream_cached_batch *hash_next;
     uint64_t seq;
+    uint64_t received_at; // Получены первые k частей, до проверки подписи и продвижения последовательного индекса.
     uint32_t first_slot;
     uint32_t data_length;
     uint16_t timestamp_ms;
@@ -32,12 +39,22 @@ struct stream_cached_batch {
     struct stream_frame_timing timing; // Подсказка для очередей relay без восстановления FEC
 };
 
+struct stream_buffer_verification {
+    struct stream_descriptor descriptor;
+    struct stream_batch_info expected;
+    uint8_t public_key[SC_PUBKEY_SIZE], parts[(RS_MAX_BLOCKS + 7) / 8];
+    size_t size;
+    int result;
+    uint8_t decoded[];
+};
+
 struct stream_buffer {
+    struct stream_buffer *cleanup_next; // Связь очереди только после передачи закрытого кольца.
     struct stream_descriptor descriptor;
     uint8_t public_key[SC_PUBKEY_SIZE];
     struct rs_codec *rs;
     uint8_t *decode_output;
-    uint8_t *data;
+    uint8_t **segments;
     struct stream_cached_slot *slots;
     struct stream_cached_batch **hash;
     struct stream_cached_batch **heap;
@@ -47,6 +64,7 @@ struct stream_buffer {
     uint32_t frame_period_us;
     size_t block_bytes;
     uint32_t capacity;
+    uint32_t slots_per_segment, segment_count, segments_used;
     uint32_t hash_size;
     uint32_t free_slot;
     struct stream_buffer_stats stats;
@@ -54,6 +72,38 @@ struct stream_buffer {
     stream_buffer_event_fn observer;
     void *observer_arg;
 };
+
+struct stream_buffer_cleanup {
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    pthread_cond_t ready;
+    struct stream_buffer *head, *tail;
+    size_t pending_bytes; // Ёмкость всех переданных колец, включая то, которое освобождает worker.
+    int stopping;
+};
+
+static uint8_t *buffer_data(const struct stream_buffer *b, uint32_t slot) {
+    return b->segments[slot / b->slots_per_segment] + (slot % b->slots_per_segment) * b->block_bytes;
+}
+
+/* Резервируем сегмент до изменения кольца. При полном кольце вытесняемые слоты уже имеют память. */
+static int buffer_reserve_slot(struct stream_buffer *b, uint32_t slot) {
+    uint32_t segment = slot / b->slots_per_segment;
+    if (b->segments[segment]) return STREAM_OK;
+    uint32_t slots = b->capacity - segment * b->slots_per_segment;
+    if (slots > b->slots_per_segment) slots = b->slots_per_segment;
+    size_t bytes = slots * b->block_bytes;
+    b->segments[segment] = u_malloc((uint32_t)bytes);
+    if (!b->segments[segment]) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer segment allocation failed source=%s segment=%u bytes=%zu",
+                    STREAM_ADDRESS_TEXT(b->descriptor.source), segment, bytes);
+        return STREAM_ERR_MEMORY;
+    }
+    b->segments_used++;
+    DEBUG_TRACE(DEBUG_CATEGORY_STREAM, "buffer segment allocated source=%s segment=%u used=%u/%u bytes=%zu",
+                STREAM_ADDRESS_TEXT(b->descriptor.source), segment, b->segments_used, b->segment_count, bytes);
+    return STREAM_OK;
+}
 
 /* Индекс пачки не зависит от порядка поступления; множество дырок не требует линейного поиска. */
 static uint32_t buffer_hash(const struct stream_buffer *b, uint64_t seq) {
@@ -121,7 +171,7 @@ static void buffer_evict_oldest(struct stream_buffer *b) {
         uint32_t before = b->slots[slot].sub_previous, after = b->slots[slot].sub_next;
         if (before == STREAM_SLOT_NONE) b->sub_head[sub] = after; else b->slots[before].sub_next = after;
         if (after == STREAM_SLOT_NONE) b->sub_tail[sub] = before; else b->slots[after].sub_previous = before;
-        if (b->observer) b->observer(b->observer_arg, b->data + slot * b->block_bytes, STREAM_BLOCK_OVERHEAD + batch->block_size, 0);
+        if (b->observer) b->observer(b->observer_arg, buffer_data(b, slot), STREAM_BLOCK_OVERHEAD + batch->block_size, 0);
         u_free(b->slots[slot].path); b->slots[slot].path = NULL;
         if (b->latest_valid[sub] && b->latest[sub] == batch->seq) b->latest_valid[sub] = 0;
         b->slots[slot].next = b->free_slot;
@@ -138,7 +188,7 @@ static void buffer_evict_oldest(struct stream_buffer *b) {
     u_free(batch);
 }
 
-/* Выделить ограниченные массивы данных/индексов; память пачек растёт только по фактическому поступлению. */
+/* Выделить индексы кольца; память данных резервируется сегментами по мере заполнения. */
 int stream_buffer_create(struct stream_buffer **out, const struct stream_descriptor *d, const uint8_t public_key[32], size_t bytes) {
     if (!out || *out || !public_key || stream_descriptor_validate(d) != STREAM_OK) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer create invalid arguments out=%p key=%p", (void *)out, (const void *)public_key);
@@ -159,12 +209,14 @@ int stream_buffer_create(struct stream_buffer **out, const struct stream_descrip
     b->hash_size = 1;
     while (b->hash_size < b->capacity) b->hash_size *= 2;
     b->stats.capacity_bytes = b->capacity * block_bytes;
-    b->data = u_malloc((uint32_t)b->stats.capacity_bytes);
+    b->slots_per_segment = STREAM_BUFFER_SEGMENT_BYTES / block_bytes;
+    b->segment_count = (b->capacity + b->slots_per_segment - 1) / b->slots_per_segment;
+    b->segments = u_calloc(b->segment_count, sizeof(*b->segments));
     b->slots = u_calloc(b->capacity, sizeof(*b->slots));
     b->heap = u_calloc(b->capacity, sizeof(*b->heap));
     b->hash = u_calloc(b->hash_size, sizeof(*b->hash));
-    b->decode_output = u_malloc((uint32_t)(stream_input_size(d) + STREAM_BATCH_OVERHEAD));
-    if (!b->data || !b->slots || !b->heap || !b->hash || !b->decode_output) {
+    if (!stream_direct(d)) b->decode_output = u_malloc((uint32_t)(stream_input_size(d) + STREAM_BATCH_OVERHEAD));
+    if (!b->segments || !b->slots || !b->heap || !b->hash || (!stream_direct(d) && !b->decode_output)) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer arrays allocation failed capacity=%u bytes=%zu", b->capacity, b->stats.capacity_bytes);
         stream_buffer_destroy(b);
         return STREAM_ERR_MEMORY;
@@ -172,35 +224,131 @@ int stream_buffer_create(struct stream_buffer **out, const struct stream_descrip
     for (uint32_t i = 0; i < b->capacity; i++) b->slots[i].next = i + 1;
     b->slots[b->capacity - 1].next = STREAM_SLOT_NONE;
     for (unsigned i = 0; i < RS_MAX_BLOCKS; i++) b->sub_head[i] = b->sub_tail[i] = STREAM_SLOT_NONE;
-    if (rs_init(&b->rs, d->n, d->r, d->block_size) != RS_OK) {
+    if (!stream_direct(d) && rs_init(&b->rs, d->n, d->r, d->block_size) != RS_OK) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer decode RS initialization failed n=%u r=%u", d->n, d->r);
         stream_buffer_destroy(b);
         return STREAM_ERR_FEC;
     }
     *out = b;
-    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "buffer created source=%s epoch=%llx bytes=%zu block=%zu slots=%u",
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "buffer created source=%s epoch=%llx bytes=%zu block=%zu slots=%u segments=%u",
                STREAM_ADDRESS_TEXT(d->source), (unsigned long long)d->source_epoch,
-               b->stats.capacity_bytes, b->block_bytes, b->capacity);
+               b->stats.capacity_bytes, b->block_bytes, b->capacity, b->segment_count);
     return STREAM_OK;
 }
 
 /* Прекращение владельцем всех обращений предшествует destroy; кольцо ничего не знает о чужих NCD handles. */
 void stream_buffer_destroy(struct stream_buffer *b) {
     if (!b) return;
-    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "buffer destroy source=%s blocks=%u batches=%u bytes=%zu evicted=%llu duplicates=%llu rejected=%llu",
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "buffer destroy source=%s blocks=%u batches=%u bytes=%zu evicted=%llu duplicates=%llu rejected=%llu segments=%u/%u",
                STREAM_ADDRESS_TEXT(b->descriptor.source), b->stats.blocks, b->stats.batches, b->stats.stored_bytes,
                (unsigned long long)b->stats.evicted_batches, (unsigned long long)b->stats.duplicates,
-               (unsigned long long)b->stats.rejected_batches);
+               (unsigned long long)b->stats.rejected_batches, b->segments_used, b->segment_count);
     for (uint32_t i = 0; i < b->stats.batches; i++) u_free(b->heap[i]);
     if (b->slots) for (uint32_t i = 0; i < b->capacity; i++) u_free(b->slots[i].path);
     for (unsigned i = 0; i < RS_MAX_BLOCKS; i++) u_free(b->telemetry[i]);
     rs_free(b->rs);
     u_free(b->decode_output);
-    u_free(b->data);
+    if (b->segments) for (uint32_t i = 0; i < b->segment_count; i++) u_free(b->segments[i]);
+    u_free(b->segments);
     u_free(b->slots);
     u_free(b->heap);
     u_free(b->hash);
     u_free(b);
+}
+
+static void *buffer_cleanup_worker(void *arg) {
+    struct stream_buffer_cleanup *cleanup = arg;
+    for (;;) {
+        pthread_mutex_lock(&cleanup->mutex);
+        while (!cleanup->head && !cleanup->stopping) pthread_cond_wait(&cleanup->ready, &cleanup->mutex);
+        struct stream_buffer *buffer = cleanup->head;
+        if (!buffer) { pthread_mutex_unlock(&cleanup->mutex); return NULL; }
+        cleanup->head = buffer->cleanup_next;
+        if (!cleanup->head) cleanup->tail = NULL;
+        pthread_mutex_unlock(&cleanup->mutex);
+
+        size_t bytes = buffer->stats.capacity_bytes;
+        uint64_t epoch = buffer->descriptor.source_epoch, start = get_time_us();
+        stream_buffer_destroy(buffer);
+        uint64_t elapsed = get_time_us() - start;
+
+        pthread_mutex_lock(&cleanup->mutex);
+        size_t pending = cleanup->pending_bytes -= bytes;
+        pthread_mutex_unlock(&cleanup->mutex);
+        DEBUG_DEBUG(DEBUG_CATEGORY_STREAM, "buffer cleanup complete epoch=%llx bytes=%zu pending_bytes=%zu elapsed_us=%llu",
+                    (unsigned long long)epoch, bytes, pending, (unsigned long long)elapsed);
+    }
+}
+
+static int buffer_cleanup_start(struct stream_buffer_cleanup *cleanup) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    pthread_attr_t attr;
+    int error = pthread_attr_init(&attr);
+    if (error) return error;
+    error = pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+    if (!error) error = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    if (!error) error = pthread_create(&cleanup->thread, &attr, buffer_cleanup_worker, cleanup);
+    pthread_attr_destroy(&attr);
+    return error;
+#else
+    return pthread_create(&cleanup->thread, NULL, buffer_cleanup_worker, cleanup);
+#endif
+}
+
+struct stream_buffer_cleanup *stream_buffer_cleanup_create(void) {
+    struct stream_buffer_cleanup *cleanup = u_calloc(1, sizeof(*cleanup));
+    if (!cleanup) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer cleanup allocation failed"); return NULL; }
+    int error = pthread_mutex_init(&cleanup->mutex, NULL);
+    if (error) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer cleanup mutex initialization failed: %d", error);
+        u_free(cleanup); return NULL;
+    }
+    error = pthread_cond_init(&cleanup->ready, NULL);
+    if (error) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer cleanup condition initialization failed: %d", error);
+        pthread_mutex_destroy(&cleanup->mutex); u_free(cleanup); return NULL;
+    }
+    error = buffer_cleanup_start(cleanup);
+    if (error) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer cleanup thread creation failed: %d", error);
+        pthread_cond_destroy(&cleanup->ready); pthread_mutex_destroy(&cleanup->mutex); u_free(cleanup); return NULL;
+    }
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "buffer cleanup worker started");
+    return cleanup;
+}
+
+void stream_buffer_cleanup_submit(struct stream_buffer_cleanup *cleanup, struct stream_buffer *buffer) {
+    size_t bytes = buffer->stats.capacity_bytes;
+    uint64_t epoch = buffer->descriptor.source_epoch;
+    pthread_mutex_lock(&cleanup->mutex);
+    if (cleanup->tail) cleanup->tail->cleanup_next = buffer;
+    else cleanup->head = buffer;
+    cleanup->tail = buffer;
+    size_t pending = cleanup->pending_bytes += bytes;
+    pthread_cond_signal(&cleanup->ready);
+    pthread_mutex_unlock(&cleanup->mutex);
+    DEBUG_DEBUG(DEBUG_CATEGORY_STREAM, "buffer cleanup queued epoch=%llx bytes=%zu pending_bytes=%zu",
+                (unsigned long long)epoch, bytes, pending);
+}
+
+size_t stream_buffer_cleanup_pending_bytes(struct stream_buffer_cleanup *cleanup) {
+    pthread_mutex_lock(&cleanup->mutex);
+    size_t bytes = cleanup->pending_bytes;
+    pthread_mutex_unlock(&cleanup->mutex);
+    return bytes;
+}
+
+void stream_buffer_cleanup_destroy(struct stream_buffer_cleanup *cleanup) {
+    if (!cleanup) return;
+    pthread_mutex_lock(&cleanup->mutex);
+    cleanup->stopping = 1;
+    pthread_cond_signal(&cleanup->ready);
+    pthread_mutex_unlock(&cleanup->mutex);
+    pthread_join(cleanup->thread, NULL);
+    pthread_cond_destroy(&cleanup->ready);
+    pthread_mutex_destroy(&cleanup->mutex);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "buffer cleanup worker stopped");
+    u_free(cleanup);
 }
 
 /* Сохранить часть после проверки формата; подпись источника проверяется при восстановлении пачки. */
@@ -223,7 +371,7 @@ int stream_buffer_put_path(struct stream_buffer *b, const uint8_t *wire, size_t 
     struct stream_cached_batch *batch = buffer_batch(b, info->seq);
     if (batch && batch->block_size == info->block_size) {
         uint32_t slot = buffer_slot(b, batch, view.subblock);
-        if (slot != STREAM_SLOT_NONE && !memcmp(b->data + slot * b->block_bytes, wire, length)) {
+        if (slot != STREAM_SLOT_NONE && !memcmp(buffer_data(b, slot), wire, length)) {
             b->stats.duplicates++;
             DEBUG_TRACE(DEBUG_CATEGORY_STREAM, "buffer duplicate seq=%llu sub=%u", (unsigned long long)batch->seq, view.subblock);
             return STREAM_DUPLICATE;
@@ -267,6 +415,10 @@ int stream_buffer_put_path(struct stream_buffer *b, const uint8_t *wire, size_t 
         batch->block_size = info->block_size;
         batch->flags = info->flags;
     }
+    if (b->free_slot != STREAM_SLOT_NONE && buffer_reserve_slot(b, b->free_slot) != STREAM_OK) {
+        if (new_batch) u_free(batch);
+        u_free(stored_path); return STREAM_ERR_MEMORY;
+    }
     if (b->stats.blocks == b->capacity) buffer_evict_oldest(b);
     if (new_batch) buffer_insert_batch(b, batch);
     uint32_t slot = b->free_slot;
@@ -281,7 +433,9 @@ int stream_buffer_put_path(struct stream_buffer *b, const uint8_t *wire, size_t 
     b->slots[slot].next = batch->first_slot;
     batch->first_slot = slot;
     batch->count++;
-    memcpy(b->data + slot * b->block_bytes, wire, length);
+    if (batch->count == b->descriptor.n - b->descriptor.r) batch->received_at = stream_latency_now();
+    uint8_t *data = buffer_data(b, slot);
+    memcpy(data, wire, length);
     b->stats.blocks++;
     b->stats.stored_bytes += length;
     if (info->seq > b->stats.highest_seq) b->stats.highest_seq = info->seq;
@@ -291,7 +445,7 @@ int stream_buffer_put_path(struct stream_buffer *b, const uint8_t *wire, size_t 
     }
     DEBUG_TRACE(DEBUG_CATEGORY_STREAM, "buffer stored seq=%llu sub=%u present=%u/%u bytes=%zu",
                 (unsigned long long)info->seq, view.subblock, batch->count, b->descriptor.n, b->stats.stored_bytes);
-    if (b->observer) b->observer(b->observer_arg, b->data + slot * b->block_bytes, length, 1);
+    if (b->observer) b->observer(b->observer_arg, data, length, 1);
     return STREAM_OK;
 }
 
@@ -310,7 +464,7 @@ int stream_buffer_pending(struct stream_buffer *b, uint64_t seq, uint8_t sub, ui
         if (b->slots[slot].seq < seq) continue;
         if (!found) first_ms = b->slots[slot].received_ms;
         found++;
-        total_bytes += STREAM_BLOCK_OVERHEAD + stream_read_be(b->data + slot * b->block_bytes + STREAM_BLOCK_SIZE_OFF, 2);
+        total_bytes += STREAM_BLOCK_OVERHEAD + stream_read_be(buffer_data(b, slot) + STREAM_BLOCK_SIZE_OFF, 2);
         if (!count && !bytes) break;
     }
     if (count) *count = found;
@@ -372,7 +526,7 @@ int stream_buffer_read(struct stream_buffer *b, uint64_t seq, uint8_t subblock,
         DEBUG_TRACE(DEBUG_CATEGORY_STREAM, "buffer read gap seq=%llu sub=%u", (unsigned long long)seq, subblock);
         return STREAM_GAP;
     }
-    *wire = b->data + slot * b->block_bytes;
+    *wire = buffer_data(b, slot);
     *length = STREAM_BLOCK_OVERHEAD + batch->block_size;
     *actual_seq = seq;
     return STREAM_OK;
@@ -408,70 +562,149 @@ int stream_buffer_next_decodable(struct stream_buffer *b, uint64_t seq, uint64_t
     *next = found; return STREAM_OK;
 }
 
-/* RS пишет в собственный scratch; ошибка или недостающие блоки не повреждают выход потребителя. */
-int stream_buffer_decode(struct stream_buffer *b, uint64_t seq, uint8_t *output, size_t capacity, size_t *length) {
-    if (!b || !output || !length || seq == UINT64_MAX) {
-        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer decode invalid arguments seq=%llu capacity=%zu", (unsigned long long)seq, capacity);
-        return STREAM_ERR_ARGUMENT;
-    }
+uint64_t stream_buffer_received_at(struct stream_buffer *b, uint64_t seq) {
+    const struct stream_cached_batch *batch = buffer_batch(b, seq);
+    return batch ? batch->received_at : 0;
+}
+
+static int buffer_decodable(struct stream_buffer *b, uint64_t seq, struct stream_cached_batch **out) {
     if (seq < b->stats.expired_before) return STREAM_EXPIRED;
     struct stream_cached_batch *batch = buffer_batch(b, seq);
     if (!batch) return !b->stats.blocks || seq > b->stats.highest_seq ? STREAM_WAIT : STREAM_GAP;
     if (batch->rejected) return STREAM_REJECTED;
     if (batch->count < b->descriptor.n - b->descriptor.r) return STREAM_WAIT;
-    if (capacity < batch->data_length) {
-        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer decode output too small seq=%llu capacity=%zu needed=%u",
-                    (unsigned long long)seq, capacity, batch->data_length);
-        return STREAM_ERR_ARGUMENT;
-    }
+    *out = batch;
+    return STREAM_OK;
+}
+
+/* RS пишет в scratch кольца. Маска фиксирует первые k частей, использованные для подписи. */
+static const uint8_t *buffer_restore(struct stream_buffer *b, const struct stream_cached_batch *batch, uint8_t *parts) {
     const uint8_t *blocks[RS_MAX_BLOCKS] = {0};
     for (uint32_t slot = batch->first_slot; slot != STREAM_SLOT_NONE; slot = b->slots[slot].next) {
         unsigned sub = b->slots[slot].subblock;
         if (!batch->verified || (batch->verified_parts[sub / 8] & (1u << (sub % 8))))
-            blocks[sub] = b->data + slot * b->block_bytes + STREAM_BLOCK_RS_OFF;
+            blocks[sub] = buffer_data(b, slot) + STREAM_BLOCK_RS_OFF;
     }
-    size_t decoded_size = (size_t)(b->descriptor.n - b->descriptor.r) * (batch->block_size - RS_HEADER_SIZE);
-    if (rs_decode(b->rs, blocks, batch->block_size, b->decode_output, rs_input_capacity(b->rs)) != RS_OK) {
-        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer decode RS failed seq=%llu present=%u", (unsigned long long)seq, batch->count);
-        return STREAM_ERR_FEC;
+    if (b->rs && rs_decode(b->rs, blocks, batch->block_size, b->decode_output, rs_input_capacity(b->rs)) != RS_OK) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer decode RS failed seq=%llu present=%u", (unsigned long long)batch->seq, batch->count);
+        return NULL;
     }
-    struct stream_batch_info expected = {.seq = batch->seq, .data_length = batch->data_length,
+    if (parts) {
+        unsigned required = b->descriptor.n - b->descriptor.r;
+        for (unsigned sub = 0; sub < b->descriptor.n && required; sub++) {
+            if (!blocks[sub]) continue;
+            parts[sub / 8] |= (uint8_t)(1u << (sub % 8)); required--;
+        }
+    }
+    return b->rs ? b->decode_output : blocks[0] + RS_HEADER_SIZE;
+}
+
+static struct stream_batch_info buffer_batch_info(const struct stream_cached_batch *batch) {
+    return (struct stream_batch_info){.seq = batch->seq, .data_length = batch->data_length,
         .timestamp_ms = batch->timestamp_ms, .block_size = batch->block_size, .flags = batch->flags};
-    int result = batch->verified ? STREAM_OK
-                 : stream_batch_verify(&b->descriptor, b->public_key, &expected, b->decode_output, decoded_size);
+}
+
+static int buffer_apply_verdict(struct stream_buffer *b, struct stream_cached_batch *batch, const uint8_t *parts, int result) {
     if (result != STREAM_OK) {
         if (result != STREAM_ERR_SIGNATURE && result != STREAM_ERR_FORMAT) return result;
         batch->rejected = 1; b->stats.rejected_batches++;
         DEBUG_WARN(DEBUG_CATEGORY_STREAM, "buffer rejected batch group=%llx source=%s epoch=%llx seq=%llu present=%u required=%u result=%d",
                    (unsigned long long)b->descriptor.group_id, STREAM_ADDRESS_TEXT(b->descriptor.source),
-                   (unsigned long long)b->descriptor.source_epoch, (unsigned long long)seq,
+                   (unsigned long long)b->descriptor.source_epoch, (unsigned long long)batch->seq,
                    batch->count, b->descriptor.n - b->descriptor.r, result);
-        unsigned used = 0;
-        for (unsigned sub = 0; sub < b->descriptor.n && used < (unsigned)(b->descriptor.n - b->descriptor.r); sub++) {
-            if (!blocks[sub]) continue;
+        for (unsigned sub = 0; sub < b->descriptor.n; sub++) {
+            if (!(parts[sub / 8] & (1u << (sub % 8)))) continue;
             uint32_t slot = buffer_slot(b, batch, sub);
             const struct stream_cached_path *path = b->slots[slot].path;
             struct stream_address supplier = path && path->count > 1 ? path->nodes[path->count - 2] : b->descriptor.source;
             DEBUG_WARN(DEBUG_CATEGORY_STREAM, "buffer rejected batch contribution seq=%llu sub=%u supplier=%s part=%u",
-                       (unsigned long long)seq, sub, STREAM_ADDRESS_TEXT(supplier), batch->block_size);
-            used++;
+                       (unsigned long long)batch->seq, sub, STREAM_ADDRESS_TEXT(supplier), batch->block_size);
         }
         return STREAM_REJECTED;
     }
-    if (!batch->verified) {
-        unsigned selected = 0;
-        for (unsigned sub = 0; sub < b->descriptor.n && selected < (unsigned)(b->descriptor.n - b->descriptor.r); sub++) {
-            if (!blocks[sub]) continue;
-            batch->verified_parts[sub / 8] |= (uint8_t)(1u << (sub % 8)); selected++;
-        }
-        batch->verified = 1;
-        DEBUG_TRACE(DEBUG_CATEGORY_STREAM, "buffer authenticated immutable RS set source=%s seq=%llu parts=%u",
-                    STREAM_ADDRESS_TEXT(b->descriptor.source), (unsigned long long)seq, selected);
+    memcpy(batch->verified_parts, parts, sizeof(batch->verified_parts));
+    batch->verified = 1;
+    DEBUG_TRACE(DEBUG_CATEGORY_STREAM, "buffer authenticated immutable set source=%s seq=%llu parts=%u",
+                STREAM_ADDRESS_TEXT(b->descriptor.source), (unsigned long long)batch->seq, b->descriptor.n - b->descriptor.r);
+    return STREAM_OK;
+}
+
+static int buffer_decode(struct stream_buffer *b, uint64_t seq, uint8_t *output, size_t capacity, size_t *length, int verified_only) {
+    if (!b || !output || !length || seq == UINT64_MAX) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer decode invalid arguments seq=%llu capacity=%zu", (unsigned long long)seq, capacity);
+        return STREAM_ERR_ARGUMENT;
     }
-    memcpy(output, b->decode_output + STREAM_BATCH_HEADER, batch->data_length);
+    struct stream_cached_batch *batch;
+    int result = buffer_decodable(b, seq, &batch);
+    if (result != STREAM_OK) return result;
+    if (capacity < batch->data_length) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer decode output too small seq=%llu capacity=%zu needed=%u",
+                    (unsigned long long)seq, capacity, batch->data_length);
+        return STREAM_ERR_ARGUMENT;
+    }
+    if (verified_only && !batch->verified) return STREAM_LOCAL_BUSY;
+    uint8_t parts[sizeof(batch->verified_parts)] = {0};
+    const uint8_t *decoded = buffer_restore(b, batch, batch->verified ? NULL : parts);
+    if (!decoded) return STREAM_ERR_FEC;
+    if (!batch->verified) {
+        struct stream_batch_info expected = buffer_batch_info(batch);
+        size_t size = (size_t)(b->descriptor.n - b->descriptor.r) * (batch->block_size - RS_HEADER_SIZE);
+        result = stream_batch_verify(&b->descriptor, b->public_key, &expected, decoded, size);
+        result = buffer_apply_verdict(b, batch, parts, result);
+        if (result != STREAM_OK) return result;
+    }
+    memcpy(output, decoded + STREAM_BATCH_HEADER, batch->data_length);
     *length = batch->data_length;
     DEBUG_TRACE(DEBUG_CATEGORY_STREAM, "buffer decoded seq=%llu present=%u length=%u", (unsigned long long)seq, batch->count, batch->data_length);
     return STREAM_OK;
+}
+
+int stream_buffer_decode(struct stream_buffer *b, uint64_t seq, uint8_t *output, size_t capacity, size_t *length) {
+    return buffer_decode(b, seq, output, capacity, length, 0);
+}
+
+int stream_buffer_decode_verified(struct stream_buffer *b, uint64_t seq, uint8_t *output, size_t capacity, size_t *length) {
+    return buffer_decode(b, seq, output, capacity, length, 1);
+}
+
+int stream_buffer_prepare_verification(struct stream_buffer *b, uint64_t seq, struct stream_buffer_verification **out, size_t *bytes) {
+    if (!b || seq == UINT64_MAX || !out || *out || !bytes) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer verification invalid arguments seq=%llu", (unsigned long long)seq);
+        return STREAM_ERR_ARGUMENT;
+    }
+    struct stream_cached_batch *batch;
+    int result = buffer_decodable(b, seq, &batch);
+    if (result != STREAM_OK) return result;
+    if (batch->verified) return STREAM_DUPLICATE;
+    uint8_t parts[sizeof(batch->verified_parts)] = {0};
+    const uint8_t *decoded = buffer_restore(b, batch, parts);
+    if (!decoded) return STREAM_ERR_FEC;
+    size_t size = (size_t)(b->descriptor.n - b->descriptor.r) * (batch->block_size - RS_HEADER_SIZE);
+    struct stream_buffer_verification *verification = u_malloc((uint32_t)(sizeof(*verification) + size));
+    if (!verification) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "buffer verification allocation failed seq=%llu bytes=%zu", (unsigned long long)seq, size);
+        return STREAM_ERR_MEMORY;
+    }
+    verification->descriptor = b->descriptor; verification->expected = buffer_batch_info(batch);
+    verification->size = size; verification->result = STREAM_ERR_STATE;
+    memcpy(verification->public_key, b->public_key, sizeof(verification->public_key));
+    memcpy(verification->parts, parts, sizeof(parts));
+    memcpy(verification->decoded, decoded, size);
+    *out = verification; *bytes = sizeof(*verification) + size;
+    return STREAM_OK;
+}
+
+void stream_buffer_verify(void *arg) {
+    struct stream_buffer_verification *v = arg;
+    v->result = stream_batch_verify(&v->descriptor, v->public_key, &v->expected, v->decoded, v->size);
+}
+
+int stream_buffer_apply_verification(struct stream_buffer *b, const struct stream_buffer_verification *v) {
+    struct stream_cached_batch *batch = buffer_batch(b, v->expected.seq);
+    if (!batch) return STREAM_EXPIRED;
+    if (batch->verified) return STREAM_DUPLICATE;
+    if (batch->rejected) return STREAM_REJECTED;
+    return buffer_apply_verdict(b, batch, v->parts, v->result);
 }
 
 int stream_buffer_get_stats(const struct stream_buffer *b, struct stream_buffer_stats *stats) {
@@ -510,14 +743,14 @@ int stream_buffer_get_delay(struct stream_buffer *b, uint64_t seq, uint8_t sub, 
     if (!b || !out || sub >= b->descriptor.n) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream delay invalid sub=%u", sub); return STREAM_ERR_ARGUMENT;
     }
-    struct stream_buffer_delay delay = {.known = 1};
+    struct stream_buffer_delay delay = {.known = 1, .frames_known = 1};
     const struct stream_frame_timing *first = NULL, *last = NULL;
     uint64_t first_seq = UINT64_MAX, last_seq = 0;
     for (uint32_t slot = b->sub_head[sub]; slot != STREAM_SLOT_NONE; slot = b->slots[slot].sub_next) {
         if (b->slots[slot].seq < seq) continue;
         struct stream_cached_batch *batch = buffer_batch(b, b->slots[slot].seq);
         const struct stream_frame_timing *t = &batch->timing;
-        if (!t->valid) { delay.known = 0; continue; }
+        if (!t->valid) { delay.known = delay.frames_known = 0; continue; }
         delay.audio_us += t->audio_us;
         if (!t->video) continue;
         delay.frames += t->started;

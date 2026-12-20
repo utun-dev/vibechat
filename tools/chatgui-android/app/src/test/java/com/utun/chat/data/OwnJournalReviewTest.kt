@@ -6,6 +6,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class OwnJournalReviewTest {
+    @Test fun conflictIdentifiesOneBlockWithoutReplayableActions() {
+        val page = JSONObject().put("channel", "b".repeat(64)).put("name", "Группа").put("conflict", true)
+            .put("first", "12").put("through", "12").put("actions", JSONArray())
+        val review = OwnJournalReview.decode(page)
+        assertTrue(review.conflict)
+        assertEquals(12L, review.first)
+        assertTrue(review.actions.isEmpty())
+        assertThrows(IllegalArgumentException::class.java) { OwnJournalReview.decode(page.put("through", "13")) }
+    }
+
     @Test fun displayKeepsExactSequenceAndText() {
         val seq = Long.MAX_VALUE - 1
         val action = JSONObject().put("seq", seq.toString()).put("action", "edit")

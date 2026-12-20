@@ -1,5 +1,5 @@
 #include "clipboard_exchange.h"
-#include "outline_icon.h"
+#include "chat_icons.h"
 #include "clipboard_files.h"
 #include "../transport/gui_bridge.h"
 #include <QApplication>
@@ -29,16 +29,6 @@ ClipboardExchange* owner = nullptr; // Только GUI-поток; одна п�
 std::atomic<quint64> sequence{0};
 QString text(const char* source) { return QCoreApplication::translate("ChatGui", source); }
 constexpr qint64 maxPixels = 32 * 1024 * 1024;
-/* Буфер обмена с выходящей вправо стрелкой: содержимое буфера отправляется на свои устройства. */
-QPainterPath sendClipboardOutline() {
-    QPainterPath path;
-    path.moveTo(6, 4); path.lineTo(4, 4); path.quadTo(2, 4, 2, 6); path.lineTo(2, 20);
-    path.quadTo(2, 22, 4, 22); path.lineTo(14, 22); path.quadTo(16, 22, 16, 20); path.lineTo(16, 17);
-    path.moveTo(16, 7); path.lineTo(16, 6); path.quadTo(16, 4, 14, 4); path.lineTo(12, 4);
-    path.addRoundedRect(QRectF(6, 2, 6, 4), 1, 1);
-    path.moveTo(9, 12); path.lineTo(22, 12); path.moveTo(18, 8); path.lineTo(22, 12); path.lineTo(18, 16);
-    return path;
-}
 bool validImage(const QImage& image) {
     return !image.isNull() && qint64(image.width()) * image.height() <= maxPixels && image.sizeInBytes() <= 128 * 1024 * 1024;
 }
@@ -64,7 +54,7 @@ ClipboardExchange::ClipboardExchange(QWidget* parent) : QWidget(parent), m_send(
     setObjectName("clipboardExchange"); m_send->setObjectName("sendClipboardButton");
     m_send->setToolTip(text("Send clipboard to my devices")); m_send->setFocusPolicy(Qt::NoFocus);
     m_send->setAccessibleName(text("Send clipboard to my devices")); m_send->setFixedSize(30, 28);
-    m_send->setIconSize(QSize(22, 22)); m_send->setFlat(true);
+    m_send->setIconSize(QSize(20, 20)); m_send->setFlat(true);
     m_received->setObjectName("receivedClipboardButton"); m_received->setFixedSize(26, 26); m_received->hide();
     m_received->setAutoRaise(true); m_received->installEventFilter(this);
     auto* layout = new QHBoxLayout(this); layout->setContentsMargins(0, 0, 0, 0); layout->setSpacing(4);
@@ -372,7 +362,7 @@ QIcon ClipboardExchange::contentIcon(int type, const QColor& color) {
     return outlineIcon(path, color);
 }
 void ClipboardExchange::updateIcon() {
-    m_send->setIcon(outlineIcon(sendClipboardOutline(), palette().color(QPalette::ButtonText), 22));
+    m_send->setIcon(ChatStyle::icon(ChatStyle::Paste, palette().color(QPalette::PlaceholderText), 20));
     m_received->setIcon(contentIcon(m_type, palette().color(QPalette::ButtonText)));
 }
 void ClipboardExchange::changeEvent(QEvent* event) {

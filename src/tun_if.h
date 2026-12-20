@@ -55,21 +55,29 @@ struct tun_if {
 
 // Основной TUN по config: IPv4, MTU 1500. ua/config обязательны; NULL при ошибке.
 struct tun_if* tun_init(struct UASYNC* ua, struct utun_config* config);
+
 // Отдельный TUN: ifname, IPv4 без CIDR, явный MTU. test_mode только POSIX; NULL при ошибке.
 struct tun_if* tun_init_nat(struct UASYNC* ua, const char* ifname, const char* ip_addr, int mtu, int test_mode);
+
 // Остановить reader, обезвредить post, отменить ожидания и освободить ресурсы. NULL допустим.
 void tun_close(struct tun_if* tun);
+
 // Синхронно записать чистый IP без передачи владения buf: len при успехе, -1/errno при ошибке.
 ssize_t tun_write(struct tun_if* tun, const uint8_t* buf, size_t len);
+
 // Заимствованные очереди (префикс + IP), либо NULL при tun == NULL.
 struct ll_queue* tun_get_input_queue(struct tun_if* tun);
 struct ll_queue* tun_get_output_queue(struct tun_if* tun);
+
 // Вернуть 0/1, при NULL — -1.
 int tun_is_test_mode(struct tun_if* tun);
+
 // Заимствованный POSIX peer socketpair для чистого IP; иначе -1. Самостоятельно не закрывать.
 int tun_get_test_fd(struct tun_if* tun);
+
 // Скопировать IP в свободную output_queue: 0 / -1; занятая очередь — EAGAIN, buf остаётся вызывающему.
 int tun_inject_packet(struct tun_if* tun, const uint8_t* buf, size_t len);
+
 // POSIX helper: чистый IP из test_fd; >0 — размер, 0 — пока пусто, -1/errno — ошибка.
 // При малом buf (EMSGSIZE) пакет сохраняется. Счётчики не изменяются; один consumer test_fd.
 ssize_t tun_read_packet(struct tun_if* tun, uint8_t* buf, size_t len);
@@ -81,9 +89,11 @@ void tun_platform_cleanup(struct tun_if* tun);
 ssize_t tun_platform_read(struct tun_if* tun, uint8_t* buf, size_t len);
 ssize_t tun_platform_write(struct tun_if* tun, const uint8_t* buf, size_t len);
 int tun_platform_get_poll_fd(struct tun_if* tun);
+
 // Worker: скопировать пакет в резервированный post, 0 / -1. TUN/ua живы до join.
 // После успеха следующий пакет разрешает read_permit; очереди и пул worker не использует.
 int tun_post_packet(struct tun_if* tun, const uint8_t* buf, size_t len);
+
 // Worker: логировать системную ошибку и увеличить защищённый счётчик; operation — описание операции.
 void tun_reader_error(struct tun_if* tun, const char* operation, unsigned long error);
 #ifdef _WIN32

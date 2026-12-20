@@ -33,31 +33,42 @@ struct member_files {
 };
 /* Запросить остановку streams группы (0 — всех), дождаться их I/O через worker drain отдельно. */
 void mf_transfers_quiesce(struct member_files* files, uint64_t group);
+
 /* 1 — DATA помещается в кольцо либо относится к уже неактивному потоку;0 — router должен удержать пакет. */
 int mf_transfer_receive_ready(struct member_files* files, uint64_t group, const uint8_t peer[MF_ADDRESS_SIZE], int kind, uint64_t id);
+
 /* Обработать проверенный STREAM-пакет; group/peer — end-to-end identity router. */
 void mf_transfer_dispatch(struct member_files* files, uint64_t group, const uint8_t peer[MF_ADDRESS_SIZE], const struct mf_message* message);
+
 /* Завершить потоки пары с IO_ERROR при reset/close router; прочие пары не затрагиваются. */
 void mf_transfers_peer_down(struct member_files* files, uint64_t group, const uint8_t peer[MF_ADDRESS_SIZE]);
+
 /* Отменить передачи группы с отозванным членством/ролью/owner; начатый I/O завершается перед обязательной очисткой. */
 void mf_transfers_revalidate(struct member_files* files, uint64_t group);
+
 /* Планировать готовые pumps / обработать прогресс и таймауты; все функции вызываются в uasync. */
 void mf_transfers_wake(struct member_files* files);
 void mf_transfers_tick(struct member_files* files, uint64_t now);
+
 /* Отправить signed+encrypted либо поставить local:0 принято,1 backpressure,-1 ошибка. message копируется.
  * На удалённом backpressure blocked получает заимствованный канал для подписки на освобождение очереди. */
 int mf_send(struct member_files* files, uint64_t group, const uint8_t peer[MF_ADDRESS_SIZE], const struct mf_message* message, struct ETCP_ROUTER_CONN** blocked);
+
 /* 1/0: enabled, storage-role либо собственные avatars, действующие peer/owner, запись только своего UID. Без I/O. */
 /* Канонический запрос к собственным avatars:1/0; не проверяет членство. */
 int mf_avatar_self_request(const uint8_t server[MF_ADDRESS_SIZE], const struct mf_message* message);
+
 /* Uasync: членство сервера и storage-role либо исключение собственных avatars;1/0, без I/O. */
 int mf_storage_allowed(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t server[MF_ADDRESS_SIZE], const struct mf_message* message);
 int mf_server_allowed(struct member_files* files, uint64_t group, const uint8_t peer[MF_ADDRESS_SIZE], const struct mf_message* message);
+
 /* Запросить путь группы к точному ключу через CM, если числовой индекс однозначен. */
 int mf_open_cm(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t ed[MF_ADDRESS_SIZE],
                conn_mgr_cb_t cb, void* arg, struct CONN_MGR_HANDLE** handle);
+
 /* Пробудить заблокированный router receive и голову local FIFO, если появились места. */
 void mf_receive_resume(struct member_files* files);
+
 /* Поставить копию ответа с указанным статусом в ограниченную очередь; отказ логируется. */
 void mf_reply(struct member_files* files, uint64_t group, const uint8_t peer[MF_ADDRESS_SIZE], const struct mf_message* request, int status);
 #endif

@@ -144,7 +144,7 @@ if(NOT FFMPEG_FOUND AND NOT CHATGUI_BUILD_USER_ARCHIVE)
     find_library(AVUTIL_LIBRARY avutil PATHS "${FFMPEG_INSTALL_DIR}/lib" NO_DEFAULT_PATH)
     find_library(SWSCALE_LIBRARY swscale PATHS "${FFMPEG_INSTALL_DIR}/lib" NO_DEFAULT_PATH)
     find_library(SWRESAMPLE_LIBRARY swresample PATHS "${FFMPEG_INSTALL_DIR}/lib" NO_DEFAULT_PATH)
-    if(FFMPEG_INCLUDE_DIR AND AVCODEC_LIBRARY AND AVFORMAT_LIBRARY AND AVUTIL_LIBRARY)
+    if(FFMPEG_INCLUDE_DIR AND AVCODEC_LIBRARY AND AVFORMAT_LIBRARY AND AVUTIL_LIBRARY AND SWSCALE_LIBRARY AND SWRESAMPLE_LIBRARY)
         set(FFMPEG_FOUND TRUE)
         set(FFMPEG_INCLUDE_DIRS "${FFMPEG_INCLUDE_DIR}")
         set(FFMPEG_LIBRARIES "${AVCODEC_LIBRARY}" "${AVFORMAT_LIBRARY}" "${AVUTIL_LIBRARY}" "${SWSCALE_LIBRARY}" "${SWRESAMPLE_LIBRARY}")
@@ -152,13 +152,24 @@ if(NOT FFMPEG_FOUND AND NOT CHATGUI_BUILD_USER_ARCHIVE)
     endif()
 endif()
 if(NOT FFMPEG_FOUND)
-    message(WARNING "FFmpeg not found at ${FFMPEG_INSTALL_DIR}. Video transcoding disabled. Run ./ffmpeg/build_ffmpeg.sh to enable.")
-    set(FFMPEG_TARGET "")
-    set(FFMPEG_LIBRARIES "")
-    set(FFMPEG_INCLUDE_DIRS "")
+    message(FATAL_ERROR "VibeChat requires FFmpeg for video attachments. Install FFmpeg development libraries or run ffmpeg/build_ffmpeg.sh")
 endif()
-if(UNIX AND NOT APPLE AND FFMPEG_FOUND)
+if(UNIX AND NOT APPLE AND NOT CHATGUI_BUILD_USER_ARCHIVE)
     set(CMAKE_BUILD_RPATH "${FFMPEG_INSTALL_DIR}/lib")
+endif()
+
+# Проверяем библиотеки при каждой сборке, даже после замены DLL без перелинковки приложения.
+add_executable(chatgui_check_video ffmpeg/check_video.c)
+set_target_properties(chatgui_check_video PROPERTIES AUTOMOC OFF RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ffmpeg-check")
+target_include_directories(chatgui_check_video PRIVATE ${FFMPEG_INCLUDE_DIRS})
+target_link_libraries(chatgui_check_video PRIVATE ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
+if(WIN32)
+    # Старые DLL рядом с vibechat.exe обновятся только на этапе упаковки.
+    add_custom_target(check_ffmpeg
+        COMMAND "${CMAKE_COMMAND}" -E env "PATH=${FFMPEG_INSTALL_DIR}/bin;$ENV{PATH}" "$<TARGET_FILE:chatgui_check_video>"
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:chatgui_check_video>" VERBATIM)
+else()
+    add_custom_target(check_ffmpeg COMMAND chatgui_check_video VERBATIM)
 endif()
 
 # uTun core library (C, built from ../src/ and ../lib/)
@@ -215,6 +226,30 @@ add_library(chatgui_live_video STATIC src/live_video_encoder.cpp src/call_video_
 target_link_libraries(chatgui_live_video PUBLIC ${QT_LIBS} utun PRIVATE ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
 target_include_directories(chatgui_live_video PRIVATE ${FFMPEG_INCLUDE_DIRS})
 if(FFMPEG_FOUND)
+    function(chatgui_add_libyuv)
+        find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+        execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../prepare_dependencies.py"
+            --only libyuv --if-needed RESULT_VARIABLE libyuv_prepare_result)
+        if(NOT libyuv_prepare_result STREQUAL "0")
+            message(FATAL_ERROR "Could not prepare libyuv (result ${libyuv_prepare_result})")
+        endif()
+        include(FetchContent)
+        if(POLICY CMP0135)
+            cmake_policy(SET CMP0135 NEW)
+        endif()
+        # Сохраняем совместимость с CMake 3.16 и не собираем инструменты или shared libyuv.
+        FetchContent_Populate(chatgui_libyuv QUIET
+            URL "${CMAKE_CURRENT_SOURCE_DIR}/../../.cache/dependencies/libyuv/libyuv.tar.gz")
+        set(CMAKE_AUTOMOC OFF)
+        set(CMAKE_AUTORCC OFF)
+        set(UNIT_TEST OFF)
+        set(LIBYUV_DISABLE_JPEG ON)
+        add_subdirectory("${chatgui_libyuv_SOURCE_DIR}" "${chatgui_libyuv_BINARY_DIR}" EXCLUDE_FROM_ALL)
+        target_include_directories(yuv INTERFACE "${chatgui_libyuv_SOURCE_DIR}/include")
+    endfunction()
+    chatgui_add_libyuv()
+    target_sources(chatgui_live_video PRIVATE src/live_video_pixels.cpp)
+    target_link_libraries(chatgui_live_video PRIVATE yuv)
     target_compile_definitions(chatgui_live_video PRIVATE HAVE_FFMPEG)
     add_executable(test_video_diagnostics tests/test_video_diagnostics.cpp src/gui_log.cpp)
     target_include_directories(test_video_diagnostics PRIVATE ${FFMPEG_INCLUDE_DIRS})
@@ -223,7 +258,7 @@ if(FFMPEG_FOUND)
     add_executable(test_video_frame_image tests/test_video_frame_image.cpp)
     target_compile_definitions(test_video_frame_image PRIVATE HAVE_FFMPEG)
     target_include_directories(test_video_frame_image PRIVATE ${FFMPEG_INCLUDE_DIRS})
-    target_link_libraries(test_video_frame_image PRIVATE ${QT_LIBS} ${QT_TEST_LIB} utun ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
+    target_link_libraries(test_video_frame_image PRIVATE chatgui_live_video ${QT_LIBS} ${QT_TEST_LIB} utun ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
     add_test(NAME test_video_frame_image COMMAND test_video_frame_image)
     set_tests_properties(test_video_frame_image PROPERTIES TIMEOUT 30)
     add_executable(test_call_video_encoder tests/test_call_video_encoder.cpp)
@@ -235,7 +270,7 @@ if(FFMPEG_FOUND)
         add_executable(test_call_video_gpu tests/test_call_video_gpu.cpp)
         target_include_directories(test_call_video_gpu PRIVATE ${FFMPEG_INCLUDE_DIRS})
         target_link_libraries(test_call_video_gpu PRIVATE chatgui_live_video ${QT_TEST_LIB} ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
-        foreach(symbol avcodec_find_encoder_by_name avcodec_open2 avcodec_send_frame avcodec_receive_packet avcodec_free_context
+        foreach(symbol avcodec_find_encoder_by_name av_opt_find avcodec_open2 avcodec_send_frame avcodec_receive_packet avcodec_free_context
                        avcodec_send_packet avcodec_receive_frame)
             target_link_options(test_call_video_gpu PRIVATE "-Wl,--wrap=${symbol}")
         endforeach()
@@ -253,13 +288,24 @@ if(FFMPEG_FOUND)
 endif()
 add_library(chatgui_capture STATIC src/video_capture.cpp src/video_capture_worker.cpp src/video_capture_source.h)
 target_link_libraries(chatgui_capture PUBLIC ${QT_LIBS} utun)
-add_library(chatgui_audio_capture STATIC src/audio_capture.cpp)
+set(GUI_USB_CAMERA_ENABLED OFF)
+add_library(chatgui_audio_capture STATIC src/audio_capture.cpp src/mic_capture_dsp.cpp src/acoustic_latency_test.cpp
+    ../../lib/voice_dsp/mic_processor.cpp ../../lib/voice_dsp/mumble_echo.cpp ../../lib/voice_dsp/hihat_filter.cpp
+    ../../lib/voice_dsp/hihat_alignment.cpp)
+target_compile_definitions(chatgui_audio_capture PRIVATE FLOATING_POINT)
 target_link_libraries(chatgui_audio_capture PUBLIC ${QT_LIBS} utun)
 if(WIN32)
     target_link_libraries(chatgui_audio_capture PRIVATE ole32)
 endif()
 add_library(chatgui_stream_publish STATIC src/video_recording_engine.cpp src/video_recording_file.cpp src/stream_publish_engine.cpp src/stream_publish_window.cpp src/call_video_engine.cpp)
-target_link_libraries(chatgui_stream_publish PUBLIC chatgui_live_video chatgui_capture chatgui_audio_capture)
+add_subdirectory(../rtla/core rtla_core)
+target_sources(chatgui_stream_publish PRIVATE src/stream_lc3plus.cpp src/stream_rtla_input.cpp src/stream_rtla_window.cpp
+    src/camera_latency_panel.cpp src/camera_latency_measure.cpp src/camera_latency_presentation.cpp src/camera_controls_dialog.cpp
+    src/stream_preview_widget.cpp)
+if(WIN32)
+    target_link_libraries(chatgui_stream_publish PRIVATE d3d11 dxgi)
+endif()
+target_link_libraries(chatgui_stream_publish PUBLIC chatgui_live_video chatgui_capture chatgui_audio_capture rtla_core)
 target_include_directories(chatgui_stream_publish PRIVATE ${CMAKE_SOURCE_DIR}/../../lib/libopus/include)
 target_include_directories(chatgui_stream_publish PRIVATE ${FFMPEG_INCLUDE_DIRS})
 target_link_libraries(chatgui_stream_publish PRIVATE ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
@@ -273,9 +319,80 @@ if(QT_PACKAGE STREQUAL "Qt6" AND FFMPEG_FOUND)
     set(Qt6_FOUND ${GUI_BASE_QT6_FOUND})
     if(TARGET Qt6::Multimedia AND TARGET Qt6::MultimediaWidgets)
         target_compile_definitions(chatgui_stream_publish PUBLIC HAVE_STREAM_CAPTURE)
+        if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_sources(chatgui_stream_publish PRIVATE src/stream_obs_input.cpp src/stream_obs_input.h)
+            target_compile_definitions(chatgui_stream_publish PUBLIC HAVE_STREAM_OBS)
+            if(WIN32)
+                target_link_libraries(chatgui_stream_publish PRIVATE advapi32)
+            endif()
+        endif()
         target_compile_definitions(chatgui_capture PUBLIC HAVE_STREAM_CAPTURE)
+        target_sources(chatgui_capture PRIVATE src/camera_controls_native.cpp)
+        if(WIN32)
+            target_link_libraries(chatgui_capture PRIVATE strmiids)
+        endif()
         target_link_libraries(chatgui_capture PUBLIC Qt6::Multimedia)
         target_link_libraries(chatgui_stream_publish PUBLIC Qt6::Multimedia Qt6::MultimediaWidgets)
+        if(PkgConfig_FOUND AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+            pkg_check_modules(CAPTURE_LIBUSB QUIET IMPORTED_TARGET libusb-1.0)
+            find_package(JPEG QUIET)
+            if(TARGET PkgConfig::CAPTURE_LIBUSB AND TARGET JPEG::JPEG)
+                add_library(chatgui_usb_camera_catalog STATIC src/usb_camera_catalog.cpp)
+                set_target_properties(chatgui_usb_camera_catalog PROPERTIES AUTOMOC OFF)
+                target_link_libraries(chatgui_usb_camera_catalog PUBLIC PkgConfig::CAPTURE_LIBUSB PRIVATE utun)
+                target_sources(chatgui_capture PRIVATE src/usb_camera.cpp src/usb_camera_frames.cpp src/usb_jpeg_bands.cpp src/usb_iso_queue.h)
+                target_link_libraries(chatgui_capture PRIVATE chatgui_usb_camera_catalog JPEG::JPEG)
+                if(WIN32)
+                    target_link_libraries(chatgui_capture PRIVATE avrt)
+                endif()
+                target_compile_definitions(chatgui_capture PRIVATE HAVE_USB_CAMERA)
+                set(GUI_USB_CAMERA_ENABLED ON)
+                if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                    pkg_check_modules(USB_VA QUIET IMPORTED_TARGET libva)
+                    if(USB_VA_FOUND)
+                        set(USB_GPU_SOURCE src/usb_gpu_video_linux.cpp)
+                        target_link_libraries(chatgui_capture PRIVATE PkgConfig::USB_VA)
+                    endif()
+                elseif(WIN32)
+                    find_path(USB_AMF_INCLUDE AMF/core/Factory.h HINTS ${FFMPEG_INCLUDE_DIRS})
+                    if(USB_AMF_INCLUDE)
+                        set(USB_GPU_SOURCE src/usb_gpu_video_win.cpp)
+                        target_link_libraries(chatgui_capture PRIVATE d3d11 d3dcompiler dxgi ole32)
+                        target_include_directories(chatgui_capture PRIVATE ${USB_AMF_INCLUDE})
+                    endif()
+                endif()
+                if(USB_GPU_SOURCE)
+                    message(STATUS "Direct USB GPU publication enabled (${USB_GPU_SOURCE})")
+                    target_sources(chatgui_capture PRIVATE ${USB_GPU_SOURCE} src/usb_publish_worker.cpp)
+                    target_link_libraries(chatgui_capture PRIVATE chatgui_live_video ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
+                    target_include_directories(chatgui_capture PRIVATE ${FFMPEG_INCLUDE_DIRS})
+                    target_compile_definitions(chatgui_capture PRIVATE HAVE_USB_GPU_VIDEO)
+                    target_compile_definitions(chatgui_stream_publish PRIVATE HAVE_USB_GPU_VIDEO)
+                    add_executable(test_usb_gpu_video EXCLUDE_FROM_ALL tests/test_usb_gpu_video.cpp)
+                    target_link_libraries(test_usb_gpu_video PRIVATE chatgui_capture chatgui_live_video JPEG::JPEG ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
+                    target_include_directories(test_usb_gpu_video PRIVATE ${FFMPEG_INCLUDE_DIRS})
+                    if(WIN32)
+                        target_link_options(test_usb_gpu_video PRIVATE "-Wl,--wrap=av_hwframe_get_buffer" "-Wl,--wrap=avcodec_receive_packet")
+                    endif()
+                else()
+                    message(STATUS "Direct USB publication uses CPU JPEG decoding (GPU backend unavailable)")
+                endif()
+                add_executable(test_usb_camera_frames tests/test_usb_camera_frames.cpp)
+                target_link_libraries(test_usb_camera_frames PRIVATE chatgui_capture JPEG::JPEG)
+                add_test(NAME test_usb_camera_frames COMMAND test_usb_camera_frames)
+                if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                    add_library(chatgui_camera_access STATIC camera_access/rules.cpp camera_access/workflow.cpp)
+                    add_executable(vibechat-camera-access camera_access/main.cpp)
+                    add_executable(test_camera_access tests/test_camera_access.cpp)
+                    set_target_properties(chatgui_camera_access vibechat-camera-access test_camera_access PROPERTIES AUTOMOC OFF)
+                    set_target_properties(vibechat-camera-access PROPERTIES SKIP_BUILD_RPATH TRUE)
+                    target_link_libraries(vibechat-camera-access PRIVATE chatgui_camera_access chatgui_usb_camera_catalog utun)
+                    target_link_libraries(test_camera_access PRIVATE chatgui_camera_access)
+                    add_test(NAME test_camera_access COMMAND test_camera_access)
+                endif()
+            endif()
+            message(STATUS "Direct USB camera: ${GUI_USB_CAMERA_ENABLED}")
+        endif()
         add_executable(test_video_capture tests/test_video_capture.cpp)
         add_dependencies(test_video_capture chatgui_translations)
         target_link_libraries(test_video_capture PRIVATE chatgui_capture ${QT_TEST_LIB})
@@ -299,6 +416,12 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/chatgui_capture_enabled.txt" "${GUI_CAPT
 if(GUI_CAPTURE_ENABLED AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Qt6 COMPONENTS DBus REQUIRED)
     pkg_check_modules(STREAM_PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3>=0.3.44)
+    if(STREAM_PIPEWIRE_VERSION VERSION_GREATER_EQUAL "1.0.5")
+        # Нужна метка pw_buffer.time для каждого блока после опоздания читателя.
+        add_compile_definitions(UTUN_PIPEWIRE_CAPTURE)
+        add_library(chatgui_pipewire_capture STATIC transport/pipewire_capture.cpp)
+        target_link_libraries(chatgui_pipewire_capture PRIVATE utun PkgConfig::STREAM_PIPEWIRE)
+    endif()
     add_library(chatgui_portal_capture STATIC src/stream_portal_capture.cpp)
     target_link_libraries(chatgui_portal_capture PUBLIC Qt6::Multimedia Qt6::DBus PRIVATE utun PkgConfig::STREAM_PIPEWIRE)
     target_compile_definitions(chatgui_capture PUBLIC UTUN_STREAM_PORTAL)
@@ -339,7 +462,7 @@ set(LIB_DIR  "${CMAKE_SOURCE_DIR}/../../lib")
 set(CALL_DIR "${CMAKE_SOURCE_DIR}/../../src/call")
 include(${CALL_DIR}/voice_sources.cmake)
 utun_setup_voice("${LIB_DIR}" "${CALL_DIR}")
-add_library(utun_voice STATIC ${UTUN_VOICE_SOURCES})
+add_library(utun_voice STATIC ${UTUN_VOICE_SOURCES} src/pcm_underrun.cpp)
 target_include_directories(utun_voice PUBLIC ${UTUN_VOICE_INCLUDE_DIRS})
 set_source_files_properties(${CALL_DIR}/call_audio.c ${CALL_DIR}/call_tones.c PROPERTIES LANGUAGE C)
 set_source_files_properties(${CMAKE_SOURCE_DIR}/../../src/radio/radio_audio.c PROPERTIES LANGUAGE C)
@@ -360,14 +483,34 @@ else()
     target_sources(chatgui_clipboard PRIVATE src/clipboard_native_unsupported.cpp)
 endif()
 
+if(WIN32 AND FFMPEG_FOUND)
+    add_library(chatgui_stream_gpu STATIC src/stream_dxgi_output.cpp)
+    target_link_libraries(chatgui_stream_gpu PRIVATE d3d11 dxgi dcomp d3dcompiler)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND FFMPEG_FOUND AND PkgConfig_FOUND)
+    pkg_check_modules(STREAM_EGL QUIET IMPORTED_TARGET egl>=1.5 glesv2 xcb xcb-shape)
+    if(STREAM_EGL_FOUND)
+        add_library(chatgui_stream_gpu STATIC src/stream_egl_output.cpp)
+        target_link_libraries(chatgui_stream_gpu PRIVATE PkgConfig::STREAM_EGL)
+    else()
+        message(STATUS "EGL/GLES/XCB Shape development packages unavailable: stream video uses Qt")
+    endif()
+endif()
+if(TARGET chatgui_stream_gpu)
+    target_compile_definitions(chatgui_stream_gpu PUBLIC HAVE_STREAM_GPU_OUTPUT)
+    target_link_libraries(chatgui_stream_publish PRIVATE chatgui_stream_gpu)
+endif()
+
+add_subdirectory(src/music_analyzer)
 add_executable(vibechat WIN32
     src/main.cpp
     src/startupfailure_dialog.cpp
     src/startupfailure_dialog.h
     src/desktop_integration.cpp
+    src/window_caption.cpp
     src/gui_log.cpp
     src/single_instance.cpp
     src/mainwindow.cpp
+    src/video_bookmarks.cpp src/video_remote.cpp src/video_navigation.cpp
     src/video_recording_window.cpp
     src/kanbanview.cpp
     src/kanbanview.h
@@ -387,7 +530,7 @@ add_executable(vibechat WIN32
     src/media_preview_loader.h
     src/attachment_key_ui.cpp
     src/messagefeedback.cpp
-    src/accountlist.cpp
+    src/accountlist.cpp src/deviceinterfaces.cpp src/memberroutewidget.cpp src/membernetworkpanel.cpp
     src/devgroupdialog.cpp
     src/accountdelegate.cpp
     src/flagpainter.cpp
@@ -420,10 +563,22 @@ add_executable(vibechat WIN32
     src/audiorecorder.cpp
     src/voicemessageencoder.cpp
     src/voiceplayback.cpp
+    src/mp3_player_window.cpp
+    src/music_analyzer/music_window.cpp
+    src/mp3_playlist.cpp
+    src/mp3_group_player.cpp
+    src/mp3_network_audio.cpp
+    ../cgathui_common/mp3/mp3_network_sink.cpp
+    ../cgathui_common/mp3/mp3_listener.cpp
+    src/mp3_spectrum.cpp
     src/videoplayer_engine.cpp
-    src/videoplayer_window.cpp
-    src/streamplayer_window.cpp
-    src/streamgrid_window.cpp
+    src/videoplayer_window.cpp src/video_controls.cpp src/video_seek.cpp
+    src/streamplayer_window.cpp src/stream_mixed_audio.cpp
+    src/stream_frame_graph_window.cpp
+    src/stream_audio_output.cpp
+    src/stream_latency_report.cpp
+    transport/stream_audio_device_win.cpp
+    src/streamgrid_window.cpp src/streamgrid_speaker.cpp
     src/imageviewer_window.cpp
     src/member_files/browser.cpp
     src/member_files/batch.cpp
@@ -433,13 +588,15 @@ add_executable(vibechat WIN32
     src/avatars/avatarmanager.cpp
     src/avatars/groupavatarmanager.cpp
     src/audiodevicesettingspage.cpp
+    src/audio_path_panel.cpp
+    src/compressor_monitor.cpp
     src/storagesettingspage.cpp
     src/connmonitorwindow.cpp
     src/networktrafficwindow.cpp
     src/callwindow.cpp
     src/call_audio_graphs.cpp
     src/call_audio_engine.cpp
-    src/radio_audio_engine.cpp
+    src/radio_audio_engine.cpp src/radio_spectrum.cpp
     src/radiopanel.cpp
     src/ptt_hotkey_manager.cpp
     src/radiosettingspage.cpp
@@ -457,6 +614,33 @@ add_executable(vibechat WIN32
     "${CMAKE_CURRENT_BINARY_DIR}/translations.qrc"
 )
 add_dependencies(vibechat chatgui_translations)
+if(TARGET chatgui_stream_gpu)
+    target_link_libraries(vibechat PRIVATE chatgui_stream_gpu)
+endif()
+
+if(NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    set(LC3PLUS_NAME libLC3plus.so)
+    if(WIN32)
+        set(LC3PLUS_NAME libLC3plus.dll)
+    endif()
+    set(CHATGUI_LC3PLUS_LIBRARY "${CMAKE_CURRENT_BINARY_DIR}/.cache/dependencies/lc3plus/${LC3PLUS_NAME}")
+    get_property(lc3plus_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    set(lc3plus_runtime_dir "${CMAKE_CURRENT_BINARY_DIR}")
+    if(lc3plus_multi_config)
+        string(APPEND lc3plus_runtime_dir "/$<CONFIG>")
+    endif()
+    # Проверяем кеш при каждой сборке, чтобы восстановить удалённую библиотеку даже без перелинковки GUI.
+    add_custom_target(chatgui_lc3plus
+        COMMAND "${CMAKE_COMMAND}" -E env "CC=${CMAKE_C_COMPILER}"
+            "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../prepare_dependencies.py" --only lc3plus --if-needed
+            --output "${CMAKE_CURRENT_BINARY_DIR}" --cache "${CMAKE_CURRENT_SOURCE_DIR}/../../.cache/dependencies/downloads"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${lc3plus_runtime_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CHATGUI_LC3PLUS_LIBRARY}" "${lc3plus_runtime_dir}/${LC3PLUS_NAME}"
+        COMMENT "Preparing and deploying LC3plus for desktop streams"
+        VERBATIM)
+    add_dependencies(vibechat chatgui_lc3plus)
+endif()
 
 # Linux-упаковка получает PNG из единственного WebP-исходника; готовые копии остаются в каталоге сборки.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (CHATGUI_BUILD_DEB OR CHATGUI_BUILD_USER_ARCHIVE))
@@ -499,6 +683,7 @@ target_compile_definitions(vibechat PRIVATE SQLITE_THREADSAFE=1 USE_SQLITE VIBEC
 
 # Лицензии лежат рядом с бинарником при сборке и устанавливаются с приложением.
 set(UTUN_LICENSE_FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/icons/LUCIDE-LICENSE.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSING"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../THIRD_PARTY_NOTICES")
@@ -531,6 +716,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(Qt5 COMPONENTS DBus REQUIRED)
         set(QT_DBUS Qt5::DBus)
     endif()
+    target_link_libraries(chatgui_audio_capture PRIVATE ${QT_DBUS})
     target_sources(vibechat PRIVATE src/ptt_portal.cpp)
     target_compile_definitions(vibechat PRIVATE UTUN_PTT_PORTAL)
     target_link_libraries(vibechat PRIVATE ${QT_DBUS})
@@ -563,10 +749,29 @@ if(TARGET X11::Xss)
 elseif(UNIX AND NOT APPLE)
     message(STATUS "X11 screen saver library not found: X11 activity uses ChatGUI input")
 endif()
-target_link_libraries(vibechat PRIVATE chatgui_clipboard chatgui_notifications chatgui_stream_publish chatgui_preview_cache chatgui_ble chatgui_message_text)
+add_dependencies(vibechat check_ffmpeg)
+target_link_libraries(vibechat PRIVATE chatgui_music chatgui_clipboard chatgui_notifications chatgui_stream_publish chatgui_preview_cache chatgui_ble chatgui_message_text)
+
+set(CHATGUI_POSE "off" CACHE STRING "Motion Estimation profile: off, compact, quality")
+set_property(CACHE CHATGUI_POSE PROPERTY STRINGS off compact quality)
+file(WRITE "${CMAKE_BINARY_DIR}/chatgui_pose.txt" "${CHATGUI_POSE}\n")
+option(CHATGUI_MOTION "Build optional Vulkan RIFE helper for the video player" OFF)
+if(CHATGUI_MOTION)
+    add_subdirectory(motion)
+    set_property(SOURCE src/videoplayer_engine.cpp APPEND PROPERTY COMPILE_DEFINITIONS CHATGUI_MOTION)
+endif()
+if(NOT CHATGUI_POSE STREQUAL "off")
+    if(NOT CHATGUI_POSE MATCHES "^(compact|quality)$" OR NOT CHATGUI_MOTION OR NOT GUI_CAPTURE_ENABLED OR NOT ONNXRUNTIME_LIB)
+        message(FATAL_ERROR "Motion Estimation requires compact or quality, capture, ncnn and ONNX Runtime")
+    endif()
+    add_subdirectory(pose)
+    add_executable(test_pose_sync tests/test_pose_sync.cpp pose/sync.cpp)
+    target_link_libraries(test_pose_sync PRIVATE ${QT_CORE} ${QT_TEST_LIB})
+    add_test(NAME test_pose_sync COMMAND test_pose_sync)
+endif()
 
 if(WIN32)
-    target_link_libraries(vibechat PRIVATE ${QT_LIBS} rlottie::rlottie ZLIB::ZLIB OpenSSL::Crypto ZXing::ZXing utun utun_voice pthread user32 ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
+    target_link_libraries(vibechat PRIVATE ${QT_LIBS} rlottie::rlottie ZLIB::ZLIB OpenSSL::Crypto ZXing::ZXing utun utun_voice pthread user32 dwmapi ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
 else()
     target_link_libraries(vibechat PRIVATE ${QT_LIBS} rlottie::rlottie ZLIB::ZLIB OpenSSL::Crypto ZXing::ZXing utun utun_voice pthread dl ${X11_LIBRARIES} ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
 endif()
@@ -596,6 +801,9 @@ endif()
 # ============================================================================
 
 enable_testing()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_program(XVFB_RUN xvfb-run)
+endif()
 add_executable(test_log_rotation ../../tests/test_log_rotation.c)
 target_link_libraries(test_log_rotation PRIVATE uasync pthread)
 add_test(NAME test_log_rotation COMMAND test_log_rotation)
@@ -695,7 +903,7 @@ set_tests_properties(test_network_traffic PROPERTIES ENVIRONMENT "QT_QPA_PLATFOR
 add_executable(test_call_commands tests/test_call_commands.cpp src/callwindow.cpp src/call_audio_graphs.cpp src/call_video_engine.cpp src/call_audio_engine.cpp src/sound_manager.cpp
     src/voice_audio_io.cpp src/audio_device.cpp src/connmonitorwindow.cpp transport/gui_bridge_impl.cpp
     transport/miniaudio_impl.c transport/audio_diagnostics.cpp)
-target_link_libraries(test_call_commands PRIVATE ${QT_LIBS} ${QT_TEST_LIB} chatgui_capture chatgui_live_video utun_voice utun pthread ${CMAKE_DL_LIBS})
+target_link_libraries(test_call_commands PRIVATE chatgui_audio_capture ${QT_LIBS} ${QT_TEST_LIB} chatgui_capture chatgui_live_video utun_voice utun pthread ${CMAKE_DL_LIBS})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(test_call_commands PRIVATE UTUN_TEST_CALL_HOOKS)
     foreach(symbol u_calloc_impl call_start_trampoline call_accept_trampoline call_decline_trampoline call_hangup_trampoline call_continue_trampoline)
@@ -740,10 +948,15 @@ add_dependencies(test_settings_save chatgui_translations)
 target_include_directories(test_settings_save PRIVATE $<TARGET_PROPERTY:vibechat,INCLUDE_DIRECTORIES>)
 target_compile_definitions(test_settings_save PRIVATE ${DM_DELETION_DEFINITIONS})
 target_link_libraries(test_settings_save PRIVATE ${DM_DELETION_LIBRARIES} ${QT_TEST_LIB})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR MINGW)
+    target_compile_definitions(test_settings_save PRIVATE UTUN_TEST_SETTINGS_NULL_AUDIO)
+    target_link_options(test_settings_save PRIVATE "-Wl,--wrap=ma_context_init" "-Wl,--wrap=ma_device_init")
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(test_settings_save PRIVATE UTUN_TEST_SETTINGS_ALLOC_FAILURES)
+    target_link_options(test_settings_save PRIVATE "-Wl,--wrap=audio_linux_system_capture_available")
     target_link_options(test_settings_save PRIVATE "-Wl,--wrap=u_malloc_impl" "-Wl,--wrap=u_calloc_impl"
-        "-Wl,--wrap=u_free_impl" "-Wl,--wrap=ma_context_init")
+        "-Wl,--wrap=u_free_impl")
 endif()
 add_test(NAME test_settings_save COMMAND test_settings_save)
 set_tests_properties(test_settings_save PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;XDG_SESSION_TYPE=x11" TIMEOUT 60)
@@ -791,6 +1004,9 @@ add_executable(test_file_drop tests/test_file_drop.cpp src/inputbar.cpp src/chat
 target_include_directories(test_file_drop PRIVATE ${UTUN_INCLUDE_DIRS})
 target_link_libraries(test_file_drop PRIVATE ${QT_LIBS} ${QT_TEST_LIB} rlottie::rlottie ZLIB::ZLIB
     utun_voice utun pthread ${CMAKE_DL_LIBS})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(test_file_drop PRIVATE chatgui_audio_capture)
+endif()
 add_test(NAME test_file_drop COMMAND test_file_drop)
 set_tests_properties(test_file_drop PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
 
@@ -826,6 +1042,7 @@ add_executable(test_gui_db_read tests/test_gui_db_read.cpp db/db_manager.cpp src
 target_include_directories(test_gui_db_read PRIVATE ${UTUN_INCLUDE_DIRS})
 target_link_libraries(test_gui_db_read PRIVATE chatgui_clipboard chatgui_preview_cache ${QT_LIBS} ${QT_TEST_LIB} utun_voice utun pthread chatgui_ble rlottie::rlottie ZLIB::ZLIB ${CMAKE_DL_LIBS})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(test_gui_db_read PRIVATE chatgui_audio_capture)
     target_link_options(test_gui_db_read PRIVATE "-Wl,--wrap=u_malloc_impl" "-Wl,--wrap=u_calloc_impl")
 endif()
 add_test(NAME test_gui_db_read COMMAND test_gui_db_read)
@@ -977,7 +1194,7 @@ target_link_libraries(test_radio_member_mute PRIVATE ${QT_CORE} utun_voice utun 
 add_test(NAME test_radio_member_mute COMMAND test_radio_member_mute)
 set(RADIO_MEMBER_TEST_SOURCES src/memberlistmodel.cpp src/flagpainter.cpp src/avatars/avatarcache.cpp src/avatars/avatarmanager.cpp
     src/avatars/avatarcrop.cpp src/avatars/avatargallery.cpp src/imageviewer_window.cpp db/db_manager.cpp)
-add_executable(test_member_detail tests/test_member_detail.cpp src/accountlist.cpp src/devgroupdialog.cpp src/accountdelegate.cpp
+add_executable(test_member_detail tests/test_member_detail.cpp src/accountlist.cpp src/deviceinterfaces.cpp src/memberroutewidget.cpp src/membernetworkpanel.cpp src/devgroupdialog.cpp src/accountdelegate.cpp
     src/memberpropsdialog.cpp src/renamedialog.cpp ${RADIO_MEMBER_TEST_SOURCES})
 target_include_directories(test_member_detail PRIVATE ${UTUN_INCLUDE_DIRS})
 target_link_libraries(test_member_detail PRIVATE ${QT_LIBS} ${QT_TEST_LIB} utun_voice utun pthread)
@@ -1006,9 +1223,33 @@ if(UNIX AND NOT APPLE)
         "-Wl,--wrap=silero_vad_reset" "-Wl,--wrap=silero_vad_process")
 endif()
 
+if((UNIX AND NOT APPLE) OR MINGW)
+    add_executable(test_stream_vad tests/test_stream_vad.cpp)
+    target_compile_options(test_stream_vad PRIVATE -UNDEBUG)
+    target_link_libraries(test_stream_vad PRIVATE utun pthread)
+    target_link_options(test_stream_vad PRIVATE "-Wl,--wrap=silero_vad_create_default" "-Wl,--wrap=silero_vad_destroy"
+        "-Wl,--wrap=silero_vad_reset" "-Wl,--wrap=silero_vad_process")
+    add_test(NAME test_stream_vad COMMAND test_stream_vad)
+    set_tests_properties(test_stream_vad PROPERTIES TIMEOUT 15)
+endif()
+
 add_executable(test_audio_event_queue tests/test_audio_event_queue.cpp)
 target_link_libraries(test_audio_event_queue PRIVATE pthread)
 add_test(NAME test_audio_event_queue COMMAND test_audio_event_queue)
+add_executable(test_mic_capture_dsp tests/test_mic_capture_dsp.cpp transport/miniaudio_impl.c transport/audio_diagnostics.cpp)
+target_compile_options(test_mic_capture_dsp PRIVATE -UNDEBUG)
+target_link_libraries(test_mic_capture_dsp PRIVATE chatgui_audio_capture pthread ${CMAKE_DL_LIBS})
+add_test(NAME test_mic_capture_dsp COMMAND test_mic_capture_dsp)
+add_test(NAME test_wavert_aec_recovery COMMAND test_mic_capture_dsp --wavert-underrun)
+add_test(NAME test_aec_latency_switch COMMAND test_mic_capture_dsp --latency-switch)
+add_test(NAME test_aec_band_dsp COMMAND test_mic_capture_dsp --band-only)
+# Около 5 с реального ADC и ещё 3 с ожидания отчётов AEC. Внутренние дедлайны отдельных блоков проверяет сам тест.
+set_tests_properties(test_mic_capture_dsp PROPERTIES TIMEOUT 30)
+add_executable(test_radio_spectrum tests/test_radio_spectrum.cpp src/radio_spectrum.cpp)
+target_include_directories(test_radio_spectrum PRIVATE ${UTUN_INCLUDE_DIRS})
+target_link_libraries(test_radio_spectrum PRIVATE utun pthread)
+add_test(NAME test_radio_spectrum COMMAND test_radio_spectrum)
+
 add_executable(test_voice_audio_io tests/test_voice_audio_io.cpp src/voice_audio_io.cpp)
 target_include_directories(test_voice_audio_io PRIVATE ${UTUN_INCLUDE_DIRS})
 target_link_libraries(test_voice_audio_io PRIVATE utun pthread)
@@ -1032,6 +1273,10 @@ if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIB)
     add_test(NAME test_silero_vad COMMAND test_silero_vad "${CMAKE_CURRENT_SOURCE_DIR}/../../lib/silero_vad.onnx")
 endif()
 set_tests_properties(test_audio_event_queue test_voice_audio_io PROPERTIES TIMEOUT 15)
+if(WIN32)
+    # Частые sleep_for(1ms) в тесте округляются до системного тика Windows.
+    set_tests_properties(test_voice_audio_io PROPERTIES TIMEOUT 60)
+endif()
 if(UNIX AND NOT APPLE)
     add_executable(test_audio_timing tests/test_audio_timing.c transport/audio_diagnostics.cpp)
     target_link_libraries(test_audio_timing PRIVATE utun pthread dl m)
@@ -1068,6 +1313,8 @@ if(UNIX AND NOT APPLE)
             set_tests_properties(test_android_call_mute_aec${aec}_agc${agc} PROPERTIES TIMEOUT 15)
         endforeach()
     endforeach()
+    add_test(NAME test_android_call_mute_conditioned COMMAND test_android_call_mute conditioned)
+    set_tests_properties(test_android_call_mute_conditioned PROPERTIES TIMEOUT 15)
     add_test(NAME test_android_call_mute_legacy COMMAND test_android_call_mute legacy)
     set_tests_properties(test_android_call_mute_legacy PROPERTIES TIMEOUT 15)
     add_executable(test_android_noise_suppression tests/test_android_noise_suppression.cpp
@@ -1084,7 +1331,7 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(test_call_audio_lifecycle PRIVATE utun_voice utun pthread)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_options(test_call_audio_lifecycle PRIVATE "-Wl,--wrap=clock_gettime" "-Wl,--wrap=gettimeofday"
-            "-Wl,--wrap=epoll_wait" "-Wl,--wrap=poll")
+            "-Wl,--wrap=epoll_wait" "-Wl,--wrap=epoll_pwait2" "-Wl,--wrap=poll")
     endif()
     foreach(scenario idempotent restart detach before_chat)
         add_test(NAME test_call_audio_lifecycle_${scenario} COMMAND test_call_audio_lifecycle ${scenario})
@@ -1117,6 +1364,7 @@ endif()
 add_executable(test_video_engine
     tests/test_video_engine.cpp
     src/videoplayer_engine.cpp
+    src/video_seek.cpp
     src/sound_manager.cpp
     src/voice_audio_io.cpp
     src/audio_device.cpp
@@ -1136,7 +1384,7 @@ else()
 endif()
 
 if(FFMPEG_FOUND)
-    add_executable(test_video_playback tests/test_video_playback.cpp src/videoplayer_engine.cpp src/videoplayer_window.cpp
+    add_executable(test_video_playback tests/test_video_playback.cpp src/video_remote.cpp src/videoplayer_engine.cpp src/videoplayer_window.cpp src/video_controls.cpp src/video_seek.cpp
         src/sound_manager.cpp src/voice_audio_io.cpp src/audio_device.cpp transport/miniaudio_impl.c transport/audio_diagnostics.cpp)
     target_include_directories(test_video_playback PRIVATE ${UTUN_INCLUDE_DIRS} ${FFMPEG_INCLUDE_DIRS})
     target_compile_definitions(test_video_playback PRIVATE HAVE_FFMPEG)
@@ -1144,18 +1392,44 @@ if(FFMPEG_FOUND)
         ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_compile_definitions(test_video_playback PRIVATE TEST_NULL_AUDIO)
-        target_link_options(test_video_playback PRIVATE "-Wl,--wrap=ma_context_init" "-Wl,--wrap=ma_device_init" "-Wl,--wrap=avcodec_open2")
+        target_link_options(test_video_playback PRIVATE "-Wl,--wrap=ma_context_init" "-Wl,--wrap=ma_device_init" "-Wl,--wrap=avcodec_open2"
+            "-Wl,--wrap=av_seek_frame" "-Wl,--wrap=avcodec_receive_frame")
+        if(XVFB_RUN)
+            add_test(NAME test_video_transition_x11 COMMAND ${XVFB_RUN} -a $<TARGET_FILE:test_video_playback>
+                offsetCardKeepsNativePlayerFixed reverseBeforeOpenFinishes hideDuringReturnDoesNotWaitForSwap)
+            set_tests_properties(test_video_transition_x11 PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=xcb;XDG_SESSION_TYPE=x11")
+        endif()
     endif()
     add_test(NAME test_video_playback COMMAND test_video_playback)
-    set_tests_properties(test_video_playback PROPERTIES TIMEOUT 45 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    if(CHATGUI_MOTION)
+        add_dependencies(test_video_playback vibechat-motion)
+    endif()
+    set_tests_properties(test_video_playback PROPERTIES TIMEOUT 150 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
 add_executable(test_ptt_key_chord tests/test_ptt_key_chord.cpp)
-add_executable(test_stream_view tests/test_stream_view.cpp src/streamplayer_window.cpp src/streamgrid_window.cpp transport/stream_bridge.cpp
-    src/videoplayer_window.cpp src/videoplayer_engine.cpp src/sound_manager.cpp src/voice_audio_io.cpp src/audio_device.cpp
-    transport/miniaudio_impl.c transport/audio_diagnostics.cpp)
+add_executable(test_stream_view tests/test_stream_view.cpp src/stream_mixed_audio.cpp src/streamplayer_window.cpp src/streamgrid_window.cpp src/streamgrid_speaker.cpp transport/stream_bridge.cpp
+    src/stream_frame_graph_window.cpp
+    src/stream_audio_output.cpp src/stream_latency_report.cpp transport/stream_audio_device_win.cpp
+    src/videoplayer_window.cpp src/video_controls.cpp src/video_seek.cpp src/videoplayer_engine.cpp src/sound_manager.cpp src/voice_audio_io.cpp src/audio_device.cpp
+    transport/miniaudio_impl.c transport/audio_diagnostics.cpp "${CMAKE_CURRENT_BINARY_DIR}/translations.qrc")
+add_dependencies(test_stream_view chatgui_translations)
+if(TARGET vibechat-pose)
+    target_sources(test_stream_view PRIVATE pose/receiver.cpp pose/sync.cpp pose/window.cpp pose/window.h)
+    add_dependencies(test_stream_view vibechat-pose)
+endif()
+if(USB_GPU_SOURCE)
+    target_compile_definitions(test_stream_view PRIVATE TEST_USB_GPU_VIDEO)
+    target_link_libraries(test_stream_view PRIVATE JPEG::JPEG)
+endif()
 target_include_directories(test_stream_view PRIVATE ${UTUN_INCLUDE_DIRS} ${FFMPEG_INCLUDE_DIRS})
-target_link_libraries(test_stream_view PRIVATE ${QT_LIBS} ${QT_TEST_LIB} utun_voice utun pthread ${CMAKE_DL_LIBS} ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
+target_link_libraries(test_stream_view PRIVATE chatgui_stream_publish ${QT_LIBS} ${QT_TEST_LIB} utun_voice utun pthread ${CMAKE_DL_LIBS} ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
+if(TARGET chatgui_stream_gpu)
+    target_link_libraries(test_stream_view PRIVATE chatgui_stream_gpu)
+endif()
+if(TARGET PkgConfig::STREAM_EGL)
+    target_link_libraries(test_stream_view PRIVATE PkgConfig::STREAM_EGL) # Тест считывает итоговый пиксель через XCB.
+endif()
 if(GUI_CAPTURE_ENABLED)
     target_compile_definitions(test_stream_view PRIVATE HAVE_STREAM_CAPTURE)
     target_link_libraries(test_stream_view PRIVATE Qt6::Multimedia Qt6::MultimediaWidgets)
@@ -1163,17 +1437,42 @@ endif()
 if(FFMPEG_FOUND)
     target_compile_definitions(test_stream_view PRIVATE HAVE_FFMPEG)
 endif()
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(MINGW)
+    target_compile_definitions(test_stream_view PRIVATE TEST_OFFSCREEN_AUDIO)
+    target_link_options(test_stream_view PRIVATE "-Wl,--wrap=ma_context_init")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(test_stream_view PRIVATE TEST_NULL_AUDIO)
+    if(FFMPEG_FOUND)
+        target_compile_definitions(test_stream_view PRIVATE STREAM_CATCHUP_TEST)
+    endif()
     target_link_options(test_stream_view PRIVATE "-Wl,--wrap=ma_context_init" "-Wl,--wrap=ma_device_init"
-        "-Wl,--wrap=audio_stream_frame_time" "-Wl,--wrap=stream_selection_get_info")
+        "-Wl,--wrap=audio_stream_frame_time" "-Wl,--wrap=stream_selection_get_info" "-Wl,--wrap=stream_audio_device_write"
+        "-Wl,--wrap=stream_viewer_get_telemetry" "-Wl,--wrap=stream_viewer_status" "-Wl,--wrap=stream_audio_device_open_alsa_deadline"
+        "-Wl,--wrap=audio_linux_system_capture_available")
     if(FFMPEG_FOUND)
         target_link_options(test_stream_view PRIVATE "-Wl,--wrap=avcodec_open2" "-Wl,--wrap=avcodec_receive_frame"
-            "-Wl,--wrap=avcodec_free_context")
+            "-Wl,--wrap=avcodec_free_context" "-Wl,--wrap=av_hwdevice_ctx_create")
     endif()
 endif()
 add_test(NAME test_stream_view COMMAND test_stream_view)
-set_tests_properties(test_stream_view PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+# Проверяем четыре кодека, каждый с 1–4 полосами и реальным интервалом плановых KEY.
+set_tests_properties(test_stream_view PROPERTIES TIMEOUT 240 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32)
+    add_executable(test_stream_direct_audio tests/test_stream_direct_audio.cpp src/stream_mixed_audio.cpp src/stream_audio_output.cpp
+        transport/stream_audio_device_win.cpp transport/miniaudio_impl.c transport/audio_diagnostics.cpp)
+    target_include_directories(test_stream_direct_audio PRIVATE ${UTUN_INCLUDE_DIRS})
+    target_compile_options(test_stream_direct_audio PRIVATE -UNDEBUG)
+    target_link_libraries(test_stream_direct_audio PRIVATE utun_voice utun pthread ${CMAKE_DL_LIBS})
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(test_stream_direct_audio PRIVATE TEST_DIRECT_AUDIO_WRITES)
+        target_link_options(test_stream_direct_audio PRIVATE "-Wl,--wrap=stream_audio_device_write" "-Wl,--wrap=stream_audio_device_state")
+    endif()
+    if(WIN32)
+        target_link_libraries(test_stream_direct_audio PRIVATE ole32)
+    endif()
+    add_test(NAME test_stream_direct_audio COMMAND test_stream_direct_audio)
+endif()
 
 add_executable(test_stream_audio tests/test_stream_audio.cpp)
 target_include_directories(test_stream_audio PRIVATE ${UTUN_INCLUDE_DIRS})
@@ -1183,7 +1482,7 @@ set_tests_properties(test_stream_audio PROPERTIES TIMEOUT 30)
 
 if(FFMPEG_FOUND)
     add_executable(test_video_recording tests/test_video_recording.cpp src/video_recording_window.cpp transport/stream_bridge.cpp
-        src/videoplayer_window.cpp src/videoplayer_engine.cpp
+        src/videoplayer_window.cpp src/video_controls.cpp src/video_seek.cpp src/videoplayer_engine.cpp
         src/sound_manager.cpp src/voice_audio_io.cpp src/audio_device.cpp transport/miniaudio_impl.c transport/audio_diagnostics.cpp)
     target_compile_definitions(test_video_recording PRIVATE HAVE_FFMPEG)
     target_include_directories(test_video_recording PRIVATE ${FFMPEG_INCLUDE_DIRS})
@@ -1192,15 +1491,21 @@ if(FFMPEG_FOUND)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_compile_definitions(test_video_recording PRIVATE TEST_NULL_AUDIO)
         target_link_options(test_video_recording PRIVATE "-Wl,--wrap=ma_context_init" "-Wl,--wrap=ma_device_init"
+            "-Wl,--wrap=audio_linux_system_capture_available"
             "-Wl,--wrap=audio_stream_frame_time" "-Wl,--wrap=audio_stream_capture_missing" "-Wl,--wrap=opus_codec_encode")
     endif()
     add_test(NAME test_video_recording COMMAND test_video_recording)
     set_tests_properties(test_video_recording PROPERTIES TIMEOUT 90 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
-add_executable(test_stream_publish tests/test_stream_publish.cpp transport/stream_bridge.cpp src/videoplayer_window.cpp src/videoplayer_engine.cpp
+add_executable(test_stream_publish tests/test_stream_publish.cpp transport/stream_bridge.cpp
+    src/videoplayer_window.cpp src/video_controls.cpp src/video_seek.cpp src/videoplayer_engine.cpp
     src/sound_manager.cpp src/voice_audio_io.cpp src/audio_device.cpp transport/miniaudio_impl.c transport/audio_diagnostics.cpp)
 add_dependencies(test_stream_publish chatgui_translations)
+if(USB_GPU_SOURCE)
+    target_compile_definitions(test_stream_publish PRIVATE TEST_USB_GPU_VIDEO)
+    target_link_libraries(test_stream_publish PRIVATE JPEG::JPEG)
+endif()
 target_link_libraries(test_stream_publish PRIVATE chatgui_stream_publish ${QT_TEST_LIB} utun_voice pthread ${CMAKE_DL_LIBS})
 if(FFMPEG_FOUND)
     target_compile_definitions(test_stream_publish PRIVATE HAVE_FFMPEG)
@@ -1210,13 +1515,24 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(test_stream_publish PRIVATE TEST_NULL_AUDIO)
     target_link_options(test_stream_publish PRIVATE "-Wl,--wrap=ma_context_init" "-Wl,--wrap=ma_device_init"
-        "-Wl,--wrap=ma_device_uninit" "-Wl,--wrap=opus_codec_encode" "-Wl,--wrap=stream_publisher_video_rate")
+        "-Wl,--wrap=audio_linux_system_capture_available"
+        "-Wl,--wrap=audio_compressor_process_frame" "-Wl,--wrap=stream_publisher_feed_timed"
+        "-Wl,--wrap=ma_device_uninit" "-Wl,--wrap=opus_codec_encode" "-Wl,--wrap=opus_codec_encoder_bitrate_set"
+        "-Wl,--wrap=stream_publisher_video_rate")
     if(FFMPEG_FOUND)
-        target_link_options(test_stream_publish PRIVATE "-Wl,--wrap=avcodec_open2")
+        target_link_options(test_stream_publish PRIVATE "-Wl,--wrap=avcodec_open2" "-Wl,--wrap=avcodec_send_frame")
     endif()
+elseif(WIN32)
+    target_link_options(test_stream_publish PRIVATE "-Wl,--wrap=stream_publisher_feed_timed")
 endif()
 add_test(NAME test_stream_publish COMMAND test_stream_publish)
-set_tests_properties(test_stream_publish PROPERTIES TIMEOUT 90 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+# Полный набор последовательно запускает процессы захвата и ждёт реальные интервалы VAD.
+set_tests_properties(test_stream_publish PROPERTIES TIMEOUT 240 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_camera_latency tests/test_camera_latency.cpp)
+target_link_libraries(test_camera_latency PRIVATE chatgui_stream_publish ${QT_TEST_LIB})
+add_test(NAME test_camera_latency COMMAND test_camera_latency)
+
 
 target_link_libraries(test_ptt_key_chord PRIVATE ${QT_CORE})
 add_test(NAME test_ptt_key_chord COMMAND test_ptt_key_chord)
@@ -1226,42 +1542,77 @@ target_include_directories(test_voice_file PRIVATE ${UTUN_INCLUDE_DIRS})
 target_link_libraries(test_voice_file PRIVATE ${QT_LIBS} utun_voice utun pthread ${CMAKE_DL_LIBS})
 add_test(NAME test_voice_file COMMAND test_voice_file)
 
-if(WIN32)
-    # AudioDevice закрывает неисправный WASAPI в worker с собственным COM apartment.
-    foreach(audio_target vibechat test_file_drop test_invite_links test_video_engine test_stream_view test_stream_publish test_call_commands
-                         test_voice_file test_sound_settings test_settings_save test_desktop_commands)
-        target_link_libraries(${audio_target} PRIVATE ole32)
-    endforeach()
+add_executable(test_music_analyzer tests/test_music_analyzer.cpp)
+target_link_libraries(test_music_analyzer PRIVATE chatgui_music ${QT_TEST_LIB})
+add_test(NAME test_music_analyzer COMMAND test_music_analyzer)
+set_tests_properties(test_music_analyzer PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_mp3_player tests/test_mp3_player.cpp resources/chatgui.qrc src/music_analyzer/music_window.cpp
+    src/mp3_player_window.cpp src/mp3_playlist.cpp src/mp3_group_player.cpp src/mp3_network_audio.cpp
+    ../cgathui_common/mp3/mp3_network_sink.cpp ../cgathui_common/mp3/mp3_listener.cpp
+    src/mp3_spectrum.cpp src/sound_manager.cpp src/voice_audio_io.cpp src/audio_device.cpp
+    transport/miniaudio_impl.c transport/audio_diagnostics.cpp)
+target_include_directories(test_mp3_player PRIVATE ${UTUN_INCLUDE_DIRS})
+target_compile_definitions(test_mp3_player PRIVATE MP3_TEST_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/resources/sounds/call_ringing.mp3")
+target_link_libraries(test_mp3_player PRIVATE chatgui_music chatgui_audio_capture ${QT_LIBS} ${QT_TEST_LIB} utun_voice utun pthread ${CMAKE_DL_LIBS})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR MINGW)
+    target_compile_definitions(test_mp3_player PRIVATE UTUN_TEST_MP3_NULL_AUDIO)
+    target_link_options(test_mp3_player PRIVATE "-Wl,--wrap=ma_context_init" "-Wl,--wrap=ma_device_start")
 endif()
+add_test(NAME test_mp3_player COMMAND test_mp3_player)
+set_tests_properties(test_mp3_player PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_wavert_mixer tests/test_wavert_mixer.cpp)
+target_compile_options(test_wavert_mixer PRIVATE -UNDEBUG)
+add_test(NAME test_wavert_mixer COMMAND test_wavert_mixer)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test_audio_recovery tests/test_audio_recovery.cpp src/audio_device.cpp src/sound_manager.cpp src/voice_audio_io.cpp
-        src/audiorecorder.cpp src/call_audio_engine.cpp src/radio_audio_engine.cpp
+        src/audiorecorder.cpp src/call_audio_engine.cpp src/radio_audio_engine.cpp src/radio_spectrum.cpp
         transport/miniaudio_impl.c transport/audio_diagnostics.cpp transport/config_updater.cpp)
     target_include_directories(test_audio_recovery PRIVATE ${UTUN_INCLUDE_DIRS})
     target_link_libraries(test_audio_recovery PRIVATE chatgui_audio_capture ${QT_LIBS} utun_voice utun pthread dl)
+    if(TARGET chatgui_pipewire_capture)
+        target_sources(test_audio_recovery PRIVATE tests/test_acoustic_latency.cpp src/stream_lc3plus.cpp src/stream_mixed_audio.cpp)
+        add_test(NAME test_acoustic_estimator COMMAND test_audio_recovery --acoustic-selftest)
+    endif()
     target_link_options(test_audio_recovery PRIVATE "-Wl,--wrap=ma_context_init" "-Wl,--wrap=ma_context_uninit"
         "-Wl,--wrap=ma_device_init" "-Wl,--wrap=ma_device_start" "-Wl,--wrap=ma_device_uninit" "-Wl,--wrap=audio_context_failed"
-        "-Wl,--wrap=call_send_media")
+        "-Wl,--wrap=call_send_media" "-Wl,--wrap=audio_linux_system_capture_available" "-Wl,--wrap=audio_alsa_capture_id"
+        "-Wl,--wrap=stream_audio_device_open_alsa_deadline")
     add_test(NAME test_audio_recovery COMMAND test_audio_recovery)
+    add_test(NAME test_acoustic_session COMMAND test_audio_recovery --acoustic-session)
+    set_tests_properties(test_acoustic_session PROPERTIES TIMEOUT 15)
     set_tests_properties(test_audio_recovery PROPERTIES TIMEOUT 15)
     add_test(NAME test_microphone_watchdog COMMAND test_audio_recovery --microphone-watchdog)
     set_tests_properties(test_microphone_watchdog PROPERTIES TIMEOUT 25)
     add_test(NAME test_audio_buffer_tuning COMMAND test_audio_recovery --buffer-tuning)
     set_tests_properties(test_audio_buffer_tuning PROPERTIES TIMEOUT 20)
-    add_executable(test_radio_panel tests/test_radio_panel.cpp src/radiopanel.cpp src/radio_audio_engine.cpp
+    add_test(NAME test_linux_capture_choice COMMAND test_audio_recovery --capture-choice)
+    set_tests_properties(test_linux_capture_choice PROPERTIES TIMEOUT 15 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_test(NAME test_linux_alsa_handoff COMMAND test_audio_recovery --alsa-handoff)
+    set_tests_properties(test_linux_alsa_handoff PROPERTIES TIMEOUT 20 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_executable(test_alsa_mixer_deadline tests/test_alsa_mixer_deadline.cpp src/audio_device.cpp
+        transport/miniaudio_impl.c transport/audio_diagnostics.cpp)
+    target_include_directories(test_alsa_mixer_deadline PRIVATE ${UTUN_INCLUDE_DIRS})
+    target_link_libraries(test_alsa_mixer_deadline PRIVATE ${QT_LIBS} utun pthread dl)
+    target_link_options(test_alsa_mixer_deadline PRIVATE "-Wl,--wrap=stream_audio_device_open_alsa_deadline"
+        "-Wl,--wrap=stream_audio_device_state" "-Wl,--wrap=stream_audio_device_write")
+    add_test(NAME test_alsa_mixer_deadline COMMAND test_alsa_mixer_deadline)
+    set_tests_properties(test_alsa_mixer_deadline PROPERTIES TIMEOUT 10)
+    add_executable(test_radio_panel tests/test_radio_panel.cpp src/radiopanel.cpp src/radio_audio_engine.cpp src/radio_spectrum.cpp
         src/radiosettingspage.cpp src/ptt_hotkey_manager.cpp
         src/sound_manager.cpp src/voice_audio_io.cpp src/audio_device.cpp
         transport/miniaudio_impl.c transport/audio_diagnostics.cpp transport/config_updater.cpp ${RADIO_MEMBER_TEST_SOURCES})
     target_include_directories(test_radio_panel PRIVATE ${UTUN_INCLUDE_DIRS})
     target_link_libraries(test_radio_panel PRIVATE chatgui_audio_capture ${QT_LIBS} ${QT_TEST_LIB} utun_voice utun pthread dl ${X11_LIBRARIES})
     target_link_options(test_radio_panel PRIVATE "-Wl,--wrap=ma_context_init" "-Wl,--wrap=ma_device_start"
+        "-Wl,--wrap=audio_linux_system_capture_available"
         "-Wl,--wrap=radio_talk_begin" "-Wl,--wrap=radio_talk_end" "-Wl,--wrap=radio_talk_send"
         "-Wl,--wrap=silero_vad_create_default" "-Wl,--wrap=silero_vad_destroy" "-Wl,--wrap=silero_vad_reset"
         "-Wl,--wrap=silero_vad_process")
     add_test(NAME test_radio_panel COMMAND test_radio_panel)
     set_tests_properties(test_radio_panel PROPERTIES TIMEOUT 25 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-    find_program(XVFB_RUN xvfb-run)
     find_program(XDOTOOL xdotool)
     if(XVFB_RUN AND XDOTOOL)
         add_test(NAME test_ptt_hotkey COMMAND ${XVFB_RUN} -a $<TARGET_FILE:test_radio_panel> --ptt-hotkey)
@@ -1285,6 +1636,69 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(test_audio_diagnostics PRIVATE utun pthread)
     target_compile_options(test_audio_diagnostics PRIVATE -UNDEBUG)
     add_test(NAME test_audio_diagnostics COMMAND test_audio_diagnostics)
+endif()
+
+# Отдельная поверхность плеера сохраняет программную отрисовку в сборках без OpenGL.
+add_library(chatgui_video_surface STATIC src/video_surface.cpp)
+target_link_libraries(chatgui_video_surface PRIVATE ${QT_PACKAGE}::Widgets utun)
+if(WIN32)
+    target_link_libraries(chatgui_video_surface PRIVATE dwmapi)
+    add_library(chatgui_video_dxgi STATIC src/video_dxgi.cpp)
+    target_compile_definitions(chatgui_video_dxgi PRIVATE HAVE_FFMPEG)
+    target_include_directories(chatgui_video_dxgi PRIVATE ${FFMPEG_INCLUDE_DIRS})
+    target_link_libraries(chatgui_video_dxgi PRIVATE ${QT_PACKAGE}::Widgets utun yuv d3d11 dxgi d3dcompiler dcomp ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(chatgui_video_surface PRIVATE X11::X11)
+endif()
+if(QT_PACKAGE STREQUAL "Qt6")
+    find_package(Qt6 QUIET COMPONENTS OpenGLWidgets)
+    if(TARGET Qt6::OpenGLWidgets)
+        target_link_libraries(chatgui_video_surface PRIVATE Qt6::OpenGLWidgets)
+        target_link_libraries(test_video_playback PRIVATE Qt6::OpenGLWidgets)
+        if(WIN32)
+            add_executable(test_video_nv12_cache EXCLUDE_FROM_ALL tests/test_video_nv12_cache.cpp)
+            target_include_directories(test_video_nv12_cache PRIVATE ${FFMPEG_INCLUDE_DIRS})
+            target_link_libraries(test_video_nv12_cache PRIVATE Qt6::OpenGL utun d3d11 dxgi opengl32 ${FFMPEG_TARGET} ${FFMPEG_LIBRARIES})
+        endif()
+    endif()
+endif()
+
+get_property(chatgui_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(target IN LISTS chatgui_targets)
+    get_target_property(sources ${target} SOURCES)
+    if("src/sound_manager.cpp" IN_LIST sources)
+        target_sources(${target} PRIVATE ../cgathui_common/video/video_scrub_audio.cpp)
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND "src/audio_device.cpp" IN_LIST sources)
+        target_link_libraries(${target} PRIVATE ${QT_DBUS})
+        if(TARGET chatgui_pipewire_capture)
+            target_link_libraries(${target} PRIVATE chatgui_pipewire_capture)
+        endif()
+    endif()
+    if(FFMPEG_FOUND AND "src/videoplayer_engine.cpp" IN_LIST sources)
+        target_sources(${target} PRIVATE src/video_pcm_decoder.cpp)
+        target_link_libraries(${target} PRIVATE chatgui_live_video)
+    endif()
+    if(WIN32 AND "src/videoplayer_engine.cpp" IN_LIST sources)
+        target_link_libraries(${target} PRIVATE chatgui_video_dxgi)
+    endif()
+    if("src/videoplayer_window.cpp" IN_LIST sources)
+        target_link_libraries(${target} PRIVATE chatgui_video_surface ${QT_DBUS})
+    endif()
+endforeach()
+
+if(WIN32)
+    add_library(chatgui_wavert STATIC transport/wavert_audio.cpp transport/wavert_pin.cpp)
+    target_link_libraries(chatgui_wavert PRIVATE avrt ksuser ole32 uuid)
+    # Тесты, собранные из исходников приложения, тоже используют WaveRT.
+    get_property(chatgui_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(target IN LISTS chatgui_targets)
+        get_target_property(sources ${target} SOURCES)
+        if("src/audio_device.cpp" IN_LIST sources OR "src/sound_manager.cpp" IN_LIST sources OR
+           "transport/stream_audio_device_win.cpp" IN_LIST sources)
+            target_link_libraries(${target} PRIVATE chatgui_wavert ole32)
+        endif()
+    endforeach()
 endif()
 
 if(CHATGUI_BUILD_DEB OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND NOT CHATGUI_BUILD_USER_ARCHIVE))

@@ -228,7 +228,9 @@ KanbanView::KanbanView(QWidget* parent, DbManager* db) : QWidget(parent), m_db(d
         m_messages->setHistoricalWindow(false); loadMessages();
     });
     messageDelegate->setImageOpenCallback([this](const QString& path) { emit openImageRequested(path); });
-    messageDelegate->setVideoOpenCallback([this](const QString& path) { emit openVideoRequested(path); });
+    messageDelegate->setVideoOpenCallback([this](const QString& path, const VideoOrigin& origin) {
+        emit openVideoRequested(path, origin);
+    });
     messageDelegate->setDownloadCallback([this](const QModelIndex& index) {
         const auto row = index.data(Qt::UserRole).toJsonObject(); const auto message = QByteArray::fromHex(row["id"].toString().toLatin1());
         const auto body = row["d"].toString().toUtf8(); struct media_index_result manifest = {};
@@ -950,11 +952,7 @@ void KanbanView::onMessageSubmitted(const uint8_t* data, int size) {
     m_composer->submissionResult(qFromLittleEndian<quint64>(data), data[8] == 1, data[8] == 2);
 }
 void KanbanView::onAttachmentPreparation(const uint8_t* data, int size) {
-    if (!data || size < 18 || size != 18 + data[0] || data[size - 1] > 2) {
-        DEBUG_ERROR(DEBUG_CATEGORY_KANBAN, "invalid preparation event bytes=%d", size); return;
-    }
-    m_composer->updatePreparation(QString::fromUtf8(reinterpret_cast<const char*>(data + 1), data[0]),
-        QByteArray(reinterpret_cast<const char*>(data + 1 + data[0]), 16), data[size - 1]);
+    m_composer->preparationEvent(data, size);
 }
 
 void KanbanView::setVideoRecordingEnabled(bool enabled) { m_composer->setVideoRecordingEnabled(enabled); }

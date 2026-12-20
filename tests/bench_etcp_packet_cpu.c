@@ -238,8 +238,7 @@ static void stop_measurement(void) {
 static const char* stage_names[] = {
     "driver_event_loop", "tx_stack", "encrypt", "tx_after_encrypt", "socket_sendto", "tx_completion",
     "rx_before_decrypt", "decrypt_normal", "decrypt_init", "rx_stack", "app_verify_free",
-    "init_context", "init_obfuscate", "init_validate", "init_private_key", "init_public_key",
-    "init_derive_context", "init_derive_setup", "init_set_peer", "init_x25519", "init_kdf", "init_free", "init_aes", "init_crc"
+    "init_context", "init_obfuscate", "init_validate", "init_x25519", "init_kdf", "init_aes", "init_crc"
 };
 
 // Печатаем после замера, в обход выбранного фильтра логов приложения.

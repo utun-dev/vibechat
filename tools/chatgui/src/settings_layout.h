@@ -3,9 +3,29 @@
 #pragma once
 
 #include <QLabel>
+#include <QDialog>
+#include <QPushButton>
+#include <QCoreApplication>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QFormLayout>
+
+// Общие кнопки внизу окна. Отмена закрывает диалог, сохранение подключает владелец.
+inline QPushButton* settingsActions(QDialog* dialog, QHBoxLayout* row) {
+    auto* cancel = new QPushButton(QCoreApplication::translate("ChatGui","Cancel"),dialog);
+    cancel->setObjectName("settingsCancel");
+    cancel->setFlat(true);
+    cancel->setMinimumWidth(90);
+    QObject::connect(cancel,&QPushButton::clicked,dialog,&QDialog::reject);
+    row->addWidget(cancel);
+    auto* save = new QPushButton(QCoreApplication::translate("ChatGui","Save"),dialog);
+    save->setObjectName("settingsSave");
+    save->setMinimumWidth(90);
+    save->setDefault(true);
+    save->setProperty("primary",true);
+    row->addWidget(save);
+    return save;
+}
 
 // Добавляет заголовок секции в layout; возвращает дочернюю подпись.
 inline QLabel* settingsHeading(QVBoxLayout* layout, const QString& title) {

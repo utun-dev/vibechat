@@ -122,6 +122,9 @@ void speex_echo_playback(SpeexEchoState *st, const spx_int16_t *play);
  */
 void speex_echo_state_reset(SpeexEchoState *st);
 
+/** После разрыва PCM удалить историю сигнала, сохранив обученные фильтры и их адаптацию. */
+void speex_echo_state_clear_history(SpeexEchoState *st);
+
 /** Used like the ioctl function to control the echo canceller parameters
  *
  * @param st Echo canceller state

@@ -1,5 +1,12 @@
 /* Настоящие MainWindow/uasync/SQLite: контекстное меню, composer и обновление существующей строки/цитаты. */
 #include "../src/mainwindow.h"
+#include "../src/video_navigation.h"
+#include "../src/video_remote.h"
+#include "../src/videoplayer_window.h"
+#include "../src/videoplayer_engine.h"
+#include "../src/video_controls.h"
+#include "attachments/manifest.h"
+#include <QProcess>
 #include "../src/kanbanview.h"
 #include "../src/kanban_card_list.h"
 #include "../src/messagelist.h"
@@ -188,6 +195,90 @@ static Result inCoreAsync(std::function<void(UTUN_INSTANCE*, void (*)(void*, con
 class GroupEditTest : public QObject {
     Q_OBJECT
 private slots:
+    void videoHistoryNavigation() {
+        if (QStandardPaths::findExecutable("ffmpeg").isEmpty()) QSKIP("Video fixture requires ffmpeg");
+        SendCore core;
+        QVERIFY(core.start(true, {}, true, false));
+        const auto dir = core.databaseDirectory.filePath("media/" + core.channel);
+        QVERIFY(QDir().mkpath(dir));
+        const auto clip = dir + "/1.mp4";
+        QCOMPARE(QProcess::execute("ffmpeg", {"-loglevel","error","-f","lavfi","-i","testsrc2=size=160x90:rate=25:duration=8",
+                                               "-c:v","libx264","-preset","ultrafast",clip}), 0);
+        sqlite3* db = core.instance->topo_sqlite_db;
+        uint8_t ids[16]{1}, sigs[64]{2};
+        media_index_result file{};
+        file.num_blocks = 1; file.block_ids = ids; file.block_sigs = sigs;
+        file.file_size = file.block_size = QFileInfo(clip).size();
+        for (int n = 1; n <= 4; ++n) {
+            const auto name = QString::number(n) + ".mp4";
+            if (n > 1 && n != 3) QVERIFY(QFile::copy(clip, dir + "/" + name));
+            file.media_id[0] = n;
+            auto* manifest = attachment_manifest_format(qPrintable(name), name.size(), &file, 8000, 160, 90);
+            QVERIFY(manifest);
+            const auto sql = QStringLiteral(
+                "INSERT INTO chat_messages SELECT group_id,x'%1',author_ed,created_at+%2,edited_at,author_seq,revision,"
+                "json_object('ct','video/mp4','d','%3'),0 FROM chat_messages WHERE message_id=x'%4';"
+                "INSERT INTO chat_message_local(group_id,message_id,local_attrs) VALUES(x'%5',x'%1',json_object('st','fl','fp','%6'))")
+                .arg(QString::fromLatin1(QByteArray(32, char(n)).toHex())).arg(n).arg(QString::fromLatin1(manifest),
+                    QString::fromLatin1(core.original.toHex()), core.channel, name);
+            u_free(manifest);
+            QCOMPARE(sqlite3_exec(db, qPrintable(sql), nullptr, nullptr, nullptr), SQLITE_OK);
+        }
+        VideoPlayerWindow player;
+        VideoRemoteController remote(&player);
+        bindVideoNavigation(&player, nullptr, &core.db); // История за пределами модели.
+        auto* panel = player.controls();
+        auto* engine = panel->engine();
+        auto origin = std::make_shared<VideoSource>();
+        origin->chat = origin->group = core.channel; origin->messageKey = QString::fromLatin1(QByteArray(32, 1).toHex());
+        QSignalSpy opened(&player, &VideoPlayerWindow::fileOpened);
+        QTimer pump;
+        connect(&pump, &QTimer::timeout, &player, [&] { core.pump(); });
+        pump.start(5);
+        player.resize(760, 500);
+        player.playFile(clip, origin);
+        QTRY_COMPARE(opened.size(), 1);
+        QTRY_VERIFY(!engine->currentFrame().isNull());
+        auto* next = panel->findChild<QPushButton*>("next");
+        auto* previous = panel->findChild<QPushButton*>("previous");
+        auto* retry = panel->findChild<QPushButton*>("retryVideo");
+        auto* skip = panel->findChild<QPushButton*>("skipVideo");
+        QVERIFY(next && previous && retry && skip);
+        QTRY_VERIFY(next->isVisible());
+        const auto group = QByteArray::fromHex(core.channel.toLatin1());
+        int seq = 0;
+        auto command = [&](const QString& op, const QString& session = {}, int direction = 0) {
+            const QJsonObject req{{"v", 1}, {"seq", ++seq}, {"session", session}, {"op", op}, {"value", direction}};
+            const auto payload = QJsonDocument(req).toJson(QJsonDocument::Compact);
+            return QJsonDocument::fromJson(remote.reply(group, QByteArray(32, 'p'), payload)).object();
+        };
+        auto session = command("state")["session"].toString();
+        QVERIFY(command("adjacent", session, 1)["ok"].toBool());
+        QTRY_COMPARE(opened.size(), 2);
+        QCOMPARE(engine->filePath(), dir + "/2.mp4");
+        QTRY_VERIFY(!engine->currentFrame().isNull());
+        next->click(); // Нет локальной копии и источника в тестовом каталоге.
+        QTRY_VERIFY(retry->isVisible() && skip->isVisible());
+        QCOMPARE(opened.size(), 2); QVERIFY(!engine->currentFrame().isNull());
+        QVERIFY(!engine->playRequested());
+        retry->click();
+        QVERIFY(!retry->isVisible());
+        QTRY_VERIFY(retry->isVisible() && skip->isVisible());
+        QCOMPARE(opened.size(), 2);
+        skip->click();
+        QTRY_COMPARE(opened.size(), 3);
+        QCOMPARE(engine->filePath(), dir + "/4.mp4");
+        session = command("state")["session"].toString();
+        QVERIFY(command("adjacent", session, -1)["ok"].toBool());
+        QVERIFY(command("adjacent", session, -1)["ok"].toBool()); // Шаг от ожидаемого 3.mp4.
+        QTRY_COMPARE(opened.size(), 4);
+        QCOMPARE(engine->filePath(), dir + "/2.mp4");
+        next->click();
+        player.requestClose();
+        QTRY_VERIFY(!player.isVisible());
+        QCOMPARE(opened.size(), 4);
+    }
+
     void newGroupUsesSelectedInitialPolicy() {
         SendCore core;
         QVERIFY(core.start(false, {}, true));
@@ -687,6 +778,16 @@ private slots:
         debug_set_category_level(DEBUG_CATEGORY_STREAM, DEBUG_LEVEL_DEBUG);
         history->resize(800, 420); history->show(); QApplication::processEvents();
         auto* button = history->findChild<QPushButton*>("streamButton");
+        auto* listen = history->findChild<QPushButton*>("mp3ListenerButton");
+        auto* separator = history->findChild<QWidget*>("optionalActionsSeparator");
+        auto* camera = history->findChild<QPushButton*>("streamPublishButton");
+        QVERIFY(listen && separator && camera && listen->isHidden() && separator->isHidden());
+        const QRect cameraPosition = camera->geometry();
+        history->setMp3ListenersAvailable(true); QApplication::processEvents();
+        QVERIFY(listen->isVisible() && separator->isVisible());
+        QCOMPARE(separator->size(), QSize(1, 21));
+        QVERIFY(listen->geometry().right() < separator->x() && separator->geometry().right() < camera->x());
+        QCOMPARE(camera->geometry(), cameraPosition);
         auto* menu = history->findChild<QMenu*>("streamSourceMenu"); QVERIFY(button && menu && button->isHidden());
         auto snapshot = [&](const QJsonArray& sources) {
             QByteArray event = QByteArray::fromHex(core.channel.toLatin1()); event.append(char(1));
@@ -699,6 +800,11 @@ private slots:
             QJsonObject{{"id", QString::fromLatin1(bobKey.toHex())}, {"epoch", "b2"}, {"name", "Bob"}},
             QJsonObject{{"id", QString::fromLatin1(selfKey.toHex())}, {"epoch", "c3"}, {"name", "Self"}, {"self", 1}}};
         snapshot(sources); QApplication::processEvents(); QVERIFY(button->isVisible());
+        QVERIFY(listen->geometry().right() < button->x() && button->geometry().right() < separator->x());
+        QCOMPARE(camera->geometry(), cameraPosition);
+        history->setMp3ListenersAvailable(false); QApplication::processEvents();
+        QVERIFY(listen->isHidden() && separator->isVisible());
+        QCOMPARE(camera->geometry(), cameraPosition);
         QSignalSpy all(history, &MessageList::allStreamsRequested), one(history, &MessageList::streamRequested);
         const QPoint point = button->rect().center();
         QEnterEvent enter(point, button->mapTo(history->window(), point), button->mapToGlobal(point));
@@ -740,19 +846,40 @@ private slots:
         oldSelection->trigger(); QCOMPARE(one.size(), 1); // Источник, исчезнувший из свежего снимка, не открывается.
         openList(); QTRY_VERIFY(menu->isVisible()); QCOMPARE(menu->actions().size(), 1);
         oldSelection = menu->actions().front(); history->loadChannel(QString());
-        QVERIFY(!menu->isVisible() && button->isHidden()); oldSelection->trigger(); QCOMPARE(one.size(), 1);
+        QVERIFY(!menu->isVisible() && button->isHidden() && separator->isHidden()); oldSelection->trigger(); QCOMPARE(one.size(), 1);
     }
     void headerActionsStartManagePollAndOpenOwnFiles() {
         SendCore core; QVERIFY(core.start()); auto* history = core.history.data();
         history->resize(700, 420); history->show(); QApplication::processEvents();
         auto* publish = history->findChild<QPushButton*>("streamPublishButton");
         auto* radio = history->findChild<QPushButton*>("radioButton");
+        auto* separator = history->findChild<QWidget*>("radioSeparator");
         auto* poll = history->findChild<QPushButton*>("createPollButton");
         auto* ownFiles = history->findChild<QPushButton*>("ownFilesButton");
         QVERIFY(publish && radio && poll && ownFiles);
         for (auto* button : {publish, radio, poll, ownFiles}) { QVERIFY(button->isVisible()); QVERIFY(!button->icon().isNull()); }
+        QVERIFY(radio->text().isEmpty() && !radio->accessibleName().isEmpty() && !radio->toolTip().isEmpty());
+        QCOMPARE(radio->width(),poll->width());
+        QCOMPARE(radio->geometry().center().y(),poll->geometry().center().y());
+        QCOMPARE(radio->parentWidget()->height(),72);
+        QVERIFY(radio->isCheckable());
+        const auto radioOff = radio->icon().pixmap(radio->iconSize(),QIcon::Normal,QIcon::Off);
+        const auto radioOn = radio->icon().pixmap(radio->iconSize(),QIcon::Normal,QIcon::On);
+        QVERIFY(radioOff.toImage() != radioOn.toImage());
+        const auto preview = qEnvironmentVariable("UTUN_TEST_RADIO_HEADER");
+        if (!preview.isEmpty()) {
+            QVERIFY(radio->parentWidget()->grab().save(preview + ".png"));
+            QSignalBlocker block(radio);
+            radio->setChecked(true);
+            QVERIFY(radio->parentWidget()->grab().save(preview + "-active.png"));
+            radio->setChecked(false);
+        }
         QVERIFY(publish->geometry().right() < radio->geometry().left());
-        QVERIFY(radio->geometry().right() < poll->geometry().left());
+        QVERIFY(separator && separator->isVisible());
+        QCOMPARE(separator->size(), QSize(1, 21));
+        QVERIFY(radio->geometry().right() < separator->geometry().left());
+        QVERIFY(separator->geometry().right() < poll->geometry().left());
+        QVERIFY(qAbs(separator->geometry().center().y() - radio->geometry().center().y()) <= 1);
         QVERIFY(poll->geometry().right() < ownFiles->geometry().left());
         QSignalSpy streams(history, &MessageList::streamPublishRequested), files(history, &MessageList::ownFilesRequested);
         const auto normal = publish->icon().pixmap(24).toImage();
@@ -787,8 +914,20 @@ private slots:
             }
         });
         QTest::mouseClick(poll, Qt::LeftButton); QVERIFY(pollOpened);
+        auto* keys = history->findChild<QPushButton*>("attachmentKeyRequestsButton");
+        auto* optional = history->findChild<QWidget*>("optionalActionsSeparator");
+        QVERIFY(keys && keys->isHidden() && optional && optional->isHidden());
+        const auto request = "INSERT INTO attachment_key_requests(channel,message_id,peer,incoming,state,created_at) VALUES('" +
+            core.channel.toUtf8() + "',randomblob(32),randomblob(32),1,0,1)";
+        QCOMPARE(sqlite3_exec(core.instance->topo_sqlite_db, request.constData(), nullptr, nullptr, nullptr), SQLITE_OK);
+        history->loadChannel(core.channel); QApplication::processEvents();
+        QVERIFY(keys->isVisible() && !keys->icon().isNull() && optional->isVisible());
+        QCOMPARE(keys->text(), QStringLiteral("1"));
+        QVERIFY(keys->geometry().right() < optional->x() && optional->geometry().right() < publish->x());
         history->loadChannel(QString());
-        for (auto* button : {publish, poll, ownFiles}) QVERIFY(button->isHidden());
+        QVERIFY(keys->isHidden() && optional->isHidden());
+        for (auto* button : {publish, radio, poll, ownFiles}) QVERIFY(button->isHidden());
+        QVERIFY(separator->isHidden());
     }
     void newMessageScroll_data() {
         QTest::addColumn<bool>("dm"); QTest::addColumn<QString>("scenario");

@@ -14,6 +14,7 @@
 #define STREAM_PLAYBACK_CLOCK_H
 
 #include <stdint.h>
+#include "stream_reserve.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,11 +32,13 @@ int64_t stream_playback_ahead_us(int mode);
 #define STREAM_PLAYBACK_SETTLE_US 200000
 #define STREAM_PLAYBACK_MAX_TEMPO 1600
 #define STREAM_PLAYBACK_RAMP_US 500000
+#define STREAM_PLAYBACK_LOW_GLITCHES_EXTRA_US 500000
 
 struct stream_playback_bucket {
     int64_t period, minimum_us; // Номер 50-мс интервала (-1 пустой) и минимум reserve-correction
 };
 struct stream_playback_clock {
+    struct stream_reserve protection; // Взвешенная длительность разрывов на непрерывном крае.
     struct stream_playback_bucket history[STREAM_PLAYBACK_HISTORY]; // Последние 30 с с запасом одного 50-мс интервала; Low latency использует только последние четыре.
     int mode, prefilling;           // Политика и ожидание начального/возобновляемого запаса видео без аудио.
     uint64_t id, pauses;             // ID для диагностики и число переходов в ожидание
@@ -59,7 +62,7 @@ struct stream_playback_state {
         minimum_us,                // Минимум истории выбранного режима с текущей коррекцией времени
         correction_us,             // Накопленная коррекция wall/media
         stable_us,                 // Время без недостачи и длинных пропусков update
-        removable_us;              // max(0,minimum-guard-pending_gain)
+        removable_us;              // Сколько разрешено убрать с учётом минимума, защиты и pending_gain
     int64_t guard_us, pending_gain_us; // Защищённый запас и ещё не проигранное сокращение PCM
     enum stream_playback_reason reason; // Причина последнего решения регулятора
     int tempo_milli, waiting, history_ready; // Темп 1000=1x; ожидание; заполнены все четыре интервала
@@ -70,6 +73,7 @@ const char *stream_playback_reason_name(enum stream_playback_reason reason);
 
 /* Изменить режим без сброса PTS/истории; неверный режим логируется, возврат -1, иначе 0. */
 int stream_playback_clock_set_mode(struct stream_playback_clock *clock, int mode);
+
 /* Видео без аудио: разрешить продвижение PTS после накопления запаса; EOF снимает порог. */
 int stream_playback_clock_can_present(struct stream_playback_clock *clock, int64_t reserve_us, int64_t guard_us, int ended);
 

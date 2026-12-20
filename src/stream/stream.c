@@ -21,13 +21,18 @@
 #include "../chat/chat_event.h"
 #include "../chat/chat_setting.h"
 #include "../radio/radio.h"
+#include "../transport_layer/crypto_pool.h"
 #include "stream_member.h"
 #include "stream_audio_meter.h"
+#include "stream_frame_meter.h"
+#include "stream_latency.h"
+#include "stream_video_output_meter.h"
 #include "stream_source.h"
 #include "stream_priv.h"
 #include "stream_optimizer.h"
 
 #define STREAM_OFFLINE_GRACE_MS 30000
+#define STREAM_BUFFER_CLEANUP_LIMIT (2u * STREAM_BUFFER_BYTES)
 
 void stream_limits_get(struct UTUN_INSTANCE *inst, struct stream_limits *out) {
     if (!out) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream limits missing output"); return; }
@@ -54,6 +59,7 @@ struct stream_session {
     uint8_t *output;
     struct stream_metrics *metrics;
     struct stream_stat_sample stats;
+    struct stream_frame_meter *frame_meter; /* Измеритель RX/кадров, лениво создаётся по запросу. */
     uint64_t stats_at, stats_accounted, stats_cpu;
     uint64_t stats_previous[5];
     int stats_ended_reported;
@@ -62,8 +68,10 @@ struct stream_session {
     struct stream_media_store *media;
     void *media_work;
     uint64_t media_next, media_seek;
-    int media_seeking, media_failed;
+    int media_seeking, media_error;
     void *delivery;
+    struct stream_session *verify_prev, *verify_next;
+    uint64_t verify_seq;
     uint64_t next_seq;
     uint64_t start_seq, last_seq, passed_before;
     uint64_t restart_from, restart_last, progress_ms;
@@ -75,6 +83,7 @@ struct stream_session {
     unsigned owners, relay_owners, holds;
     int anchored, decoded, closing, invalidated, finished, end_delivered, reason, skip_profile;
     int restarting, restart_gap, notify_close;
+    struct etcp_rs_limits rs_limits;
     int audio_enabled, radio_muted;
     uint64_t timing_frame, timing_pts; // Последний новый кадр источника; продолжения не меняют период
     uint32_t timing_period;
@@ -91,6 +100,7 @@ struct STREAM_HANDLE {
     int selection_owned;
     int reason;
     struct stream_audio_meter *audio_meter; /* Своя ссылка на измерения этого плеера. */
+    struct stream_video_output_meter *video_output_meter; /* Независимый от графиков замер вывода. */
     struct stream_media_cursor *media_cursor;
 };
 
@@ -121,7 +131,19 @@ struct stream_service {
     void *reconcile;
     struct source_watch *watches;
     struct stream_profile_job* profiles;
+    struct crypto_pool *verify_pool;
+    struct stream_buffer_cleanup *buffer_cleanup;
+    struct uasync_work verify_work;
+    struct stream_session *verify_head, *verify_tail, *verify_active;
+    unsigned verify_waiting, verify_peak;
+    uint64_t verify_stale;
     int stopping, dispatching, registered, initializing;
+};
+
+struct stream_verification {
+    struct stream_service *service;
+    struct stream_buffer_verification *batch;
+    uint64_t seq;
 };
 
 static void session_deliver(void *arg);
@@ -411,7 +433,7 @@ static int service_publish_options(struct stream_service *service, struct TOPO_G
             state.subscriptions[at] = state.subscriptions[at - 1]; at--;
         }
         state.subscriptions[at] = entry;
-        if (s->source && !s->finished) { state.source = s->descriptor; state.published = 1; state.audio_enabled = s->audio_enabled; }
+        if (s->source && !s->finished) { state.source = s->descriptor; state.published = 1; state.audio_enabled = s->audio_enabled; state.rs_limits = s->rs_limits; }
     }
     char source[MS_USERINFO_MAX + 1], subscriptions[MS_USERINFO_MAX + 1];
     int result = stream_member_format(&state, source, subscriptions);
@@ -440,8 +462,30 @@ static int service_publish_options(struct stream_service *service, struct TOPO_G
     return STREAM_OK;
 }
 
+/* FIFO содержит только живые сессии. Снимок активной работы принадлежит пулу до done. */
+static int session_verification_queued(const struct stream_session *s) {
+    return s->verify_prev || s->service->verify_head == s;
+}
+
+static void session_verification_unqueue(struct stream_session *s) {
+    struct stream_service *service = s->service;
+    if (!session_verification_queued(s)) return;
+    if (s->verify_prev) s->verify_prev->verify_next = s->verify_next;
+    else service->verify_head = s->verify_next;
+    if (s->verify_next) s->verify_next->verify_prev = s->verify_prev;
+    else service->verify_tail = s->verify_prev;
+    s->verify_prev = s->verify_next = NULL;
+    service->verify_waiting--;
+}
+
+static void session_verification_detach(struct stream_session *s) {
+    session_verification_unqueue(s);
+    if (s->service->verify_active == s) s->service->verify_active = NULL;
+}
+
 /* Ресурсы живут до возврата пользовательского callback/write, даже если он закрыл последний handle. */
 static void session_free(struct stream_session *s) {
+    session_verification_detach(s);
     if (s->service->optimizer_next == s) s->service->optimizer_next = s->next;
     struct stream_session **link = &s->service->sessions;
     while (*link != s) link = &(*link)->next;
@@ -449,10 +493,11 @@ static void session_free(struct stream_session *s) {
     if (s->delivery) uasync_call_soon_cancel(s->service->inst->ua, s->delivery);
     if (s->media_work) uasync_call_soon_cancel(s->service->inst->ua, s->media_work);
     stream_media_store_destroy(s->media);
+    stream_frame_meter_release(s->frame_meter);
     stream_optimizer_destroy(s->optimizer);
     if (s->buffer) stream_buffer_set_observer(s->buffer, NULL, NULL);
-    if (s->source) stream_source_destroy(s->source);
-    else stream_buffer_destroy(s->buffer);
+    struct stream_buffer *buffer = s->source ? stream_source_destroy_detach(s->source) : s->buffer;
+    if (buffer) stream_buffer_cleanup_submit(s->service->buffer_cleanup, buffer);
     u_free(s->output);
     u_free(s->metrics);
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "local stream released group=%llx source=%s epoch=%llx reason=%d",
@@ -464,6 +509,7 @@ static void session_free(struct stream_session *s) {
 /* Delivery выполняется отдельным callback, а не из source_ready при busy источнике. */
 static void session_schedule(struct stream_session *s) {
     if (s->service->stopping || s->delivery) return;
+    if (!s->closing && (session_verification_queued(s) || s->service->verify_active == s)) return;
     s->delivery = uasync_call_soon(s->service->inst->ua, s, session_deliver);
     if (!s->delivery) DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream delivery scheduling failed source=%s",
                                 STREAM_ADDRESS_TEXT(s->descriptor.source));
@@ -475,6 +521,7 @@ static void session_close(struct stream_session *s, int reason, int update_profi
     if (!s->service->stopping && s->buffer) stats_tick(s, get_time_tb() / 10, 1);
     s->notify_close = notify && s->owners > s->relay_owners;
     s->closing = 1; s->reason = reason; s->owners = 0;
+    session_verification_detach(s);
     session_radio_update(s);
     stream_optimizer_destroy(s->optimizer); s->optimizer = NULL;
     stream_network_cancel(s->service->network, &s->descriptor);
@@ -497,20 +544,122 @@ static void session_close(struct stream_session *s, int reason, int update_profi
     else if (!s->holds) session_free(s);
 }
 
-/* Поздний reader ищет ближайший сохранённый KEY с ограниченным бюджетом, затем индексирует вперёд. */
+static void service_verify_next(void *arg);
+
+static void service_verify_schedule(struct stream_service *service) {
+    if (!service->stopping && service->verify_head && !crypto_pool_pending(service->verify_pool))
+        uasync_schedule_work(service->inst->ua, &service->verify_work, service_verify_next, service);
+}
+
+static void session_verification_resume(struct stream_session *s) {
+    /* Позднему читателю даём проверить следующую позицию поиска до продолжения live-выдачи. */
+    if (s->media && (s->media_seeking || s->media_next < s->next_seq)) session_media_schedule(s);
+    session_schedule(s);
+    session_media_schedule(s);
+}
+
+static void service_verify_work(void *arg) {
+    struct stream_verification *job = arg;
+    stream_buffer_verify(job->batch);
+}
+
+static void service_verify_done(void *arg) {
+    struct stream_verification *job = arg;
+    struct stream_service *service = job->service;
+    struct stream_session *s = service->verify_active;
+    service->verify_active = NULL;
+    if (s && s->invalidated) s = NULL;
+    int result = s ? stream_buffer_apply_verification(s->buffer, job->batch) : STREAM_EXPIRED;
+    if (result == STREAM_EXPIRED) service->verify_stale++;
+    DEBUG_TRACE(DEBUG_CATEGORY_STREAM, "stream verification completed seq=%llu result=%d waiting=%u stale=%llu",
+                (unsigned long long)job->seq, result, service->verify_waiting, (unsigned long long)service->verify_stale);
+    u_free(job->batch); u_free(job);
+    if (s && !service->stopping) {
+        if (result < 0) {
+            DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream verification failed source=%s result=%d",
+                        STREAM_ADDRESS_TEXT(s->descriptor.source), result);
+            session_close(s, STREAM_CLOSE_FAILED, 1, 1);
+        } else session_verification_resume(s);
+    }
+    service_verify_schedule(service);
+}
+
+/* Один проход подаёт только головную пачку FIFO. При вытеснении разбудим читателя для обычного GAP. */
+static void service_verify_next(void *arg) {
+    struct stream_service *service = arg;
+    struct stream_session *s = service->verify_head;
+    if (!s || service->stopping || crypto_pool_pending(service->verify_pool)) return;
+    session_verification_unqueue(s);
+    if (s->invalidated) { service_verify_schedule(service); return; }
+    struct stream_buffer_verification *batch = NULL;
+    size_t bytes = 0;
+    int result = stream_buffer_prepare_verification(s->buffer, s->verify_seq, &batch, &bytes);
+    if (result == STREAM_OK) {
+        struct stream_verification *job = u_malloc(sizeof(*job));
+        if (!job) result = STREAM_ERR_MEMORY;
+        else {
+            *job = (struct stream_verification){.service = service, .batch = batch, .seq = s->verify_seq};
+            struct crypto_task task = {.work = service_verify_work, .done = service_verify_done, .arg = job, .bytes = bytes + sizeof(*job)};
+            if (crypto_pool_submit(service->verify_pool, &task) == 0) {
+                service->verify_active = s;
+                DEBUG_TRACE(DEBUG_CATEGORY_STREAM, "stream verification submitted source=%s seq=%llu bytes=%zu waiting=%u",
+                            STREAM_ADDRESS_TEXT(s->descriptor.source), (unsigned long long)s->verify_seq, bytes, service->verify_waiting);
+                return;
+            }
+            result = STREAM_ERR_STATE;
+            u_free(job);
+        }
+    }
+    u_free(batch);
+    if (result < 0) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream verification submission failed source=%s seq=%llu result=%d",
+                    STREAM_ADDRESS_TEXT(s->descriptor.source), (unsigned long long)s->verify_seq, result);
+        session_close(s, STREAM_CLOSE_FAILED, 1, 1);
+    } else session_verification_resume(s);
+    service_verify_schedule(service);
+}
+
+static int session_decode(struct stream_session *s, uint64_t seq, size_t *length) {
+    size_t capacity = stream_input_size(&s->descriptor);
+    if (s->source) return stream_buffer_decode(s->buffer, seq, s->output, capacity, length);
+    int result = stream_buffer_decode_verified(s->buffer, seq, s->output, capacity, length);
+    if (result != STREAM_LOCAL_BUSY) return result;
+    struct stream_service *service = s->service;
+    if (session_verification_queued(s) || service->verify_active == s) return result;
+    s->verify_seq = seq; s->verify_prev = service->verify_tail;
+    if (service->verify_tail) service->verify_tail->verify_next = s;
+    else service->verify_head = s;
+    service->verify_tail = s;
+    if (++service->verify_waiting > service->verify_peak) service->verify_peak = service->verify_waiting;
+    service_verify_schedule(service);
+    return result;
+}
+
+static void session_media_error(struct stream_session *s, int result, uint64_t seq, const uint8_t *data) {
+    if (s->media_error) return;
+    s->media_error = result;
+    if (result == STREAM_ERR_MEDIA_VERSION)
+        DEBUG_WARN(DEBUG_CATEGORY_STREAM, "media version unsupported source=%s epoch=%llx seq=%llu received=%.4s expected=%s",
+            STREAM_ADDRESS_TEXT(s->descriptor.source), (unsigned long long)s->descriptor.source_epoch,
+            (unsigned long long)seq, (const char *)data, STREAM_MEDIA_MAGIC);
+}
+
+/* Поздний reader строит индекс с ограниченным бюджетом; поиск назад применяется к обычным кадрам. */
 static void session_media_work(void *arg) {
     struct stream_session *s = arg; s->media_work = NULL; s->holds++;
     int again = 0;
     struct stream_buffer_stats stats; stream_buffer_get_stats(s->buffer, &stats);
-    if (!s->closing && !s->media_failed) {
+    if (!s->closing && !s->media_error) {
         for (unsigned work = 0; work < 8 && s->media_seeking; work++) {
             size_t length = 0;
-            int result = stream_buffer_decode(s->buffer, s->media_seek, s->output, stream_input_size(&s->descriptor), &length);
+            int result = session_decode(s, s->media_seek, &length);
+            if (result == STREAM_LOCAL_BUSY) break;
             if (result == STREAM_OK) {
                 struct stream_media_block b;
-                if (stream_media_parse(s->output, length, &b) != STREAM_OK) { s->media_failed = 1; break; }
+                result = stream_media_parse(s->output, length, &b);
+                if (result < 0) { session_media_error(s, result, s->media_seek, s->output); break; }
                 for (unsigned i = 0; i < b.video_count; i++) {
-                    if (!b.video[i].offset && (b.video[i].flags & STREAM_MEDIA_KEY)) {
+                    if (!b.video[i].offset && !b.video[i].stripe && (b.video[i].flags & STREAM_MEDIA_KEY)) {
                         s->media_next = s->media_seek; s->media_seeking = 0; break;
                     }
                 }
@@ -520,12 +669,13 @@ static void session_media_work(void *arg) {
             s->media_seek--;
         }
         if (s->media_seeking) again = 1;
-        for (unsigned work = 0; work < 8 && !s->media_seeking && !s->media_failed && s->media_next < s->next_seq; work++) {
+        for (unsigned work = 0; work < 8 && !s->media_seeking && !s->media_error && s->media_next < s->next_seq; work++) {
             size_t length = 0;
-            int result = stream_buffer_decode(s->buffer, s->media_next, s->output, stream_input_size(&s->descriptor), &length);
+            int result = session_decode(s, s->media_next, &length);
+            if (result == STREAM_LOCAL_BUSY) break;
             if (result == STREAM_OK) {
-                result = stream_media_store_feed(s->media, s->media_next++, s->output, length);
-                if (result < 0) s->media_failed = 1;
+                result = stream_media_store_feed_timed(s->media, s->media_next++, s->output, length, s->service->inst);
+                if (result < 0) session_media_error(s, result, s->media_next - 1, s->output);
             } else if (result == STREAM_EXPIRED || result == STREAM_REJECTED || result == STREAM_WAIT || result == STREAM_GAP) {
                 uint64_t next = s->next_seq, available;
                 if (stream_buffer_next_decodable(s->buffer, s->media_next + 1, &available) == STREAM_OK && available < next) next = available;
@@ -533,12 +683,12 @@ static void session_media_work(void *arg) {
             } else {
                 DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "media index decode failed source=%s seq=%llu result=%d",
                             STREAM_ADDRESS_TEXT(s->descriptor.source), (unsigned long long)s->media_next, result);
-                s->media_failed = 1;
+                s->media_error = result < 0 ? result : STREAM_ERR_FORMAT;
             }
         }
         if (!s->media_seeking && s->end_valid && (s->last_seq == UINT64_MAX || s->media_next > s->last_seq))
             stream_media_store_finish(s->media);
-        if (!s->media_failed && s->media_next < s->next_seq) again = 1;
+        if (!s->media_error && s->media_next < s->next_seq) again = 1;
     }
     if (!s->closing && s->service->callback && !s->service->stopping && s->owners > s->relay_owners) {
         struct stream_event event = {.descriptor = s->descriptor, .type = STREAM_EVENT_AVAILABLE, .first_seq = s->media_next};
@@ -553,7 +703,8 @@ static void session_media_work(void *arg) {
 
 /* Индексация не зависит от позиции/паузы плеера и не создаёт отдельную очередь медиаданных. */
 static void session_media_schedule(struct stream_session *s) {
-    if (!s->media || s->media_work || s->closing || s->service->stopping) return;
+    if (!s->media || s->media_work || s->media_error || s->closing || s->invalidated || s->service->stopping) return;
+    if (session_verification_queued(s) || s->service->verify_active == s) return;
     s->media_work = uasync_call_soon(s->service->inst->ua, s, session_media_work);
     if (!s->media_work) DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "media index scheduling failed source=%s",
                                    STREAM_ADDRESS_TEXT(s->descriptor.source));
@@ -583,8 +734,8 @@ static void session_deliver(void *arg) {
         struct stream_buffer_stats stats;
         stream_buffer_get_stats(s->buffer, &stats);
         size_t length = 0;
-        int result = s->next_seq == UINT64_MAX ? STREAM_WAIT
-                     : stream_buffer_decode(s->buffer, s->next_seq, s->output, stream_input_size(&s->descriptor), &length);
+        int result = s->next_seq == UINT64_MAX ? STREAM_WAIT : session_decode(s, s->next_seq, &length);
+        if (result == STREAM_LOCAL_BUSY) { s->holds--; return; }
         if (result == STREAM_OK) {
             uint64_t now = get_time_tb() / 10;
             if (!s->progress_ms) stats_observe(s, now);
@@ -630,10 +781,10 @@ static void session_deliver(void *arg) {
     }
     if (emit && event.type == STREAM_EVENT_GAP) s->stats.v[ST_GAPS] += event.last_seq - event.first_seq + 1;
     if (!s->closing && s->owners == s->relay_owners) emit = 0;
-    if (!s->closing && s->media) {
+    if (!s->closing && s->media && !s->media_error) {
         if (event.type == STREAM_EVENT_DATA && emit && !s->media_seeking && s->media_next == event.first_seq) {
-            int result = stream_media_store_feed(s->media, s->media_next++, event.data, event.length);
-            if (result < 0) s->media_failed = 1;
+            int result = stream_media_store_feed_timed(s->media, s->media_next++, event.data, event.length, service->inst);
+            if (result < 0) session_media_error(s, result, event.first_seq, event.data);
         }
         session_media_schedule(s);
     }
@@ -691,8 +842,8 @@ static void service_reconcile(void *arg) {
 }
 
 /* Общий props сигнал относится и к Merkle commit, и к BGP. Payload adm_tags здесь не используется. */
-static void member_changed(const uint8_t ed[32], const char *channel, void *arg) {
-    (void)ed;
+static void member_changed(const uint8_t ed[32], const char *channel, enum member_change change, void *arg) {
+    (void)ed; (void)change;
     struct stream_service *service = arg;
     if (service->stopping) return;
     for (struct source_watch *watch = service->watches; watch; watch = watch->next) {
@@ -729,7 +880,16 @@ static void member_changed(const uint8_t ed[32], const char *channel, void *arg)
             s->invalidated = 1; s->reason = STREAM_CLOSE_SOURCE_CHANGED;
         }
         // Снятие published предшествует FIN: сохраняем состояние последнего эфира до дочитывания его хвоста.
-        if (!own && result == STREAM_OK && state.published) s->audio_enabled = state.audio_enabled;
+        if (!own && result == STREAM_OK && state.published && !s->invalidated) {
+            s->audio_enabled = state.audio_enabled;
+            if (s->rs_limits.max_k != state.rs_limits.max_k || s->rs_limits.parity8 != state.rs_limits.parity8) {
+                s->rs_limits = state.rs_limits;
+                DEBUG_INFO(DEBUG_CATEGORY_STREAM, "stream relay RS limits group=%llx source=%s epoch=%llx Kmax=%u R8max=%u",
+                    (unsigned long long)s->descriptor.group_id, STREAM_ADDRESS_TEXT(s->descriptor.source),
+                    (unsigned long long)s->descriptor.source_epoch, s->rs_limits.max_k, s->rs_limits.parity8);
+                stream_network_rs_limits_changed(service->network, &s->descriptor);
+            }
+        }
         session_radio_update(s);
     }
     if (!changed || service->reconcile) return;
@@ -745,6 +905,13 @@ int stream_service_init(struct UTUN_INSTANCE *inst) {
     if (inst->stream) return STREAM_OK;
     struct stream_service *service = u_calloc(1, sizeof(*service));
     if (!service) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream service allocation failed"); return STREAM_ERR_MEMORY; }
+    size_t verification_limit = (size_t)RS_MAX_BLOCKS * RS_MAX_BLOCK_SIZE + STREAM_BLOCK_MAX_SIZE;
+    service->verify_pool = crypto_pool_create(inst->ua, 1, 1, verification_limit, "stream-verify");
+    if (!service->verify_pool) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream verification worker initialization failed"); u_free(service); return STREAM_ERR_STATE;
+    }
+    service->buffer_cleanup = stream_buffer_cleanup_create();
+    if (!service->buffer_cleanup) { crypto_pool_destroy(service->verify_pool); u_free(service); return STREAM_ERR_STATE; }
     service->inst = inst; service->initializing = 1; inst->stream = service;
     for (struct ll_entry *e = inst->topo_groups->group_list->head; e; e = e->next) {
         struct TOPO_GROUP *group = (struct TOPO_GROUP *)e;
@@ -777,6 +944,7 @@ void stream_service_destroy(struct UTUN_INSTANCE *inst) {
     for (struct stream_session *s = service->sessions; s; s = s->next)
         if (s->holds) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream stop during active operation rejected"); return; }
     service->stopping = 1;
+    uasync_cancel_work(&service->verify_work);
     for (struct stream_session *s = service->sessions; s; s = s->next)
         if (s->buffer) stream_buffer_set_observer(s->buffer, NULL, NULL);
     for (struct stream_session *s = service->sessions; s; s = s->next) {
@@ -791,6 +959,10 @@ void stream_service_destroy(struct UTUN_INSTANCE *inst) {
         if (!s->closing) session_close(s, STREAM_CLOSE_SERVICE, 1, 0);
         else session_free(s);
     }
+    crypto_pool_destroy(service->verify_pool);
+    stream_buffer_cleanup_destroy(service->buffer_cleanup);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "stream verification stopped peak_waiting=%u stale=%llu",
+                service->verify_peak, (unsigned long long)service->verify_stale);
     for (struct STREAM_HANDLE *h = service->handles; h; h = h->next) { h->service = NULL; h->session = NULL; h->reason = STREAM_CLOSE_SERVICE; }
     if (utun_set_client_activity(inst, inst->client_activity_requested) < 0)
         DEBUG_WARN(DEBUG_CATEGORY_STREAM, "stream stop failed to restore requested core activity");
@@ -828,7 +1000,7 @@ void stream_set_event_callback(struct UTUN_INSTANCE *inst, stream_event_fn callb
 
 /* Подготовить все ресурсы до публикации member-опций; rollback не оставляет видимую подписку. */
 static int session_open(struct UTUN_INSTANCE *inst, const struct stream_descriptor *d, const uint8_t key[32], int publisher, int automatic,
-                         int relay, int audio_enabled,
+                         int relay, int audio_enabled, struct etcp_rs_limits rs_limits,
                          struct STREAM_HANDLE **out) {
     const uint8_t *group_key = topo_group_wire_id(stream_group(inst, d->group_id));
     if (!group_key) {
@@ -856,14 +1028,24 @@ static int session_open(struct UTUN_INSTANCE *inst, const struct stream_descript
         DEBUG_WARN(DEBUG_CATEGORY_STREAM, "stream instance conflicts with publication/epoch/selection mode automatic=%d existing_auto=%d",
                    automatic, s->optimizer != NULL); return STREAM_ERR_STATE;
     }
+    if (created) {
+        /* Прежние владельцы могут закрыть все свои кольца; новые ждут, пока уйдёт очередь освобождения. */
+        size_t pending = stream_buffer_cleanup_pending_bytes(service->buffer_cleanup);
+        if (pending >= STREAM_BUFFER_CLEANUP_LIMIT) {
+            DEBUG_WARN(DEBUG_CATEGORY_STREAM, "stream open capacity exhausted by buffer cleanup pending_bytes=%zu limit=%u source=%s",
+                       pending, STREAM_BUFFER_CLEANUP_LIMIT, STREAM_ADDRESS_TEXT(d->source));
+            return STREAM_ERR_CAPACITY;
+        }
+    }
     struct STREAM_HANDLE *h = u_calloc(1, sizeof(*h));
     if (!h) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream handle allocation failed"); return STREAM_ERR_MEMORY; }
     if (created) {
         s = u_calloc(1, sizeof(*s));
         if (!s) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream session allocation failed"); u_free(h); return STREAM_ERR_MEMORY; }
         s->service = service; s->descriptor = *d; memcpy(s->public_key, key, 32);
-        s->audio_enabled = audio_enabled; s->live_head_us = UINT64_MAX;
+        s->audio_enabled = audio_enabled; s->rs_limits = rs_limits; s->live_head_us = UINT64_MAX;
         s->stats_at = s->stats_accounted = get_time_tb() / 10;
+        s->stats.v[ST_VIDEO_PAUSE_MAX_MS] = UINT64_MAX;
         s->stats_cpu = stats_process_cpu();
         s->output = u_malloc((uint32_t)stream_input_size(d));
         s->metrics = u_calloc(d->n, sizeof(*s->metrics));
@@ -948,17 +1130,23 @@ int stream_publish_open(struct UTUN_INSTANCE *inst, uint64_t group_id, const str
             d.n, d.r, d.n - d.r, limits.regular);
         return STREAM_ERR_CAPACITY;
     }
+    struct etcp_rs_limits rs_limits = parameters ? parameters->rs_limits : etcp_rs_stream_default();
+    if (!rs_limits.max_k && !rs_limits.parity8) rs_limits = etcp_rs_stream_default();
+    if (!etcp_rs_limits_valid(rs_limits)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream publish invalid RS limits K=%u R8=%u", rs_limits.max_k, rs_limits.parity8);
+        return STREAM_ERR_ARGUMENT;
+    }
     struct stream_session *previous = session_find(inst->stream, group_id, stream_address_read(inst->my_ed25519_pubkey));
     if (previous && previous->source && previous->end_valid)
         session_close(previous, STREAM_CLOSE_SOURCE_CHANGED, 0, 1);
-    return session_open(inst, &d, inst->my_ed25519_pubkey, 1, 0, 0, 0, out);
+    return session_open(inst, &d, inst->my_ed25519_pubkey, 1, 0, 0, 0, rs_limits, out);
 }
 
 static int subscribe_open(struct UTUN_INSTANCE *inst, uint64_t group_id, struct stream_address source_id, int automatic, struct STREAM_HANDLE **out) {
     int result = stream_open_check(inst, group_id, out);
     if (result != STREAM_OK) return result;
     struct stream_session *s = session_find(inst->stream, group_id, source_id);
-    if (s) return session_open(inst, &s->descriptor, s->public_key, 0, automatic, 0, s->audio_enabled, out);
+    if (s) return session_open(inst, &s->descriptor, s->public_key, 0, automatic, 0, s->audio_enabled, s->rs_limits, out);
     struct stream_member_state state; uint8_t key[32];
     result = stream_member_load(inst, group_id, source_id, &state, key);
     if (result != STREAM_OK) return result;
@@ -966,7 +1154,7 @@ static int subscribe_open(struct UTUN_INSTANCE *inst, uint64_t group_id, struct 
         DEBUG_DEBUG(DEBUG_CATEGORY_STREAM, "source not yet published source=%s", STREAM_ADDRESS_TEXT(source_id));
         return STREAM_WAIT;
     }
-    return session_open(inst, &state.source, key, 0, automatic, 0, state.audio_enabled, out);
+    return session_open(inst, &state.source, key, 0, automatic, 0, state.audio_enabled, state.rs_limits, out);
 }
 
 /* Запрос старой эпохи не может незаметно подписать суперузел на новый запуск. */
@@ -975,7 +1163,7 @@ int stream_relay_open(struct UTUN_INSTANCE *inst, const struct stream_descriptor
     if (result != STREAM_OK) return result;
     struct stream_session *s = session_find(inst->stream, key->group_id, key->source);
     if (s && s->descriptor.source_epoch == key->source_epoch)
-        return session_open(inst, &s->descriptor, s->public_key, 0, 1, 1, s->audio_enabled, out);
+        return session_open(inst, &s->descriptor, s->public_key, 0, 1, 1, s->audio_enabled, s->rs_limits, out);
     struct stream_member_state state; uint8_t public_key[32];
     result = stream_member_load(inst, key->group_id, key->source, &state, public_key);
     if (result != STREAM_OK) return result;
@@ -984,7 +1172,7 @@ int stream_relay_open(struct UTUN_INSTANCE *inst, const struct stream_descriptor
                    STREAM_ADDRESS_TEXT(key->source), (unsigned long long)key->source_epoch, state.published,
                    (unsigned long long)state.source.source_epoch); return STREAM_ERR_STATE;
     }
-    return session_open(inst, &state.source, public_key, 0, 1, 1, state.audio_enabled, out);
+    return session_open(inst, &state.source, public_key, 0, 1, 1, state.audio_enabled, state.rs_limits, out);
 }
 
 int stream_subscribe_open(struct UTUN_INSTANCE *inst, uint64_t group_id, struct stream_address source_id, struct STREAM_HANDLE **out) {
@@ -1009,12 +1197,23 @@ int stream_selection_get_info(const struct STREAM_HANDLE *h, struct stream_selec
     return STREAM_OK;
 }
 
+static void stats_video_pause_max(struct stream_stat_sample *report, uint64_t pause_us) {
+    if (pause_us == UINT64_MAX) return;
+    uint64_t ms = pause_us / 1000 + (pause_us % 1000 != 0);
+    uint64_t *max = &report->v[ST_VIDEO_PAUSE_MAX_MS];
+    if (*max == UINT64_MAX || ms > *max) *max = ms;
+}
+
 /* Publisher авторитетно останавливает трансляцию; reader снимает только собственное владение. */
 void stream_close(struct STREAM_HANDLE *h) {
     if (!h) return;
     stream_audio_meter_ready(h->audio_meter, -1);
     if (h->session) stream_audio_meter_collect(h->audio_meter, &h->session->stats, 0);
     stream_audio_meter_release(h->audio_meter); h->audio_meter = NULL;
+    stream_video_output_meter_active(h->video_output_meter, 0);
+    struct stream_video_output_sample video = stream_video_output_meter_collect(h->video_output_meter, 0, 0);
+    if (h->session) stats_video_pause_max(&h->session->stats, video.pause_us);
+    stream_video_output_meter_release(h->video_output_meter); h->video_output_meter = NULL;
     stream_media_cursor_destroy(h->media_cursor); h->media_cursor = NULL;
     struct stream_service *service = h->service;
     if (service) {
@@ -1062,7 +1261,10 @@ static int session_media_prepare(struct stream_session *s) {
         if (result != STREAM_OK) return result;
         struct stream_buffer_stats stats; stream_buffer_get_stats(s->buffer, &stats);
         s->media_next = stats.expired_before;
-        if (s->anchored && s->next_seq > stats.expired_before) {
+        if (stream_direct(&s->descriptor)) {
+            // На прямой доставке KEY разных полос могут находиться в разных кадрах. Индексируем сохранённый диапазон вперёд.
+            if (s->anchored && s->start_seq > s->media_next) s->media_next = s->start_seq;
+        } else if (s->anchored && s->next_seq > stats.expired_before) {
             s->media_seek = s->next_seq - 1; s->media_seeking = 1;
         }
     }
@@ -1093,6 +1295,7 @@ int stream_media_enable(struct STREAM_HANDLE *h, unsigned tracks) {
                 stream_media_cursor_destroy(h->media_cursor); h->media_cursor = NULL; return STREAM_ERR_MEMORY;
             }
         }
+        if (tracks & STREAM_MEDIA_TRACK_VIDEO) h->video_output_meter = stream_video_output_meter_create();
         session_radio_update(s);
     }
     session_media_schedule(s);
@@ -1102,7 +1305,7 @@ int stream_media_enable(struct STREAM_HANDLE *h, unsigned tracks) {
 /* Выбранная эпоха проверяется до открытия и по реально используемой session; ошибка снимает только новый owner. */
 int stream_media_open(struct UTUN_INSTANCE *inst, uint64_t group_id, struct stream_address source_id, uint64_t epoch,
                        unsigned tracks, struct STREAM_HANDLE **out) {
-    if (!out || *out || !epoch || !stream_address_set(source_id) || !(tracks & STREAM_MEDIA_TRACK_VIDEO) || (tracks & ~3u)) {
+    if (!out || *out || !epoch || !stream_address_set(source_id) || !(tracks & STREAM_MEDIA_TRACK_VIDEO) || (tracks & ~STREAM_MEDIA_TRACK_MASK)) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "media open invalid source=%s epoch=%llx tracks=%u",
                     STREAM_ADDRESS_TEXT(source_id), (unsigned long long)epoch, tracks); return STREAM_ERR_ARGUMENT;
     }
@@ -1136,7 +1339,7 @@ int stream_media_read(struct STREAM_HANDLE *h, int64_t position, int want_video,
     if (!stream_handle_active(h) || !h->media_cursor) {
         DEBUG_WARN(DEBUG_CATEGORY_STREAM, "media read: detached/unconfigured reader"); return STREAM_ERR_STATE;
     }
-    if (h->session->media_failed) return STREAM_ERR_FORMAT;
+    if (h->session->media_error) return h->session->media_error;
     if (h->session->media_seeking || h->session->media_next < h->session->next_seq) return STREAM_WAIT;
     return stream_media_cursor_read(h->media_cursor, position, want_video, audio_ahead, packet);
 }
@@ -1145,8 +1348,13 @@ int stream_media_get_status(struct STREAM_HANDLE *h, struct stream_media_status 
     if (!stream_handle_active(h) || !h->media_cursor || !status) {
         DEBUG_WARN(DEBUG_CATEGORY_STREAM, "media status: detached/unconfigured reader"); return STREAM_ERR_STATE;
     }
-    if (h->session->media_failed) return STREAM_ERR_FORMAT;
+    if (h->session->media_error) return h->session->media_error;
     int result = stream_media_cursor_status(h->media_cursor, status);
+    if (result == STREAM_OK) {
+        status->local_source = h->session->source != NULL;
+        if (!status->local_source && status->initialized && !status->finished)
+            stream_optimizer_startup_delivery(h->session->optimizer, &status->startup);
+    }
     if (result == STREAM_OK && !h->session->audio_enabled) {
         status->audio_enabled = 0;
         if (status->initialized) status->ready_us = status->video_us;
@@ -1163,13 +1371,43 @@ struct stream_audio_meter *stream_media_audio_meter(struct STREAM_HANDLE *h) {
     return h ? stream_audio_meter_retain(h->audio_meter) : NULL;
 }
 
+struct stream_video_output_meter *stream_media_video_output_meter(struct STREAM_HANDLE *h) {
+    return h ? stream_video_output_meter_retain(h->video_output_meter) : NULL;
+}
+
+struct stream_frame_meter *stream_media_frame_meter(struct STREAM_HANDLE *h) {
+    if (!stream_handle_active(h) || !h->session->media) {
+        DEBUG_WARN(DEBUG_CATEGORY_STREAM, "frame meter unavailable: no active media reader");
+        return NULL;
+    }
+    struct stream_session *s = h->session;
+    if (!s->frame_meter) {
+        s->frame_meter = stream_frame_meter_create();
+        if (!s->frame_meter) return NULL;
+        stream_media_store_set_frame_meter(s->media, s->frame_meter);
+        DEBUG_INFO(DEBUG_CATEGORY_STREAM, "frame meter created group=%llx source=%s epoch=%llx",
+            (unsigned long long)s->descriptor.group_id, STREAM_ADDRESS_TEXT(s->descriptor.source),
+            (unsigned long long)s->descriptor.source_epoch);
+    }
+    return stream_frame_meter_retain(s->frame_meter);
+}
+
 int stream_media_resync(struct STREAM_HANDLE *h) {
     if (!stream_handle_active(h) || !h->media_cursor) {
         DEBUG_WARN(DEBUG_CATEGORY_STREAM, "media resync: detached/unconfigured reader"); return STREAM_ERR_STATE;
     }
+    if (h->session->media_error) return h->session->media_error;
     stream_audio_meter_ready(h->audio_meter, -1);
     stream_media_cursor_reset(h->media_cursor);
     return STREAM_OK;
+}
+
+int stream_media_seek_track(struct STREAM_HANDLE *h, unsigned track, int64_t pts, int64_t *first_audio_pts) {
+    if (!stream_handle_active(h) || !h->media_cursor) {
+        DEBUG_WARN(DEBUG_CATEGORY_STREAM, "media seek: detached reader track=%u pts=%lld", track, (long long)pts); return STREAM_ERR_STATE;
+    }
+    if (h->session->media_error) return h->session->media_error;
+    return stream_media_cursor_seek_track(h->media_cursor, track, pts, first_audio_pts);
 }
 
 size_t stream_publish_capacity(const struct STREAM_HANDLE *h) {
@@ -1203,11 +1441,12 @@ int stream_publish_block(struct STREAM_HANDLE *h, const uint8_t *data, size_t le
         result = stream_media_parse(data, length, &media);
         if (result == STREAM_OK) {
             timing.valid = 1; timing.video = media.video_count != 0;
+            timing.low_latency = timing.video && media.format.stripes;
             for (unsigned i = 0; i < media.video_count; i++) {
                 const struct stream_media_video *v = &media.video[i];
-                if (!i) { timing.first_frame = v->frame_id; timing.first_pts = v->pts_us; timing.continuation = v->offset != 0; }
+                if (!i) { timing.first_frame = v->frame_id; timing.first_pts = v->pts_us; timing.continuation = v->offset != 0 || v->stripe != 0; }
                 timing.last_frame = v->frame_id; timing.last_pts = v->pts_us;
-                if (!v->offset) timing.started++;
+                if (!v->offset && !v->stripe) timing.started++;
                 if (!s->timing_seen || v->frame_id > s->timing_frame) {
                     if (s->timing_seen && v->pts_us > s->timing_pts && v->pts_us - s->timing_pts <= UINT32_MAX)
                         s->timing_period = (uint32_t)(v->pts_us - s->timing_pts);
@@ -1232,12 +1471,44 @@ int stream_publish_block(struct STREAM_HANDLE *h, const uint8_t *data, size_t le
     return result;
 }
 
+int stream_publish_drained(const struct STREAM_HANDLE *h) {
+    if (!stream_handle_active(h) || !h->publisher) return 0;
+    const struct stream_session *s = h->session;
+    if (!s->end_delivered || s->owners != 1) return 0;
+    const struct stream_network_tx_status tx = stream_network_get_tx_status(s->service->inst, &s->descriptor);
+    return !tx.subscribers && !tx.pending_bytes;
+}
+
 void stream_publish_pending(struct STREAM_HANDLE *h, const struct stream_frame_timing *pending) {
     if (!stream_handle_active(h) || !h->publisher || !pending) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream pending frames invalid publisher/value"); return;
     }
     h->session->pending = *pending;
     if (!h->session->pending.period_us) h->session->pending.period_us = h->session->timing_period;
+}
+
+int stream_publish_set_rs_limits(struct STREAM_HANDLE *h, struct etcp_rs_limits limits) {
+    if (!stream_handle_active(h) || !h->publisher || h->session->finished || !etcp_rs_limits_valid(limits)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream RS limits invalid publisher/state K=%u R8=%u", limits.max_k, limits.parity8);
+        return STREAM_ERR_ARGUMENT;
+    }
+    struct stream_session *s = h->session;
+    const struct etcp_rs_limits previous = s->rs_limits;
+    if (previous.max_k == limits.max_k && previous.parity8 == limits.parity8) return STREAM_OK;
+    s->holds++; s->rs_limits = limits;
+    int result = service_publish_options(s->service, stream_group(s->service->inst, s->descriptor.group_id));
+    if (result != STREAM_OK || s->closing) {
+        s->rs_limits = previous;
+        if (result == STREAM_OK) result = STREAM_ERR_STATE;
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream RS limits publication failed result=%d", result);
+    } else {
+        DEBUG_INFO(DEBUG_CATEGORY_STREAM, "stream source RS limits group=%llx epoch=%llx Kmax=%u R8max=%u",
+            (unsigned long long)s->descriptor.group_id, (unsigned long long)s->descriptor.source_epoch, limits.max_k, limits.parity8);
+        stream_network_rs_limits_changed(s->service->network, &s->descriptor);
+    }
+    s->holds--;
+    if (s->closing && !s->holds && !s->delivery) session_free(s);
+    return result;
 }
 
 int stream_publish_set_audio_enabled(struct STREAM_HANDLE *h, int enabled) {
@@ -1353,7 +1624,7 @@ int stream_local_get(struct UTUN_INSTANCE *inst, const struct stream_descriptor 
     if (!key || !local || !inst || !inst->stream || inst->stream->stopping) return STREAM_WAIT;
     struct stream_session *s = session_find(inst->stream, key->group_id, key->source);
     if (!s || s->descriptor.source_epoch != key->source_epoch) return STREAM_WAIT;
-    *local = (struct stream_local){.descriptor = s->descriptor, .buffer = s->buffer, .media = s->media,
+    *local = (struct stream_local){.descriptor = s->descriptor, .rs_limits = s->rs_limits, .buffer = s->buffer, .media = s->media,
         .start = s->start_seq, .last = s->last_seq, .next = s->next_seq, .progress_ms = s->progress_ms,
         .anchored = s->anchored, .decoded = s->decoded, .publisher = s->source != NULL, .finished = s->end_valid,
         .relay_only = !s->source && s->owners == s->relay_owners, .waiting = s->waiting,
@@ -1429,6 +1700,7 @@ int stream_local_restart(struct UTUN_INSTANCE *inst, const struct stream_descrip
             (unsigned long long)start, (unsigned long long)s->next_seq); return STREAM_ERR_ARGUMENT;
     }
     if (s->delivery) { uasync_call_soon_cancel(inst->ua, s->delivery); s->delivery = NULL; }
+    session_verification_unqueue(s);
     if (s->anchored) {
         if (!s->restart_gap) s->restart_from = s->next_seq;
         s->restarting = 1;
@@ -1499,7 +1771,20 @@ static uint64_t stats_process_cpu(void) {
 
 void stream_stats_add(struct UTUN_INSTANCE *inst, const struct stream_descriptor *key, unsigned field, uint64_t value) {
     struct stream_session *s = inst && inst->stream ? session_find(inst->stream, key->group_id, key->source) : NULL;
-    if (s && s->descriptor.source_epoch == key->source_epoch && field < STREAM_STAT_FIELDS) s->stats.v[field] += value;
+    if (s && s->descriptor.source_epoch == key->source_epoch && field < STREAM_STAT_FIELDS) {
+        s->stats.v[field] += value;
+        if (field == ST_RX && s->frame_meter) stream_frame_meter_rx(s->frame_meter, value);
+    }
+}
+
+void stream_poll_frame_meters(struct UTUN_INSTANCE *inst) {
+    if (!inst->stream || inst->stream->stopping) return;
+    uint64_t at = 0;
+    for (struct stream_session *s = inst->stream->sessions; s; s = s->next) {
+        if (!s->frame_meter || s->closing || s->invalidated) continue;
+        if (!at) at = stream_latency_now();
+        stream_network_frame_losses(inst, &s->descriptor, s->frame_meter, at);
+    }
 }
 
 static unsigned stats_nat(struct stream_session *s) {
@@ -1513,16 +1798,30 @@ static void stats_tick(struct stream_session *s, uint64_t now, int final) {
     stats_observe(s, now);
     struct stream_stat_sample report = s->stats;
     report.v[ST_DT] = now - s->stats_at;
-    for (struct STREAM_HANDLE *h = s->service->handles; h; h = h->next)
-        if (h->session == s) stream_audio_meter_collect(h->audio_meter, &report, !s->end_delivered && !final);
+    const int ongoing = !s->end_delivered && !final;
+    const uint64_t output_now = stream_latency_now();
+    int64_t oldest_output_pts = -1;
+    for (struct STREAM_HANDLE *h = s->service->handles; h; h = h->next) {
+        if (h->session != s) continue;
+        stream_audio_meter_collect(h->audio_meter, &report, ongoing);
+        struct stream_video_output_sample video = stream_video_output_meter_collect(h->video_output_meter, output_now, ongoing);
+        stats_video_pause_max(&report, video.pause_us);
+        if (video.pts_us >= 0 && (oldest_output_pts < 0 || video.pts_us < oldest_output_pts)) oldest_output_pts = video.pts_us;
+    }
     if (!report.v[ST_AUDIO_OBSERVED]) report.v[ST_PAUSE_MAX] = UINT64_MAX;
     for (unsigned i = ST_RX; i <= ST_USEFUL; i++) report.v[i] = report.v[i] * 1000 / report.v[ST_DT];
     report.v[ST_AGE] = s->progress_ms ? now - s->progress_ms : UINT64_MAX;
-    report.v[ST_LAG] = UINT64_MAX;
-    if (s->media && s->live_head_us != UINT64_MAX) {
+    report.v[ST_LAG] = report.v[ST_VIDEO_OUTPUT_LAG_MS] = UINT64_MAX;
+    if (s->live_head_us != UINT64_MAX) {
+        uint64_t head = s->live_head_us;
         struct stream_media_recovery position;
-        if (stream_media_store_recovery(s->media, &position) == STREAM_OK && position.video_us >= 0)
-            report.v[ST_LAG] = s->live_head_us > (uint64_t)position.video_us ? (s->live_head_us - position.video_us) / 1000 : 0;
+        if (s->media && stream_media_store_recovery(s->media, &position) == STREAM_OK && position.video_us >= 0) {
+            uint64_t indexed = (uint64_t)position.video_us;
+            report.v[ST_LAG] = head > indexed ? (head - indexed) / 1000 : 0;
+            if (indexed > head) head = indexed; // Старая live-голова не должна обрезать реально накопленный запас.
+        }
+        if (oldest_output_pts >= 0)
+            report.v[ST_VIDEO_OUTPUT_LAG_MS] = head > (uint64_t)oldest_output_pts ? (head - oldest_output_pts) / 1000 : 0;
     }
     uint64_t cpu = stats_process_cpu();
     report.v[ST_CPU] = s->stats_cpu && cpu != UINT64_MAX && cpu >= s->stats_cpu
@@ -1547,7 +1846,7 @@ static void stats_tick(struct stream_session *s, uint64_t now, int final) {
     s->stats_previous[4] = report.v[ST_QUEUE];
     stream_network_report(s->service->inst, &s->descriptor, &report);
     if (s->end_delivered || final) s->stats_ended_reported = 1;
-    memset(s->stats.v, 0, sizeof(s->stats.v)); s->stats_at = now;
+    memset(s->stats.v, 0, sizeof(s->stats.v)); s->stats.v[ST_VIDEO_PAUSE_MAX_MS] = UINT64_MAX; s->stats_at = now;
 }
 
 /* Общий проход обслуживает и ручных читателей; заимствованный handle selector живёт только во время tick. */

@@ -18,8 +18,10 @@ import kotlinx.coroutines.flow.first
 import java.util.concurrent.atomic.AtomicLong
 
 enum class StreamPhase { STARTING, LIVE, STOPPING, ENDED, FAILED }
+data class StreamFrameLoss(val lost: Int, val expected: Int, val encoderLost: Int)
 data class StreamState(val id: Long, val group: String, val phase: StreamPhase, val error: Int? = null,
                        val config: StreamCaptureConfig? = null, val pendingConfig: StreamCaptureConfig? = null, val notice: Int? = null,
+                       val encoderLoss: StreamFrameLoss? = null, val failureDetail: String? = null,
                        val preview: StreamPreview = StreamPreview(), val audioAvailable: Boolean = false, val audioEnabled: Boolean = false) {
     val ongoing get() = phase == StreamPhase.STARTING || phase == StreamPhase.LIVE || phase == StreamPhase.STOPPING
 }
@@ -76,7 +78,7 @@ object StreamController {
         startGrant = grant
         capturing = true
         captureReleased.value = false
-        rememberSettings(config, audio)
+        if (!config.fastVideo) rememberSettings(config, audio)
         mutable.value = StreamState(id, group, StreamPhase.STARTING, pendingConfig = config, audioAvailable = audio, audioEnabled = audio)
         mutableTx.value = null
         try {
@@ -117,13 +119,21 @@ object StreamController {
         } catch (e: Exception) { failed(st.id, "audio control failed enabled=$enabled: $e") }
     }
 
+    fun encoderLoss(id: Long, lost: Int, expected: Int, encoderLost: Int) {
+        val loss = if (lost * 20 > expected) StreamFrameLoss(lost, expected, encoderLost) else null
+        if (!main.post {
+            val st = mutable.value ?: return@post
+            if (st.id == id && st.ongoing && st.phase != StreamPhase.STOPPING) mutable.value = st.copy(encoderLoss = loss)
+        }) LogManager.addLog("ERROR", "stream", "encoder loss notice rejected id=$id")
+    }
+
     fun captureReady(id: Long, config: StreamCaptureConfig, restored: Boolean) {
         if (!main.post {
             val st = mutable.value ?: return@post
             if (st.id != id || !st.ongoing || st.phase == StreamPhase.STOPPING) return@post
             mutable.value = st.copy(config = config, pendingConfig = null, notice = if (restored) R.string.stream_mode_restored else null)
             service?.confirmedSource(config)
-            rememberSettings(config)
+            if (!config.fastVideo) rememberSettings(config)
             if (!restored) service?.resizeScreen()
         }) LogManager.addLog("ERROR", "stream", "capture ready post rejected id=$id; publisher owner retained")
     }
@@ -151,7 +161,9 @@ object StreamController {
             val st = mutable.value
             if (st == null || st.id != id || !st.ongoing) return@Runnable
             LogManager.addLog("ERROR", "stream", "publisher failed id=$id $detail")
-            mutable.value = st.copy(error = message); stop()
+            val stripes = (st.pendingConfig ?: st.config)?.stripeCount ?: 0
+            mutable.value = st.copy(error = message, failureDetail = detail.takeIf { stripes > 0 && message == R.string.stream_failed })
+            stop()
         }
         if (Looper.myLooper() == Looper.getMainLooper()) update.run()
         else if (!main.post(update)) LogManager.addLog("ERROR", "stream", "publisher failure post rejected id=$id detail=$detail; owner retained")

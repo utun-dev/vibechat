@@ -28,19 +28,23 @@ struct reality_traffic {
 };
 
 /* HKDF-SHA256, label — NUL-строка info. Входы NULL допустимы при длине 0;
- * out/out_len ненулевые, длины ikm/salt/label должны помещаться в int OpenSSL. 0/-1.
+ * out обязателен, out_len от 1 до 8160, длины ikm/salt/label не больше INT_MAX. 0/-1.
  * Входы заимствованы, выход принадлежит caller; при ошибке выход не использовать. */
 int reality_kdf(const uint8_t *ikm, size_t ikm_len, const uint8_t *salt, size_t salt_len,
                 const char *label, uint8_t *out, size_t out_len);
+
 /* Производит key/iv из 32 байт secret, сбрасывает sequence/generation. Все указатели обязательны; 0/-1. */
 int reality_traffic_init(struct reality_traffic *t, const uint8_t secret[32]);
+
 /* Выводит следующий secret/key/iv, сбрасывает sequence, увеличивает generation; t обязателен, 0/-1. */
 int reality_traffic_update(struct reality_traffic *t);
+
 /* Тип — HANDSHAKE/APPLICATION/ALERT; len+1+padding<=REALITY_INNER_MAX.
  * data=NULL допустим при len=0 только для APPLICATION. out вмещает 5+len+1+padding+16.
  * Успех — 0 и *written=wire length; ошибка — -1, written/sequence не меняются, out может измениться. */
 int reality_record_seal(struct reality_traffic *t, uint8_t type, const uint8_t *data, size_t len,
                         size_t padding, uint8_t *out, size_t cap, size_t *written);
+
 /* Одна полная запись, без хвоста: 22..REALITY_RECORD_MAX байт. cap>=len-21 для всей расшифровки.
  * Успех — 0, *written=длина content без inner_type/padding, *type=тип, sequence++.
  * Все выходные указатели обязательны. -1 сохраняет written/type/sequence;

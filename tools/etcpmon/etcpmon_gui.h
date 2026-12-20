@@ -52,7 +52,7 @@ extern "C" {
 /* ETCP Metrics control IDs */
 #define IDC_EDIT_ETCP_NAME      200
 #define IDC_EDIT_ETCP_RTT_LAST  201
-#define IDC_EDIT_ETCP_RTT_AVG10 202
+#define IDC_EDIT_ETCP_RTT_MAX 202
 #define IDC_EDIT_ETCP_RTT_AVG100 203
 #define IDC_EDIT_ETCP_JITTER    204
 #define IDC_EDIT_ETCP_BYTES_SENT 205
@@ -244,7 +244,7 @@ struct etcpmon_app {
     /* ETCP metrics controls */
     HWND hEditEtcpName;
     HWND hEditEtcpRttLast;
-    HWND hEditEtcpRttAvg10;
+    HWND hEditEtcpRttMax;
     HWND hEditEtcpRttAvg100;
     HWND hEditEtcpJitter;
     HWND hEditEtcpBytesSent;

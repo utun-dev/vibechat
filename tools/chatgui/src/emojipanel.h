@@ -35,6 +35,7 @@ private:
     QTabWidget *m_tabs = nullptr; // Дочерние вкладки; текущая страница определяет нужную высоту панели.
     void updateOverlayGeometry(); // Высота по содержимому, с parent — максимум 320 px и половина viewport; нижний правый угол закреплён.
     void buildPanel(const QVector<EmojiCategory> &categories); // Однократная сборка вкладок из переданных категорий в конструкторе.
+
     /* Новая scroll-страница с плотной сеткой: 9 колонок кнопок 32x32 px либо 6 колонок 46x46 px для Animation.
      * Владение передаётся QTabWidget; крупные кнопки не расширяют панель.
      * Animation использует локальный таймер hover: минимум AnimTimer::PlaybackMs, затем остановка на кадре 0.

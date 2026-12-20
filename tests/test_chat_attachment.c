@@ -8,6 +8,7 @@
 #include <openssl/sha.h>
 #include "../src/utun_instance.h"
 #include "../src/chat/chat_core.h"
+#include "../src/chat/chat_setting.h"
 #include "../src/chat/chat_attachment.h"
 #include "../src/chat/chat_core_priv.h"
 #include "../src/attachments/service_priv.h"
@@ -32,7 +33,11 @@ static const char* insert_prefix = "INSERT INTO attachment_keys(channel,crypto_i
 static const char* fault_prefix;
 static __thread int target_written; /* Последний step этого потока, используется только его changes. */
 static pthread_t fixture_owner; /* Не меняется после main, fault injection проверяет legacy SQL владельца. */
-static timeout_callback_t attachment_tick;
+static timeout_callback_t attachment_tick, retry_tick;
+static int retry_delay;
+static __thread uint64_t advance_tb;
+extern uint64_t __real_get_time_tb(void);
+uint64_t __wrap_get_time_tb(void) { return __real_get_time_tb() + advance_tb; }
 static timeout_callback_t channel_backfill_tick, full_backfill_tick;
 static const char* fault_transaction;
 static int fault_transaction_open, block_index;
@@ -79,6 +84,7 @@ static int is_target(sqlite3_stmt* st) {
 
 extern void* __real_uasync_set_timeout(struct UASYNC*, int, void*, timeout_callback_t, const char*);
 void* __wrap_uasync_set_timeout(struct UASYNC* ua, int delay, void* arg, timeout_callback_t callback, const char* name) {
+    if (name && !strcmp(name, "chat_md_retry")) { retry_tick = callback; retry_delay = delay; }
     if (name && !strcmp(name, "attachment keys")) attachment_tick = callback;
     if (name && !strcmp(name, "chat_md_chbl")) channel_backfill_tick = callback;
     if (name && !strcmp(name, "chat_media_bl")) full_backfill_tick = callback;
@@ -1046,11 +1052,11 @@ static void test_backfill_capacity(void) {
 
 /* Только порт запуска загрузки; проверяем полный разбор подписанного manifest без сетевых/дисковых гигабайтов. */
 extern int __real_media_download_start(struct UTUN_INSTANCE*, uint64_t, const struct media_index_result*, const char*, const char*,
-    const uint8_t*, void (*)(void*, int), void*, void (*)(void*, int, int), void*);
+    const uint8_t*, void (*)(void*, int), void*, void (*)(void*, int, int), void*, uint64_t order);
 int __wrap_media_download_start(struct UTUN_INSTANCE* inst, uint64_t group, const struct media_index_result* result,
     const char* path, const char* base, const uint8_t author[32], void (*done)(void*, int), void* arg,
-    void (*progress)(void*, int, int), void* progress_arg) {
-    if (!expected_download) return __real_media_download_start(inst, group, result, path, base, author, done, arg, progress, progress_arg);
+    void (*progress)(void*, int, int), void* progress_arg, uint64_t order) {
+    if (!expected_download) return __real_media_download_start(inst, group, result, path, base, author, done, arg, progress, progress_arg, order);
     assert(inst == active->inst && group == topo_groups_channel_slot(inst->topo_groups, active->channel) && !memcmp(author, inst->my_ed25519_pubkey, 32));
     assert(done && arg && progress && progress_arg && !strncmp(path, active->directory, strlen(active->directory)) && base);
     assert(result->file_size == expected_download->file_size && result->block_size == expected_download->block_size &&
@@ -1061,6 +1067,36 @@ int __wrap_media_download_start(struct UTUN_INSTANCE* inst, uint64_t group, cons
     download_starts++;
     if (hold_download) { assert(!download_done); download_done = done; download_arg = arg; return 0; }
     return -1; // Refusal без done; вызывающий обязан освободить собственный контекст.
+}
+
+/* Событие от другого участника запускает авто, подписанный manifest берётся из локального стенда. */
+static void test_auto_retry(struct fixture* f, struct chat_content_effect* effect) {
+    struct UTUN_INSTANCE* inst = f->inst;
+    assert(!chat_setting_set(inst, "storage_autoload", "1"));
+    inst->config->global.chatserver_storage_unit_size = 0;
+    struct chat_core_ctx* cc = CC(inst);
+    unsigned before = download_starts;
+    hold_download = 1;
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        chat_content_effect_publish(inst, effect);
+        for (int i = 0; i < 500 && !download_done; i++) uasync_poll(f->ua, 1);
+        assert(download_done && download_starts == before + attempt);
+        download_done(download_arg, -1); download_done = NULL; download_arg = NULL;
+        chat_content_effect_publish(inst, effect);
+        assert(download_starts == before + attempt && !download_done);
+        if (attempt == 3) break;
+        int delay = attempt == 1 ? 600000 : 3000000;
+        assert(cc->media_retry_timer && retry_tick && retry_delay <= delay && retry_delay > delay - 1000);
+        uasync_cancel_timeout(f->ua, cc->media_retry_timer);
+        advance_tb += delay + 1;
+        retry_tick(inst);
+        assert(!cc->media_retry_timer);
+    }
+    assert(!cc->media_retry_timer && cc->media_retries);
+    hold_download = 0; advance_tb = 0;
+    inst->config->global.chatserver_storage_unit_size = 1024 * 1024;
+    assert(!chat_setting_set(inst, "storage_autoload", "0"));
+    DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "PASS automatic failures: retry after 60s, 300s, then manual only");
 }
 
 /* Настоящая отправка файла больше лимита автозагрузки; фото/видео должны разбираться и доходить до загрузчика. */
@@ -1088,16 +1124,24 @@ static void test_plain_media(void) {
         unsigned previous = f.events; chat_core_submit_media_message(f.inst, &request, NULL, NULL);
         for (unsigned poll = 0; poll < 2000 && f.events == previous; poll++) uasync_poll(f.ua, 10);
         assert(f.events == previous + 1 && f.success == 1 && ma_file_size(request.media_dest) == 2396276);
-        char query[192]; snprintf(query, sizeof(query),
-            "SELECT id,json_extract(CAST(data AS TEXT),'$.d') FROM chat_history WHERE group_id=x'%s' ORDER BY id DESC LIMIT 1", f.channel);
+        char query[256]; snprintf(query, sizeof(query),
+            "SELECT id,json_extract(CAST(data AS TEXT),'$.d'),message_id,timestamp FROM chat_history WHERE group_id=x'%s' ORDER BY id DESC LIMIT 1", f.channel);
         sqlite3_stmt* st = NULL;
         assert(sqlite3_prepare_v2(f.reader, query, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
         int64_t id = sqlite3_column_int64(st, 0); struct media_index_result result;
         assert(!attachment_manifest_parse((const char*)sqlite3_column_text(st, 1), &result));
         assert(result.file_size == 2396276 && !memcmp(result.content_hash, hash, sizeof(hash)));
+        struct chat_content_effect effect = {0};
+        strcpy(effect.channel, f.channel); strcpy(effect.content_type, types[i]);
+        effect.body = u_strdup((const char*)sqlite3_column_text(st, 1)); assert(effect.body);
+        memcpy(effect.record.message_id, sqlite3_column_blob(st, 2), 32);
+        effect.record.local_id = id; effect.record.timestamp = sqlite3_column_int64(st, 3);
         assert(sqlite3_finalize(st) == SQLITE_OK);
         assert(!remove(request.media_dest));
-        expected_download = &result; download_starts = 0; chat_core_attachment_download(f.inst, f.channel, id);
+        expected_download = &result;
+        if (i == 2) test_auto_retry(&f, &effect);
+        u_free(effect.body);
+        download_starts = 0; chat_core_attachment_download(f.inst, f.channel, id);
         for (unsigned poll = 0; poll < 500 && !download_starts; poll++) uasync_poll(f.ua, 1);
         if (i == 2) {
             hold_download = 1; chat_core_attachment_download(f.inst, f.channel, id);
@@ -1105,6 +1149,7 @@ static void test_plain_media(void) {
             hold_download = 0;
             assert(download_done && download_starts == 2);
             chat_core_delete_channel(f.inst, f.channel);
+            assert(!CC(f.inst)->media_retries && !CC(f.inst)->media_retry_timer);
             assert(!topo_groups_find_channel(f.inst->topo_groups, f.channel));
             unsigned events = f.download_events;
             download_done(download_arg, -2); download_done = NULL; download_arg = NULL;

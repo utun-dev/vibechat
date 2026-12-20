@@ -49,6 +49,21 @@ class TelecomLifecycleTest {
         assertTrue(pending.isEmpty()); CallController.state.value = null
     }
     private fun endpoint(type: Int) = CallEndpoint("endpoint $type", type, ParcelUuid(java.util.UUID.randomUUID()))
+    @Test fun onlyTelecomCanResumeAHeldCall() {
+        val conn = registered()
+        conn.markActive()
+        val active = conn.state
+        conn.onHold()
+        assertTrue(conn.held)
+        assertNotEquals(active, conn.state)
+        conn.markActive()
+        assertTrue(conn.held)
+        assertNotEquals(active, conn.state)
+        conn.onUnhold()
+        assertFalse(conn.held)
+        assertEquals(active, conn.state)
+    }
+
     private fun connection(id: Long = 17) = UtunConnection(id, "ab".repeat(32), "peer").also { owned.add(id to it) }
     private fun current(id: Long = 17, phase: CallPhase = CallPhase.ACTIVE) { CallController.state.value = HostCallState(id, phase) }
     private fun registered(id: Long = 17): UtunConnection { current(id); return connection(id).also { assertTrue(TelecomCallManager.registerConnection(id, it)) } }
@@ -137,10 +152,27 @@ class TelecomLifecycleTest {
         conn.onAvailableCallEndpointsChanged(mutableListOf(earpiece)); conn.onCallEndpointChanged(earpiece)
         assertEquals(AudioRoute.EARPIECE, conn.confirmedRoute)
     }
+    @Test fun callOutputAvailabilityTracksTheActualHeadsetChoice() {
+        val conn = registered()
+        assertNull(conn.earpieceAvailable); assertNull(conn.bluetoothAvailable)
+        val wired = endpoint(CallEndpoint.TYPE_WIRED_HEADSET)
+        val bt = endpoint(CallEndpoint.TYPE_BLUETOOTH)
+        conn.onAvailableCallEndpointsChanged(mutableListOf(speaker, wired))
+        assertEquals(false, conn.earpieceAvailable); assertEquals(true, conn.headsetAvailable)
+        assertEquals(false, conn.bluetoothAvailable)
+        conn.onAvailableCallEndpointsChanged(mutableListOf(speaker, wired, bt))
+        assertEquals(true, conn.bluetoothAvailable)
+        conn.routeTo(AudioRoute.HEADSET)
+        assertEquals(bt, conn.endpointRequests.single().endpoint)
+        conn.onAvailableCallEndpointsChanged(mutableListOf(speaker, earpiece))
+        assertEquals(true, conn.earpieceAvailable); assertEquals(false, conn.headsetAvailable)
+    }
+
     @Test fun legacyRouteWaitsForAudioStateAndThenUsesTheSupportedHeadset() {
         Build.VERSION.SDK_INT = 33; val conn = registered(); conn.routeTo(AudioRoute.HEADSET); assertTrue(conn.legacyRequests.isEmpty())
         conn.callAudioState = CallAudioState(CallAudioState.ROUTE_SPEAKER, CallAudioState.ROUTE_SPEAKER or CallAudioState.ROUTE_WIRED_HEADSET)
         conn.onCallAudioStateChanged(conn.callAudioState); assertEquals(listOf(CallAudioState.ROUTE_WIRED_HEADSET), conn.legacyRequests)
+        assertEquals(false, conn.earpieceAvailable); assertEquals(false, conn.bluetoothAvailable); assertEquals(true, conn.headsetAvailable)
         conn.callAudioState = CallAudioState(CallAudioState.ROUTE_WIRED_HEADSET, 12); conn.onCallAudioStateChanged(conn.callAudioState)
         assertEquals(AudioRoute.HEADSET, conn.confirmedRoute)
     }

@@ -21,6 +21,7 @@ extern "C" {
  * При ошибке выход может быть частично заполнен. encode сам по себе нулевой порт не запрещает. */
 int route_ping_addr_encode(uint8_t out[ROUTE_ADDR_WIRE_SIZE], const struct sockaddr_storage *address);
 int route_ping_addr_decode(const uint8_t in[ROUTE_ADDR_WIRE_SIZE], struct sockaddr_storage *address);
+
 /* 1 — совпадают семейство/IP и (при include_port!=0) порт; 0 — иначе. IPv6 scope_id не сравнивается. */
 int route_ping_addr_equal(const struct sockaddr_storage *a, const struct sockaddr_storage *b, int include_port);
 
@@ -31,9 +32,11 @@ int route_ping_addr_equal(const struct sockaddr_storage *a, const struct sockadd
 int route_ping_observe(struct ETCP_SOCKET *socket, const uint8_t peer_key[SC_PUBKEY_SIZE],
                        const struct sockaddr_storage *peer_address, uint64_t group, uint64_t round, int timeout_ms,
                        etcp_ping_callback_t callback, void *arg);
+
 /* Проверить точные размер/тег и декодировать observed; 0/-1. Подлинность ответа проверяет ETCP. */
 int route_ping_observation(const uint8_t *data, size_t length, const struct ETCP_SOCKET *socket,
                            uint64_t group, uint64_t round, struct sockaddr_storage *observed);
+
 /* NAT4UDP!(8) || socket_id(1) || generation(8 BE) || round(8 BE) || group Ed25519(32). 0 — готовый тег, -1 — маршрут группы недоступен. */
 int route_ping_make_tag(uint8_t out[ROUTE_OBSERVE_TAG_SIZE], const struct ETCP_SOCKET *socket, uint64_t group, uint64_t round);
 

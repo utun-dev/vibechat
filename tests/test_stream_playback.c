@@ -10,6 +10,62 @@
 
 #define CHECK(x) do { if (!(x)) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "playback test line=%d: %s", __LINE__, #x); exit(1); } } while (0)
 
+static void test_reserve_histogram(void) {
+    struct stream_reserve_histogram h = {0};
+    stream_reserve_add(&h, 0, 0, 10000, 0);
+    stream_reserve_add(&h, 0, 10000, 23000, 0);
+    CHECK(h.gap_us[0] == 23000 && h.gap_us[10] == 13000 && h.gap_us[23] == 0);
+    CHECK(!stream_reserve_select(&h, 1.1, 30) && stream_reserve_select(&h, 0.6, 30) == 23000);
+    stream_reserve_add(&h, 4000000, 0, 8000, 4000000);
+    CHECK(h.gap_us[0] == 19500 && h.gap_us[10] == 6500 && h.gap_us[23] == 0);
+    CHECK(h.total_us[0] == 31000 && h.total_us[10] == 13000 && h.total_us[23] == 0);
+    CHECK(stream_reserve_select(&h, 1.1, 30) == 8000 && stream_reserve_select(&h, 1.1, 3) == 3000);
+    stream_reserve_add(&h, 5000000, 0, 0, 0);
+    CHECK(h.gap_us[0] == 19500 && h.gap_us[10] == 6500);
+    for (unsigned i = 1; i <= STREAM_RESERVE_MAX_MS; ++i) CHECK(h.gap_us[i] <= h.gap_us[i - 1]);
+
+    struct stream_reserve r = {0};
+    const int64_t pts = 1000000000;
+    for (int64_t t = 0; t <= 100000; t += 1000)
+        CHECK(!stream_reserve_observe(&r, t, pts + t, 10000, 50000, 0, 7, "audio"));
+    CHECK(!r.history.gap_us[0]);
+    /* Частый опрос неподвижного индекса и возврат сразу всей пачки. */
+    for (int64_t t = 101000; t < 133000; t += 1000)
+        CHECK(!stream_reserve_observe(&r, t, pts + 100000, 10000, 50000, 0, 7, "audio"));
+    CHECK(!stream_reserve_observe(&r, 133000, pts + 133000, 10000, 50000, 0, 7, "audio"));
+    CHECK(r.history.gap_us[0] == 23000 && r.history.gap_us[10] == 13000);
+    CHECK(stream_reserve_observe(&r, 166000, pts + 166000, 10000, 50000, 0, 7, "audio") == 5000);
+    for (int64_t t = 167000; t <= 5000000; t += 1000)
+        stream_reserve_observe(&r, t, pts + t, 10000, 50000, 0, 7, "audio");
+    CHECK(!r.target_us && r.history.gap_us[0] > 0);
+    CHECK(!stream_reserve_observe(&r, 5000001, -1, 10000, 50000, 0, 7, "audio"));
+    CHECK(!r.initialized && !r.history.gap_us[0]);
+
+    /* Ступень +20 мс на видео с шагом 33 мс должна дать один провал за все кадры. */
+    stream_reserve_observe(&r, 0, pts, 33000, 100000, 1, 7, "video");
+    for (int64_t i = 1; i <= 20; ++i)
+        CHECK(stream_reserve_observe(&r, 33000 * i + 20000, pts + 33000 * i, 33000, 100000, 1, 7, "video") == 10000);
+    CHECK(r.history.gap_us[0] > 19000 && r.history.gap_us[0] <= 20000);
+    /* Долгая остановка входа при регулярном опросе не теряет начало эпизода и историю. */
+    for (int64_t t = 690000; t < 2000000; t += 10000)
+        stream_reserve_observe(&r, t, pts + 660000, 33000, 100000, 1, 7, "video");
+    stream_reserve_observe(&r, 2000000, pts + 2000000, 33000, 100000, 1, 7, "video");
+    CHECK(r.history.total_us[0] == 1307000);
+    /* Ограничение относится только к догону. При смене режима гистограмма отдельная. */
+    struct stream_playback_clock clock;
+    struct stream_playback_state state;
+    stream_playback_clock_reset(&clock, 7);
+    CHECK(!stream_playback_clock_update(&clock, 0, 0, 700000, 20000, 0, 0, &state));
+    CHECK(!stream_playback_clock_update(&clock, 600000, 600000, 1300000, 20000, 0, 0, &state));
+    CHECK(clock.protection.target_us == 30000 && state.guard_us == 520000 && state.removable_us == 150000);
+    CHECK(!stream_playback_clock_set_mode(&clock, STREAM_PLAYBACK_LOW_LATENCY));
+    CHECK(!clock.protection.target_us && !clock.protection.history.total_us[0]);
+    for (int64_t t = 640000; t <= 720000; t += 40000)
+        CHECK(!stream_playback_clock_update(&clock, t, t, t + 700000, 20000, 5000, 0, &state));
+    CHECK(clock.protection.target_us == 2000 && state.guard_us == 20000 && state.removable_us == 673000);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] reserve: duration, half-life, cumulative deficit, cap, clean recovery and PTS offset");
+}
+
 static void test_modes(void) {
     struct stream_playback_clock c; struct stream_playback_state s;
     stream_playback_clock_reset(&c, 90);
@@ -128,16 +184,18 @@ static void append_media(struct stream_encoder *encoder, struct stream_buffer *b
 /* Два курсора делят кодированные данные; быстрый reader и late part не меняют результат медленного. */
 static void test_shared_media_ring(void) {
     uint8_t key[32] = {1}; struct stream_encoder *encoder = NULL; struct stream_buffer *buffer = NULL;
-    struct stream_media_store *store = NULL; struct stream_media_cursor *fast = NULL, *slow = NULL;
+    struct stream_media_store *store = NULL; struct stream_media_cursor *fast = NULL, *slow = NULL, *local = NULL;
     descriptor.source = stream_test_public(key);
     CHECK(stream_encoder_create(&encoder, &descriptor, key) == STREAM_OK);
     CHECK(stream_buffer_create(&buffer, &descriptor, stream_encoder_public_key(encoder), 32 * 1300) == STREAM_OK);
     CHECK(stream_media_store_create(&store, buffer, &descriptor) == STREAM_OK);
     CHECK(stream_media_cursor_create(&fast, store, 3) == STREAM_OK && stream_media_cursor_create(&slow, store, 3) == STREAM_OK);
+    CHECK(stream_media_cursor_create(&local, store, STREAM_MEDIA_TRACK_VIDEO | STREAM_MEDIA_TRACK_AUDIO) == STREAM_OK);
     append_media(encoder, buffer, store, 0, 0, STREAM_MEDIA_KEY, 1);
     struct stream_media_status status;
     CHECK(stream_media_cursor_status(fast, &status) == STREAM_OK && status.initialized && status.ready_us == 0);
     CHECK(stream_media_cursor_status(slow, &status) == STREAM_OK && status.initialized && status.start_us == 0);
+    CHECK(stream_media_cursor_status(local, &status) == STREAM_OK && status.start_us == 0);
     append_media(encoder, buffer, store, 1, 40000, 0, 0);
     append_media(encoder, buffer, store, 2, 80000, 0, 0);
     struct stream_media_packet packet;
@@ -156,9 +214,21 @@ static void test_shared_media_ring(void) {
     CHECK(packet.video.pts_us == 0 && !memcmp(packet.video.data, video_bytes, sizeof(video_bytes)));
     append_media(encoder, buffer, store, 3, 120000, STREAM_MEDIA_KEY, 0);
     CHECK(stream_media_cursor_status(slow, &status) == STREAM_OK && status.start_us == 0 && status.ready_us == 120000);
+    CHECK(stream_media_cursor_read(local, 0, 1, -1, &packet) == STREAM_OK && packet.video.pts_us == 0);
+    CHECK(stream_media_cursor_seek_track(local, STREAM_MEDIA_TRACK_AUDIO, 0, NULL) == STREAM_OK);
+    CHECK(stream_media_cursor_read(local, 0, 1, -1, &packet) == STREAM_OK && packet.video.pts_us == 40000);
+    CHECK(stream_media_cursor_read(local, 40000, 0, 40000, &packet) == STREAM_OK && packet.audio.pts_us == 0);
+    CHECK(stream_media_cursor_seek_track(local, STREAM_MEDIA_TRACK_VIDEO, 80000, NULL) == STREAM_OK);
+    CHECK(stream_media_cursor_status(local, &status) == STREAM_OK && status.start_us == 120000);
+    CHECK(stream_media_cursor_read(local, 40000, 0, 40000, &packet) == STREAM_OK && packet.audio.pts_us == 20000);
+    CHECK(stream_media_cursor_read(local, 0, 1, -1, &packet) == STREAM_OK && packet.video.pts_us == 120000);
     stream_media_store_gap(store, 4, 4);
     append_media(encoder, buffer, store, 5, 200000, STREAM_MEDIA_KEY, 0);
-    CHECK(stream_media_cursor_read(slow, 0, 1, 0, &packet) == STREAM_EXPIRED);
+    // Во время прогрева GUI может ждать с полным декодером и пока не запрашивать звук.
+    // Нельзя потерять читаемый хвост предыдущего участка только из-за появления нового KEY.
+    CHECK(stream_media_cursor_read(fast, -1, 0, -1, &packet) == STREAM_WAIT);
+    CHECK(stream_media_cursor_seek_track(local, STREAM_MEDIA_TRACK_AUDIO, 200000, NULL) == STREAM_GAP);
+    CHECK(stream_media_cursor_read(slow, 0, 1, 0, &packet) == STREAM_EXPIRED && packet.fault_track == 0);
     int gap = 0;
     for (unsigned step = 0; step < 20; step++) {
         int result = stream_media_cursor_read(fast, 180000, 1, 0, &packet);
@@ -169,15 +239,21 @@ static void test_shared_media_ring(void) {
     stream_media_cursor_reset(fast);
     CHECK(stream_media_cursor_read(fast, -1, 1, 0, &packet) == STREAM_OK && packet.kind == STREAM_MEDIA_READ_VIDEO);
     CHECK(packet.video.pts_us == 200000);
+    for (unsigned i = 6; i <= 10; ++i) append_media(encoder, buffer, store, i, 40000 * i, i == 10 ? STREAM_MEDIA_KEY : 0, 0);
+    CHECK(stream_media_cursor_status(slow, &status) == STREAM_OK && status.initialized && status.video_us == -1);
+    // После полного вытеснения участка его граница не вырастет даже при новых поступлениях.
+    CHECK(stream_media_cursor_read(slow, -1, 0, -1, &packet) == STREAM_EXPIRED && packet.fault_track == 0);
+    stream_media_cursor_reset(slow);
+    CHECK(stream_media_cursor_read(slow, -1, 1, -1, &packet) == STREAM_OK && packet.video.pts_us == 400000);
     stream_media_store_finish(store);
     int ended = 0;
     for (unsigned step = 0; step < 20; step++) {
-        int result = stream_media_cursor_read(fast, 1000000, 1, 0, &packet);
+        int result = stream_media_cursor_read(slow, 1000000, 1, 0, &packet);
         CHECK(result == STREAM_OK || result == STREAM_WAIT);
         if (result == STREAM_OK && packet.kind == STREAM_MEDIA_READ_END) { ended = 1; break; }
     }
     CHECK(ended);
-    stream_media_cursor_destroy(fast); stream_media_cursor_destroy(slow); stream_media_store_destroy(store);
+    stream_media_cursor_destroy(fast); stream_media_cursor_destroy(slow); stream_media_cursor_destroy(local); stream_media_store_destroy(store);
     stream_buffer_destroy(buffer); stream_encoder_destroy(encoder);
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] media ring: independent readers, authenticated frozen parts, lookahead, expiry, GAP and EOF");
 }
@@ -274,7 +350,7 @@ static void test_media_discontinuity(void) {
     CHECK(stream_media_cursor_status(cursor, &status) == STREAM_OK && !status.initialized);
     append_media(encoder, buffer, store, 5, 440000, STREAM_MEDIA_KEY, 0);
     CHECK(stream_media_cursor_status(cursor, &status) == STREAM_OK && status.generation == 3 && status.start_us == 440000);
-    media.format.rotation = 90; media.video[0].frame_id = 7; media.video[0].pts_us = 480000;
+    media.format.width = 128; media.video[0].frame_id = 7; media.video[0].pts_us = 480000;
     CHECK(stream_media_encode(&media, wire, sizeof(wire), &length) == STREAM_OK);
     CHECK(stream_media_store_feed(store, 6, wire, length) == STREAM_ERR_CONFLICT);
     stream_media_cursor_destroy(cursor); stream_media_cursor_destroy(fresh); stream_media_store_destroy(store); store = NULL;
@@ -292,7 +368,7 @@ int main(void) {
     debug_set_category_level(DEBUG_CATEGORY_STREAM, DEBUG_LEVEL_INFO);
     size_t allocations = u_get_allocated_count();
     for (unsigned i = 0; i < sizeof(video_bytes); i++) video_bytes[i] = (uint8_t)(i * 71 + 3);
-    test_modes(); test_history_correction(); test_catchup_device_queue(); test_invalid_and_sampling_gap(); test_shared_media_ring();
+    test_reserve_histogram(); test_modes(); test_history_correction(); test_catchup_device_queue(); test_invalid_and_sampling_gap(); test_shared_media_ring();
     test_decoder_demand(); test_large_frame_budget(); test_media_discontinuity();
     CHECK(u_get_allocated_count() == allocations);
     return 0;

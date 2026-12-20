@@ -1,6 +1,8 @@
 #include "gui_bridge.h"
+#include "setting_preview.h"
 #include "member_edit.h"
 #include "db_read.h"
+#include "stream_bridge.h"
 #include "chat/chat_event.h"
 
 #include <QObject>
@@ -9,6 +11,7 @@
 #include <QCoreApplication>
 #include <QPointer>
 #include <QHash>
+#include <QMap>
 #include <QThread>
 #include <QtEndian>
 #include <cstring>
@@ -19,6 +22,7 @@
 #include <limits>
 #include <future>
 #include <memory>
+#include <optional>
 #include <chrono>
 #include <thread>
 #include <openssl/crypto.h>
@@ -29,13 +33,16 @@ extern "C" {
 #include "../../../lib/debug_config.h"
 #include "../../../lib/db_async.h"
 #include "../../../src/utun_instance.h"
+#include "../../../lib/ll_queue.h"
 #include "../../../src/routing_layer/topo_node.h"
 #include "../../../src/routing_layer/topo_group.h"
 #include "../../../src/member_files/member_files.h"
 #include "../../../src/chat/chat_member.h"
 #include "../../../src/chat/chat_core.h"
+#include "../../../src/chat/chat_setting.h"
 #include "../../../src/chat/chat_channel.h"
 #include "../../../src/chat/chat_clipboard.h"
+#include "../../../src/chat/chat_mp3.h"
 #include "../../../src/chat/chat_network_stats.h"
 #include "../../../src/chat/chat_sync.h"
 #include "../../../src/chat/chat_join.h"
@@ -120,6 +127,8 @@ static gui_dm_messages_fn g_attachment_keys_cb = nullptr;
 static gui_dm_messages_fn g_devgroup_result_cb = nullptr;
 static gui_dm_messages_fn g_clipboard_received_cb = nullptr;
 static gui_dm_messages_fn g_clipboard_result_cb = nullptr;
+static gui_dm_messages_fn g_video_remote_cb = nullptr;
+static gui_dm_messages_fn g_mp3_player_cb = nullptr;
 static gui_dm_messages_fn g_feedback_result_cb = nullptr;
 static gui_dm_messages_fn g_msg_submitted_cb = nullptr;
 static gui_dm_messages_fn g_msg_updated_cb = nullptr;
@@ -129,6 +138,7 @@ static gui_dm_messages_fn g_stream_sources_cb = nullptr;
 static gui_network_changed_fn g_network_changed_cb = nullptr;
 static struct UASYNC*        g_ua                 = nullptr;
 static std::atomic<UTUN_INSTANCE*> g_inst{nullptr};
+static std::atomic_int connection_count{0}; // Снимок длины списка монитора из потока uasync.
 static std::atomic<sqlite3*> g_gui_reader{nullptr}; // Только token GUI-профиля; worker никогда не выполняет на нём SQL.
 static uint64_t network_stats_sequence = 0, network_stats_pending = 0; // Под bridge_mutex, включая detach и ответ.
 
@@ -470,6 +480,12 @@ void GuiBridgeReceiver::processPost(int eventType, QByteArray data) {
     case CHAT_EVT_STREAM_SOURCES:
         if (g_stream_sources_cb) g_stream_sources_cb(d, dlen);
         break;
+    case CHAT_EVT_VIDEO_REMOTE:
+        if (g_video_remote_cb) g_video_remote_cb(d, dlen);
+        break;
+    case CHAT_EVT_MP3_PLAYER:
+        if (g_mp3_player_cb) g_mp3_player_cb(d, dlen);
+        break;
     case CHAT_EVT_CPU_LOAD:
         if (dlen != 2 || d[0] > 1 || d[1] > 100) {
             DEBUG_WARN(DEBUG_CATEGORY_SYS, "invalid CPU load response bytes=%d", dlen);
@@ -723,7 +739,7 @@ void GuiBridgeReceiver::processPost(int eventType, QByteArray data) {
             break;
         }
         const QByteArray link(reinterpret_cast<const char*>(d + header), linkLen);
-        if (g_invite_link_ready_cb) g_invite_link_ready_cb(reinterpret_cast<const char*>(d + 1), chLen, requestId, result,
+        if (g_invite_link_ready_cb) g_invite_link_ready_cb(reinterpret_cast<const char*>(d + 1), chLen, requestId, result, payload + 14,
             linkLen ? link.constData() : nullptr);
         break;
     }
@@ -880,6 +896,67 @@ static void cancel_member_files_transfer(void* arg) {
     gui_bridge_post(CHAT_EVT_MEMBER_FILES_TRANSFER, event, sizeof(event));
 }
 
+// Порядок команд моста сохраняет исходные значения даже при отмене до первого poll.
+struct ChatSettingPreview::Snapshot {
+    QMap<QByteArray,QByteArray> original;
+    uint64_t generation;
+};
+static uint64_t bridgeGeneration = 0; // Под bridge_mutex. Не переносить отмену на другое ядро.
+
+bool ChatSettingPreview::post(const char* key, const char* value) {
+    std::lock_guard<std::mutex> guard(bridge_mutex);
+    if (!g_inst || !g_ua || (m_snapshot && m_snapshot->generation != bridgeGeneration)) {
+        DEBUG_WARN(DEBUG_CATEGORY_CONFIG, "Settings preview: core unavailable or changed"); return false;
+    }
+    if (!m_snapshot) {
+        m_snapshot = std::make_shared<Snapshot>();
+        m_snapshot->generation = bridgeGeneration;
+    }
+    struct Request {
+        UTUN_INSTANCE* inst;
+        std::shared_ptr<Snapshot> snapshot;
+        QByteArray key, value;
+    };
+    void* memory = u_malloc(sizeof(Request));
+    if (!memory) { DEBUG_ERROR(DEBUG_CATEGORY_CONFIG, "Settings preview: request allocation failed"); return false; }
+    auto* request = new (memory) Request{g_inst,m_snapshot,key,value};
+    auto execute = [](void* data) {
+        auto* req = static_cast<Request*>(data);
+        auto& original = req->snapshot->original;
+        auto apply = [req](const QByteArray& name, const QByteArray& val) {
+            if (chat_core_set_setting(req->inst,name.constData(),val.constData()))
+                DEBUG_ERROR(DEBUG_CATEGORY_CONFIG, "Settings preview: core rejected %s", name.constData());
+        };
+        if (req->key.isEmpty()) {
+            for (auto it = original.cbegin(); it != original.cend(); ++it) apply(it.key(),it.value());
+            DEBUG_DEBUG(DEBUG_CATEGORY_CONFIG, "Settings preview: restored %d core settings", int(original.size()));
+        } else {
+            const char* current = chat_setting_get(req->inst,req->key.constData());
+            if (!current) DEBUG_ERROR(DEBUG_CATEGORY_CONFIG, "Settings preview: unknown key %s", req->key.constData());
+            else {
+                if (!original.contains(req->key)) original.insert(req->key,QByteArray(current));
+                apply(req->key,req->value);
+            }
+        }
+        req->~Request();
+        u_free(req);
+    };
+    if (post_command(execute,request,true,[](void* data) { static_cast<Request*>(data)->~Request(); }) == 0) return true;
+    request->~Request();
+    u_free(request);
+    return false;
+}
+
+bool ChatSettingPreview::apply(const char* key, const char* value) {
+    if (key && *key && value) return post(key,value);
+    DEBUG_ERROR(DEBUG_CATEGORY_CONFIG, "Settings preview: invalid key or value"); return false;
+}
+
+void ChatSettingPreview::restore() {
+    if (m_snapshot && !post(nullptr,nullptr)) DEBUG_WARN(DEBUG_CATEGORY_CONFIG, "Settings preview: could not queue restore");
+    m_snapshot.reset();
+}
+
 /* ── C API ── */
 
 extern "C" {
@@ -903,7 +980,7 @@ void gui_bridge_set_uasync(struct UASYNC* ua) {
 void gui_bridge_set_inst(struct UTUN_INSTANCE* inst) {
     struct chat_join_port* replacement = inst ? chat_sync_join_port(inst) : nullptr;
     std::lock_guard<std::mutex> guard(bridge_mutex);
-    if (g_inst != inst) { cancel_posts(); network_stats_pending = 0; g_gui_reader = nullptr; }
+    if (g_inst != inst) { ++bridgeGeneration; cancel_posts(); connection_count = 0; network_stats_pending = 0; g_gui_reader = nullptr; }
     chat_join_port_release(join_port); join_port = replacement;
     g_inst = inst; core_thread = inst ? std::this_thread::get_id() : std::thread::id{};
     DEBUG_DEBUG(DEBUG_CATEGORY_GENERAL, "GUI bridge instance %s: inst=%p ua=%p", inst ? "attached" : "detached", (void*)inst, (void*)g_ua);
@@ -1381,10 +1458,18 @@ void gui_bridge_set_cpu_load_cb(gui_cpu_load_fn cb) {
     g_cpu_load_cb = cb;
 }
 
+int gui_bridge_connection_count(void) { return connection_count.load(); }
+
 int gui_bridge_request_cpu_load(void) {
     std::lock_guard<std::mutex> guard(bridge_mutex);
     if (!g_ua || !g_inst) return 0;
-    return post_command(chat_core_collect_cpu_load_trampoline, g_inst, false) == 0;
+    return post_command([](void* data) {
+        auto* instance = static_cast<UTUN_INSTANCE*>(data);
+        const int count = instance->connections ? instance->connections->count : 0;
+        if (connection_count.exchange(count) != count)
+            DEBUG_DEBUG(DEBUG_CATEGORY_CONNECTION, "Desktop ETCP connection count=%d", count);
+        chat_core_collect_cpu_load_trampoline(data);
+    }, g_inst, false) == 0;
 }
 
 void gui_bridge_set_attachment_downloaded_cb(gui_attachment_downloaded_fn cb) {
@@ -1579,6 +1664,32 @@ void gui_bridge_set_attachment_preparation_cb(gui_dm_messages_fn cb) {
 
 } /* extern "C" */
 
+bool gui_stream_mic_compressor_settings(stream_mic_compressor_settings& settings) {
+    struct Request { UTUN_INSTANCE* inst; std::promise<std::optional<stream_mic_compressor_settings>> result; };
+    std::unique_lock<std::mutex> guard(bridge_mutex);
+    if (!g_inst || !g_ua || !uasync_is_running(g_ua)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_VIDEO, "recording microphone settings: core unavailable"); return false;
+    }
+    if (core_thread == std::this_thread::get_id()) { settings = stream_mic_compressor_read(g_inst); return true; }
+    auto* request = new (std::nothrow) Request{g_inst.load(), {}};
+    if (!request) { DEBUG_ERROR(DEBUG_CATEGORY_VIDEO, "recording microphone settings: allocation failed"); return false; }
+    auto result = request->result.get_future();
+    if (post_command([](void* arg) {
+        std::unique_ptr<Request> work(static_cast<Request*>(arg));
+        work->result.set_value(stream_mic_compressor_read(work->inst));
+    }, request, false, [](void* arg) {
+        std::unique_ptr<Request> work(static_cast<Request*>(arg)); work->result.set_value(std::nullopt);
+    }) < 0) { delete request; return false; }
+    guard.unlock();
+    if (result.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        DEBUG_ERROR(DEBUG_CATEGORY_VIDEO, "recording microphone settings: core request timed out"); return false;
+    }
+    auto snapshot = result.get();
+    if (!snapshot) { DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "recording microphone settings: core request cancelled"); return false; }
+    settings = *snapshot;
+    return true;
+}
+
 /* ── uTun nodeinfo callback (called from uasync thread) ── */
 
 extern "C" void gui_nodeinfo_cb_impl(struct TOPO_GROUP* group, struct TOPO_GROUP_NODE* nq, void* arg) {
@@ -1594,6 +1705,45 @@ void gui_bridge_set_devgroup_result_cb(gui_dm_messages_fn cb) { g_devgroup_resul
 
 void gui_bridge_set_clipboard_received_cb(gui_dm_messages_fn cb) { g_clipboard_received_cb = cb; }
 void gui_bridge_set_clipboard_result_cb(gui_dm_messages_fn cb) { g_clipboard_result_cb = cb; }
+void gui_bridge_set_video_remote_cb(gui_dm_messages_fn cb) { g_video_remote_cb = cb; }
+void gui_bridge_set_mp3_player_cb(gui_dm_messages_fn cb) { g_mp3_player_cb = cb; }
+
+namespace {
+struct Mp3Send {
+    UTUN_INSTANCE* inst;
+    uint8_t group[32], peer[32];
+    uint64_t session;
+    uint16_t size;
+    uint8_t lane, resolveGroup, notifyDevices;
+    uint8_t data[CHAT_MP3_MAX_PAYLOAD];
+};
+
+void sendMp3(void* arg) {
+    auto* p = static_cast<Mp3Send*>(arg);
+    if (p->lane == CHAT_MP3_PRESENCE) chat_mp3_announce(p->inst, p->group, p->session);
+    else if (p->notifyDevices) chat_video_notify(p->inst, p->group, p->data, p->size);
+    else if (chat_mp3_send(p->inst, static_cast<chat_mp3_lane>(p->lane), p->resolveGroup ? nullptr : p->group, p->peer, p->data, p->size) != 1)
+        DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "Player TX unavailable lane=%u", p->lane);
+    u_free(p);
+}
+}
+
+int gui_bridge_mp3_send(int lane, const uint8_t* group, const uint8_t* peer, const uint8_t* payload, int size, uint64_t session) {
+    if (lane < CHAT_MP3_PRESENCE || lane > CHAT_VIDEO_REMOTE || (lane != CHAT_MP3_REMOTE && !group)
+        || (lane == CHAT_MP3_PRESENCE ? !session : ((!peer && lane != CHAT_VIDEO_REMOTE) || !payload || size < 1 || size > CHAT_MP3_MAX_PAYLOAD))) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "MP3 network: invalid GUI send lane=%d bytes=%d", lane, size); return -1;
+    }
+    std::lock_guard<std::mutex> guard(bridge_mutex);
+    if (!g_inst || !g_ua || !uasync_is_running(g_ua)) return -1;
+    auto* p = static_cast<Mp3Send*>(u_calloc(1, sizeof(Mp3Send)));
+    if (!p) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "MP3 network: GUI TX allocation failed"); return -1; }
+    p->inst = g_inst; p->lane = uint8_t(lane); p->session = session; p->resolveGroup = !group; p->notifyDevices = !peer && lane == CHAT_VIDEO_REMOTE;
+    if (group) memcpy(p->group, group, 32);
+    if (peer) memcpy(p->peer, peer, 32);
+    if (payload && size > 0) { p->size = uint16_t(size); memcpy(p->data, payload, size); }
+    if (post_command(sendMp3, p, true) < 0) { u_free(p); return -1; }
+    return 0;
+}
 
 static void cancel_clipboard(void* arg) {
     auto* req = static_cast<chat_clipboard_request*>(arg);
@@ -1667,3 +1817,109 @@ int gui_bridge_fetch_clipboard_file(const uint8_t group[32], const uint8_t peer[
 }
 
 void gui_bridge_set_kanban_cb(gui_dm_messages_fn cb) { g_kanban_cb = cb; }
+
+#include "chat_media_bridge.h"
+
+namespace ChatMedia {
+chat_media_ref reference(const QString& chat, const QString& key, quint64 generation) {
+    chat_media_ref ref{};
+    const bool dm = chat.startsWith("dm:");
+    const auto space = (dm ? chat.mid(3) : chat).toLatin1();
+    const auto hex = key.section(':', 0, 0).toLatin1();
+    const auto bytes = QByteArray::fromHex(hex);
+    if (space.isEmpty() || space.size() > 64 || hex.size() != 64 || bytes.size() != 32 || dm != bool(generation)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "Media: invalid GUI key space=%.16s bytes=%d", space.constData(), int(bytes.size()));
+        return {};
+    }
+    memcpy(ref.space, space.constData(), space.size());
+    memcpy(ref.message, bytes.constData(), 32);
+    ref.generation = generation;
+    if (dm) ref.seq = key.section(':', 1).toULongLong();
+    return ref;
+}
+QString messageKey(const chat_media_ref& ref) {
+    const auto key = QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(ref.message), 32).toHex());
+    return ref.generation ? key + ':' + QString::number(ref.seq) : key;
+}
+struct Completion {
+    QPointer<QObject> context;
+    Callback callback;
+    QMetaObject::Connection destroyed;
+    bool watch;
+};
+static QHash<quint64, Completion> pending; // Только GUI. В ядро уходит лишь ID.
+static quint64 sequence;
+struct Command {
+    UTUN_INSTANCE* inst;
+    chat_media_ref ref;
+    quint64 id;
+    Request operation;
+    unsigned flags;
+    bool detach;
+};
+static void result(void*, uint64_t id, const chat_media_snapshot* value) {
+    if (!g_receiver || !QMetaObject::invokeMethod(g_receiver, [id, s = *value] {
+        auto it = pending.find(id);
+        if (it == pending.end()) return;
+        auto copy = it.value();
+        if (!copy.watch || s.error == CHAT_MEDIA_STOPPED) {
+            QObject::disconnect(copy.destroyed);
+            pending.erase(it);
+        }
+        if (copy.context) copy.callback(s);
+    }, Qt::QueuedConnection)) DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "Media: GUI delivery failed id=%llu", (unsigned long long)id);
+}
+static void rejected(void* arg) {
+    auto* cmd = static_cast<Command*>(arg);
+    if (cmd->detach || !cmd->id) return;
+    chat_media_snapshot s{};
+    s.ref = cmd->ref; s.state = CHAT_MEDIA_UNAVAILABLE; s.error = CHAT_MEDIA_STOPPED;
+    result(nullptr, cmd->id, &s);
+}
+static void execute(void* arg) {
+    auto* cmd = static_cast<Command*>(arg);
+    const chat_media_listener listener{cmd->id, result, nullptr};
+    const auto ref = &cmd->ref;
+    auto* inst = cmd->inst;
+    int rc = 0;
+    if (cmd->detach) chat_media_unsubscribe(inst, listener);
+    else if (!cmd->id) rc = chat_media_opened(inst, ref);
+    else switch (cmd->operation) {
+    case Request::Get: rc = chat_media_get(inst, ref, listener); break;
+    case Request::Download: rc = chat_media_download(inst, ref, listener); break;
+    case Request::PreviousVideo: case Request::NextVideo:
+        rc = chat_media_find_adjacent(inst, ref, ATTACHMENT_VIDEO, cmd->operation == Request::NextVideo ? 1 : -1, listener); break;
+    case Request::Watch: rc = chat_media_subscribe(inst, ref, cmd->flags, listener); break;
+    }
+    if (rc) rejected(cmd);
+    u_free(cmd);
+}
+static bool post(Command input) {
+    std::lock_guard<std::mutex> guard(bridge_mutex);
+    auto* cmd = static_cast<Command*>(u_malloc(sizeof(Command)));
+    if (!cmd) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "Media: GUI command allocation failed"); return false; }
+    *cmd = input; cmd->inst = g_inst;
+    if (post_command(execute, cmd, true, rejected) == 0) return true;
+    u_free(cmd); return false;
+}
+quint64 request(QObject* context, const chat_media_ref& ref, Request operation, Callback callback, unsigned flags) {
+    const auto id = ++sequence;
+    if (!context || !callback || !ref.space[0] || !post({nullptr, ref, id, operation, flags, false})) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "Media: rejected GUI request op=%d", int(operation)); return 0;
+    }
+    auto destroy = QObject::connect(context, &QObject::destroyed, [id] { cancel(id); });
+    pending.insert(id, Completion{context, std::move(callback), destroy, operation == Request::Watch});
+    return id;
+}
+void cancel(quint64 id) {
+    auto it = pending.find(id);
+    if (it == pending.end()) return;
+    QObject::disconnect(it->destroyed);
+    pending.erase(it);
+    post({nullptr, {}, id, Request::Get, 0, true});
+}
+void opened(const chat_media_ref& ref) {
+    if (ref.generation && !post({nullptr, ref, 0, Request::Get, 0, false}))
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "Media: cannot acknowledge opened DM");
+}
+}

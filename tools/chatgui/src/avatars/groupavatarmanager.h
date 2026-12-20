@@ -17,10 +17,13 @@ class GroupAvatarManager : public QObject {
 public:
     /* parent владеет manager; db может быть NULL/уничтожена, чтение тогда возвращает пустое изображение. */
     explicit GroupAvatarManager(DbManager* db, QObject* parent = nullptr);
+
     /* Снимает активную ссылку instance() и дожидается задач до освобождения полей. */
     ~GroupAvatarManager() override;
+
     /* Заимствованный активный manager или NULL; его владение остаётся у создавшего GUI-контроллера. */
     static GroupAvatarManager* instance();
+
     /* Выбирает версию/hash в кеше; при miss копирует JPEG из БД и запускает проверку SHA-256/декодирование.
      * Возвращает самостоятельное implicitly-shared значение QImage либо пустое до changed/при ошибке.
      * Отказ SQLite не кешируется: следующий вызов повторяет чтение, без changed на неудачное чтение.
@@ -28,27 +31,34 @@ public:
     /* snapshot != NULL — уже скопированный JPEG из согласованного READ, включая пустое удаление;
      * в этом случае SQLite/DbManager не используются даже при промахе кеша. Указатель нужен только до возврата. */
     QImage image(const QString& channel, quint64 version, const QByteArray& hash, const QByteArray* snapshot = nullptr);
+
     /* Запрашивает текущие version/hash/JPEG в общем DB worker, возвращает готовый кеш либо пустое до changed.
      * Повторные запросы одного канала объединяются; новый явный snapshot/смена БД отменяет действие прежнего ответа. */
     QImage image(const QString& channel);
+
     /* Возвращает только готовый кеш последней запрошенной версии; не читает БД/не запускает worker. */
     QImage currentImage(const QString& channel) const;
+
     /* channel — канонический ID 1..INT64_MAX, source — локальный файл. При готовом ядре/БД асинхронно читает
      * до16 MP, обрезает квадрат и подбирает JPEG <=16 KiB/128px; более новый upload/remove отменяет старый результат. */
     void upload(const QString& channel, const QString& source);
+
     /* Немедленно ставит owned-команду подписанного удаления; требуется открытая БД и готовое ядро.
      * Наличие ключа и commit проверяет ядро, результат приходит через onResult. */
     void remove(const QString& channel);
+
     /* Заимствованный [request:8 LE][group:8 LE][result:1,0/1], ровно17 байт.
      * Неверный ответ не потребляет запрос; устаревшее поколение молча не меняет UI, с debug-диагностикой. */
     void onResult(const uint8_t* bytes, int length);
 signals:
     /* Завершена загрузка последней запрошенной версии, в том числе пустой/ошибочной. */
     void changed(const QString& channel);
+
     /* Текст подготовки, отправки или результата текущего поколения; можно удалить manager из обработчика. */
     void status(const QString& channel, const QString& text);
 private:
     void readAvatar(const QString& channel); // GUI: один READ текущей версии; результат не перезаписывает более новый явный snapshot.
+
     /* GUI-публикация подготовленного JPEG/пустого удаления с учётом поколения и владения bridge. */
     void publish(const QString& channel, const QByteArray& bytes, quint64 generation);
     QPointer<DbManager> m_db; /* Заимствованная SQLite-проекция, обнуляется при уничтожении QObject. */

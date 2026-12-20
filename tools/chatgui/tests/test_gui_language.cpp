@@ -31,7 +31,7 @@ private slots:
         const QString path = directory.filePath("theme.cfg");
         NodeConfig config(path); QVERIFY(config.create("Theme test"));
         QCOMPARE(config.theme(), QString("dark"));
-        for (const QString& theme : {QString("light"), QString("dark")}) {
+        for (const QString& theme : {QString("light"), QString("dark"), QString("graphite")}) {
             QVERIFY(config_update_option(path, "gui", "theme", theme));
             QVERIFY(config.load()); QCOMPARE(config.theme(), theme);
             QVERIFY(config.save());
@@ -56,7 +56,7 @@ private slots:
             const double x = luminance(a), y = luminance(b);
             return (qMax(x, y) + .05) / (qMin(x, y) + .05);
         };
-        for (const QString& theme : {QString("light"), QString("dark")}) {
+        for (const QString& theme : {QString("light"), QString("dark"), QString("graphite")}) {
             const auto p = guiThemePalette(theme);
             for (auto group : {QPalette::Active, QPalette::Inactive, QPalette::Disabled}) {
                 for (const auto pair : {qMakePair(QPalette::Text, QPalette::Base),
@@ -71,8 +71,8 @@ private slots:
                 QVERIFY(contrast(p.brightText().color(), p.color(background)) >= 4.5);
             }
             if (theme == "light") {
-                QCOMPARE(p.text().color(), QColor(Qt::black)); QCOMPARE(p.windowText().color(), QColor(Qt::black));
-                QCOMPARE(p.base().color(), QColor(Qt::white)); QCOMPARE(p.window().color(), QColor(Qt::white));
+                QCOMPARE(p.text().color(), QColor("#162741")); QCOMPARE(p.windowText().color(), QColor("#162741"));
+                QCOMPARE(p.base().color(), QColor("#f5f8fc")); QCOMPARE(p.window().color(), QColor(Qt::white));
                 QVERIFY(p.mid().color().lightness() >= 215);
             }
         }
@@ -300,6 +300,19 @@ private slots:
                 if (xml.name() == QLatin1String("source")) source = xml.readElementText();
                 if (xml.name() != QLatin1String("translation")) continue;
                 QVERIFY(!xml.attributes().hasAttribute("type"));
+                if (source.contains("%n")) {
+                    const QList<int> samples = language == "ru" ? QList<int>{1, 2, 5} : QList<int>{1, 2};
+                    for (int n : samples) {
+                        QVERIFY(xml.readNextStartElement());
+                        QCOMPARE(xml.name().toString(), QStringLiteral("numerusform"));
+                        QString form = xml.readElementText();
+                        QCOMPARE(parameters(form), parameters(source));
+                        QCOMPARE(QCoreApplication::translate(context.toUtf8(), source.toUtf8(), nullptr, n), form.replace("%n", QString::number(n)));
+                    }
+                    QVERIFY(!xml.readNextStartElement());
+                    ++count;
+                    continue;
+                }
                 const QString translation = xml.readElementText();
                 QVERIFY2(!translation.isEmpty(), qPrintable(source));
                 QCOMPARE(parameters(translation), parameters(source));

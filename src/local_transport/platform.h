@@ -26,9 +26,11 @@ struct local_interface {
  * Возврат: число записанных (<= capacity), -1 при ошибке. Переполнение capacity логируется, лишнее пропускается.
  * На ошибке out не является новым снимком; успешный результат 0 допустим. */
 int local_interfaces(struct local_interface* out, size_t capacity);
+
 /* Включить ancillary ifindex для UDP fd семейства AF_INET/AF_INET6; иные family не поддерживаются.
  * Возврат 0/-1 с диагностикой ошибки setsockopt; fd остаётся у вызывающего кода. */
 int local_receive_options(socket_t fd, int family);
+
 /* Прочитать одну датаграмму в data[capacity]; >=0 — размер, включая 0 для пустого UDP.
  * -2 = усечены данные или ancillary metadata (пакет потреблён), -1 = ошибка ОС, включая would-block/EINTR.
  * source/index обнуляются перед чтением; при успехе source содержит IP/порт, index — ingress (0 без metadata).
@@ -36,6 +38,7 @@ int local_receive_options(socket_t fd, int family);
  * Сам не логирует ошибки чтения; caller различает ожидаемый would-block и реальные ошибки.
  * IPv6 scope не нормализуется; проверку допустимости источника выполняет caller. */
 ssize_t local_receive(socket_t fd, void* data, size_t capacity, struct sockaddr_storage* source, uint32_t* index);
+
 /* Проверить IP/порт источника для iface из local_interfaces: одинаковое семейство, ненулевой UDP-порт.
  * IPv4: та же подсеть, без нулевого IP, limited/subnet broadcast и адреса сети; IPv6: только link-local.
  * 1 = подходит, иначе 0. ifindex/scope и равенство порта discovery-порту здесь не проверяются. */

@@ -1,5 +1,6 @@
 // test_etcp_crypto.c - ETCP encryption/decryption test
 #include "secure_channel.h"
+#include "crc32.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -15,12 +16,55 @@ int __wrap_RAND_bytes(unsigned char* data, int size) {
     return fail_nonce ? 0 : __real_RAND_bytes(data, size);
 }
 
+// Независимый расчёт по битам для всех смещений, границ блока и вариантов начального CRC.
+static uint32_t reference_byte(uint32_t state, uint8_t byte) {
+    state ^= byte;
+    for (unsigned bit = 0; bit < 8; bit++)
+        state = (state >> 1) ^ ((state & 1) ? 0xedb88320u : 0u);
+    return state;
+}
+
+static int check_crc32(void) {
+    uint8_t buffer[2048 + 7];
+    uint32_t seed = 0x7d685a41u;
+    for (unsigned i = 0; i < sizeof(buffer); i++) {
+        seed = 1664525u * seed + 1013904223u;
+        buffer[i] = (uint8_t)(seed >> 24);
+    }
+    if (crc32_calc((const uint8_t*)"123456789", 9) != 0xcbf43926u ||
+        crc32_calc(NULL, 1) != UINT32_MAX || crc32_calc(buffer, 0) != UINT32_MAX ||
+        crc32_update(seed, NULL, 1) != seed || crc32_calc_ex(buffer, 0, seed) != seed) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "CRC32 reference vector or empty block failed");
+        return 1;
+    }
+    for (unsigned offset = 0; offset < 8; offset++) {
+        const uint8_t *p = buffer + offset;
+        uint32_t full = UINT32_MAX, part = seed;
+        for (unsigned len = 1; len <= 2048; len++) {
+            full = reference_byte(full, p[len-1]);
+            part = reference_byte(part, p[len-1]);
+            unsigned split = len/3;
+            uint32_t prefix = crc32_calc_ex(p, split, seed);
+            uint32_t actual = crc32_calc(p, len);
+            uint32_t stream = crc32_update(prefix, p+split, len-split);
+            if (actual != ~full || stream != part) {
+                DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "CRC32 offset=%u len=%u full=%08x expected=%08x stream=%08x expected=%08x",
+                    offset, len, actual, ~full, stream, part);
+                return 1;
+            }
+        }
+    }
+    DEBUG_INFO(DEBUG_CATEGORY_CRYPTO, "CRC32 verified for lengths 1..2048, offsets 0..7, complete and split messages");
+    return 0;
+}
+
 int main() {
     debug_config_init();
     debug_set_level(DEBUG_LEVEL_TRACE);
     debug_set_categories(DEBUG_CATEGORY_ALL);
     
     DEBUG_INFO(DEBUG_CATEGORY_CRYPTO, "=== ETCP Crypto Test ===");
+    if (check_crc32()) return 1;
     
     // Create test keys
     struct SC_MYKEYS server_keys, client_keys;

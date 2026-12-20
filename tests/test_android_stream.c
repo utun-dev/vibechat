@@ -13,6 +13,7 @@
 #include "../src/stream/stream.h"
 #include "../src/stream/stream_member.h"
 #include "../src/stream/stream_viewer.h"
+#include "../src/stream/stream_publisher.h"
 #include "../src/utun_instance.h"
 #include "../tools/chatgui-android/libutun_lite/stream_bridge.h"
 #include "../src/stream/stream_proto.h"
@@ -23,7 +24,7 @@
 static uint8_t video[9000];
 static struct stream_media_format current_format = {1280, 720, 90, STREAM_MEDIA_H264, STREAM_MEDIA_OPUS_STEREO, 1};
 static int feed(uint64_t id, int is_video, uint64_t pts, int key, const uint8_t *data, size_t length) {
-    return android_stream_feed(id, is_video, pts, key, data, length, is_video ? &current_format : NULL);
+    return android_stream_feed(id, is_video, pts, key, data, length, is_video ? &current_format : NULL, 0);
 }
 static struct UASYNC *ua;
 static int producer_started, producer_stop;
@@ -56,7 +57,7 @@ static void wait_sources(unsigned count) {
 
 static uint8_t *wait_event(uint64_t id, int kind, size_t *size) {
     for (unsigned i = 0; i < 1000; i++) {
-        if (id == 2 || id == 7) CHECK(android_stream_read_request(id, kind == 5 ? 1000000 : -1, 1, 80000, 1) == 0);
+        if (id == 2 || id == 7 || id == 9) CHECK(android_stream_read_request(id, kind == 5 ? 1000000 : -1, 1, 80000, 1) == 0);
         uint8_t *data = android_stream_pull(id, size);
         if (data && data[0] == kind) return data;
         u_free(data); test_clock_poll(ua, 100);
@@ -131,7 +132,7 @@ int main(void) {
     for (unsigned i = 0; i < sizeof(video); i++) video[i] = (uint8_t)i;
     CHECK(feed(1, 1, 100000, 0, video, sizeof(video)) == 0);
     CHECK(feed(1, 1, 100000, 1, video, sizeof(video)) == 1);
-    CHECK(feed(1, 0, 100000, 0, (const uint8_t *)"ops", 3) == 1);
+    CHECK(android_stream_feed(1, 0, 100000, 0, (const uint8_t *)"ops", 3, NULL, 1) == 1);
     uint8_t *output = NULL; int video_seen = 0, audio_seen = 0;
     for (unsigned i = 0; i < 1000 && (!video_seen || !audio_seen); i++) {
         CHECK(android_stream_read_request(2, 100000, 1, 80000, 1) == 0);
@@ -139,7 +140,7 @@ int main(void) {
         if (output && output[0] == 1) {
             CHECK(size == sizeof(video) + ANDROID_STREAM_HEADER_SIZE && stream_read_be(output + 8, 8) == 100000 && !memcmp(output + ANDROID_STREAM_HEADER_SIZE, video, sizeof(video)));
             video_seen++;
-        } else if (output && output[0] == 2) { CHECK(size == 3 + ANDROID_STREAM_HEADER_SIZE && !memcmp(output + ANDROID_STREAM_HEADER_SIZE, "ops", 3)); audio_seen++; }
+        } else if (output && output[0] == 2) { CHECK(size == 3 + ANDROID_STREAM_HEADER_SIZE && output[1] == 1 && !memcmp(output + ANDROID_STREAM_HEADER_SIZE, "ops", 3)); audio_seen++; }
         u_free(output); test_clock_poll(ua, 100);
     }
     CHECK(video_seen == 1 && audio_seen == 1);
@@ -151,14 +152,14 @@ int main(void) {
     CHECK(feed(1, 1, 200000, 0, video, sizeof(video)) == 1);
     CHECK(feed(1, 0, 120000, 0, (const uint8_t *)"ops", 3) == 1);
     struct stream_media_format next_format = {1920, 1080, 270, STREAM_MEDIA_H265, STREAM_MEDIA_OPUS_STEREO, 2};
-    CHECK(android_stream_feed(1, 1, 300000, 0, video, sizeof(video), &next_format) == 0);
-    CHECK(android_stream_feed(1, 1, 300000, 1, video, sizeof(video), &next_format) == 1);
+    CHECK(android_stream_feed(1, 1, 300000, 0, video, sizeof(video), &next_format, 0) == 0);
+    CHECK(android_stream_feed(1, 1, 300000, 1, video, sizeof(video), &next_format, 0) == 1);
     CHECK(feed(1, 1, 350000, 1, video, sizeof(video)) == 0);
     next_format.width++;
-    CHECK(android_stream_feed(1, 1, 400000, 1, video, sizeof(video), &next_format) == -1);
+    CHECK(android_stream_feed(1, 1, 400000, 1, video, sizeof(video), &next_format, 0) == -1);
     next_format.width--;
     next_format.video_codec = STREAM_MEDIA_VP9;
-    CHECK(android_stream_feed(1, 1, 400000, 1, video, sizeof(video), &next_format) == -1);
+    CHECK(android_stream_feed(1, 1, 400000, 1, video, sizeof(video), &next_format, 0) == -1);
     next_format.video_codec = STREAM_MEDIA_H265;
     video_seen = audio_seen = 0;
     for (unsigned i = 0; i < 1000 && (!video_seen || !audio_seen); i++) {
@@ -177,8 +178,8 @@ int main(void) {
     for (unsigned turn = 0; turn < 4; turn++) {
         next_format.revision++; next_format.rotation = rotations[turn];
         uint64_t video_pts = 400000 + turn * 100000, audio_pts = 140000 + turn * 20000;
-        CHECK(android_stream_feed(1, 1, video_pts, 0, video, sizeof(video), &next_format) == 0);
-        CHECK(android_stream_feed(1, 1, video_pts, 1, video, sizeof(video), &next_format) == 1);
+        CHECK(android_stream_feed(1, 1, video_pts, 0, video, sizeof(video), &next_format, 0) == 0);
+        CHECK(android_stream_feed(1, 1, video_pts, 1, video, sizeof(video), &next_format, 0) == 1);
         CHECK(feed(1, 0, audio_pts, 0, (const uint8_t *)"ops", 3) == 1);
         video_seen = audio_seen = 0;
         for (unsigned i = 0; i < 1000 && (!video_seen || !audio_seen); i++) {
@@ -200,11 +201,11 @@ int main(void) {
     /* Повторные запросы готовят один ответ; получение ответа не создаёт скрытую следующую копию. */
     debug_set_category_level(DEBUG_CATEGORY_STREAM, DEBUG_LEVEL_DEBUG);
     for (unsigned i = 0; i < 5; i++)
-        CHECK(android_stream_feed(1, 1, 800000 + i * 40000, 0, video, sizeof(video), &next_format) == 1);
+        CHECK(android_stream_feed(1, 1, 800000 + i * 40000, 0, video, sizeof(video), &next_format, 0) == 1);
     for (unsigned i = 0; i < 50; i++) { CHECK(android_stream_read_request(2, 700000, 1, -1, 1) == 0); test_clock_poll(ua, 100); }
     output = android_stream_pull(2, &size); CHECK(output && output[0] == 1 && stream_read_be(output + 8, 8) == 800000); u_free(output);
     /* AVAILABLE между pull и отменой demand раньше выдавал второй кадр при занятом decoder input. */
-    CHECK(android_stream_feed(1, 1, 1000000, 0, video, sizeof(video), &next_format) == 1);
+    CHECK(android_stream_feed(1, 1, 1000000, 0, video, sizeof(video), &next_format, 0) == 1);
     test_clock_run_for(ua, 1000);
     output = android_stream_pull(2, &size);
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "demand regression: new data after reply, unsolicited_kind=%d", output ? output[0] : 0);
@@ -222,14 +223,14 @@ int main(void) {
     /* Пустой pull не отменяет WAIT: уже запрошенный кадр приходит после появления данных. */
     CHECK(android_stream_read_request(2, 1000000, 1, -1, 1) == 0); test_clock_run_for(ua, 1000);
     CHECK(!android_stream_pull(2, &size));
-    CHECK(android_stream_feed(1, 1, 1040000, 0, video, sizeof(video), &next_format) == 1);
+    CHECK(android_stream_feed(1, 1, 1040000, 0, video, sizeof(video), &next_format, 0) == 1);
     test_clock_run_for(ua, 1000);
     output = android_stream_pull(2, &size);
     CHECK(output && output[0] == 1 && stream_read_be(output + 8, 8) == 1040000); u_free(output);
     /* Отмена WAIT сохраняет следующий кадр, а запрос только аудио не забирает видео. */
     CHECK(android_stream_read_request(2, 1040000, 1, -1, 1) == 0); test_clock_run_for(ua, 1000);
     CHECK(!android_stream_pull(2, &size)); CHECK(android_stream_read_request(2, 1040000, 0, -1, 1) == 0);
-    CHECK(android_stream_feed(1, 1, 1080000, 0, video, sizeof(video), &next_format) == 1);
+    CHECK(android_stream_feed(1, 1, 1080000, 0, video, sizeof(video), &next_format, 0) == 1);
     CHECK(feed(1, 0, 220000, 0, (const uint8_t *)"ops", 3) == 1); test_clock_run_for(ua, 1000);
     CHECK(!android_stream_pull(2, &size));
     CHECK(android_stream_read_request(2, 1040000, 0, 80000, 1) == 0); test_clock_run_for(ua, 1000);
@@ -240,7 +241,7 @@ int main(void) {
     CHECK(output && output[0] == 1 && stream_read_be(output + 8, 8) == 1080000); u_free(output);
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "PASS demand regression: one reply, WAIT survives empty pull, cancellation and audio-only preserve video");
     for (unsigned i = 0; i < 3; i++) {
-        CHECK(android_stream_feed(1, 1, 1120000 + i * 40000, 0, video, sizeof(video), &next_format) == 1);
+        CHECK(android_stream_feed(1, 1, 1120000 + i * 40000, 0, video, sizeof(video), &next_format, 0) == 1);
         CHECK(feed(1, 0, 240000 + i * 20000, 0, (const uint8_t *)"ops", 3) == 1);
     }
     test_clock_run_for(ua, 1000);
@@ -332,6 +333,103 @@ int main(void) {
         CHECK(received); u_free(frame); stream_close(reader);
         android_stream_stop(6); u_free(wait_event(6, 5, &size));
     }
+    /* Из эфира с ПК должны приходить и все полосы видео, и оригинальные пакеты LC3plus. */
+    struct stream_publisher *desktop = NULL;
+    struct stream_media_format striped = {1280, 720, 90, STREAM_MEDIA_H264, STREAM_MEDIA_LC3PLUS_STEREO, 1, 4, {176, 352, 544}};
+    CHECK(stream_publisher_create(&desktop, inst) == 0 && stream_publisher_open(desktop, 100, group_key, &striped) == 0);
+    test_clock_run_for(ua, 100);
+    CHECK(stream_member_load(inst, group, stream_address_read(inst->my_ed25519_pubkey), &member, NULL) == STREAM_OK);
+    CHECK(member.source.n == 1 && member.source.r == 0);
+    CHECK(android_stream_open(9, group_key, stream_address_read(inst->my_ed25519_pubkey), 0, 0, 0, 1,
+                              member.source.source_epoch, STREAM_MEDIA_H264) == 0);
+    u_free(wait_event(9, 4, &size));
+    uint8_t lc3plus[STREAM_MEDIA_LC3PLUS_BYTES] = {0};
+    CHECK(stream_publisher_feed(desktop, 100, 0, 100000, 0, lc3plus, sizeof(lc3plus), NULL) == 1);
+    for (unsigned i = 0; i < 4; i++)
+        CHECK(stream_publisher_feed_stripe(desktop, 100, i, 100000, 1, 1, video, sizeof(video), &striped) == 1);
+    unsigned stripes_seen = 0;
+    audio_seen = 0;
+    for (unsigned work = 0; work < 1000 && (stripes_seen < 4 || !audio_seen); work++) {
+        CHECK(android_stream_read_request(9, 100000, 4, 500000, 8) == 0);
+        test_clock_poll(ua, 20);
+        output = android_stream_pull(9, &size);
+        for (size_t offset = 0; output && offset < size;) {
+            const uint8_t *p = output + offset;
+            const unsigned top[] = {0, 176, 352, 544, 720};
+            if (p[0] == STREAM_VIEWER_AUDIO) {
+                CHECK(!audio_seen && size - offset >= ANDROID_STREAM_HEADER_SIZE + sizeof(lc3plus));
+                CHECK(stream_read_be(p + 8, 8) == 100000 && stream_read_be(p + 16, 4) == sizeof(lc3plus));
+                CHECK(!memcmp(p + ANDROID_STREAM_HEADER_SIZE, lc3plus, sizeof(lc3plus)));
+                audio_seen++; offset += ANDROID_STREAM_HEADER_SIZE + sizeof(lc3plus); continue;
+            }
+            CHECK(stripes_seen < 4 && size - offset >= ANDROID_STREAM_HEADER_SIZE + ANDROID_STREAM_STRIPE_EXTRA + sizeof(video));
+            CHECK(p[0] == STREAM_VIEWER_VIDEO && p[25] == (0x40 | stripes_seen) && stream_read_be(p + 8, 8) == 100000);
+            CHECK(stream_read_be(p + 28, 2) == top[stripes_seen] && stream_read_be(p + 30, 2) == top[stripes_seen + 1] - top[stripes_seen]);
+            CHECK(!memcmp(p + 32, video, sizeof(video)));
+            stripes_seen++; offset += 32 + sizeof(video);
+        }
+        u_free(output);
+    }
+    struct stream_media_status striped_status;
+    CHECK(stripes_seen == 4 && android_stream_get_status(9, &striped_status) == 0);
+    CHECK(audio_seen == 1 && striped_status.video_stripes == 4 && striped_status.audio_enabled && !striped_status.audio_ended);
+    CHECK(striped_status.audio_codec == STREAM_MEDIA_LC3PLUS_STEREO);
+    stream_publisher_stop(desktop, 100); u_free(wait_event(9, 5, &size)); android_stream_stop(9);
+    stream_publisher_destroy(desktop);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "PASS desktop -> Android stripes: per-stripe geometry, LC3plus, END");
+    CHECK(android_stream_audio_codec(1, 0) == STREAM_MEDIA_OPUS_STEREO);
+    for (unsigned n = 1; n <= 4; n += 3) {
+        CHECK(!android_stream_audio_codec(0, n) && android_stream_audio_codec(1, n) == STREAM_MEDIA_LC3PLUS_STEREO);
+        const uint64_t id = 200 + n;
+        CHECK(android_stream_open_profile(id, group_key, (struct stream_address){{0}}, 1280, 720, 90, 1, 0, STREAM_MEDIA_H264, 0, n) == 0);
+        u_free(wait_event(id, 4, &size));
+        CHECK(stream_member_load(inst, group, stream_address_read(inst->my_ed25519_pubkey), &member, NULL) == STREAM_OK);
+        struct STREAM_HANDLE *reader = NULL;
+        CHECK(stream_media_open(inst, group, stream_address_read(inst->my_ed25519_pubkey), member.source.source_epoch,
+                                STREAM_MEDIA_TRACK_VIDEO | STREAM_MEDIA_TRACK_AUDIO, &reader) == STREAM_OK);
+        struct stream_media_format format = {1280, 720, 90, STREAM_MEDIA_H264, STREAM_MEDIA_LC3PLUS_STEREO, 1, n};
+        for (unsigned i = 0; i < n; ++i) CHECK(android_stream_stripe(id, i, 100000, 1, 1, video, sizeof(video), format, NULL) == 1);
+        uint8_t packets[16][STREAM_MEDIA_LC3PLUS_BYTES];
+        for (int i = 0; i < 16; ++i) memset(packets[i], i + 1, sizeof(packets[i]));
+        CHECK(android_stream_feed(id, 0, 100000, 0, packets[0], sizeof(packets) / 2 - 1, NULL, 1) == -1);
+        CHECK(android_stream_feed(id, 0, 100000, 0, packets[0], sizeof(packets), NULL, 1) == -1);
+        CHECK(android_stream_feed(id, 0, 100000, 0, packets[0], sizeof(packets) / 2, NULL, 1) == 1);
+        CHECK(android_stream_feed(id, 0, 110000, 0, packets[8], sizeof(packets) / 2, NULL, 1) == 1);
+        unsigned seen = 0;
+        for (unsigned work = 0; seen < 16 && work < 1000; work++) {
+            test_clock_poll(ua, 100);
+            struct stream_media_packet packet;
+            int rc = stream_media_read(reader, 100000, 1, 80000, &packet);
+            if (rc == STREAM_WAIT || rc == STREAM_MORE) continue;
+            CHECK(rc == STREAM_OK && packet.format.audio_codec == STREAM_MEDIA_LC3PLUS_STEREO);
+            if (packet.kind == STREAM_MEDIA_READ_VIDEO) continue;
+            CHECK(packet.kind == STREAM_MEDIA_READ_AUDIO && packet.audio.pts_us == 100000 + seen * 1250);
+            CHECK(packet.audio.vad_active && packet.audio.samples == 60 && packet.audio.length == 40);
+            CHECK(!memcmp(packets[seen], packet.audio.data, sizeof(packets[seen]))); seen++;
+        }
+        CHECK(seen == 16); stream_close(reader);
+        android_stream_stop(id); u_free(wait_event(id, 5, &size));
+        DEBUG_INFO(DEBUG_CATEGORY_STREAM, "PASS Android -> desktop stripes=%u LC3plus packets=%u PTS step=1250us VAD=1", n, seen);
+    }
+    for (unsigned codec = STREAM_MEDIA_H264; codec <= STREAM_MEDIA_AV1; codec++) {
+        for (unsigned n = 1; n <= 4; n++) {
+            uint64_t id = 100 + 10 * codec + n;
+            struct stream_media_format format = {1280, 720, 90, codec, 0, 1, n};
+            CHECK(android_stream_open_profile(id, group_key, (struct stream_address){{0}}, 1280, 720, 90, 0, 0, codec, 0, n) == 0);
+            u_free(wait_event(id, 4, &size));
+            /* При смене разрешения первый кадр каждой ревизии обновляет все полосы. */
+            for (int frame = 0; frame < (n == 4 ? 6 : 2); frame++) {
+                if (frame == 2) { format.width = 1920; format.height = 1080; format.revision++; }
+                if (frame == 4) { format.width = 640; format.height = 480; format.revision++; }
+                int key = frame % 2 == 0;
+                for (unsigned lane = 0; lane < n; lane++)
+                    CHECK(android_stream_stripe(id, lane, 100000 + frame * 33333, key, key, video, sizeof(video), format, NULL) == 1);
+            }
+            android_stream_stop(id);
+            u_free(wait_event(id, 5, &size));
+        }
+    }
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "PASS Android stripe publisher 1..4 H264/HEVC/VP9/AV1, four stripes 720p -> 1080p -> 480p");
     android_stream_detach(inst); uasync_mark_stopped(ua); utun_instance_destroy(inst); uasync_destroy(ua, 0);
     u_free(source_snapshot);
     CHECK(u_get_allocated_count() == before);

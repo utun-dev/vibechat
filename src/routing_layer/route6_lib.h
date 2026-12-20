@@ -41,14 +41,18 @@ struct ROUTE6_TABLE {
 
 /* Создать таблицу в ua (его время жизни длиннее таблицы); NULL при ошибке. */
 struct ROUTE6_TABLE *route6_table_create(struct UASYNC *ua);
+
 /* Освободить таблицу и записи, сохраняя заимствованные узлы; NULL допустим. */
 void route6_table_destroy(struct ROUTE6_TABLE *table);
+
 /* Вставить IPv6-подсети node. Вложенные префиксы допустимы; дубликаты radix пропускает.
  * true означает завершённый обход, даже если ничего не добавлено. false — неверный вход/нет подсетей/OOM;
  * при OOM ранее вставленные подсети остаются. Адреса и /0..128 должен проверить вызывающий. */
 bool route6_insert(struct ROUTE6_TABLE *table, struct TOPO_GROUP_NODE *node);
+
 /* Удалить все записи с node->node_id (не по равенству указателей); NULL table/node допустимы. */
 void route6_delete(struct ROUTE6_TABLE *table, struct TOPO_GROUP_NODE *node);
+
 /* Найти наиболее длинный подходящий префикс; addr — ненулевой указатель на 16 сетевых байт. NULL — нет маршрута. */
 const struct ROUTE6_DATA *route6_lookup(struct ROUTE6_TABLE *table, const uint8_t addr[16]);
 

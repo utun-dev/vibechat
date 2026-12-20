@@ -1,7 +1,7 @@
 /* file_transfer — передача неизменяемого файла между явно заданными узлами.
  * Проверяет допуск self/peer к CHAT-группе; lookup отдельно авторизует объект
  * и возвращает путь. Ключи содержимого, custody и проверка результата принадлежат владельцу.
- * При доступной оптимизации пути операция владеет CM handle до завершения/отмены.
+ * Для DATA обе стороны обязаны получить CONN_EVENT_UP и удерживать CM handles до завершения/отмены (см. conn_mgr.h).
  * Все API/callbacks в uasync; destroy вызывается вне callbacks, до удаления групп.
  * До 16 входящих/исходящих операций суммарно. DATA до 8192 байт; router DATA и controls подписаны,
  * uint64 wire-поля имеют native byte order. Простой 30с завершает операцию ошибкой;
@@ -40,17 +40,21 @@ typedef void (*file_transfer_done_fn)(void* arg, int error);
 /* Стандартный DM file-transfer instance; inst/его ua/router/группы живут дольше ft. lookup обязателен, arg заимствован.
  * Создаёт router binding 0x37; возвращает owner либо NULL при ошибке. */
 struct file_transfer* file_transfer_create(struct UTUN_INSTANCE* inst, file_transfer_lookup_fn lookup, void* arg);
+
 /* Независимый файловый сервис с отдельным свободным router ID и чистой политикой допуска.
  * allowed получает Ed25519 пира; проверяется до открытия и при каждом продолжении I/O.
  * lookup/arg живут до destroy; потоки/владение/лимиты такие же, как у стандартного DM-сервиса. */
 struct file_transfer* file_transfer_create_service(struct UTUN_INSTANCE* inst, uint8_t service,
     file_transfer_lookup_fn lookup, int (*allowed)(struct UTUN_INSTANCE*, uint64_t, const uint8_t[32]), void* arg);
+
 /* Те же владельцы/bindings: новые pending lookups резервируют место в общем лимите16 передач.
  * Проверка уже существующей выдачи не занимает второй transfer slot; одновременно не более16 pending проверок.
  * Повторы одного transfer ID объединяются; destroy/отзыв отсоединяет pending до позднего ready. NULL — отказ создания. */
 struct file_transfer* file_transfer_create_async(struct UTUN_INSTANCE* inst, file_transfer_lookup_async_fn lookup, void* arg);
+
 struct file_transfer* file_transfer_create_service_async(struct UTUN_INSTANCE* inst, uint8_t service,
     file_transfer_lookup_async_fn lookup, int (*allowed)(struct UTUN_INSTANCE*, uint64_t, const uint8_t[32]), void* arg);
+
 /* Снимает binding и синхронно завершает активные pull как cancel; NULL допустим. */
 void file_transfer_destroy(struct file_transfer* ft);
 
@@ -64,11 +68,16 @@ void file_transfer_destroy(struct file_transfer* ft);
 struct file_transfer_op* file_transfer_pull(struct file_transfer* ft, uint64_t group, const uint8_t ed[32],
                                            const uint8_t object[16], uint64_t size, const char* path,
                                            file_transfer_done_fn done, void* arg);
+
 /* Синхронный done(-2), ошибка fclose заменяет результат на -1. NULL допустим; прежний handle больше не использовать. */
 void file_transfer_cancel(struct file_transfer_op* op);
+/* Принятый префикс в байтах для активной операции в uasync, 0 для NULL. */
+uint64_t file_transfer_received(const struct file_transfer_op* op);
+
 /* Отозвать все операции объекта во всех группах (TTL/delete); ft=NULL допустим, object обязателен.
  * callbacks приёма вызываются синхронно с -2, при ошибке fclose — с -1. */
 void file_transfer_cancel_object(struct file_transfer* ft, const uint8_t object[16]);
+
 /* Отменить операции именно этого локального пути. Совмещённые endpoint/custody
  * одного UUID имеют разные файлы; отзыв одного не затрагивает другую копию. */
 void file_transfer_cancel_path(struct file_transfer* ft, const char* path);

@@ -15,6 +15,7 @@ public:
     enum class Backend { Automatic, HardwareOnly, SoftwareOnly };
     explicit CallVideoDecoder(Backend backend = Backend::Automatic);
     ~CallVideoDecoder();
+
     // 1 — принят/получен, 0 — занят/ещё не готов, -1 — ошибка с подробностями в логе.
     // При submit=0 владелец сохраняет исходный frame. При 1 encoded bytes скопированы в FFmpeg,
     // metadata сохранена до receive; очередь до восьми входов. receive отдаёт metadata без data и владеющий QImage.
@@ -27,6 +28,7 @@ public:
     QString error() const;
     void useSoftware(); // После реального отказа устройства: следующий KEY открывает CPU, без повторной GPU пробы.
     void close(); // Отбрасывает pending inputs, освобождает FFmpeg/GPU; выбор backend и текст ошибки сохраняются.
+
     // running отменяет ожидание lock/пробу; завершённый кэш может вернуться сразу, его не очищает close().
     static call_video_caps capabilities(const std::atomic<bool>* running = nullptr);
 private:

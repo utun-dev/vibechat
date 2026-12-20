@@ -143,7 +143,9 @@ static char conv[21];
 static int mailbox_phase, forwarded, stop_on_forward, relay_before;
 static int channel_failed, room = 1;
 static int delivery_phase, delivered, delivered_seq[DELIVERY_PACKETS], route_available = 1;
-static int put_phase, put_allowed = 1, put_supernode = 1, put_stored, put_receipts;
+static int put_phase, put_allowed = 1, put_supernode = 1, put_stored, put_receipts, put_full;
+static uint8_t issued_ticket[MB_TICKET_SIZE];
+static unsigned grants, closed_jobs, media_full;
 static int stored_phase, stored_allowed = 1, stored_supernode = 1;
 static int media_phase, media_allowed = 1, media_receipts, media_deletes;
 static int cycle_phase, cycle_supernode = 1, cycle_packets, cycle_offers, cycle_stores, cycle_notices;
@@ -203,6 +205,25 @@ static int test_mb_send(struct UTUN_INSTANCE* inst, uint64_t group, uint64_t nod
         node == (delivery_phase ? peer : identity.node) && force == 1 && mode == ROUTER_FLAG_SIGNED);
     if (put_phase) {
         uint64_t seq; assert(entry->len >= 26);
+        if (entry->dgram[1] == MB_GRANT || entry->dgram[1] == MB_CLOSED) {
+            if (entry->dgram[1] == MB_GRANT) {
+                assert(entry->len == 2 + MB_TICKET_SIZE); memcpy(issued_ticket, entry->dgram + 2, MB_TICKET_SIZE); grants++;
+            } else {
+                assert(entry->len == 2 + MB_STORED_SIZE && !memcmp(issued_ticket, entry->dgram + 2, MB_STORED_SIZE)); closed_jobs++;
+            }
+            queue_dgram_free(entry); queue_entry_free(entry); return 0;
+        }
+        if (entry->dgram[1] == MB_MEDIA_FULL) {
+            assert(entry->len == 2 + MB_STORED_SIZE && !memcmp(entry->dgram + 2, file_body, 16));
+            media_full++; queue_dgram_free(entry); queue_entry_free(entry); return 0;
+        }
+        if (entry->dgram[1] == MB_FULL) {
+            assert(entry->len == 2 + MB_TICKET_SIZE && !memcmp(entry->dgram + 2, packets[1].body, 16));
+            assert(!memcmp(entry->dgram + 2 + MB_STORED_RECIPIENT_OFF, peer_ed, 32));
+            assert(!memcmp(entry->dgram + 2 + MB_STORED_HASH_OFF, packets[1].receipt + DM_ACK_HASH_OFF, 32));
+            assert(entry->dgram[2 + MB_STORED_SIZE] == 42);
+            put_full++; queue_dgram_free(entry); queue_entry_free(entry); return 0;
+        }
         memcpy(&seq, entry->dgram + (entry->dgram[1] == MB_STORED ? 10 : 18), 8);
         assert(seq && seq <= PACKETS && entry->dgram[0] == ETCP_RT_ID_DM_MAILBOX);
         if (entry->dgram[1] == MB_STORED) {
@@ -446,7 +467,7 @@ static void new_mailbox(struct UTUN_INSTANCE* inst) {
     assert(!inst->dm_mailbox); struct dm_mb_state* mb = u_calloc(1, sizeof(*mb)); assert(mb);
     mb->inst = inst; inst->dm_mailbox = mb;
 }
-/* Квитанция7 приходит без pending: подписанный факт всё равно должен пережить перезапуск. */
+/* Квитанция 7 без поручения не должна оставлять следа на S. */
 static int seed_mailbox(sqlite3* db, void* unused) {
     (void)unused; assert(!db_schema_init(db)); sqlite3_stmt* st = NULL;
     assert(!sqlite3_prepare_v2(db, "INSERT INTO nodes(node_id,x25519_pubkey,ed25519_pubkey) VALUES(?,?,?)", -1, &st, NULL));
@@ -520,10 +541,11 @@ static void check_mailbox(struct UASYNC* ua) {
     pause_job(); relay(&inst, 4); paused(&inst); relay(&inst, 5); dm_mailbox_destroy(&inst); new_mailbox(&inst); unpause(); idle(&inst);
     assert(forwarded == 5); check_mail_state(&inst, 5, 0, 1); check_mail_state(&inst, 6, 1, 0);
     stop_on_forward = 1; relay(&inst, 5); idle(&inst); assert(forwarded == 6 && !inst.dm_mailbox && !stop_on_forward); new_mailbox(&inst);
-    check_mail_state(&inst, 6, 0, 1); fault(1, SQLITE_IOERR); relay(&inst, 6); idle(&inst); relay(&inst, 6); idle(&inst); assert(forwarded == 6);
+    check_mail_state(&inst, 6, 0, 1); delete_prefix = "SELECT msg FROM dm_pending_messages";
+    fault(1, SQLITE_IOERR); relay(&inst, 6); idle(&inst); relay(&inst, 6); idle(&inst); assert(forwarded == 6);
     assert(!db_async_destroy(inst.db_worker)); inst.db_worker = NULL; opened = 0;
     inst.db_worker = db_async_create(ua, path, 2, ready, &opened); assert(inst.db_worker); idle(&inst); assert(opened);
-    check_mail_state(&inst, 7, 0, 0); relay(&inst, 6); idle(&inst); assert(forwarded == 7); check_mail_state(&inst, 7, 0, 1);
+    check_mail_state(&inst, 7, 0, 0); relay(&inst, 6); idle(&inst); assert(forwarded == 6); check_mail_state(&inst, 7, 0, 0);
     dm_mailbox_destroy(&inst); assert(!db_async_destroy(inst.db_worker)); mailbox_phase = 0; assert(!remove(path));
     OPENSSL_cleanse(&keys, sizeof(keys));
     puts("PASS mailbox receipt WRITE: commit before wire reply, immutable tombstone, late rollback, FULL/OOM, stop/restart and fatal reopen");
@@ -673,7 +695,9 @@ static void put_frame(struct UTUN_INSTANCE* inst, unsigned packet, int media) {
     uint8_t input[MB_RECIPIENT_SIZE + 512]; size_t size = media ? file_size : packets[packet].size;
     memcpy(input, peer_ed, MB_RECIPIENT_SIZE); memcpy(input + MB_RECIPIENT_SIZE, media ? file_body : packets[packet].body, size);
     relay_before = __atomic_load_n(&commits, __ATOMIC_SEQ_CST);
-    mb_put_received(inst->dm_mailbox, 7, identity.node, identity.ed, input, size + MB_RECIPIENT_SIZE, media); memset(input, 0, sizeof(input));
+    uint8_t token[MB_TOKEN_SIZE] = {42};
+    mb_put_received(inst->dm_mailbox, 7, identity.node, identity.ed, input, size + MB_RECIPIENT_SIZE, media, token);
+    memset(input, 0, sizeof(input));
 }
 static void check_put(struct UASYNC* ua) {
     struct UTUN_INSTANCE inst = {.ua=ua, .node_id=99, .chat_content_started=1}; new_mailbox(&inst); mailbox_phase = put_phase = 1;
@@ -682,14 +706,34 @@ static void check_put(struct UASYNC* ua) {
     inst.db_worker = db_async_create(ua, path, 2, ready, &opened); assert(inst.db_worker); idle(&inst); assert(opened); int seeded = 0;
     db_async_run(inst.db_worker, &(struct db_async_task){.name="put-fixture", .mode=DB_ASYNC_DIRECT,
         .work=seed_put, .data=&seeded, .done=ready}); idle(&inst); assert(seeded && !inst.topo_sqlite_db && !inst.dm_mailbox->db);
+    /* Прямой ACK обгоняет уже отправленный PUT. Старый пакет не занимает место даже после нового OFFER. */
+    uint8_t offer[MB_STORED_SIZE], late[MB_TOKEN_SIZE + MB_RECIPIENT_SIZE + 512];
+    memcpy(offer, packets[4].body, 16); memcpy(offer + MB_STORED_RECIPIENT_OFF, peer_ed, 32);
+    SHA256(packets[4].body, packets[4].size, offer + MB_STORED_HASH_OFF);
+    mb_control(inst.dm_mailbox, 7, identity.ed, MB_OFFER, offer, sizeof(offer)); idle(&inst);
+    assert(grants == 1 && !memcmp(offer, issued_ticket, sizeof(offer)));
+    memcpy(late, issued_ticket + MB_STORED_SIZE, MB_TOKEN_SIZE); memcpy(late + MB_TOKEN_SIZE, peer_ed, 32);
+    memcpy(late + MB_TOKEN_SIZE + 32, packets[4].body, packets[4].size);
+    mb_control(inst.dm_mailbox, 7, identity.ed, MB_FINAL, packets[4].receipt, DM_RECEIPT_SIZE);
+    mb_ticket_put(inst.dm_mailbox, 7, identity.node, identity.ed, late, MB_TOKEN_SIZE + 32 + packets[4].size);
+    idle(&inst); assert(closed_jobs == 1 && !put_stored); check_put_state(&inst, 5, 0, 0, 0);
+    mb_control(inst.dm_mailbox, 7, identity.ed, MB_OFFER, offer, sizeof(offer)); idle(&inst);
+    assert(grants == 2 && memcmp(late, issued_ticket + MB_STORED_SIZE, MB_TOKEN_SIZE));
+    mb_ticket_put(inst.dm_mailbox, 7, identity.node, identity.ed, late, MB_TOKEN_SIZE + 32 + packets[4].size);
+    idle(&inst); assert(!put_stored); check_put_state(&inst, 5, 0, 0, 0);
     put_frame(&inst, 0, 0); idle(&inst); assert(put_stored == 1); check_put_state(&inst, 1, 1, 0, 0);
+    assert(!chat_setting_set_state(&inst.chat_settings, "dm_mailbox_jobs", "1"));
+    put_frame(&inst, 1, 0); idle(&inst); assert(put_full == 1 && put_stored == 1); check_put_state(&inst, 2, 0, 0, 0);
+    put_frame(&inst, 0, 1); idle(&inst); assert(media_full == 1); check_put_state(&inst, 100, 0, 0, 0);
     put_frame(&inst, 0, 0); idle(&inst); assert(put_stored == 2); check_put_state(&inst, 1, 1, 0, 0);
     uint8_t conflict[MB_RECIPIENT_SIZE + 512]; memcpy(conflict, peer_ed, MB_RECIPIENT_SIZE); memcpy(conflict + MB_RECIPIENT_SIZE, packets[0].body, packets[0].size); conflict[MB_RECIPIENT_SIZE + 16] ^= 1;
     assert(!sc_ed25519_sign(self_ed_private, conflict + MB_RECIPIENT_SIZE, packets[0].size - 64, conflict + MB_RECIPIENT_SIZE + packets[0].size - 64));
-    mb_put_received(inst.dm_mailbox, 7, identity.node, identity.ed, conflict, packets[0].size + MB_RECIPIENT_SIZE, 0); idle(&inst);
+    mb_put_received(inst.dm_mailbox, 7, identity.node, identity.ed, conflict, packets[0].size + MB_RECIPIENT_SIZE, 0, NULL); idle(&inst);
     assert(put_stored == 2); check_put_state(&inst, 1, 1, 0, 0);
     relay(&inst, 0); idle(&inst); assert(put_receipts == 1); check_put_state(&inst, 1, 0, 1, 0);
     put_frame(&inst, 0, 0); idle(&inst); assert(put_receipts == 2 && put_stored == 2); check_put_state(&inst, 1, 0, 1, 0);
+    put_frame(&inst, 1, 0); idle(&inst); assert(put_full == 2); check_put_state(&inst, 2, 0, 0, 0);
+    assert(!chat_setting_set_state(&inst.chat_settings, "dm_mailbox_jobs", "16384"));
     for (int point = 1; point <= 5; point++) {
         fault(point, SQLITE_BUSY); put_frame(&inst, 1, 0); idle(&inst);
         assert(!__atomic_load_n(&fault_point, __ATOMIC_SEQ_CST) && put_stored == 2 && !inst.dm_mailbox->puts);
@@ -710,7 +754,7 @@ static void check_put(struct UASYNC* ua) {
     assert(put_stored == 4); put_allowed = 1; check_put_state(&inst, 4, 0, 0, 0);
     put_supernode = 0; put_frame(&inst, 3, 0); idle(&inst); assert(put_stored == 4 && !inst.dm_mailbox->puts); put_supernode = 1;
     memcpy(conflict, peer_ed, MB_RECIPIENT_SIZE); memcpy(conflict + MB_RECIPIENT_SIZE, packets[3].body, packets[3].size); conflict[MB_RECIPIENT_SIZE + packets[3].size - 1] ^= 1;
-    mb_put_received(inst.dm_mailbox, 7, identity.node, identity.ed, conflict, packets[3].size + MB_RECIPIENT_SIZE, 0); idle(&inst);
+    mb_put_received(inst.dm_mailbox, 7, identity.node, identity.ed, conflict, packets[3].size + MB_RECIPIENT_SIZE, 0, NULL); idle(&inst);
     assert(put_stored == 4); check_put_state(&inst, 4, 0, 0, 0);
     delete_prefix = "INSERT INTO dm_file_targets";
     for (int point = 1; point <= 5; point++) {
@@ -722,7 +766,7 @@ static void check_put(struct UASYNC* ua) {
     put_frame(&inst, 0, 1); idle(&inst); check_put_state(&inst, 100, 0, 0, 1);
     memcpy(conflict, peer_ed, MB_RECIPIENT_SIZE); memcpy(conflict + MB_RECIPIENT_SIZE, file_body, file_size); conflict[MB_RECIPIENT_SIZE + file_size - 64 - 1] ^= 1;
     assert(!sc_ed25519_sign(self_ed_private, conflict + MB_RECIPIENT_SIZE, file_size - 64, conflict + MB_RECIPIENT_SIZE + file_size - 64));
-    mb_put_received(inst.dm_mailbox, 7, identity.node, identity.ed, conflict, file_size + MB_RECIPIENT_SIZE, 1); idle(&inst); check_put_state(&inst, 100, 0, 0, 1);
+    mb_put_received(inst.dm_mailbox, 7, identity.node, identity.ed, conflict, file_size + MB_RECIPIENT_SIZE, 1, NULL); idle(&inst); check_put_state(&inst, 100, 0, 0, 1);
     delete_prefix = "SELECT msg FROM dm_pending_messages"; fault(1, SQLITE_IOERR); put_frame(&inst, 6, 0); idle(&inst);
     put_frame(&inst, 6, 0); idle(&inst); assert(put_stored == 4 && !inst.dm_mailbox->puts);
     assert(!db_async_destroy(inst.db_worker)); inst.db_worker = NULL; opened = 0;
@@ -737,9 +781,10 @@ static const uint8_t stored_senders[2][32] = {{99}, {100}};
 struct stored_state { int supernode, submitted, hash, outbox, received, messages, done; };
 static int read_stored_state(sqlite3* db, void* arg) {
     struct stored_state* state = arg; sqlite3_stmt* st = NULL; uint8_t hash[32]; SHA256(packets[0].body, packets[0].size, hash);
-    int rc = sqlite3_prepare_v2(db, "SELECT COALESCE(d.supernode=?3,0),d.submitted_to=?3,d.submitted_hash=?2,"
+    int rc = sqlite3_prepare_v2(db, "SELECT a.stored,a.node=?3,a.body_hash=?2,"
         "(SELECT count(*) FROM dm_outbox WHERE conv_id=?1 AND seq=1),d.receipt IS NOT NULL,"
-        "(SELECT count(*) FROM dm_messages WHERE conv_id=?1) FROM dm_delivery d WHERE d.conv_id=?1 AND d.seq=1", -1, &st, NULL);
+        "(SELECT count(*) FROM dm_messages WHERE conv_id=?1) FROM dm_delivery d JOIN dm_mail_assignments a"
+        " ON a.sender=d.author AND a.recipient=d.recipient AND a.seq=d.seq WHERE d.conv_id=?1 AND d.seq=1", -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_text(st, 1, conv, -1, SQLITE_STATIC);
     if (!rc) rc = sqlite3_bind_blob(st, 2, hash, 32, SQLITE_STATIC);
     if (!rc) rc = sqlite3_bind_blob(st, 3, stored_senders[0], 32, SQLITE_STATIC);
@@ -768,19 +813,27 @@ static void stored_frame(struct UTUN_INSTANCE* inst, uint64_t source, const uint
     entry->dgram[ROUTER_SVC_PAYLOAD_OFF] = MB_STORED; memcpy(entry->dgram + ROUTER_SVC_PAYLOAD_OFF + 1, fact, MB_STORED_SIZE); mb_recv(&conn, entry);
 }
 static int reset_stored(sqlite3* db, void* unused) {
-    (void)unused; return sqlite3_exec(db, "UPDATE dm_delivery SET supernode=NULL WHERE seq=1", NULL, NULL, NULL);
+    (void)unused; return sqlite3_exec(db, "UPDATE dm_mail_assignments SET stored=0 WHERE seq=1", NULL, NULL, NULL);
+}
+static int seed_stored(sqlite3* db, void* unused) {
+    assert(!seed(db, unused)); sqlite3_stmt* st = NULL;
+    uint8_t hash[32]; SHA256(packets[0].body, packets[0].size, hash);
+    assert(!sqlite3_prepare_v2(db, "INSERT INTO dm_mail_assignments(sender,recipient,seq,node,conv_id,body_hash,grouped,token)"
+        " SELECT author,recipient,seq,?,conv_id,?,0,zeroblob(16) FROM dm_delivery WHERE seq=1", -1, &st, NULL));
+    assert(!sqlite3_bind_blob(st, 1, stored_senders[0], 32, SQLITE_STATIC) && !sqlite3_bind_blob(st, 2, hash, 32, SQLITE_STATIC));
+    assert(sqlite3_step(st) == SQLITE_DONE && !sqlite3_finalize(st)); return SQLITE_OK;
 }
 static void check_stored(struct UASYNC* ua) {
     struct UTUN_INSTANCE inst = {.ua=ua, .node_id=identity.node, .chat_content_started=1}; new_mailbox(&inst); new_owner(&inst); mailbox_phase = stored_phase = 1;
-    allocation_min = sizeof(struct mb_store_write); delete_prefix = "UPDATE dm_delivery SET supernode";
+    allocation_min = sizeof(struct mb_control_job); delete_prefix = "UPDATE dm_mail_assignments SET stored";
     pause_prefix = "SELECT recipient,sender,seq,msg"; char path[] = "/tmp/utun-mail-stored-XXXXXX";
     int fd = mkstemp(path); assert(fd >= 0); close(fd); int opened = 0;
     inst.db_worker = db_async_create(ua, path, 2, ready, &opened); assert(inst.db_worker); idle(&inst); assert(opened); int seeded = 0;
     db_async_run(inst.db_worker, &(struct db_async_task){.name="stored-fixture", .mode=DB_ASYNC_DIRECT,
-        .work=seed, .data=&seeded, .done=ready}); idle(&inst); assert(seeded && !inst.topo_sqlite_db && !inst.dm_mailbox->db);
+        .work=seed_stored, .data=&seeded, .done=ready}); idle(&inst); assert(seeded && !inst.topo_sqlite_db && !inst.dm_mailbox->db);
     uint8_t fact[MB_STORED_SIZE], temporary[MB_STORED_SIZE]; memcpy(fact, packets[0].body, 16); memcpy(fact + MB_STORED_RECIPIENT_OFF, peer_ed, MB_RECIPIENT_SIZE);
     SHA256(packets[0].body, packets[0].size, fact + MB_STORED_HASH_OFF); memcpy(temporary, fact, MB_STORED_SIZE);
-    assert(!mb_store_queue(inst.dm_mailbox, stored_senders[0], temporary, 1)); memset(temporary, 0, sizeof(temporary));
+    check_stored_state(&inst, 0, 0);
     memcpy(temporary, fact, MB_STORED_SIZE); temporary[MB_STORED_HASH_OFF] ^= 1; stored_frame(&inst, 99, temporary, 1); idle(&inst); check_stored_state(&inst, 0, 0);
     stored_frame(&inst, 100, fact, 1); idle(&inst); check_stored_state(&inst, 0, 0);
     stored_frame(&inst, 99, fact, 0); idle(&inst); check_stored_state(&inst, 0, 0);
@@ -1252,11 +1305,112 @@ static void check_media_startup(struct UASYNC* ua) {
         "reset/commit rollback, FULL/OOM, timer, stop/restart and fatal reopen");
 }
 
+/* Изолированные базы A и S с теми же подписанными пакетами, что в FILE/RW сценарии. */
+static int mailbox_count_rows(sqlite3* db, const char* sql) {
+    sqlite3_stmt* st = NULL;
+    assert(!sqlite3_prepare_v2(db, sql, -1, &st, NULL) && sqlite3_step(st) == SQLITE_ROW);
+    int count = sqlite3_column_int(st, 0); assert(!sqlite3_finalize(st)); return count;
+}
+
+static void check_mailbox_limits(void) {
+    sqlite3 *a = NULL, *s = NULL;
+    assert(!sqlite3_open(":memory:", &a) && !seed(a, NULL));
+    assert(!sqlite3_open(":memory:", &s) && !seed_put(s, NULL));
+    assert(!sqlite3_exec(s, "BEGIN IMMEDIATE", NULL, NULL, NULL));
+    struct mb_put_sql put = {.body=packets[0].body, .size=packets[0].size};
+    memcpy(put.recipient_ed, peer_ed, 32);
+    assert(put.size < DM_RECEIPT_SIZE);
+    put.limits = (struct dm_mail_limits){.bytes=4*(192 + DM_RECEIPT_SIZE), .jobs=4};
+    assert(!sqlite3_exec(s, "SAVEPOINT size", NULL, NULL, NULL));
+    sqlite3_stmt* st = NULL;
+    assert(!sqlite3_prepare_v2(s, "INSERT INTO dm_pending_messages(recipient,sender,seq,msg) VALUES(?,?,1,?)", -1, &st, NULL));
+    assert(!sqlite3_bind_blob(st, 1, peer_ed, 32, SQLITE_STATIC) && !sqlite3_bind_blob(st, 2, identity.ed, 32, SQLITE_STATIC));
+    assert(!sqlite3_bind_blob(st, 3, put.body, (int)put.size, SQLITE_STATIC) && sqlite3_step(st) == SQLITE_DONE && !sqlite3_finalize(st));
+    assert(!mb_quota_work(s, &put) && !put.limits.full);
+    put.limits.bytes--;
+    assert(mb_quota_work(s, &put) == SQLITE_CONSTRAINT && put.limits.full);
+    put.limits.bytes++;
+    assert(!sqlite3_exec(s, "RELEASE size; SAVEPOINT extra;"
+        "INSERT INTO dm_pending_messages SELECT recipient,sender,2,msg,0 FROM dm_pending_messages", NULL, NULL, NULL));
+    put.limits.bytes = 1048576;
+    assert(mb_quota_work(s, &put) == SQLITE_CONSTRAINT && put.limits.full);
+    assert(!sqlite3_exec(s, "ROLLBACK TO extra; RELEASE extra", NULL, NULL, NULL));
+    struct dm_mail_control offer = {.cmd=MB_OFFER};
+    memcpy(offer.peer, identity.ed, 32); memcpy(offer.input, packets[0].body, 16);
+    memcpy(offer.input + MB_STORED_RECIPIENT_OFF, peer_ed, 32);
+    SHA256(packets[0].body, packets[0].size, offer.input + MB_STORED_HASH_OFF);
+    assert(!dm_mail_control_write(s, &offer) && offer.reply.cmd == MB_STORED);
+    struct dm_mail_receipt_update ack;
+    assert(!dm_mail_receipt_apply(s, packets[0].receipt, &ack) && ack.removed);
+    assert(!dm_mail_control_write(s, &offer) && offer.reply.cmd == MB_RECEIPT);
+    struct dm_mail_batch batch = {.now=10};
+    assert(!dm_mail_batch_claim(s, &batch) && !batch.count && batch.replies == 1 && batch.reply[0].cmd == MB_RECEIPT);
+    assert(!memcmp(batch.reply[0].data, packets[0].receipt, DM_RECEIPT_SIZE)); dm_mail_batch_clear(&batch);
+
+    assert(!sqlite3_exec(a, "BEGIN IMMEDIATE", NULL, NULL, NULL));
+    assert(!sqlite3_prepare_v2(a, "INSERT INTO nodes(node_id,x25519_pubkey,ed25519_pubkey) VALUES(?,?,?)", -1, &st, NULL));
+    assert(!sqlite3_bind_int64(st, 1, (sqlite3_int64)identity.node) && !sqlite3_bind_blob(st, 2, identity.x, 32, SQLITE_STATIC));
+    assert(!sqlite3_bind_blob(st, 3, identity.ed, 32, SQLITE_STATIC) && sqlite3_step(st) == SQLITE_DONE && !sqlite3_finalize(st));
+    struct dm_mail_control grant = {.cmd=MB_GRANT, .max_jobs=100, .now=10};
+    memcpy(grant.input, offer.input, MB_STORED_SIZE); memcpy(grant.self, identity.ed, 32);
+    for (int i = 1; i <= 3; i++) {
+        grant.peer[0] = (uint8_t)i; grant.input[MB_STORED_SIZE] = (uint8_t)i;
+        grant.reply.cmd = 0;
+        assert(!dm_mail_control_write(a, &grant));
+        assert(grant.reply.cmd == (i <= 2 ? MB_PUT : 0));
+        if (i <= 2) {
+            assert(grant.put[0] == i && grant.reply.size == MB_TOKEN_SIZE + MB_RECIPIENT_SIZE + put.size);
+            assert(!memcmp(grant.put + MB_TOKEN_SIZE + MB_RECIPIENT_SIZE, put.body, put.size));
+        }
+        u_free(grant.put); grant.put = NULL;
+    }
+    const char* assignments = "SELECT count(*) FROM dm_mail_assignments";
+    assert(mailbox_count_rows(a, assignments) == 2);
+    /* Повторный GRANT по тому же S, устаревшие отказы не снимают новое назначение. */
+    grant.peer[0] = 1; grant.input[MB_STORED_SIZE] = 4;
+    assert(!dm_mail_control_write(a, &grant) && grant.reply.cmd == MB_PUT); u_free(grant.put); grant.put = NULL;
+    grant.input[MB_STORED_SIZE] = 1; grant.cmd = MB_FULL;
+    assert(!dm_mail_control_write(a, &grant) && mailbox_count_rows(a, assignments) == 2);
+    grant.cmd = MB_EMPTY;
+    assert(!dm_mail_control_write(a, &grant) && mailbox_count_rows(a, assignments) == 2);
+    /* После очистки локальной беседы можно закрыть обе копии без восстановления outbox. */
+    assert(!sqlite3_exec(a, "DELETE FROM dm_outbox; DELETE FROM dm_delivery; DELETE FROM dm_messages", NULL, NULL, NULL));
+    struct dm_receipt_update applied;
+    assert(!dm_store_receipt_apply(a, identity.ed, packets[0].receipt, &applied) && !applied.present);
+    assert(!dm_mail_batch_claim(a, &batch) && batch.replies == 2 && !batch.count);
+    assert(batch.reply[0].cmd == MB_FINAL && batch.reply[1].cmd == MB_FINAL);
+    assert(!sqlite3_exec(a, "COMMIT", NULL, NULL, NULL));
+    struct dm_mail_control final = {.cmd=MB_FINAL}; memcpy(final.peer, identity.ed, 32);
+    memcpy(final.input, batch.reply[0].data, DM_RECEIPT_SIZE);
+    assert(!dm_mail_control_write(s, &final) && final.reply.cmd == MB_CLOSED);
+    assert(!mailbox_count_rows(s, "SELECT count(*) FROM dm_mail_receipts"));
+    assert(!dm_mail_control_write(s, &final) && final.reply.cmd == MB_CLOSED);
+    assert(!sqlite3_exec(s, "COMMIT", NULL, NULL, NULL));
+    assert(!sqlite3_exec(a, "BEGIN IMMEDIATE", NULL, NULL, NULL));
+    for (unsigned i = 0; i < batch.replies; i++) {
+        struct dm_mail_control close = {.cmd=MB_CLOSED};
+        memcpy(close.self, identity.ed, 32); memcpy(close.peer, batch.reply[i].node, 32);
+        memcpy(close.input, final.reply.data, final.reply.size);
+        assert(!dm_mail_control_write(a, &close));
+    }
+    assert(!mailbox_count_rows(a, assignments) && !mailbox_count_rows(a, "SELECT count(*) FROM dm_outbox"));
+    dm_mail_batch_clear(&batch);
+    assert(!sqlite3_exec(a, "COMMIT", NULL, NULL, NULL));
+    struct mb_permit list[MB_PERMITS] = {0};
+    uint8_t token[MB_TOKEN_SIZE] = {5};
+    assert(mb_permit_add(list, identity.ed, offer.input, token));
+    assert(mb_permit_take(list, identity.ed, offer.input, NULL));
+    assert(!mb_permit_take(list, identity.ed, offer.input, token));
+    assert(!sqlite3_close(a) && !sqlite3_close(s));
+    puts("PASS DM mailbox quota: exact bytes, +1, job limit, receipt reserve, two S, stale FULL, deleted history, lost CLOSED, late PUT");
+}
+
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN); loop_thread = pthread_self(); size_t before = u_get_allocated_count();
     assert(dm_media_verify_receipt(NULL, NULL, NULL, 0) == SQLITE_MISUSE && dm_media_accept_receipt(NULL, NULL) == -1);
     dm_mailbox_media_receipt(NULL, NULL); /* Входные проверки не разыменовывают отсутствующий runtime/SQL owner. */
-    make_packets(); struct UTUN_INSTANCE inst = {.node_id=identity.node, .chat_content_started=1}; inst.ua = uasync_create(); assert(inst.ua); new_owner(&inst);
+    make_packets(); check_mailbox_limits();
+    struct UTUN_INSTANCE inst = {.node_id=identity.node, .chat_content_started=1}; inst.ua = uasync_create(); assert(inst.ua); new_owner(&inst);
     chat_event_set_handler(&inst, event); char path[] = "/tmp/utun-dm-receipt-XXXXXX"; int fd = mkstemp(path); assert(fd >= 0); close(fd);
     forbid_sql = 1; int opened = 0; inst.db_worker = db_async_create(inst.ua, path, 2, ready, &opened); assert(inst.db_worker);
     idle(&inst); assert(opened); int seeded = 0;

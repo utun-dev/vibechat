@@ -19,17 +19,9 @@ import kotlin.concurrent.withLock
 import com.utun.chat.ChatApplication
 
 /**
- * Android I/O P2P-звонка: PCM 48 кГц mono, блоки по 960 сэмплов (20 мс).
- *
- * Владелец вызывает start/stop и меняет маршрут на main; start возвращает результат запуска
- * native-стека и подготовки workers, готовность устройств наступает асинхронно.
- * onFailure приходит на main для ещё активного звонка; владелец завершает его и вызывает stop.
- *
- * Capture worker собирает полный блок AudioRecord и передаёт настоящий микрофон, mute и PTS
- * первого сэмпла в native AEC/AGC/Opus. Playback worker получает финальный PCM из call_audio
- * (адаптивный Opus JB, SoundTouch, тоны) и полностью пишет блок до следующего pull.
- * Выход — AAudio для встроенного speaker на API 31+ при успешной проверке native backend,
- * иначе AudioTrack. Темп задаёт устройство; вне него ожидает не более одного блока PCM.
+ * Два независимых направления звонка. Микрофон читает доступные порции, Adaptive получает
+ * 480 кадров. Ядро получает 960 кадров с исходными PTS и маской mute после выбора владельца AEC.
+ * На основном динамике пробуем AAudio с нативным микшером. Для других маршрутов сохраняем AudioTrack.
  *
  * Reporter раз в 200 мс снимает аппаратный timestamp и регулирует размер буфера устройства
  * независимо от уровня логов. Аппаратные часы задают время вывода конца записанного PCM;
@@ -46,15 +38,17 @@ class CallAudioEngine {
         const val FRAME_MS = 20
         const val FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS / 1000   // 960
 
-        /** Задержка рендер→захват AEC по умолчанию (кадров), если замер недоступен. */
-        const val AEC_DEFAULT_DELAY_FRAMES = 4
-        /** Акустический ход эха ~3мс (сэмплы @48кГц), добавляется к замеру. */
-        const val AEC_ACOUSTIC_SAMPLES = 150L
     }
 
     private val recordLock = ReentrantLock()
     private val trackLock = ReentrantLock()
     @Volatile private var audioRecord: AudioRecord? = null
+    @Volatile private var fastMic: FastMicrophone? = null
+    private var effects: RecordingEffects? = null
+    private var openedRoute = AudioRoute.EARPIECE
+    private var path = AudioPath()
+    private var previousShortage = 0L
+    private var routeMemory: AudioRouteMemory? = null
     private var captureThread: Thread? = null
     @Volatile private var audioTrack: CallAudioOutput? = null
     private var playThread: Thread? = null
@@ -73,32 +67,35 @@ class CallAudioEngine {
 
     @Volatile private var muted = false
 
-    /* Захват всегда VOICE_COMMUNICATION; без Telecom проводной HEADSET дополнительно
-     * выбирает wired-микрофон через preferredDevice. captureLoop пересоздаёт запись при смене wired-режима. */
     @Volatile private var wantedWired = false
     @Volatile private var wiredActive = false
 
-    /* Для замера задержки AEC (getTimestamp) — счётчики кадров play/capture. */
+    // Общая шкала PCM 48 кГц, независимо от частоты устройства.
     @Volatile private var playFramesWritten = 0L
     @Volatile private var playFramesPlayed = 0L
     @Volatile private var capFramesRead = 0L
     private var playbackBuffer: CallPlaybackBuffer? = null // под trackLock
     @Volatile private var routeGeneration = 0L
-    @Volatile private var confirmedDeviceId = 0
+    @Volatile private var lastUnmuteUs = 0L
+    @Volatile private var confirmedDevice: AudioDeviceInfo? = null
+    private val confirmedDeviceId get() = confirmedDevice?.id ?: 0
+    @Volatile private var systemMode = AudioManager.MODE_NORMAL
+    private var modeListener: AudioManager.OnModeChangedListener? = null
+    private val held get() = router.telecom?.held == true || systemMode == AudioManager.MODE_IN_CALL ||
+        AudioPath.phone == AudioPath.PhoneUse.TALKING
     private var communicationListener: AudioManager.OnCommunicationDeviceChangedListener? = null
     private val outputPosition = CallOutputPosition() // writer; reporter читает под trackLock
     private var outputRecovery = CallOutputRecovery()
     private data class OutputSample(val atUs: Long, val generation: Long, val latency: CallOutputLatency)
     @Volatile private var outputSample: OutputSample? = null
     @Volatile private var startElapsedMs = 0L
-    @Volatile private var captureElapsedMs = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
     private val trackRouteListener = AudioRouting.OnRoutingChangedListener { output ->
         withDeviceLock(trackLock) {
             val track = audioTrack
             if (active && track != null && output === track.track) try {
                 val device = track.routedDevice
-                if (Build.VERSION.SDK_INT < 31) confirmedDeviceId = device?.id ?: 0
+                if (Build.VERSION.SDK_INT < 31) confirmedDevice = device
                 LogManager.addLog("INFO", "CallAudio", "playback routed id=$callId backend=${track.name} " +
                     "device=${device?.id}/${device?.type} communication=$confirmedDeviceId selected=${router.route}")
             } catch (e: Exception) {
@@ -118,7 +115,6 @@ class CallAudioEngine {
             }
         }
     }
-    private val aecDelayRunnable = Runnable { measureAecDelay() }
     private val failed = AtomicBoolean(false)
     /** Первый сбой worker: call ID и причина на main. Владелец должен остановить/завершить звонок. */
     var onFailure: ((Long, String) -> Unit)? = null
@@ -170,6 +166,7 @@ class CallAudioEngine {
     /** Mute применяется в native после AEC/AGC; настоящий микрофон продолжает обучать обработку. */
     fun setMuted(m: Boolean) {
         if (muted == m) return
+        if (!m) lastUnmuteUs = System.nanoTime() / 1000
         muted = m
         LogManager.addLog("INFO", "CallAudio", "mute ${if (m) "on" else "off"}")
     }
@@ -197,8 +194,10 @@ class CallAudioEngine {
         }
         val nativeMs = SystemClock.elapsedRealtime() - startElapsedMs
 
+        AudioPath.inCall = true
         callId = id
-        routeGeneration = 0; outputSample = null
+        path = AudioPath.current
+        routeGeneration = 0; outputSample = null; lastUnmuteUs = 0
         outputRecovery = CallOutputRecovery()
         muted = false
         failed.set(false)
@@ -226,8 +225,6 @@ class CallAudioEngine {
             router.start()
             val routeMs = SystemClock.elapsedRealtime() - stageAt
 
-            /* AEC: включён только на громкой связи (спикерфон); на гарнитуре/разговорном
-             * динамике эхо незначимо. Задержка рендер→захват замеряется чуть позже. */
             playFramesWritten = 0L
             playFramesPlayed = 0L
             capFramesRead = 0L
@@ -243,36 +240,47 @@ class CallAudioEngine {
                 withDeviceLock(trackLock) { playbackBuffer?.settle(SystemClock.elapsedRealtime()) }
             }
 
-            /* Замер AEC — через 300мс после готовности обоих направлений; RX этого не ждёт. */
             val ready = Runnable {
                 if (callId == id && active && !failed.get() && captureReady && playReady && !duplexReady) {
                     duplexReady = true
-                    scheduleAecDelay(300)
                     LogManager.addLog("INFO", "CallAudio", "duplex ready id=$id totalMs=${SystemClock.elapsedRealtime() - startElapsedMs}")
                 }
             }
             active = true
-            confirmedDeviceId = if (Build.VERSION.SDK_INT >= 31) am.communicationDevice?.id ?: 0 else 0
+            confirmedDevice = if (Build.VERSION.SDK_INT >= 31) am.communicationDevice else null
             if (Build.VERSION.SDK_INT >= 31) {
                 val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
                     if (active && callId == id) {
                         val next = device?.id ?: 0
                         if (next != confirmedDeviceId) {
                             LogManager.addLog("INFO", "CallAudio", "output route confirmed id=$id device=$next type=${device?.type}")
-                            confirmedDeviceId = next
+                            confirmedDevice = device
                         }
                     }
                 }
                 communicationListener = listener
                 am.addOnCommunicationDeviceChangedListener(ctx.mainExecutor, listener)
-            }
+                val modes = AudioManager.OnModeChangedListener { mode ->
+                    if (active && callId == id) {
+                        LogManager.addLog("INFO", "CallAudio", "System mode $systemMode -> $mode id=$id")
+                        systemMode = mode
+                    }
+                }
+                modeListener = modes
+                am.addOnModeChangedListener(ctx.mainExecutor, modes)
+                systemMode = am.mode
+            } else systemMode = AudioManager.MODE_NORMAL
 
-            // Каждый поток готовит только своё устройство. Отмена ждёт оба до release Android/native.
+            // У части HAL запуск динамика первым даёт немой VOICE_RECOGNITION (Q8).
+            // Ждём только старта записи, не первый кадр. Заблокированный SDK не должен удерживать RX.
+            val micStarted = java.util.concurrent.CountDownLatch(1)
             playThread = Thread({ runWorker(id, "play") {
+                if (router.route == AudioRoute.SPEAKER && !micStarted.await(350, java.util.concurrent.TimeUnit.MILLISECONDS))
+                    LogManager.addLog("WARN", "CallAudio", "Microphone start pending, continuing RX id=$id")
                 trackLock.withLock {
                     if (!active) return@runWorker
                     outputPosition.reset()
-                    outputRecovery.route(confirmedDeviceId)
+                    updateOutputRoute()
                     openPlaybackOutput("start")
                     playReady = true
                     LogManager.addLog("INFO", "CallAudio",
@@ -282,37 +290,25 @@ class CallAudioEngine {
                 if (!mainHandler.post(ready)) LogManager.addLog("ERROR", "CallAudio", "playback ready callback rejected id=$id")
                 playLoop()
             } }, "utun-call-play")
-            playThread!!.start()
 
             captureThread = Thread({ runWorker(id, "capture") {
                 recordLock.withLock {
                     if (!active) return@runWorker
-                    val createdAt = SystemClock.elapsedRealtime()
-                    wiredActive = wantedWired
-                    val rec = createAudioRecord(wiredActive)
-                    if (!active) return@runWorker
-                    if (rec == null) {
-                        reportFailure(id, "AudioRecord create failed wired=$wiredActive")
+                    if (!held && !openCapture(true)) {
+                        reportFailure(id, "Microphone open failed wired=$wantedWired")
                         return@runWorker
                     }
-                    val recordCreateMs = SystemClock.elapsedRealtime() - createdAt
-                    captureElapsedMs = SystemClock.elapsedRealtime()
-                    rec.startRecording()
                     if (!active) return@runWorker
-                    if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                        reportFailure(id, "capture not running state=${rec.recordingState}")
-                        return@runWorker
-                    }
                     captureReady = true
+                    micStarted.countDown()
                     LogManager.addLog("INFO", "CallAudio",
-                        "capture started id=$id totalMs=${SystemClock.elapsedRealtime() - startElapsedMs} " +
-                            "recordCreateMs=$recordCreateMs recordStartMs=${SystemClock.elapsedRealtime() - captureElapsedMs} " +
-                            "playReady=$playReady")
+                        "capture started id=$id held=$held fast=${fastMic != null} playReady=$playReady")
                 }
                 if (!mainHandler.post(ready)) LogManager.addLog("ERROR", "CallAudio", "capture ready callback rejected id=$id")
-                captureLoop()
+                AndroidMicDsp.Input(1, lowLatency = true).use { captureLoop(it) }
             } }, "utun-call-capture")
             captureThread!!.start()
+            playThread!!.start()
             LogManager.addLog("INFO", "CallAudio",
                 "preparing RX/TX independently id=$id totalMs=${SystemClock.elapsedRealtime() - startElapsedMs} " +
                     "nativeMs=$nativeMs modeMs=$modeMs routeMs=$routeMs")
@@ -359,8 +355,16 @@ class CallAudioEngine {
         router.onOutputDevice = null
         router.onInputDevice = null
         router.onRouteRequested = null
-        mainHandler.removeCallbacks(aecDelayRunnable)
         if (Build.VERSION.SDK_INT >= 31) {
+            modeListener?.let { listener ->
+                try {
+                    val am = ChatApplication.instance.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    am.removeOnModeChangedListener(listener)
+                    modeListener = null
+                } catch (e: Exception) {
+                    LogManager.addLog("ERROR", "CallAudio", "mode listener removal failed id=$id: $e")
+                }
+            }
             communicationListener?.let { listener ->
                 try {
                     val am = ChatApplication.instance.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -401,13 +405,14 @@ class CallAudioEngine {
         if (playThread?.isAlive != true) playThread = null
         if (captureThread == null && playThread == null) {
             recordLock.withLock {
-                try { audioRecord?.release(); audioRecord = null }
+                try { closeCapture() }
                 catch (e: Exception) { LogManager.addLog("ERROR", "CallAudio", "record release failed id=$id: $e") }
             }
             trackLock.withLock {
                 try { audioTrack?.release(); audioTrack = null }
                 catch (e: Exception) { LogManager.addLog("ERROR", "CallAudio", "track release failed id=$id: $e") }
                 playbackBuffer = null
+                routeMemory = null
             }
         }
         captureReady = false; playReady = false; duplexReady = false
@@ -425,11 +430,11 @@ class CallAudioEngine {
             }
         }
         if (interrupted) Thread.currentThread().interrupt()
-        check(captureThread == null && playThread == null && audioRecord == null && audioTrack == null &&
-            communicationListener == null && !modeOwned && !router.cleanupPending) {
+        check(captureThread == null && playThread == null && audioRecord == null && fastMic == null && audioTrack == null &&
+            communicationListener == null && modeListener == null && !modeOwned && !router.cleanupPending) {
             val detail = "cleanup pending id=$id workers=${captureThread?.name}/${playThread?.name} " +
                 "record=${audioRecord != null} track=${audioTrack != null} listener=${communicationListener != null} " +
-                "mode=$modeOwned router=${router.cleanupPending}"
+                "modeListener=${modeListener != null} mode=$modeOwned router=${router.cleanupPending}"
             LogManager.addLog("ERROR", "CallAudio", detail)
             detail
         }
@@ -438,97 +443,173 @@ class CallAudioEngine {
             LogManager.addLog("ERROR", "CallAudio", "native stop failed id=$id: $e")
             throw e
         }
+        AudioPath.inCall = false
+        AudioPath.playing.value = null
+        AudioPath.recording.value = null; AudioPath.meter.value = null
         callId = 0L
         muted = false
         LogManager.addLog("INFO", "CallAudio", "stopped id=$id capture=$capFramesRead play=$playFramesWritten; workers joined")
     }
 
-    private fun captureLoop() {
-        val buf = ShortArray(FRAME_SAMPLES)
-        var rec = audioRecord
-        var frame = 0L
-        var sinceSwap = 0
+    /** Под recordLock. Быстрый микрофон не требует AudioRecord или отдельной сессии эффектов. */
+    private fun openCapture(allowFast: Boolean): Boolean {
+        wiredActive = wantedWired
+        openedRoute = router.route
+        val manager = ChatApplication.instance.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val source = if (wiredActive || openedRoute == AudioRoute.HEADSET) null else AndroidMicDsp.callSource(manager, path.input)
+        if (allowFast && source != null && openedRoute == AudioRoute.SPEAKER) {
+            fastMic = FastMicrophone.open(manager, source, path.requestedFrames)
+            if (fastMic != null) return true
+        }
+        val record = createAudioRecord(wiredActive, source) ?: return false
+        if (!active) return false
+        record.startRecording()
+        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) return false
+        effects = RecordingEffects(record, openedRoute == AudioRoute.SPEAKER)
+        return true
+    }
+
+    private fun closeCapture() {
+        fastMic?.close()
+        fastMic = null
+        effects?.close()
+        effects = null
+        audioRecord?.release()
+        audioRecord = null
+    }
+
+    private fun captureLoop(dsp: AndroidMicDsp.Input) {
+        val buf = ShortArray(480)
+        val packet = CallPacket()
+        val levels = FloatArray(4)
         val clock = CallCaptureClock()
         val stamp = AudioTimestamp()
-        var loggedMeasured: Boolean? = null
-        var reportNs = System.nanoTime()
-        var ageLow = Long.MAX_VALUE; var ageHigh = Long.MIN_VALUE; var ageSum = 0L
-        var ageCount = 0; var measuredCount = 0; var mutedFrames = 0
+        var reportNs = 0L
+        var meterNs = 0L
+        var used = 0
+        var fallback = false
+        var lastData = System.nanoTime()
+        var previousMuted = false
+        var previousDsp = false
+        var lastMasked = false
+        var feedAge = 0L
+        var maxProcessing = 0L
+        var previousDiscarded = 0
+        var captureDevice = 0
         while (active) {
-            /* проводная гарнитура появилась/исчезла — меняем источник захвата */
-            if (wantedWired != wiredActive) {
+            if (held) {
                 recordLock.withLock {
                     if (!active) return
-                    rec?.apply {
-                        stop()
-                        release()
-                    }
-                    audioRecord = null
-                    wiredActive = wantedWired
-                    rec = createAudioRecord(wiredActive)
-                    if (rec == null) return
-                    rec?.startRecording()
+                    audioRecord?.stop()
+                    closeCapture()
+                    AudioPath.recording.value = null; AudioPath.meter.value = null
                 }
-                sinceSwap = 0
-                capFramesRead = 0
-                clock.reset()
-                NativeLib.callAudioResetCapture(callId)
-                loggedMeasured = null
+                LogManager.addLog("INFO", "CallAudio", "Capture paused for other call id=$callId muted=$muted")
+                while (active && held) java.util.concurrent.locks.LockSupport.parkNanos(10_000_000L)
+                if (!active) return
+                fallback = false
             }
-            val r = rec ?: return
-            if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                reportFailure(callId, "capture not recording state=${r.recordingState}")
+            if (fallback || (audioRecord == null && fastMic == null) || wantedWired != wiredActive || openedRoute != router.route) {
+                recordLock.withLock {
+                    if (!active) return
+                    audioRecord?.stop()
+                    closeCapture()
+                    if (!openCapture(!fallback)) {
+                        reportFailure(callId, "Cannot reopen capture fallback=$fallback route=${router.route}")
+                        return
+                    }
+                }
+                LogManager.addLog("INFO", "CallAudio", "capture reopened route=$openedRoute fallback=$fallback fast=${fastMic != null}")
+                fallback = false
+                used = 0
+                packet.reset()
+                dsp.close()
+                clock.reset()
+                capFramesRead = 0
+                captureDevice = 0
+                lastData = System.nanoTime()
+                reportNs = 0L
+                NativeLib.callAudioResetCapture(callId)
+            }
+            val fast = fastMic
+            val record = audioRecord
+            val n = fast?.read(buf, used) ?: checkNotNull(record).read(buf, used, buf.size - used, AudioRecord.READ_NON_BLOCKING)
+            if (!active) return
+            if (held) continue
+            val readAt = System.nanoTime()
+            if (n < 0 || (n == 0 && readAt - lastData > 2_000_000_000)) {
+                if (fast != null) {
+                    LogManager.addLog("WARN", "CallAudio", "AAudio input lost read=$n, using AudioRecord")
+                    fallback = true
+                    continue
+                }
+                reportFailure(callId, "AudioRecord stalled read=$n offset=$used")
                 return
             }
-            var read = 0
-            val readAt = if (frame == 0L) SystemClock.elapsedRealtime() else 0L
-            while (read < FRAME_SAMPLES) {
-                if (!active) return
-                // stop() разблокирует read до join; обычный захват не требует polling.
-                val n = r.read(buf, read, FRAME_SAMPLES - read, AudioRecord.READ_BLOCKING)
-                if (n <= 0) {
-                    reportFailure(callId, "AudioRecord.read=$n offset=$read state=${r.recordingState}")
-                    return
-                }
-                read += n
+            if (n == 0) {
+                java.util.concurrent.locks.LockSupport.parkNanos(500_000L)
+                continue
             }
-            if (frame == 0L) {
-                val now = SystemClock.elapsedRealtime()
-                LogManager.addLog("INFO", "CallAudio",
-                    "first capture id=$callId totalMs=${now - startElapsedMs} " +
-                        "recordToFrameMs=${now - captureElapsedMs} readMs=${now - readAt} playReady=$playReady")
-            }
-            /* диагностика: уровень захваченного сигнала (тишина vs звук) */
-            if (sinceSwap < 10 || frame % 100L == 0L) {
-                LogManager.addLog("DEBUG", "CallAudio",
-                    "cap wired=$wiredActive frame=$frame rmsDb=${rmsDb(buf)} selected=${router.route} " +
-                        "communication=$confirmedDeviceId muted=$muted")
-            }
-            sinceSwap++
-            frame++
-            val frameMuted = muted // Один snapshot на кадр; AEC/AGC всегда получают настоящий микрофон.
-            val stampOk = r.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS
-            val ptsUs = clock.firstSampleUs(capFramesRead, FRAME_SAMPLES, System.nanoTime() / 1000,
+            lastData = readAt
+            used += n
+            if (used < buf.size) continue
+            used = 0
+            val meta = fast?.meta
+            val stampOk = if (meta != null) {
+                stamp.framePosition = meta[0]
+                stamp.nanoTime = meta[1]
+                meta[1] > 0
+            } else record!!.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS
+            val pts = clock.firstSampleUs(capFramesRead, buf.size, readAt / 1000,
                 if (stampOk) stamp.framePosition else null, if (stampOk) stamp.nanoTime / 1000 else null)
-            if (loggedMeasured != clock.measured) {
-                loggedMeasured = clock.measured
-                LogManager.addLog(if (clock.measured) "INFO" else "WARN", "CallAudio",
-                    "capture clock id=$callId measured=${clock.measured} frame=$capFramesRead ptsUs=$ptsUs")
+            effects?.update()
+            val device = effects?.device ?: 0
+            if (captureDevice != 0 && device != captureDevice) {
+                LogManager.addLog("INFO", "aec", "Microphone changed $captureDevice -> $device, resetting echo")
+                packet.reset()
+                dsp.close()
             }
-            capFramesRead += FRAME_SAMPLES
-            val feedAt = System.nanoTime()
-            val ageUs = feedAt / 1000 - ptsUs
-            ageLow = minOf(ageLow, ageUs); ageHigh = maxOf(ageHigh, ageUs); ageSum += ageUs; ageCount++
-            if (clock.measured) measuredCount++
-            if (frameMuted) mutedFrames++
-            if (!NativeLib.callAudioFeed(callId, buf, frameMuted, ptsUs)) {
-                LogManager.addLog("WARN", "CallAudio", "callAudioFeed failed id=$callId muted=$frameMuted ptsUs=$ptsUs")
+            captureDevice = device
+            val clean = fast != null || effects?.clean == true
+            val process = clean && AudioPath.current.stages and 7 != 0
+            val captured = MicrophoneCapture.Frame(buf, pts * 1000, capFramesRead, generation = routeGeneration, prepared = process)
+            capFramesRead += buf.size
+            val mutedNow = muted
+            if (previousDsp && !process) dsp.close()
+            previousDsp = process
+            val tx = if (process) dsp.process(captured, confirmedDeviceId) else captured
+            val frameMuted = mutedNow || (tx != null && tx.sequence != captured.sequence && previousMuted)
+            previousMuted = mutedNow
+            if (tx != null) {
+                if (packet.append(tx, frameMuted, lastUnmuteUs) && !held) {
+                    feedAge = System.nanoTime() / 1000 - packet.ptsUs
+                    val meter = if (AudioPath.meter.subscriptionCount.value > 0) levels else null
+                    if (!NativeLib.callAudioFeed(callId, packet.pcm, packet.mask, packet.ptsUs, meter))
+                        LogManager.addLog("WARN", "CallAudio", "callAudioFeed failed id=$callId ptsUs=${packet.ptsUs}")
+                    else if (meter != null) AudioPath.publish(meter)
+                    lastMasked = packet.mask.any { it.toInt() != 0 }
+                }
+                if (packet.discarded != previousDiscarded) {
+                    previousDiscarded = packet.discarded
+                    LogManager.addLog("WARN", "call", "capture discontinuity discardedHalf=$previousDiscarded at=$pts")
+                }
             }
-            if (feedAt - reportNs >= 1_000_000_000) {
-                LogManager.addLog("DEBUG", "call", "audio capture latency id=$callId frames=$ageCount mutedFrames=$mutedFrames " +
-                    "measured=$measuredCount firstSampleAgeUs=$ageLow/${ageSum / ageCount}/$ageHigh")
-                reportNs = feedAt; ageLow = Long.MAX_VALUE; ageHigh = Long.MIN_VALUE; ageSum = 0
-                ageCount = 0; measuredCount = 0; mutedFrames = 0
+            maxProcessing = maxOf(maxProcessing, (System.nanoTime() - readAt) / 1000)
+            if (readAt >= reportNs || (readAt >= meterNs && AudioPath.recording.subscriptionCount.value > 0)) {
+                val source = fast?.source ?: record!!.audioSource
+                val age = readAt / 1000 - pts
+                val signal = rmsDb(buf)
+                val capture = AudioPath.capture(meta, source, clean, effects?.system, age, signal,
+                    record?.bufferSizeInFrames ?: 0, path.requestedFrames)
+                AudioPath.recording.value = capture
+                meterNs = readAt + 150_000_000L
+                if (readAt < reportNs) continue
+                LogManager.addLog(if (reportNs == 0L) "INFO" else "DEBUG", "call",
+                    "capture id=$callId source=$source sharedAAudio=${fast != null} appDsp=$process systemAec=${effects?.system} " +
+                    "measured=$stampOk firstSampleAgeUs=$age feedAgeUs=$feedAge processingMaxUs=$maxProcessing rmsDb=$signal " +
+                    "muted=$lastMasked readerFrames=${capture.readerFrames} device=${capture.buffer}")
+                maxProcessing = 0L
+                reportNs = readAt + 1_000_000_000
             }
         }
     }
@@ -541,10 +622,8 @@ class CallAudioEngine {
         return if (rms < 1.0) -120 else (20.0 * Math.log10(rms / 32768.0)).toInt()
     }
 
-    /** Создать AudioRecord: всегда VOICE_COMMUNICATION (звонковый тракт «запитывает»
-     *  микрофон проводной гарнитуры; AudioSource.MIC на ней даёт тишину). Для проводной
-     *  гарнитуры дополнительно роутим setPreferredDevice на её микрофон. */
-    private fun createAudioRecord(wired: Boolean): AudioRecord? {
+    /** Встроенный микрофон может использовать UNPROCESSED. Для гарнитуры сохраняем VOICE_COMMUNICATION. */
+    private fun createAudioRecord(wired: Boolean, rawMicSource: Int?): AudioRecord? {
         val queryAt = SystemClock.elapsedRealtime()
         val recMin = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -554,15 +633,25 @@ class CallAudioEngine {
             return null
         }
         val constructorAt = SystemClock.elapsedRealtime()
-        val rec = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                (recMin * 2).coerceAtLeast(FRAME_SAMPLES * 4))
-        } catch (e: Exception) {
-            LogManager.addLog("ERROR", "CallAudio", "AudioRecord create failed (wired=$wired): ${e.message}")
-            return null
+        val sources = if (rawMicSource != null) listOf(rawMicSource,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.VOICE_COMMUNICATION).distinct().toIntArray()
+            else intArrayOf(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+        var opened: AudioRecord? = null
+        for (source in sources) {
+            val candidate = try {
+                AudioRecord(source, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                    (recMin * 2).coerceAtLeast(FRAME_SAMPLES * 4))
+            } catch (e: Exception) {
+                LogManager.addLog("WARN", "CallAudio", "AudioRecord source=$source create failed wired=$wired: ${e.message}")
+                continue
+            }
+            audioRecord = candidate // Владение до первого запроса Android API; при отказе cleanup знает устройство.
+            if (candidate.state == AudioRecord.STATE_INITIALIZED) { opened = candidate; break }
+            LogManager.addLog("WARN", "CallAudio", "AudioRecord source=$source unavailable wired=$wired")
+            if (source == MediaRecorder.AudioSource.VOICE_COMMUNICATION) return null
+            candidate.release(); audioRecord = null
         }
+        val rec = opened ?: return null
         val constructorMs = SystemClock.elapsedRealtime() - constructorAt
         audioRecord = rec // Под recordLock: владение до любых запросов состояния/регистрации listeners.
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
@@ -581,7 +670,7 @@ class CallAudioEngine {
             LogManager.addLog(if (ok) "INFO" else "WARN", "CallAudio",
                 "record input -> VOICE_COMMUNICATION dev=${dev?.type ?: "-"} setPreferredDevice=$ok")
         } else {
-            LogManager.addLog("INFO", "CallAudio", "record input -> VOICE_COMMUNICATION (default)")
+            LogManager.addLog("INFO", "CallAudio", "record input source=${rec.audioSource} softwareCandidate=${rec.audioSource == rawMicSource}")
         }
         LogManager.addLog("INFO", "CallAudio", "capture device ready id=$callId minQueryMs=$queryMs constructorMs=$constructorMs " +
             "routingMs=${SystemClock.elapsedRealtime() - routeAt} minBytes=$recMin")
@@ -589,12 +678,24 @@ class CallAudioEngine {
         return rec
     }
 
+    /** Только playback worker. Не меняем настройку пользователя во время чужого вызова. */
+    private fun updateOutputRoute(): Boolean {
+        val device = confirmedDevice
+        val exclusive = path.fast && AudioPath.current.exclusive && Build.VERSION.SDK_INT >= 31 &&
+            device?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER && !held &&
+            systemMode != AudioManager.MODE_RINGTONE && AudioPath.phone == AudioPath.PhoneUse.FREE
+        return outputRecovery.route(device?.id ?: 0, exclusive)
+    }
+
     /** Под trackLock; единственный создатель/владелец выхода — playback worker. */
     private fun openPlaybackOutput(reason: String) {
         val am = ChatApplication.instance.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val begin = SystemClock.elapsedRealtime()
-        val track = CallAudioOutput.open(am, outputRecovery.deviceId, outputRecovery.tryFast)
+        val request = path.copy(exclusive = outputRecovery.tryExclusive)
+        val track = CallAudioOutput.open(am, outputRecovery.deviceId, outputRecovery.tryFast, request)
         audioTrack = track
+        previousShortage = 0
+        routeMemory = if (track.fast && !wiredActive && router.route == AudioRoute.SPEAKER) AudioRouteMemory(path, track) else null
         check(track.track == null || track.track.state == AudioTrack.STATE_INITIALIZED) { "AudioTrack not initialized" }
         applyTrackOutputDevice(router.currentOutputDevice)
         configurePlaybackBuffer(track, reason)
@@ -602,6 +703,7 @@ class CallAudioEngine {
         track.play()
         check(track.playState == AudioTrack.PLAYSTATE_PLAYING) { "${track.name} not playing" }
         LogManager.addLog("INFO", "CallAudio", "output opened id=$callId backend=${track.name} reason=$reason " +
+            "requestExclusive=${request.exclusive} shared=${track.shared} held=$held " +
             "device=${outputRecovery.deviceId} generation=$routeGeneration base=${outputPosition.base} " +
             "failures=${outputRecovery.failures} openMs=${SystemClock.elapsedRealtime() - begin}")
     }
@@ -621,7 +723,6 @@ class CallAudioEngine {
             audioTrack = null
             outputPosition.reopen(playFramesWritten)
             playFramesPlayed = playFramesWritten
-            outputRecovery.route(confirmedDeviceId)
             openPlaybackOutput(reason)
         }
     }
@@ -652,7 +753,7 @@ class CallAudioEngine {
                 catch (e: Exception) { LogManager.addLog("ERROR", "CallAudio", "diagnostic flush failed: ${e.message}") }
             }
         }, "utun-call-diagnostics").apply { start() }
-        try { playLoop(trace) }
+        try { AndroidMicDsp.Output().use { playLoop(trace, it) } }
         finally {
             reporter.interrupt()
             // Android-запрос может не прерываться; release AudioTrack ждёт завершения reporter.
@@ -673,11 +774,13 @@ class CallAudioEngine {
         val stampEndNs = System.nanoTime()
         val route = track.routedDevice
         val routeEndNs = System.nanoTime()
-        val underruns = track.underrunCount.toLong()
-        val bufferFrames = track.bufferSizeInFrames.toLong()
+        val playback = track.playback(outputSample?.latency?.outputMs ?: -1)
+        val underruns = playback.buffer.xruns.toLong()
+        val bufferFrames = playback.buffer.size.toLong()
         val startFrames = if (Build.VERSION.SDK_INT >= 31) track.startThresholdInFrames.toLong() else bufferFrames
         val performanceMode = track.performanceMode
         val endNs = System.nanoTime()
+        AudioPath.playing.value = playback
         return CallAudioTrace.DeviceSample(
             route?.id?.toLong() ?: -1, route?.type?.toLong() ?: -1, underruns, bufferFrames, startFrames,
             if (stampOk) outputPosition.timestamp(stamp.framePosition, playFramesWritten) else -1,
@@ -686,7 +789,7 @@ class CallAudioEngine {
             (routeEndNs - stampEndNs) / 1000, (endNs - routeEndNs) / 1000, generation, performanceMode)
     }
 
-    private fun playLoop(trace: CallAudioTrace) {
+    private fun playLoop(trace: CallAudioTrace, reference: AndroidMicDsp.Output) {
         val buf = ShortArray(FRAME_SAMPLES)
         val silence = ShortArray(FRAME_SAMPLES)
         val frameNs = FRAME_MS * 1_000_000L
@@ -705,8 +808,6 @@ class CallAudioEngine {
         val diagnostic = LongArray(8)
         val row = LongArray(CallAudioTrace.WIDTH)
         while (active) {
-            if (outputRecovery.deviceId != confirmedDeviceId) replacePlaybackOutput(epoch, "route")
-            if (!active) return
             val pullAtNs = System.nanoTime()
             val pullGapExcessUs = ((pullAtNs - previousPullNs - frameNs) / 1000).coerceAtLeast(0)
             previousPullNs = pullAtNs
@@ -730,7 +831,14 @@ class CallAudioEngine {
             var headCallNs = 0L
             var progressCallNs = 0L
             while (active && offset < FRAME_SAMPLES) {
-                if (outputRecovery.deviceId != confirmedDeviceId) replacePlaybackOutput(epoch, "route")
+                val previousDevice = outputRecovery.deviceId
+                if (updateOutputRoute()) {
+                    if (previousDevice != outputRecovery.deviceId) replacePlaybackOutput(epoch, "route")
+                    else if (outputRecovery.exclusive || audioTrack?.shared == false) replacePlaybackOutput(epoch, "sharing")
+                    blockedAt = 0L
+                    if (!active) return
+                }
+                if (held) silence.fill(0, offset)
                 val track = audioTrack ?: return
                 var operationNs = System.nanoTime()
                 val written = track.write(silence, offset, FRAME_SAMPLES - offset)
@@ -740,7 +848,7 @@ class CallAudioEngine {
                         LogManager.addLog("WARN", "CallAudio", "output lost backend=${track.name} result=$written offset=$offset")
                         Thread.sleep(100) // Даём AudioManager доставить подтверждение нового маршрута.
                         if (!active) return
-                        val changed = outputRecovery.route(confirmedDeviceId)
+                        val changed = updateOutputRoute()
                         if (!changed && !outputRecovery.failed()) {
                             reportFailure(callId, "repeated output failure device=$confirmedDeviceId result=$written"); return
                         }
@@ -758,7 +866,7 @@ class CallAudioEngine {
                         reportFailure(callId, "AudioTrack stalled for ${now - blockedAt}ms offset=$offset state=${track.playState}")
                         return
                     }
-                    Thread.sleep(2)
+                    if (track.fast) java.util.concurrent.locks.LockSupport.parkNanos(750_000L) else Thread.sleep(2)
                     continue
                 } else {
                     blockedAt = 0L
@@ -782,7 +890,12 @@ class CallAudioEngine {
                     outputSample = OutputSample(nowUs, generation, CallOutputLatency(
                         ((playFramesWritten - played) * 1000 / SAMPLE_RATE).toInt(),
                         if (outputUs >= 0) (outputUs / 1000).toInt() else -1))
-                    if (anchor != null) NativeLib.callAudioProgress(callId, epoch, anchor.position, anchor.atUs, nowUs, anchor.measured)
+                    if (anchor != null) {
+                        NativeLib.callAudioProgress(callId, epoch, anchor.position, anchor.atUs, nowUs, anchor.measured)
+                        if (!track.fast && device.generation == generation)
+                            reference.publish(device.routeId.toInt(), device.routeType.toInt(),
+                                anchor.atUs + (playFramesWritten - written - anchor.position) * 1000 / 48, silence, offset - written, written)
+                    }
                     progressCallNs += System.nanoTime() - operationNs
                     val mode = if (anchor == null) "unavailable" else if (anchor.measured) "timestamp" else "head-estimate"
                     if (mode != clockMode) {
@@ -833,7 +946,15 @@ class CallAudioEngine {
             if (!active || audioTrack !== track) return
             val policy = playbackBuffer ?: return
             try {
-                val change = policy.sample(SystemClock.elapsedRealtime(), track.underrunCount, playFramesPlayed) ?: return
+                val shortage = track.missing + track.refLost
+                val head = if (shortage == previousShortage) playFramesPlayed else -1L
+                if (head < 0 && shortage != previousShortage) LogManager.addLog("WARN", "call",
+                    "mixer missing=${track.missing} referenceLost=${track.refLost} queue=${track.buffered} burst=${track.burst}")
+                previousShortage = shortage
+                if (track.underrunCount < 0) return
+                val now = SystemClock.elapsedRealtime()
+                routeMemory?.observe(now, track, head)
+                val change = policy.sample(now, track.underrunCount, head) ?: return
                 if (change.frames != track.bufferSizeInFrames) {
                     configurePlaybackBuffer(track, change.reason, change)
                 } else {
@@ -851,7 +972,7 @@ class CallAudioEngine {
     private fun configurePlaybackBuffer(track: CallAudioOutput, reason: String, change: CallPlaybackBuffer.Change? = null) {
         try {
             val previous = track.bufferSizeInFrames
-            val requested = change?.frames ?: if (track.fast) FRAME_SAMPLES else FRAME_SAMPLES * 2
+            val requested = change?.frames ?: if (track.fast) track.burst * (routeMemory?.start ?: path.startPeriods) else FRAME_SAMPLES * 2
             val actual = track.setBufferSizeInFrames(requested)
             check(actual > 0) { "setBufferSizeInFrames($requested)=$actual" }
             val start = if (Build.VERSION.SDK_INT >= 31) track.setStartThresholdInFrames(actual) else actual
@@ -859,7 +980,9 @@ class CallAudioEngine {
             val capacity = track.bufferCapacityInFrames
             val now = SystemClock.elapsedRealtime()
             if (change == null) {
-                playbackBuffer = CallPlaybackBuffer(FRAME_SAMPLES).also { it.reset(now, actual, capacity, track.underrunCount) }
+                playbackBuffer = CallPlaybackBuffer(track.burst, if (track.fast) maxOf(1, path.periods) else 1).also {
+                    it.reset(now, actual, capacity, track.underrunCount)
+                }
             } else {
                 playbackBuffer?.applied(now, change, actual, capacity)
             }
@@ -867,18 +990,9 @@ class CallAudioEngine {
             val level = if (actual == requested && (change == null || change.underruns == 0) &&
                 performance == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) "INFO" else "WARN"
             LogManager.addLog(level, "CallAudio",
-                "playback buffering id=$callId backend=${track.name} reason=$reason requestedFrames=$requested actualFrames=$actual " +
+                "playback buffering id=$callId backend=${track.name} rate=${track.rate} burst=${track.burst} reason=$reason requestedFrames=$requested actualFrames=$actual " +
                     "previousFrames=$previous startFrames=$start capacityFrames=$capacity underruns=${change?.underruns ?: 0} " +
                     "performanceRequested=${AudioTrack.PERFORMANCE_MODE_LOW_LATENCY} performanceActual=$performance pacing=device")
-            if (playReady && (previous != actual || change == null)) {
-                // Очередь сначала принимает новый размер; устаревшая задача не затронет следующий звонок.
-                if (!mainHandler.post {
-                    if (active && audioTrack === track) {
-                        mainHandler.removeCallbacks(aecDelayRunnable)
-                        scheduleAecDelay(1_000)
-                    }
-                }) LogManager.addLog("ERROR", "CallAudio", "buffer AEC callback rejected id=$callId")
-            }
         } catch (e: Exception) {
             playbackBuffer = null
             LogManager.addLog("WARN", "CallAudio",
@@ -886,48 +1000,9 @@ class CallAudioEngine {
         }
     }
 
-    /** AEC включается только на громкой связи (спикерфон). */
+    /** Профиль AEC обновляется в captureLoop после подтверждения устройства. */
     fun syncAecForRoute(route: AudioRoute) {
-        val on = route == AudioRoute.SPEAKER
-        LogManager.addLog("INFO", "CallAudio", "AEC ${if (on) "on" else "off"} (route=$route)")
-        NativeLib.callAudioSetAec(on)
-    }
-
-    private fun scheduleAecDelay(delayMs: Long) {
-        if (!mainHandler.postDelayed(aecDelayRunnable, delayMs)) {
-            LogManager.addLog("ERROR", "CallAudio", "AEC timer rejected id=$callId delayMs=$delayMs")
-        }
-    }
-
-    /** Замер задержки рендер→захват после старта, смены выхода или размера его очереди. */
-    private fun measureAecDelay() {
-        withDeviceLock(recordLock) {
-            if (!active || !captureReady || !playReady) return@withDeviceLock
-            val rec = audioRecord ?: return@withDeviceLock
-            try {
-                val output = outputLatency(callId)
-                val rTs = AudioTimestamp()
-                val recOk = rec.getTimestamp(rTs, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS
-                val inputFrames = if (recOk) callCapturePendingFrames(capFramesRead, rTs.framePosition, rTs.nanoTime, System.nanoTime()) else null
-                if (output.outputMs < 0 || inputFrames == null) {
-                    LogManager.addLog("WARN", "CallAudio", "getTimestamp unavailable; AEC delay = $AEC_DEFAULT_DELAY_FRAMES frames")
-                    NativeLib.callAudioSetAecDelay(AEC_DEFAULT_DELAY_FRAMES)
-                    return@withDeviceLock
-                }
-                // output уже включает HAL и локальную очередь; локальный frame counter нового выхода здесь не используется.
-                val trackLatency = output.outputMs * 48L
-                val recLatency = inputFrames
-                val total = trackLatency + recLatency + AEC_ACOUSTIC_SAMPLES
-                val delayFrames = ((total + FRAME_SAMPLES - 1) / FRAME_SAMPLES).toInt().coerceIn(1, 20)
-                LogManager.addLog("INFO", "CallAudio",
-                    "AEC delay measured: trackLat=$trackLatency recLat=$recLatency total=$total -> $delayFrames frames")
-                NativeLib.callAudioSetAecDelay(delayFrames)
-            } catch (e: Exception) {
-                LogManager.addLog("WARN", "CallAudio", "AEC delay measure failed: ${e.message}")
-                try { NativeLib.callAudioSetAecDelay(AEC_DEFAULT_DELAY_FRAMES) }
-                catch (fallback: Exception) { LogManager.addLog("ERROR", "CallAudio", "AEC fallback failed id=$callId: $fallback") }
-            }
-        }
+        LogManager.addLog("INFO", "aec", "requested route=$route input=${path.input} owner=pending")
     }
 
     private fun applyTrackOutputDevice(dev: AudioDeviceInfo?) {

@@ -19,6 +19,7 @@ struct object_link_target {
 };
 /* 0/-1; необязательный error получает краткую причину. UTF-8 и %XX допустимы только в подписях. */
 int object_link_parse(const char* url, size_t size, struct object_link_target* target, char* error, size_t error_size);
+
 /* Длина URL/-1; out_size включает NUL. Нужные ID берутся из target; NULL-подпись равнозначна пустой. */
 int object_link_build(const struct object_link_target* target, const char* group_label, const char* card_label,
     const char* message_label, char* out, size_t out_size);

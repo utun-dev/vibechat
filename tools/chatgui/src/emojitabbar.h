@@ -12,6 +12,7 @@ public:
 
 protected:
     QSize tabSizeHint(int index) const override; // Размер каждой кнопки категории — 48x32 логических px.
+
     /* Полностью рисует bar по tabRect/tabText/currentIndex: значок, выделение и верхний разделитель.
      * event не используется, базовый paintEvent не вызывается; иконки вкладок эта функция не рисует. */
     void paintEvent(QPaintEvent *event) override;

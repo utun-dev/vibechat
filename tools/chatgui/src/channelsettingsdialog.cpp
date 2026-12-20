@@ -1,6 +1,9 @@
 #include <QCoreApplication>
 #include "channelsettingsdialog.h"
 #include "grouppolicydialog.h"
+#include "chat_style.h"
+#include <QApplication>
+#include <QClipboard>
 #include "avatars/groupavatarmanager.h"
 #include "../db/db_manager.h"
 #include "../transport/gui_bridge.h"
@@ -28,51 +31,69 @@ ChannelSettingsDialog::ChannelSettingsDialog(const QString& channelId, DbManager
     if (!m_validChannel) DEBUG_WARN(DEBUG_CATEGORY_CHAT, "channel settings: invalid channel ID bytes=%d", int(channelId.toUtf8().size()));
     if (db) connect(db, &QObject::destroyed, this, &QDialog::reject);
     setWindowTitle(QCoreApplication::translate("ChatGui", "Group Settings"));
-    setMinimumWidth(340);
+    setMinimumWidth(480);
     setModal(true);
-
+    setStyleSheet(ChatStyle::settingsStyle());
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(20, 16, 20, 16);
-    layout->setSpacing(12);
-
-    auto* titleLabel = new QLabel(QCoreApplication::translate("ChatGui", "Settings for group"), this);
-    titleLabel->setStyleSheet("font-weight: bold; font-size: 14px;");
-    layout->addWidget(titleLabel);
-
-    auto* chIdLabel = new QLabel(channelId, this);
-    chIdLabel->setStyleSheet("color: palette(placeholder-text); font-size: 11px;");
-    chIdLabel->setWordWrap(true);
-    layout->addWidget(chIdLabel);
+    layout->setContentsMargins(24, 20, 24, 18); layout->setSpacing(11);
+    auto* title = new QLabel(windowTitle(), this);
+    title->setStyleSheet("font-weight: 600; font-size: 20px;");
+    layout->addWidget(title);
+    QString name;
+    bool hasKey = false;
+    if (db && db->isOpen()) for (const auto& row : db->getChannels()) if (row.channelId == channelId) {
+        name = row.name; hasKey = row.ed25519_privkey.size() == 32; break;
+    }
+    auto* identity = new QHBoxLayout; identity->setSpacing(16); layout->addLayout(identity);
+    auto* fields = new QVBoxLayout; fields->setSpacing(4);
+    auto* group = new QLabel(this); group->setTextFormat(Qt::PlainText);
+    group->setStyleSheet("font-size: 17px; font-weight: 600;");
+    group->setText(group->fontMetrics().elidedText(name, Qt::ElideRight, 330)); group->setToolTip(name);
+    fields->addWidget(group);
+    auto* copy = new QPushButton(ChatStyle::icon(ChatStyle::Copy, palette().link().color(), 15),
+        QStringLiteral("ID %1…%2").arg(channelId.left(8), channelId.right(4)), this);
+    copy->setObjectName("copyGroupId"); copy->setToolTip(channelId); copy->setEnabled(m_validChannel);
+    copy->setStyleSheet("QPushButton { color: palette(placeholder-text); background: transparent; padding: 2px; border: none; }");
+    copy->setLayoutDirection(Qt::RightToLeft);
+    fields->addWidget(copy, 0, Qt::AlignLeft | Qt::AlignAbsolute);
+    connect(copy, &QPushButton::clicked, this, [this] {
+        QApplication::clipboard()->setText(m_channelId);
+        DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "Group settings: copied channel ID");
+    });
 
     auto* rename = new QPushButton(QCoreApplication::translate("ChatGui", "Group name and clipboard permissions"), this);
     rename->setObjectName("renameGroup");
     rename->setEnabled(m_validChannel && m_db && m_db->isOpen() && gui_bridge_is_uasync_ready());
     connect(rename, &QPushButton::clicked, this, [this] { openGroupRenameDialog(m_channelId, this); });
-    layout->addWidget(rename);
+    rename->setIcon(ChatStyle::icon(ChatStyle::Pen, palette().link().color()));
 
     if (QPointer<GroupAvatarManager> avatars = GroupAvatarManager::instance()) {
-        auto* preview = new QLabel(this); preview->setFixedSize(64, 64); layout->addWidget(preview);
+        auto* preview = new QLabel(this); preview->setFixedSize(72, 72); identity->addWidget(preview);
+        preview->setAlignment(Qt::AlignCenter); preview->setTextFormat(Qt::PlainText);
+        preview->setStyleSheet("border-radius: 20px; background: palette(midlight); color: palette(link); font-size: 24px;");
+        preview->setProperty("initial", name.left(1).toUpper());
         auto* buttons = new QHBoxLayout;
         auto* upload = new QPushButton(QCoreApplication::translate("ChatGui", "Upload group avatar"), this);
         auto* remove = new QPushButton(QCoreApplication::translate("ChatGui", "Remove group avatar"), this);
         upload->setObjectName("uploadGroupAvatar"); remove->setObjectName("removeGroupAvatar");
-        bool hasKey = false;
-        if (db && db->isOpen()) for (const auto& row : db->getChannels())
-            if (row.channelId == channelId) hasKey = row.ed25519_privkey.size() == 32;
         upload->setEnabled(m_validChannel && hasKey); remove->setEnabled(m_validChannel && hasKey);
         connect(avatars, &QObject::destroyed, upload, [upload, remove] { upload->setEnabled(false); remove->setEnabled(false); });
         auto* info = new QLabel(QCoreApplication::translate("ChatGui", "Group avatar: up to 16 KiB. Changes apply immediately and require the group key."), this);
         info->setWordWrap(true); auto* result = new QLabel(this); result->setWordWrap(true); result->setTextFormat(Qt::PlainText);
-        buttons->addWidget(upload); buttons->addWidget(remove); layout->addLayout(buttons); layout->addWidget(info); layout->addWidget(result);
+        ChatStyle::photoActions(upload, remove);
+        buttons->addWidget(upload); buttons->addWidget(remove); buttons->addStretch();
+        fields->addLayout(buttons); info->setProperty("settingsRole", "hint");
+        layout->addWidget(info); layout->addWidget(result);
+        result->hide();
         auto refresh = [avatars, preview, channelId] {
             if (!avatars) return;
             const QImage image = avatars->image(channelId);
-            if (image.isNull()) { preview->setPixmap(QPixmap()); preview->setText(QCoreApplication::translate("ChatGui", "No avatar")); }
-            else preview->setPixmap(QPixmap::fromImage(image).scaled(64, 64, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            if (image.isNull()) { preview->setText(preview->property("initial").toString()); }
+            else preview->setPixmap(ChatStyle::avatarPhoto(image, 72, ChatStyle::AvatarShape::Group));
         };
         connect(avatars, &GroupAvatarManager::changed, this, [channelId, refresh](const QString& channel) { if (channel == channelId) refresh(); });
         connect(avatars, &GroupAvatarManager::status, this, [channelId, result, refresh](const QString& channel, const QString& message) {
-            if (channel == channelId) { result->setText(message); refresh(); }
+            if (channel == channelId) { result->show(); result->setText(message); refresh(); }
         });
         connect(upload, &QPushButton::clicked, this, [this, avatars, channelId] {
             if (!avatars) return;
@@ -90,12 +111,17 @@ ChannelSettingsDialog::ChannelSettingsDialog(const QString& channelId, DbManager
         connect(remove, &QPushButton::clicked, this, [avatars, channelId] { if (avatars) avatars->remove(channelId); }); refresh();
     }
 
-    layout->addSpacing(8);
+    identity->addLayout(fields, 1); identity->setAlignment(fields, Qt::AlignVCenter);
+    auto heading = [this, layout](const QString& text) {
+        auto* label = new QLabel(text.toUpper(), this); label->setProperty("settingsRole", "heading"); layout->addWidget(label);
+    };
+    heading(QCoreApplication::translate("ChatGui", "Management"));
+    auto* management = new QVBoxLayout; management->setSpacing(0); layout->addLayout(management);
 
     auto* invitationPolicy = new QPushButton(QCoreApplication::translate("ChatGui", "Group permissions"), this);
     invitationPolicy->setEnabled(m_validChannel && m_db && m_db->isOpen());
     connect(invitationPolicy, &QPushButton::clicked, this, [this] { openGroupPolicyDialog(m_channelId, this); });
-    layout->addWidget(invitationPolicy);
+    invitationPolicy->setIcon(ChatStyle::icon(ChatStyle::Shield, palette().link().color()));
 
     auto* invite = new QPushButton(QCoreApplication::translate("ChatGui", "Invite by node link"), this);
     invite->setObjectName("inviteByNodeLink"); invite->setAutoDefault(false);
@@ -108,29 +134,39 @@ ChannelSettingsDialog::ChannelSettingsDialog(const QString& channelId, DbManager
         DEBUG_INFO(DEBUG_CATEGORY_CHAT, "channel settings: invite by node link channel=%s", qPrintable(m_channelId));
         emit inviteByLinkRequested(m_channelId);
     });
-    layout->addWidget(invite);
+    invite->setIcon(ChatStyle::icon(ChatStyle::Invite, palette().link().color()));
+    for (auto* button : {rename, invitationPolicy, invite}) {
+        button->setProperty("settingsRole", "navigate");
+        auto* row = new QHBoxLayout(button); row->setContentsMargins(0, 0, 2, 0);
+        ChatStyle::addChevron(button, row);
+        management->addWidget(button);
+    }
+    heading(QCoreApplication::translate("ChatGui", "On this device"));
 
-    m_autoPlayVoice = new QCheckBox(QCoreApplication::translate("ChatGui", "Auto-play voice messages on receive"), this);
+    m_autoPlayVoice = new ChatStyle::Switch(QCoreApplication::translate("ChatGui", "Auto-play voice messages on receive"), this);
     m_autoPlayVoice->setToolTip(QCoreApplication::translate("ChatGui",
         "Voice messages will play automatically when received. Multiple messages queue up and play "
         "sequentially without interrupting current playback."));
-    layout->addWidget(m_autoPlayVoice);
 
-    m_soundOnMessage = new QCheckBox(QCoreApplication::translate("ChatGui", "Play sound on incoming message"), this);
+
+    m_soundOnMessage = new ChatStyle::Switch(QCoreApplication::translate("ChatGui", "Play sound on incoming message"), this);
     m_soundOnMessage->setChecked(true);
     m_soundOnMessage->setToolTip(QCoreApplication::translate("ChatGui", "Play a notification sound when a message arrives in this group."));
-    layout->addWidget(m_soundOnMessage);
+    layout->addWidget(m_soundOnMessage); layout->addWidget(m_autoPlayVoice);
     m_status = new QLabel(this); m_status->setObjectName("channelSettingsStatus");
     m_status->setTextFormat(Qt::PlainText); m_status->setWordWrap(true); layout->addWidget(m_status);
 
     layout->addStretch();
 
+    auto* separator = new QFrame(this); separator->setFixedHeight(1);
+    separator->setStyleSheet("background: palette(mid);"); layout->addWidget(separator);
     auto* btnLayout = new QHBoxLayout();
     btnLayout->setSpacing(8);
-    auto* deleteBtn = new QPushButton(QCoreApplication::translate("ChatGui", "Delete group"), this);
+    auto* deleteBtn = new QPushButton(ChatStyle::icon(ChatStyle::Trash, palette().brightText().color(), 16),
+        QCoreApplication::translate("ChatGui", "Delete from device"), this);
     deleteBtn->setObjectName("deleteChannel");
     deleteBtn->setAutoDefault(false);
-    deleteBtn->setStyleSheet("QPushButton { color: palette(bright-text); padding: 6px 12px; }");
+    deleteBtn->setProperty("danger", true);
     deleteBtn->setEnabled(m_validChannel && m_db && m_db->isOpen() && gui_bridge_is_uasync_ready());
     connect(deleteBtn, &QPushButton::clicked, this, &ChannelSettingsDialog::onDelete);
     btnLayout->addWidget(deleteBtn);
@@ -138,10 +174,7 @@ ChannelSettingsDialog::ChannelSettingsDialog(const QString& channelId, DbManager
 
     auto* cancelBtn = new QPushButton(QCoreApplication::translate("ChatGui", "Cancel"), this);
     cancelBtn->setMinimumWidth(90);
-    cancelBtn->setStyleSheet(
-        "QPushButton { border: 1px solid palette(mid); border-radius: 4px;"
-        " padding: 6px 16px; font-size: 13px; background: palette(button); }"
-        "QPushButton:hover { background: palette(light); }");
+    cancelBtn->setFlat(true);
     connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
     btnLayout->addWidget(cancelBtn);
 
@@ -149,11 +182,7 @@ ChannelSettingsDialog::ChannelSettingsDialog(const QString& channelId, DbManager
     saveBtn->setEnabled(m_validChannel && m_db && m_db->isOpen());
     saveBtn->setMinimumWidth(90);
     saveBtn->setDefault(true);
-    saveBtn->setStyleSheet(
-        "QPushButton { border: none; border-radius: 4px;"
-        " padding: 6px 16px; font-size: 13px; font-weight: bold;"
-        " background: palette(highlight); color: palette(highlighted-text); }"
-        "QPushButton:hover { background: #194e83; }");
+    saveBtn->setProperty("primary", true);
     connect(saveBtn, &QPushButton::clicked, this, &ChannelSettingsDialog::onSave);
     btnLayout->addWidget(saveBtn);
 

@@ -10,7 +10,9 @@
 #include "secure_channel.h"
 #include "etcp_padding.h"
 #include "etcp_tx.h"
+#include "etcp_rs.h"
 #include "../lib/ll_queue.h"
+#include "../lib/u_async.h"
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -39,6 +41,17 @@ uint16_t get_current_timestamp(void);
 #define ETCP_SECTION_MEAS_RESP  0x08  // Measurement response (burst result)
 #define ETCP_SECTION_FILLER     0x09  // Filler/dummy data (discarded by receiver)
 #define ETCP_SECTION_ACK_REQUEST 0x0a // запрос актуальной логической границы, без DATA/BBR sample
+#define ETCP_SECTION_GAP        0x0b // Запрос отсутствующих физических номеров на том же линке.
+#define ETCP_SECTION_LOSS_REPORT 0x0c // Замеры потерь DATA приёмником этого линка, за ACK.
+#define ETCP_SECTION_RS_BLOCK    0x0d // Конечная секция защищённого DATA или проверочного символа.
+#define ETCP_SECTION_ACK_REPEAT  0x0e // Положительные ACK физических номеров, без времени для BBR.
+#define ETCP_SECTION_RS_REPORT   0x0f // Запросы и фактические итоги полностью отправленных RS-блоков.
+#define ETCP_SECTION_FORWARD_REF 0x10 // Базовый RTT для приёмника UDP, u32 LE, только периодически.
+#define ETCP_SECTION_PATH_CHECK 0x11 // Запрос доступности направления UDP, ненулевой номер u64 LE.
+#define ETCP_SECTION_PATH_ECHO  0x12 // Ответ по тому же линку с номером запроса.
+#define ETCP_PATH_SECTION_SIZE 9
+#define ETCP_FORWARD_REF_SIZE 5
+#define ETCP_FORWARD_REF_RTT_BITS 21 // Остальные 11 бит — номер переустановки базы после осушения.
 
 // Burst measurement constants
 #define BURST_PACKET_COUNT      12   // число пакетов в burst
@@ -69,7 +82,6 @@ uint16_t get_current_timestamp(void);
 #define ETCP_LINK_HISTORY_BYTES 32 // по одному биту для локального слота линка 0..255
 #define ETCP_ACK_DELAY_US 2000 // обычный ACK-only: срок от старейшей записи; piggyback и срочный ответ не ждут
 
-#define MAX_INFLIGHT_SIZE 16384 // максимальное число элементов в inflight приёмной очереди (для предотвращения атак)
 #define ETCP_ACK_GAP_MAX_PACKETS 8192 // предел кумулятивного ACK за приём: 8192 × PACKET_DATA_SIZE(2048) = 16 MB (защита от DoS)
 #define ASM_BUF_MAX_SIZE (64 * 1024) // максимальный размер буфера сборки фрагментов
 
@@ -105,8 +117,12 @@ struct ETCP_FRAGMENT {// выделяется из пула etcp->rx_pool
 struct ACK_PACKET {
     struct ll_entry ll;
     uint64_t attempt_id;           // Внутренний индекс (seq<<16)|номер; по сети передаётся только номер u16
+    uint8_t recovered;             // ACK логической доставки через RS без подтверждения физического прихода.
+    uint8_t group;                 // Сколько записей достаточно для отправки, когда эта запись в голове. 0 — без порога.
+    uint16_t hold_us;              // Срок от received_at_us. Фиксируется при постановке, новые DATA его не сдвигают.
     uint32_t seq;                  // Логический фрагмент
     uint64_t received_at_us;       // Время обработки DATA ядром после transport/crypto; начало задержки ACK, не чтение сокета.
+    uint64_t link_serial;          // Номер принятого оригинала, 0 для RS ACK или ACK без истории.
 };
 
 #define ETCP_TX_STATE_DATA_WAIT 1
@@ -129,6 +145,12 @@ struct ETCP_CONN {
 
     // Links (channels) - linked list
     struct ETCP_LINK* links;
+    uint64_t stream_queued_bytes; // Готовые DATA перед входом ETCP к этому соседу. Только спрос, не inflight и не расход полосы.
+    struct etcp_rs_limits rs_stream_limits; // TX к соседу. 0/0 — High Speed, иначе Low Latency с общими пределами RS.
+    struct etcp_rs_budget rs_budget; // Временный локальный предел для всех путей, отдельно от настроек эфира.
+    struct etcp_rs_traffic rs_traffic; // Фактические первые отправки, повторы и parity за время жизни соединения.
+    uint64_t rs_next_block_us; // Когда общий бюджет снова позволит начать защиту блока.
+    uint32_t rs_policy_revision; // Worker не применяет профиль, рассчитанный по старому пределу.
     struct ETCP_LINK* last_rr_link; // последняя принятая DATA-отправка; пробный выбор/ACK курсор не меняет
     uint8_t last_assigned_link_id;   // последний выданный link_id (для циклического перебора)
     
@@ -161,6 +183,7 @@ struct ETCP_CONN {
     struct ll_queue*        input_wait_ack;    // очередь ожидающих подтверждение (inflight_pool -> struct INFLIGHT_PACKET)
 
     struct ll_queue*        recv_q;            // очередь на сборку фрагментированных пакетов(rx_pool -> struct ETCP_FRAGMENT) + index [+0 SEQ]
+    struct uasync_work      rx_assembly;       // Продолжение выдачи непрерывной серии; reset/close отменяют работу.
 
     void (*link_ready_for_send_fn)(struct ETCP_CONN*);// функцию которую должен вызвать драйвер линка при готовности линка принимать данные
     void* tx_token;                // единственный call_soon либо retry-таймер после OOM
@@ -168,12 +191,17 @@ struct ETCP_CONN {
     uint8_t tx_running;             // объединяет пробуждения внутри прохода, запрещает рекурсивную отправку
 
     struct ll_queue* output_queue; // Assembled outgoing packets (storage: ETCP_FRAGMENT / rx_pool)
-    struct ll_queue* transit_queues;   // ожидающий транзит, ключ (group_id:8, src_node_id:8, dst_node_id:8)
+    struct ll_queue* transit_queues;   // Создаётся роутером при ожидании, ключ (group_id, src_ed, dst_ed).
+    uint64_t router_sample_us, router_sample_bytes; // Пассивный срез расхода выхода для START роутера.
+    uint64_t router_used_Bps;         // Фактический расход между срезами, без оценки BBR.
+    unsigned router_prepared;          // Число DATA в подготовке SVC_ROUTE до передачи в ETCP.
     struct ll_queue* send_input_q;     // единая входная очередь отправки (normalizer->input или tx_queue)
 
 
     // IDs and state
     uint32_t next_tx_id;           // Следующий seq, 1..UINT32_MAX; перед повторным использованием нужна новая эпоха
+    uint64_t next_path_check;      // Номера проверок не переиспользуем при смене линка или сбросе сессии.
+    uint32_t tx_link_generation;   // Последнее выданное поколение физических номеров в паре эпох ETCP.
     uint32_t active_attempts;      // Все физические записи, включая резерв send; максимум 2*MAX_INFLIGHT_SIZE
     uint32_t last_rx_id;           // Last received ID
     uint32_t last_delivered_id;    // Last delivered to output_queue
@@ -183,9 +211,9 @@ struct ETCP_CONN {
     // Metrics (RTT, jitter, etc.)
     // uint16_t retrans_delay;       // Not used
     uint16_t rtt_last;            // Минимум измеренных рабочих links, 0.1мс; 0 — неизвестен
-    uint16_t tt_last;// transmission time (время пакета до меня)
+    uint16_t rel_tt_last;          // Среднее relTT по TIMESTAMP всех линков, шаг 0,1 мс.
 //    uint16_t rxt_last;// recv relative time (бустро регаирует на изменение задержки rx и медленно на изменение задержки tx)
-    uint16_t rtt_avg_10;           // Максимальный RTT среди links, в 0.1мс; имя историческое
+    uint16_t max_link_rtt_tb;           // Максимум TIMESTAMP RTT всех линков при последнем замере, шаг 0,1 мс.
     uint16_t jitter;               // Среднее по links от link->jitter/32768, в 0.1мс (удвоенный EWMA |ΔRTT|)
     uint32_t bytes_sent_total;
     // uint32_t bytes_received_total;  // Not used
@@ -197,19 +225,39 @@ struct ETCP_CONN {
     uint64_t diagnostic_acked_bytes;    // Уникальные логические DATA-байты, подтверждённые пиром
     uint64_t diagnostic_wire_tx_bytes; // ETCP-кадры, принятые драйверами: включая ACK/повторы, без обрамления носителя
     uint64_t diagnostic_wire_rx_bytes; // ETCP-кадры от драйверов, до декодирования; без обрамления носителя
+    uint64_t diagnostic_rx_repaired, diagnostic_rx_unrepaired; // DATA-потери всех линков, включая уже удалённые.
     uint64_t diagnostic_id;            // Постоянный случайный ID объекта; reset_id может меняться
     uint64_t diagnostic_next_link_id;  // Поколения линков этого объекта, не переиспользуются при освобождении local_link_id
+    uint64_t next_path_generation;    // Монотонные поколения линков, в том числе TCP-реконнектов.
+    uint64_t next_init_seq;           // Номер последнего начатого INIT. Уникален среди всех линков соединения.
+    uint64_t retired_peer_epoch;      // Эпоха, к которой относится таблица закрытых линков.
+    uint64_t *retired_peer_paths;     // Наибольшее закрытое поколение по ID пира, 256 элементов, выделяется по необходимости.
+    struct uasync_work peer_path_close_work; // Закрытие по LINK_CLOSE вне разбора входного DATA.
+    void *peer_path_close_timer;       // Проверка ухода DATA, не помещающегося на новый линк.
     uint64_t diagnostic_ack_us;         // Последний реальный логический ACK; 0 — нет измерения текущей сессии
     uint64_t diagnostic_retries;        // Повторные DATA, действительно принятые транспортом
     uint64_t diagnostic_rtos;           // Физические DATA-попытки, снятые по RTO
+    uint64_t diagnostic_rto_acked;      // Из них логический DATA уже подтверждён до таймера.
+    uint64_t diagnostic_rto_acked_bytes; // DATA-байты таких попыток.
+    uint64_t diagnostic_fast_losses;    // Физические DATA-попытки, снятые по GAP
+    uint64_t diagnostic_attempt_acks;   // Физические DATA-попытки, завершённые по ACK
+    uint64_t diagnostic_ack_repeat_acks, diagnostic_ack_repeat_acked_bytes; // Точные физические ACK, восстановленные повторами.
+    uint64_t diagnostic_ack_repeat_sections, diagnostic_ack_repeat_wire_bytes; // Секции, принятые UDP-транспортом, вместе с заголовком.
+    uint64_t diagnostic_peer_window_blocks; // Входы в ожидание освобождения окна пира.
+    uint64_t diagnostic_rx_window_drops; // DATA впереди верхней границы окна сборки.
+    uint32_t diagnostic_rx_span_peak;   // Наибольшее расстояние принятого DATA от собранной границы.
+    // Наблюдатель RTO для стенда. Вызывается в uasync; не должен менять транспорт или входить в него повторно.
+    void (*diagnostic_on_rto)(struct ETCP_CONN*, uint32_t seq, uint16_t attempt, int logical_acked);
+    // После применения лимитов. Наблюдатель стенда в uasync, указатели действуют только до возврата. Повторный вход запрещён.
+    void (*diagnostic_on_bbr_event)(const struct ETCP_LINK*, uint64_t event_id, const struct bbr_diag_event*);
     uint64_t tx_report_us;              // Начало окна секундной диагностики отправителя
     uint64_t tx_report_acked;           // Снимок diagnostic_acked_bytes на начало окна
 //    uint32_t bytes_sent_norx;      // сколько отправили байт без единого ответного пакета (для детекции запроса реконнекта)
 
     // Window and inflight management
     uint32_t unacked_bytes;        // логические DATA-байты input_send_q + input_wait_ack; не физический flight копий
-    uint32_t max_inflight;         // Max inflight cap from config (bbr_max_cwnd)
-    uint32_t optimal_inflight;     // сумма индивидуальных окон; общий бюджет подгрузки новых DATA с учётом unacked_bytes
+    uint32_t max_inflight;         // Потолок окна каждого линка из bbr_max_cwnd, байты DATA.
+    uint32_t optimal_inflight;     // Сумма допусков линков с насыщением. Общий бюджет включает unacked_bytes.
 
     // Timers
     void* ack_resp_timer;          // один таймер ближайшего срока ACK всех линков/логической границы
@@ -296,13 +344,16 @@ int etcp_conn_schedule_down_close(struct ETCP_CONN* conn);
  * После state==2 допустим только DELETE; ref_count задерживает освобождение памяти.
  */
 void etcp_connection_close(struct ETCP_CONN* etcp);
+
 /* Индексировать уже созданный conn по полному X25519 до уведомления о линках.
  * Переиспользует запись реестра без аллокаций и callbacks; 0 — успех, -1 — ошибка/дубликат.
  * При ошибке вызывающий закрывает conn. Не переводит транспорт в READY. */
 int etcp_conn_index_peer(struct ETCP_CONN* conn);
+
 /* Настроить 32-байтный X25519-ключ пира пустого conn до добавления линков; 0/-1.
  * Получает node_id из ключа, не публикует UP и не запускает I/O. Отказ не меняет conn. */
 int etcp_connection_set_peer(struct ETCP_CONN* conn, const uint8_t* public_key);
+
 /* Перевести pending в ready и уведомить INIT/UP; при ошибке индекса закрыть conn. */
 void etcp_conn_queue_set_ready(struct ETCP_CONN* conn);
 
@@ -335,14 +386,17 @@ void etcp_links_reset(struct ETCP_CONN* etcp);
 
 /* Локальный reset: эквивалент fatal_reinit(); etcp — соединение, reason — причина для лога. Возврата нет. */
 void etcp_conn_reinit(struct ETCP_CONN* etcp, const char* reason);
+
 /* Сбросить поток etcp с заданной локальной эпохой reset_id; reason — причина для лога. Возврата нет.
  * Не генерирует эпоху и не запускает подтверждение. При подтверждённой смене эпохи пира передают текущий etcp->reset_id. */
 void etcp_conn_reinit_id(struct ETCP_CONN* etcp, const char* reason, uint64_t reset_id);
+
 /* Сгенерировать новую локальную эпоху, сбросить поток etcp и запустить подтверждение сессии.
  * reason — причина для лога; DATA ждёт подтверждения, физические линки сохраняются. Возврата нет.
  * Старые DATA, в том числе ACKed транспортом, не воспроизводятся. После согласования владельцы получают REINIT
  * и завершают/повторяют свои операции. При невозможности согласования (RNG/таймер/таймаут) соединение закрывается. */
 void etcp_conn_fatal_reinit(struct ETCP_CONN* etcp, const char* reason);
+
 /* Учесть эпоху peer_reset_id из handshake соединения conn: первую сохранить, смену предложить для challenge.
  * Нулевая и прежняя эпохи игнорируются. Сброс при смене выполняется после CONFIRM, своя эпоха сохраняется. Возврата нет. */
 void etcp_conn_apply_peer_reset_id(struct ETCP_CONN* conn, uint64_t peer_reset_id);

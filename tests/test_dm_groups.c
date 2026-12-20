@@ -138,7 +138,7 @@ static void group_file(const char* conv, const char* root) {
     snprintf(cipher, sizeof(cipher), "%s/0/dm_media/07000000000000000000000000000000.cipher", root);
     FILE* plain = fopen(path, "wb+"); FILE* encrypted = fopen(cipher, "wb"); assert(plain && encrypted);
     assert(fwrite("payload", 1, 7, plain) == 7); rewind(plain); uint64_t size;
-    assert(!media_encrypt_stream(key, nodes[0]->my_ed25519_pubkey, data, plain, encrypted, &size, data + 24));
+    assert(!media_encrypt_stream(key, nodes[0]->my_ed25519_pubkey, data, plain, encrypted, &size, data + 24, NULL, 0));
     assert(!fclose(plain) && !fclose(encrypted)); memcpy(data + 16, &size, 8);
     struct attachment_info info = {.kind = ATTACHMENT_FILE}; snprintf(info.name, sizeof(info.name), "group.bin");
     int n = attachment_encode(&info, data + DM_MEDIA_DESC_SIZE + DM_MEDIA_KEYS_HEADER_SIZE, ATTACHMENT_WIRE_MAX); assert(n > 0);

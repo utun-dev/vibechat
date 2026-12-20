@@ -5,7 +5,7 @@ Android-версия чатгуи: P2P чат на общем ядре ETCP/STCP
 NCD, группы/BGP и маршрутизатор. Исключения перечислены в CMake (например, `utun.c`);
 голосовой стек собирается отдельно через `src/call/voice_sources.cmake`.
 
-`instance_lite` создаёт ядро и вызывает `utun_core_start()` + `chat_service_start()` в отдельном uasync-потоке.
+`instance_lite` создаёт ядро и вызывает `utun_core_start()` и `chat_service_start_async()` в отдельном uasync-потоке.
 UTUN-сервис по умолчанию не запускается; `[gui] utun_enabled=yes` включает его явно.
 ConfigProvider хранит этот флаг как `gui.utun_enabled` (0 по умолчанию).
 При stop ядро освобождает чат и общие ресурсы; SQLite хранится в `db_path/chats.db`.
@@ -148,14 +148,24 @@ bash tools/chatgui-android/prepare_build.sh --sdk ~/Android/Sdk --jobs 4
 
 ## Сборка
 
+Запрос `fw` означает запустить `bash tools/chatgui-android/build.sh` из корня репозитория.
+Скрипт инкрементально соберёт Debug APK и обновит все подключённые готовые устройства.
+Gradle и CMake проверяют изменения исходников, ресурсов и зависимостей при каждом запуске.
+Флаг `--full` запускает `:app:clean` перед сборкой выбранного APK. Очистка удаляет результаты
+обоих вариантов приложения (Debug и Release), включая готовые APK. Подготовленные внешние
+библиотеки проверяются как обычно. Тестовые модули и audio-probe сохраняют свои результаты.
+
 ```
-./build.sh              # clean + сборка + установка на все подключённые устройства
+./build.sh               # инкрементальная сборка и установка на все подключённые устройства
 ./build.sh noinstall     # только сборка, без прошивки
-./build.sh <SN>          # clean + сборка + прошивка на конкретный девайс
+./build.sh <SN>          # сборка и установка на конкретное устройство
+./build.sh --full        # полная пересборка и установка
+./build.sh --full noinstall # полная пересборка без установки
 ./create_signing_key.sh  # однократно создать ключ релизной подписи
-./build.sh --release noinstall # clean + сборка подписанного релизного APK
-./build_release.sh      # clean + подписанный релиз + установка на все подключённые устройства
-./build_release.sh <SN> # то же, установка на конкретный девайс
+./build.sh --release noinstall # инкрементальная сборка подписанного релизного APK
+./build.sh --release --full noinstall # полная пересборка подписанного релизного APK
+./build_release.sh       # подписанный релиз и установка на все подключённые устройства
+./build_release.sh <SN>  # то же для конкретного устройства, также принимает --full
 ./publish_release.sh    # публикация готового APK через FTPS и обновление APK-ссылки в html/index.html
 ```
 
@@ -194,7 +204,7 @@ export ANDROID_HOME=/home/user/Android/Sdk
 
 Каталог `headless/` содержит отдельный каркас управления: его `main` не запускает
 `instance_lite` и полноценный чат. Для сетевых сценариев использовать основной
-`src/utun` с `[chatserver] headless_control_bind` и `tools/chatcli` (см. корневой `AGENTS.md`).
+`src/utun` с `[chatserver] headless_control_bind` и [Headless Chat CLI](../AGENTS.md#headless-chat-cli).
 Команды сборки каркаса; требуется заранее собранный `lib/libopus/libopus_internal.a`:
 
 ```bash
@@ -279,17 +289,11 @@ VAD и измеритель имеют отдельное основание з�
 
 ## Логирование через logreceiver (только Android)
 
-Debug-сообщения с телефона дублируются через UDP на приёмник `tools/logreceiver/`.
+Debug-сообщения с телефона дублируются через UDP на [logreceiver](../logreceiver/AGENTS.md).
 Отправка по умолчанию выключена. Галочка «Отправлять логи по сети (logreceiver)» в настройках отладки
 сразу включает/выключает передачу; IP и порт сохраняются при выключении и сами по себе её не включают.
 
-Запуск (всегда через скрипт, до старта utun):
-```bash
-tools/logreceiver/logreceiver_restart.sh
-```
-Скрипт ротирует логи (история 10 запусков: `.log` → `.log.1` → … → `.log.10`),
-убивает старый демон и запускает новый на `0.0.0.0:9999`, вывод в `logreceiver_output.log`.
-При каждом запуске логи фиксируются в истории и начинается свежий лог.
+Запускайте приёмник его скриптом перезапуска до старта ядра на телефоне.
 
 В INI-конфиге Android секция появляется только при включённой отправке и корректном IPv4/порте
 (генерируется `ConfigProvider.buildConfigText`):
@@ -302,23 +306,30 @@ port=9999
 ## Ключевые файлы для доработок
 
 ### C-слой
+
 - `libutun_lite/instance_lite.h/c` — Жизненный цикл uTun для Android: запуск/остановка C-ядра в отдельном потоке, перезапуск при смене конфига, генерация и обновление X25519-ключей, health-check
-- `jni_bridge/android_jni_bridge.h/c` — JNI-прослойка Kotlin↔C: все операции из UI (отправка сообщений, вход в каналы, голосовые, статус, настройки) и обратные вызовы (логи, события). Здесь же — JNI-функции, компилируемые только для Android
+- `jni_bridge/android_jni_bridge.h/c` — Общие JNI-команды и callbacks Kotlin ↔ C, события и логи ядра, передача PCM и настроек Speex NS для звонка, рации и записи
+- `jni_bridge/android_call_output_jni.c` — Вывод PCM звонка через AAudio с тактированием и снимками позиции устройства
+- `jni_bridge/android_call_video_jni.c` — JNI видеозвонка, включая capabilities, согласование формата, обмен кадрами с `call_video_port`, playout и поворот YUV
+- `jni_bridge/android_stream_jni.c` — JNI трансляций, включая API издателя и зрителей, Opus/SoundTouch, готовый PCM и часы воспроизведения
 - `../../src/chat/invite_link.c/h` — Общий C-код формата invite-ссылок; Android разбирает ссылки в `data/InviteLink.kt`.
 - `libutun_lite/utun_config_api.h/c` — Поставщик конфигурации из Kotlin в C-ядро через callback-интерфейс (get_string, get_int64, get_int)
-- `libutun_lite/voice_recorder.h/c` — Накопление PCM 48 kHz mono с компрессором; stop передаёт запись в общий attachment_send для фонового кодирования и публикации в канал/PM
-- `src/call/call_audio.h/c` (+ `voice_jitter.cpp`, `call_tones.c`, SoundTouch) — единый голосовой стек звонка (`libutun_voice`), собирается через `src/call/voice_sources.cmake`; Opus encode (PCM→peer) и decode + адаптивный джиттер-буфер + time-stretch (PCM отдаётся через `nativeCallAudioPull`). Аудио I/O в Kotlin (AudioRecord/AudioTrack)
-- `libutun_lite/attachment_sender.h/c` — Отправка файлов в канал: копирование в media-директорию и регистрация через chat_core (media_index → db_sync)
+- `libutun_lite/voice_recorder.h/c` — Накопление PCM 48 kHz mono с Speex NS и компрессором. Stop передаёт запись в общий `attachment_send` для фонового кодирования и публикации в канал/PM
+- `../../src/call/call_audio.h/c` — Общий голосовой стек звонка (`libutun_voice`) с Opus, адаптивным джиттер-буфером и time-stretch. Собирается через `../../src/call/voice_sources.cmake`
+- `libutun_lite/attachment_sender.h/c` — Передача временного файла из Android picker в общую задачу `attachment_send`
 - `libutun_lite/photo_sender.h/c` — JPEG/PNG в канал/PM через attachment_send; MIME и размеры с EXIF проверяет Android
 - `libutun_lite/video_sender.h/c` — Отправка подготовленного MP4 в канал/PM через attachment_send; задача владеет временным cache-файлом
 - `libutun_lite/standby.h/c` — ACTIVE/SLEEP интервалы фонового режима, callbacks смены фазы и отменяемые wait handles
+  Проверки duty-cycle и жизненного цикла — [test_standby.c](libutun_lite/tests/test_standby.c).
+- `libutun_lite/stream_bridge.c/h` — Мост к общим издателю и зрителям трансляции, идентификаторы сессий, готовые блоки видео/Opus и ограниченные батчи треков
 - `jni_bridge/android_udp_log.h/c` — Потокобезопасный буфер логов; timer flush привязан к текущему uasync и снимается при restart
+- `libutun_lite/CMakeLists.txt` и `app/src/main/cpp/CMakeLists.txt` — Сборка native-библиотеки и зависимостей, NDK-сборка `libutun.so` с JNI
 - `libutun_lite/utun_sources.cmake` — Общий список источников: `lib/*.c` и рекурсивный `src/*.c` подхватываются автоматически;
   файлы самой обёртки перечислены в `_cfg_src`, исключения — через `list(FILTER/REMOVE_ITEM)`
 
 ### Kotlin-слой
 - `data/NativeLib.kt` — Kotlin-обёртка над C-библиотекой: все вызовы из Kotlin транслируются в JNI-функции
-- `data/CallAudioEngine.kt` — Аудио-движок звонка: AudioRecord/AudioTrack, audio-focus, потоки захвата (feed) / воспроизведения (pull из C-стека)
+- `data/CallAudioEngine.kt` — Аудиодвижок звонка, audio focus и потоки захвата/воспроизведения. Ввод через AudioRecord, вывод через AAudio для поддерживаемого встроенного динамика или AudioTrack
 - `data/RadioAudioEngine.kt` — Аудио-движок рации: AudioRecord/AudioTrack, feed/pull native-стека и управление capture/PTT
 - `data/RadioPttHolds.kt` — Отдельные владельцы ручного PTT: кнопка, overlay и volume-клавиши; отпускание одного не снимает остальные
 - `data/RadioOverlayService.kt` — Плавающее окно PTT поверх других приложений

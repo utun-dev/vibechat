@@ -4,6 +4,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CallVideoOrientationTest {
+    @Test fun cameraIconsStayUprightRelativeToLockedDisplay() {
+        for (display in listOf(0, 90, 180, 270)) for (device in listOf(0, 90, 180, 270)) {
+            val rotation = captureIconRotation(device, display, 0f)
+            assertEquals(0, (rotation.toInt() + device + display) % 360)
+            assertTrue(rotation in -180f..180f)
+        }
+        assertEquals(-90f, captureIconRotation(90, 0, 0f))
+        assertEquals(90f, captureIconRotation(270, 0, 0f))
+        assertEquals(0f, captureIconRotation(270, 90, 0f))
+    }
+
+    @Test fun cameraAnimationUsesShortestArcAcrossZeroAndDuringAnotherTurn() {
+        var angle = 0f
+        for (sensor in listOf(270, 180, 90, 0, 270)) {
+            val next = captureIconRotation(sensor, 0, angle)
+            assertEquals(angle + 90f, next)
+            angle = next
+        }
+        assertEquals(360f, captureIconRotation(0, 0, 322.5f))
+        assertEquals(-90f, captureIconRotation(90, 0, -22.5f))
+    }
+
     @Test fun sensorAnglesUseOppositeDirectionToDisplayAngles() {
         for (sensor in listOf(0, 90, 180, 270)) for (angle in listOf(0, 90, 180, 270)) {
             val orientation = CallVideoOrientation()

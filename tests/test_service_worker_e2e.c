@@ -23,6 +23,7 @@
 #include "radio/radio.h"
 #include "stream/stream.h"
 #include "routing_layer/topo_group.h"
+#include "routing_layer/topo_group_connect.h"
 #include "routing_layer/topo_node_sqlite.h"
 #include "transport_layer/etcp.h"
 #include "transport_layer/etcp_api.h"
@@ -1004,11 +1005,32 @@ static void check_pending_proof(struct node* witness, struct node* guest) {
     wait_flag(&witness->chat, "witness restarted with pending proof");
     wait_journal_head(0, &proof.journal, expected);
     assert(!group_policy_member_access(witness->inst, leave_channel, guest->inst->node_id, 0));
+    /* После stop у группы новая сессия. Для доставки нужен допущенный наблюдатель. */
+    struct TOPO_GROUP* group = topo_groups_find_channel(witness->inst->topo_groups, leave_channel);
+    struct TOPO_PEER_REQUEST* request = NULL;
+    uint64_t deadline = get_time_us() + 10000000;
+    while (topo_group_peer_phase(request) != TOPO_PEER_READY && get_time_us() < deadline) {
+        /* После разрыва старый запрос может быть отвязан от peer навсегда. Сохраняем общий срок и backoff группы. */
+        if (request && topo_group_peer_phase(request) == TOPO_PEER_FAILED) {
+            DEBUG_WARN(DEBUG_CATEGORY_GROUP, "proof observer disconnected after restart, reopening peer=%016llx",
+                       (unsigned long long)observer->inst->node_id);
+            topo_group_peer_close(request);
+            request = NULL;
+        }
+        if (!request && !topo_group_connect_defer_join(group, observer->inst->my_keys.public_key))
+            assert(!topo_group_peer_open_ed(group, observer->inst->my_ed25519_pubkey, &request));
+        uasync_poll(ua, 10);
+    }
+    if (topo_group_peer_phase(request) != TOPO_PEER_READY) DEBUG_ERROR(DEBUG_CATEGORY_GROUP,
+        "proof observer connection timeout channel=%s observer=%016llx phase=%d", leave_channel,
+        (unsigned long long)observer->inst->node_id, topo_group_peer_phase(request));
+    assert(topo_group_peer_phase(request) == TOPO_PEER_READY);
     wait_journal_head(2, &proof.journal, expected);
     proof.journal.done = 0;
     db_async_submit(observer->inst->db_worker, "E2E verify published proof", DB_ASYNC_READ, verify_published_proof, &proof, journal_checked);
     wait_flag(&proof.journal.done, "observer accepted signed proof");
     assert(!group_policy_member_access(observer->inst, leave_channel, guest->inst->node_id, 0));
+    topo_group_peer_close(request);
     editor_join(witness, guest, 509, &time_proof_join_rejected);
     wait_journal_head(0, &proof.journal, expected);
     DEBUG_INFO(DEBUG_CATEGORY_GROUP, "[PASS] time proof published after restart, verified by another peer and refused fresh JOIN");
@@ -1218,6 +1240,9 @@ static void check_own_recovery(void) {
         restart_recovery_target(target);
         struct TOPO_PEER_REQUEST* peer = connect_recovery_target(target, source);
         wait_flag(&own_review_received, "own tail fetched on READY");
+        until = get_time_us() + 10000000;
+        while (!db_sync_own_checked(target->inst, leave_channel) && get_time_us() < until) uasync_poll(ua, 2);
+        assert(db_sync_own_checked(target->inst, leave_channel));
         topo_group_peer_close(peer);
         if (f.attempt == 1) {
             uint8_t text[] = "must wait for own review";

@@ -484,10 +484,10 @@ private slots:
     }
     void invalidArguments() {
         CommandCore core; QVERIFY(core.ua); core.attach(); const size_t before = u_get_allocated_count();
-        char channel[64]; memset(channel, '1', sizeof(channel));
+        const QByteArray channel(sizeof(call_start_arg::ch_id), '1');
         const uint8_t peer[32] = {1};
         QCOMPARE(gui_bridge_call_start(nullptr, peer, 1), -1); QCOMPARE(gui_bridge_call_start("", peer, 1), -1);
-        QCOMPARE(gui_bridge_call_start(channel, peer, 1), -1); QCOMPARE(gui_bridge_call_start("42", nullptr, 1), -1);
+        QCOMPARE(gui_bridge_call_start(channel.constData(), peer, 1), -1); QCOMPARE(gui_bridge_call_start("42", nullptr, 1), -1);
         QCOMPARE(gui_bridge_call_start("42", peer, 0), -1);
         QCOMPARE(gui_bridge_call_action(static_cast<gui_call_action>(99), 1), -1);
         QCOMPARE(gui_bridge_call_action(GUI_CALL_ACCEPT, 0), -1);

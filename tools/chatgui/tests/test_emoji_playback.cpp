@@ -138,6 +138,12 @@ private slots:
         QVERIFY(!playbackLog.filter("LottieIcon:").isEmpty());
     }
 
+    void acceptsShortestAnimationInterval() {
+        LottieIcon icon(animationData(1), "one-frame-interval");
+        QVERIFY(icon.isValid());
+        QVERIFY(!icon.renderFrame(0, QSize(32, 32)).isNull());
+    }
+
     void bundledAnimationsRemainValid() {
         const QDir directory(QFINDTESTDATA("../resources/animations"));
         const auto files = directory.entryList({"*.tgs"}, QDir::Files);

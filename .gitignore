@@ -2,9 +2,12 @@
 /build/
 build-win/
 tools/chatgui/build/
+tools/chatgui/build*-pose-compact/
+tools/chatgui/build*-pose-quality/
 tools/chatgui/build-debug/
 tools/chatgui/build-asan/
 tools/chatgui/build-deb/
+/tools/obs-bridge/build/
 tools/chatgui/rlottie_build/
 tools/chatgui/ffmpeg/ffmpeg_build/
 tools/chatgui/qt_multimedia/build/
@@ -104,6 +107,7 @@ tests/test_*
 !tests/test_*.json
 tests/bench_*
 !tests/bench_*.c
+!tests/bench_*.py
 
 # All log files
 *.log

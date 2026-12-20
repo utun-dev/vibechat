@@ -1,3 +1,6 @@
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include "test_clock.h"
 #include "../lib/debug_config.h"
 #include <stdlib.h>
@@ -9,6 +12,7 @@
 #include <poll.h>
 
 static int accelerated, sync_wall_time;
+static uint64_t cpu_origin_ns;
 static uint64_t offset_us, limit_us, advances, io_events;
 static __thread struct UASYNC* polling; // Фоновые I/O-потоки не ускоряют время и не читают чужой timeout_heap.
 static __thread int local_io;
@@ -17,9 +21,11 @@ static uint64_t step_us;
 
 int __real_clock_gettime(clockid_t id, struct timespec* ts);
 int __wrap_clock_gettime(clockid_t id, struct timespec* ts) {
-    int result = __real_clock_gettime(id, ts);
-    if (!result && (id == CLOCK_BOOTTIME || id == CLOCK_MONOTONIC || (sync_wall_time && id == CLOCK_REALTIME))) {
-        uint64_t ns = (uint64_t)ts->tv_nsec + __atomic_load_n(&offset_us, __ATOMIC_RELAXED) * 1000;
+    int monotonic = id == CLOCK_BOOTTIME || id == CLOCK_MONOTONIC;
+    uint64_t origin = monotonic ? cpu_origin_ns : 0;
+    int result = __real_clock_gettime(origin ? CLOCK_PROCESS_CPUTIME_ID : id, ts);
+    if (!result && (monotonic || (sync_wall_time && id == CLOCK_REALTIME))) {
+        uint64_t ns = origin + ts->tv_nsec + __atomic_load_n(&offset_us, __ATOMIC_RELAXED) * 1000;
         ts->tv_sec += ns / 1000000000; ts->tv_nsec = ns % 1000000000;
     }
     return result;
@@ -42,7 +48,7 @@ static void advance_idle(int result, int timeout_ms) {
     if (result < 0 || !timeout_ms || polling->immediate_queue_head) return;
     uint64_t now = get_time_us(), end = poll_until_us ? poll_until_us : now + step_us;
     TimeoutEntry next;
-    if (!timeout_heap_peek(polling->timeout_heap, &next) && next.expiration * 1000 < end) end = next.expiration * 1000;
+    if (!timeout_heap_peek(polling->timeout_heap, &next) && next.expiration < end) end = next.expiration;
     if (limit_us && limit_us < end) end = limit_us;
     if (end <= now) return;
     __atomic_fetch_add(&offset_us, end - now, __ATOMIC_RELAXED); advances++;
@@ -55,6 +61,15 @@ int __wrap_epoll_wait(int fd, struct epoll_event* events, int count, int timeout
     advance_idle(result, timeout);
     return result;
 }
+
+#ifdef HAVE_EPOLL_PWAIT2
+int __real_epoll_pwait2(int fd, struct epoll_event* events, int count, const struct timespec* limit, const sigset_t* mask);
+int __wrap_epoll_pwait2(int fd, struct epoll_event* events, int count, const struct timespec* limit, const sigset_t* mask) {
+    if (!polling) return __real_epoll_pwait2(fd, events, count, limit, mask);
+    // Ускоренные часы берут полный срок из heap. Для проверки сокетов нужен только признак разрешённого ожидания.
+    return __wrap_epoll_wait(fd, events, count, !limit || limit->tv_sec || limit->tv_nsec);
+}
+#endif
 
 int __real_poll(struct pollfd* fds, nfds_t count, int timeout);
 int __wrap_poll(struct pollfd* fds, nfds_t count, int timeout) {
@@ -112,6 +127,19 @@ void test_clock_poll_local_io(struct UASYNC* ua, int timeout_tb) {
     test_clock_poll_mode(ua, timeout_tb, 1, 0);
 }
 
+void test_clock_use_cpu_time(void) {
+#ifdef __linux__
+    if (!accelerated) return;
+    struct timespec now, cpu;
+    if (__real_clock_gettime(CLOCK_BOOTTIME, &now) || __real_clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_DEBUG, "test clock: cannot read process CPU time or boot time");
+        abort();
+    }
+    cpu_origin_ns = (now.tv_sec-cpu.tv_sec)*1000000000ULL + now.tv_nsec-cpu.tv_nsec;
+    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "test clock: process CPU time plus simulated poll waits, excluding descheduling");
+#endif
+}
+
 void test_clock_sync_wall_time(void) {
 #ifdef __linux__
     sync_wall_time = 1;
@@ -159,16 +187,11 @@ void test_clock_finish(void) {
 static void test_clock_next_timer_mode(struct UASYNC* ua, int local) {
     if (!ua) { DEBUG_ERROR(DEBUG_CATEGORY_DEBUG, "test clock: null timer instance"); abort(); }
     TimeoutEntry next;
-    for (;;) {
-        if (timeout_heap_peek(ua->timeout_heap, &next)) {
-            DEBUG_ERROR(DEBUG_CATEGORY_DEBUG, "test clock: no timer to wait for"); abort();
-        }
-        if (next.expiration) break;
-        // Отмена помечает heap-entry нулевым expiration; освобождение оставляем штатному uasync.
-        uasync_poll(ua, 0);
+    if (timeout_heap_peek(ua->timeout_heap, &next) || next.expiration == UINT64_MAX) {
+        DEBUG_ERROR(DEBUG_CATEGORY_DEBUG, "test clock: no active timer to wait for"); abort();
     }
-    uint64_t now = get_time_us(), end = next.expiration * 1000;
-    uint64_t duration_tb = end > now ? (end - now + 99) / 100 : 0;
+    uint64_t now = get_time_us(), delta = next.expiration > now ? next.expiration - now : 0;
+    uint64_t duration_tb = delta / 100 + (delta % 100 != 0);
     if (duration_tb > INT_MAX) { DEBUG_ERROR(DEBUG_CATEGORY_DEBUG, "test clock: timer interval overflow"); abort(); }
     test_clock_run_interval(ua, (int)duration_tb, local);
     uasync_poll(ua, 0);

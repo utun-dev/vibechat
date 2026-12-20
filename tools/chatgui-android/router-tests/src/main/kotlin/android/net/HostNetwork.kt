@@ -5,8 +5,14 @@ data class Uri private constructor(private val value: String) {
     override fun toString() = value
 }
 
-class Network
-class LinkProperties
+class Network(val networkHandle: Long = 0)
+class LinkProperties(val interfaceName: String? = null)
+class NetworkRequest {
+    class Builder {
+        fun clearCapabilities() = this
+        fun build() = NetworkRequest()
+    }
+}
 
 /** Только host-тест: listener принадлежит конкретному manager; старые callbacks тест может доставить после удаления. */
 class ConnectivityManager {
@@ -48,7 +54,11 @@ class ConnectivityManager {
 
     fun deliver(index: Int) { history[index].onNetworkActive() }
 
-    fun registerDefaultNetworkCallback(callback: NetworkCallback) {
+    val links = mutableMapOf<Network, LinkProperties>()
+    val allNetworks get() = links.keys.toTypedArray()
+    fun getLinkProperties(network: Network) = links[network]
+
+    fun registerNetworkCallback(request: NetworkRequest, callback: NetworkCallback) {
         if (failAdd) throw SecurityException("network callback registration denied")
         check(callback !in callbacks)
         callbacks.add(callback)

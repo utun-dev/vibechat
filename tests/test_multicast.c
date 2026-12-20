@@ -209,7 +209,7 @@ static void pump(struct fixture* f) {
         uasync_drain_immediate(f->ua); uasync_poll(f->ua, 0);
         TimeoutEntry next;
         if (!f->ua->immediate_queue_head &&
-            (timeout_heap_peek(f->ua->timeout_heap, &next) || next.expiration > get_time_us() / 1000)) return;
+            (timeout_heap_peek(f->ua->timeout_heap, &next) || next.expiration > get_time_us())) return;
     }
     CHECK(0 && "multicast immediate work did not settle");
 }
@@ -604,7 +604,9 @@ static void test_long_report(void) {
         CHECK(multicast_send(f->inst[A], fd, &dst, 1, payload, sizeof(payload)) == 0); pump(f);
     }
     CHECK(stats(f, B).queued_bytes == MULTICAST_QUEUE_BYTES);
-    enum { COUNT = 436 };
+    enum { COUNT = (ROUTER_SIGNED_ENCRYPTED_LIMIT - MULTICAST_REPORT_HEADER_SIZE) / MULTICAST_KEY_SIZE };
+    DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "multicast: report capacity=%zu bytes recipients=%u",
+        (size_t)ROUTER_SIGNED_ENCRYPTED_LIMIT, (unsigned)COUNT);
     CHECK(MULTICAST_REPORT_HEADER_SIZE + (COUNT + 1) * MULTICAST_KEY_SIZE >
           etcp_router_payload_limit(ROUTER_FLAG_ENCRYPTED | ROUTER_FLAG_SIGNED));
     CHECK( MULTICAST_REPORT_HEADER_SIZE + COUNT * MULTICAST_KEY_SIZE <=

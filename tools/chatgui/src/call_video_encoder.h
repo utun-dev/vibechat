@@ -21,13 +21,18 @@ public:
     // HEVC TX — только Main tier; format заранее сверяет с CAPS владелец.
     bool open(const call_video_format& format, uint32_t bitrate, const QString& backend = {});
     void close(); // Ждёт фоновой подготовки, отбрасывает буферизованный выход/pending-команду и очищает error().
+
     // true — одна команда принята; actual completion приходит из encode на границе KEY.
     bool requestBitrate(uint64_t generation, uint64_t request, uint32_t bitrate);
+
     // Пустое image забирает готовые кадры без нового input (pts игнорируется).
     // На false output пуст; completion нужно обработать и на ошибке. PTS готового выхода сохраняет capture PTS.
     bool encode(const QImage& image, uint64_t pts, bool forceKey, QList<LiveEncodedFrame>& output, CallVideoRateCompletion& completion);
+
     uint32_t bitrate() const { return m_encoder ? m_config.bitrate : 0; }
+
     unsigned pendingFrames() const { return m_encoder ? m_encoder->pendingFrames() : 0; }
+
     QString error() const { return m_error; }
 private:
     struct Prepared {

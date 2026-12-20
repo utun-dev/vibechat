@@ -113,7 +113,13 @@ int main(void) {
     int bytes = topo_node_serialize(node, &nq, 0, wire, sizeof(wire), 0); assert(bytes > 0);
     struct TOPO_GROUP group = {.instance = &inst}; struct TOPO_NODE* parsed = NULL;
     assert(!topo_node_deserialize(&group, wire, bytes, &parsed, NULL, NULL, NULL, NULL));
-    assert(!topo_node_verify(parsed) && !memcmp(&parsed->devgroup, &r, sizeof(r))); topo_node_destroy(&groups, parsed);
+    assert(!topo_node_verify(parsed) && !memcmp(&parsed->devgroup, &r, sizeof(r)));
+    parsed->devgroup.member_sig[0] ^= 1;
+    uint8_t message[TOPO_SIG_MSG_MAX_SIZE];
+    int size = topo_node_build_sig_msg(parsed, message, sizeof(message));
+    assert(size > 0 && !sc_ed25519_sign(inst.my_ed25519_privkey, message, (size_t)size, parsed->x25519_self_sig));
+    assert(topo_node_verify(parsed) < 0); /* Подпись узла корректна, подпись принадлежности — нет. */
+    topo_node_destroy(&groups, parsed);
     assert(devgroup_latest(inst.topo_sqlite_db, r.ed, &loaded, &p) == 1 && p.version == 1);
     read_failures(inst.topo_sqlite_db, inst.my_ed25519_pubkey, r.ed);
     assert(sqlite3_exec(inst.topo_sqlite_db, "CREATE TRIGGER deny_devgroup BEFORE UPDATE ON nodes BEGIN SELECT RAISE(ABORT,'test'); END",

@@ -42,10 +42,12 @@ struct chat_setting_state {
  * 0 — сохранено, -1 — неизвестное имя, -2 — неверные аргументы/значение/нет места.
  * Числа — decimal в диапазоне реестра; bool — 0/1,no/yes,false/true; пути допускают пустую строку. */
 int  chat_setting_set_state(struct chat_setting_state* s, const char* name, const char* value);
+
 /* Заимствованная NUL-строка до изменения этой настройки/уничтожения s; другие getters её не меняют.
  * NULL — неизвестное имя/NULL s/неинициализированное состояние. Для bitrate range даже до set — "300:4000".
  * Незаполненный строковый путь после инициализации — "". */
 const char* chat_setting_get_state(const struct chat_setting_state* s, const char* name);
+
 /* Число/bool либо def для неизвестного/строкового имени, NULL s и неинициализированного состояния. */
 int  chat_setting_get_int_state(const struct chat_setting_state* s, const char* name, int def);
 
@@ -55,6 +57,7 @@ int  chat_setting_get_int_state(const struct chat_setting_state* s, const char* 
  * incoming_call_policy сразу обновляет телефонную политику, local_* — LAN permissions, opus_codec_preset — битрейт звонка.
  * -3 — значение сохранено, применение не удалось; повтор set того же значения повторяет apply. */
 int  chat_setting_set(struct UTUN_INSTANCE* inst, const char* name, const char* value);
+
 /* Instance-варианты чтения с теми же lifetime/default; NULL inst даёт NULL/def. */
 const char* chat_setting_get(struct UTUN_INSTANCE* inst, const char* name);
 int  chat_setting_get_int(struct UTUN_INSTANCE* inst, const char* name, int def);

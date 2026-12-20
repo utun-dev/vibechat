@@ -27,12 +27,15 @@ struct sqlite3;
 
 // RAM/readonly: создать таблицы и runtime после media_async; 0/-1, внешняя транзакция запрещена. RW требует prepare/activate.
 int chat_attachment_init(struct UTUN_INSTANCE* inst);
+
 /* Legacy SQL-owner, вне транзакции и без активных файловых workers: убрать незавершённые контейнеры/temps.
  * READY/PREPARING общего сервиса сохраняются для публикации; RW восстанавливает через собственные async jobs. */
 void chat_attachment_recover_legacy(struct UTUN_INSTANCE* inst);
+
 /* Worker в общей startup WRITE: создать локальные таблицы и сбросить decrypting/retry; без runtime/BEGIN/COMMIT.
  * SQLITE_OK/положительный SQLite code. Затем только после commit вызвать activate в uasync. */
 int chat_attachment_prepare_write(struct sqlite3* db);
+
 /* Uasync после общей startup WRITE: router/таймер/owned SQL state без SQL. media_async уже создан; 0/-1.
  * Durable незавершённые файлы обрабатывает runtime recovery; init остаётся legacy RAM/READONLY wrapper. */
 int chat_attachment_activate(struct UTUN_INSTANCE* inst);
@@ -76,6 +79,7 @@ int chat_attachment_identity(const char* body, size_t length, uint8_t id[16]);
  * Внешняя транзакция отклоняется без изменений; все SQL-этапы и commit проверяются. */
 int chat_attachment_bind(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t id[16],
                          const uint8_t message[32], const uint8_t hash[32]);
+
 /* SQL-owner/WRITE: связать подготовленное вложение автора self с message/hash в транзакции сохранения сообщения.
  * db/self/channel/id/message/hash обязательны; точный повтор допустим, подмена связывания отклоняется.
  * SQLITE_OK/положительный код; runtime/BEGIN/COMMIT нет. Публиковать сообщение можно только после общего commit. */
@@ -87,6 +91,7 @@ int chat_attachment_bind_write(struct sqlite3* db, const uint8_t self[32], const
  * Внешняя транзакция запрещена. Подпись проверяет вызывающий; JSON заимствован до возврата. */
 int chat_attachment_observe(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t message[32],
                             const uint8_t author_ed[32], const char* json, size_t length);
+
 /* SQL-owner/WRITE: учесть manifest внутри транзакции записи проверенного сообщения.
  * Обычный JSON даёт SQLITE_OK; encrypted JSON сохраняет UUID/message/hash/paths без изменения прежнего ключа.
  * json/ids заимствованы до возврата; runtime/I/O/BEGIN/COMMIT нет. Положительный SQLite-код, конфликт CONSTRAINT,
@@ -94,6 +99,7 @@ int chat_attachment_observe(struct UTUN_INSTANCE* inst, const char* channel, con
  * Уведомления/скачивание запускает caller после общего commit. */
 int chat_attachment_observe_write(struct sqlite3* db, const char* channel, const uint8_t message[32],
     const uint8_t author_ed[32], const char* json, size_t length, int* skipped);
+
 /* Uasync без SQL: после общего commit observe_write уведомить UI о готовых локальных metadata.
  * Не повторяет observation WRITE; downloaded/wanted и owned timer запускают дальнейший обмен/расшифровку.
  * Остановленный сервис игнорирует уведомление. channel заимствован до возврата; stop/destroy вне callbacks. */
@@ -138,6 +144,7 @@ void chat_attachment_decision_trampoline(void* arg);
  * Ключи/запросы/outbox удаляет SQLite-trigger атомарно с channels; SQL-отказ сохраняет все записи.
  * Внешняя транзакция или существующий канал запрещают файловую очистку; завершения workers видят удаление через БД. */
 int chat_attachment_delete_channel(struct UTUN_INSTANCE* inst, const char* channel);
+
 /* До DELETE channels в общей WRITE сохранить plain/cipher пути в durable media_preparations.
  * media_base — frozen корень либо NULL, чтобы прочитать его из db в этой транзакции. Только принадлежащие базе пути.
  * SQLITE_OK/положительный код; runtime/файлового I/O/BEGIN/COMMIT нет. После commit выполнить cancel и media cleanup. */
@@ -154,6 +161,7 @@ typedef void (*chat_attachment_forget_done_fn)(void* arg, const struct chat_atta
  * arg/inst живут до done и DB/media drain; result заимствован до возврата callback. */
 void chat_attachment_forget_submit(struct UTUN_INSTANCE* inst, const char* channel,
     chat_attachment_forget_done_fn done, void* arg);
+
 /* Тот же запуск с логированием результата; channel копируется. Для reservation вызывающему нужен submit с callback. */
 void chat_attachment_forget_committed(struct UTUN_INSTANCE* inst, const char* channel);
 

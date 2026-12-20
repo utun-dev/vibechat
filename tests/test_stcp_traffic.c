@@ -102,7 +102,7 @@ static char *build_server_config(int port) {
     snprintf(buf, sizeof(buf),
         "[global]\n"
 
-        "bbr_max_cwnd=8192\n"
+        "bbr_max_cwnd=32768\n"
         "my_private_key=38240cb82199e504686507f11f6eaa4f740fde6f0c425c495e49a523019a5d68\n"
         "my_public_key=7eed321823c7cb73564d958d516c37d7cb4b2455b6222cd5a0aab5b6bdcacb5d\n"
         "\n"
@@ -119,7 +119,7 @@ static char *build_client_config(int port) {
     snprintf(buf, sizeof(buf),
         "[global]\n"
 
-        "bbr_max_cwnd=8192\n"
+        "bbr_max_cwnd=32768\n"
         "my_private_key=704f2e012c8fa8768130cb0f988a997dccb628372bc5ceccacc78dcbfec5916f\n"
         "my_public_key=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b6274f\n"
         "\n"

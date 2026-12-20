@@ -9,7 +9,11 @@
 #include <QTimer>
 #include <vector>
 #include <cstdint>
+#ifdef __linux__
+#include "audio_capture.h"
+#else
 #include "audio_device.h"
+#endif
 #include "audio_capture_lease.h"
 #include "audio_event_queue.h"
 #include <thread>
@@ -32,24 +36,32 @@ public:
 
     bool init(); // Разрешает start (всегда true), устройство открывается при записи через SoundManager.
     void shutdown(); // Остановить запись/recovery и снять initialized; повтор безопасен, последующий init допустим.
+
     bool isInitialized() const { return m_initialized; } // Логическая готовность, не наличие микрофона.
 
     /* Сохранить собственный выбор входа для следующего открытия; пустой id означает default.
      * Текущее устройство не переключает; автоматическое следование captureDevice SoundManager после вызова отключено. */
     void setCaptureDevice(const QString& id) { m_captureId = id; m_customDevice = true; }
+#ifdef __linux__
+    void setTestDirectCapture(bool direct) { m_testDirectCapture = direct; } // Черновик выбора backend для meterOnly.
+#endif
 
     /* Требует init и Shared capture lease; повтор во время записи ничего не меняет.
      * Новая запись очищает прежнюю; meterOnly считает метрики без PCM/компрессии. Отсутствующий вход ожидается через recovery. */
     void startRecording(bool meterOnly = false);
+
     /* Синхронно закрывает capture, дочитывает очередь и освобождает lease; компрессор здесь не flush-ится. */
     void stopRecording();
     void stopForPhone(); // Асинхронно закрыть устройство; запись завершается после hardware ACK.
+
     bool released() const { return !m_recording.load() && !m_capture.closing(); }
+
     bool isRecording() const { return m_recording; } // Запись запрошена, в том числе пока устройство восстанавливается.
 
     float peakLevel() const; // RMS последнего обработанного блока 0..1; чтение атомарно обнуляет значение.
 
     int durationMs() const; // Кеш времени обработанного PCM: обновляется GUI-таймером и окончательно при stop.
+
     /* Заполнить PCM-поля либо compressor в пустом request после stop; остальные поля заполняет вызывающий.
      * true передаёт владение: PCM освобождается через pcm_release, compressor требует flush/destroy в attachment_send.
      * false при null/активной/meterOnly/повреждённой записи либо отказе клонирования компрессора.
@@ -59,7 +71,9 @@ public:
     /* Сохраняет конфигурацию для следующего start; sample_rate/channels должны соответствовать 48000/1 (либо defaults=0). */
     void configureCompressor(const audio_compressor_config_t& config);
     void setCompressorEnabled(bool enabled); // Настройка следующей записи; текущий worker использует снимок при start.
+
     bool isCompressorEnabled() const { return m_compressorEnabled; } // Запрошенная настройка, не снимок текущей записи.
+
     void configureNoiseSuppression(bool enabled, int suppressDb); // Проверяет -40..-1 dB; снимок для следующей записи.
 
 signals:
@@ -68,7 +82,12 @@ signals:
     void durationChanged(int ms); // Периодический кеш времени; после recordingStopped посылается 0 для сброса UI.
 
 private:
-    AudioDevice m_capture; // Владеет входом; close завершает backend callback перед остановкой worker.
+#ifdef __linux__
+    AudioCapture m_capture;
+    std::optional<bool> m_testDirectCapture;
+#else
+    AudioDevice m_capture;
+#endif
     AudioCaptureLease m_microphone; // Shared допуск, удерживается также при recovery.
     QTimer m_recoveryTimer; // GUI: проверка состояния входа каждые 200мс.
     void recoverCapture(); // Отклоняет сбой записи либо восстанавливает вход с fallback на default.

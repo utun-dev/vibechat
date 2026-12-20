@@ -78,15 +78,19 @@ int dm_media_metadata_decode(const uint8_t* data, size_t size, struct attachment
  * Корень: db_path/dm_media и db_path/dm_pending; без db_path используется текущий каталог.
  * После перезапуска возобновляются загрузки/повторы; история, копии на хранении и квитанции сохраняются. */
 int dm_media_init(struct UTUN_INSTANCE* inst);
+
 /* Worker в общей startup WRITE: схемы media/mailbox, reset transient retry/download и restore targets/receipts.
  * Без runtime/собственной транзакции, SQLITE_OK/положительный код. После commit RW dm_media_init не выполняет SQL. */
 int dm_media_prepare_write(sqlite3* db);
+
 /* В uasync запретить новые задачи и отменить таймер, сетевой обработчик и передачи файлов inst.
  * Повторный вызов допустим. Вызывать до media_async_destroy: обработчики отмены ещё используют живые БД/группы. NULL допустим. */
 void dm_media_quiesce(struct UTUN_INSTANCE* inst);
+
 /* После завершения media_async освободить файловый сервис inst, сохранив его данные в БД.
  * Вызывать до удаления групп/ядра/mailbox. При незавершённых задачах логирует ошибку и ждёт повторного destroy. NULL допустим. */
 void dm_media_destroy(struct UTUN_INSTANCE* inst);
+
 /* После изменения допуска группы отменить её ожидающие HAVE-пробы; поздний ответ их не оживляет.
  * Файлы/назначения остаются; следующий поиск выберет свежий маршрут. FILE_TRANSFER отменяется своим owner. */
 void dm_media_revalidate_members(struct UTUN_INSTANCE* inst, uint64_t group);
@@ -121,6 +125,10 @@ void dm_send_file_trampoline(void* arg);
  * FILE/RW копирует запрос,проверяет поколение/членство и сохраняет факт в worker WRITE;уведомление после commit.
  * 0=принято,-1=ошибка аргументов/памяти;только uasync. В RAM SQL выполняется до возврата. */
 int dm_media_user_action(struct UTUN_INSTANCE* inst, const char* conv, const uint8_t author[32], uint64_t seq, int opened);
+/* Как user_action, но только в указанном видимом поколении истории. */
+int dm_media_action(struct UTUN_INSTANCE* inst, const char* conv, const uint8_t author[32], uint64_t seq, int opened, uint64_t generation);
+/* В uasync записать принятые байты по id. 0 — нет передачи, 1 — получение, 2 — обработка файла. */
+int dm_media_progress(struct UTUN_INSTANCE* inst, const uint8_t id[16], uint64_t* received);
 struct dm_media_action_req {
     struct UTUN_INSTANCE* inst; /* Ядро живо до выполнения uasync callback. */
     char conv[64];              /* Десятичный ID беседы. */
@@ -136,11 +144,14 @@ void dm_media_action_trampoline(void* arg);
  * Для не-file — пустая операция. Исходящий file требует уже подготовленного .file нужного размера.
  * FILE/RW отвергает этот вызов; использовать dm_media_track_write в worker. */
 int dm_media_track(struct UTUN_INSTANCE* inst, int dir, const uint8_t* msg, size_t len);
+
 /* Uasync: скопировать путь приложения для id[16], без SQL/дискового I/O. Живой media обязателен.
  * out вмещает1024 байта;0=путь готов,-1=отказ. Путь не удерживает файл: владелец сохраняет свои holds. */
 int dm_media_path_snapshot(struct UTUN_INSTANCE* inst, const uint8_t id[16], char out[1024]);
+
 /* Uasync: скопировать корень файлов endpoint в out[DM_MEDIA_ROOT_SIZE], без SQL/I/O. 0/-1; media должен быть жив. */
 int dm_media_root_snapshot(struct UTUN_INSTANCE* inst, char out[DM_MEDIA_ROOT_SIZE]);
+
 /* Worker/WRITE: зарегистрировать file и снимок адресатов по db, self и собственной копии path.
  * Для исходящего проверяет stat подготовленного .file; чтения runtime/уведомлений нет.
  * SQLITE_OK либо положительный SQLite-код; commit/rollback у caller. Для не-file пустая операция. */
@@ -165,15 +176,19 @@ struct dm_file_revoke {
  * Оригинал автора и готовые локальные файлы сохраняются. Неизвестный/конфликтный файл даёт NOTFOUND/AUTH.
  * SQLITE_OK либо положительный SQLite-код; caller проверяет сетевой допуск и завершает транзакцию. */
 int dm_media_source_revoke_write(sqlite3* db, const struct dm_file_revoke* revoke);
+
 /* Заимствованный descriptor внутри точного канонического file-тела либо NULL.
  * Проверяет только формат/длину, не подпись и не размер/хеш файла; указатель живёт вместе с msg. */
 const uint8_t* dm_message_media(const uint8_t* msg, size_t len);
+
 /* Ciphertext bytes для plain_size<=DM_MEDIA_MAX_SIZE: plaintext плюс 16 байт на порцию 32768 (для пустого — 16). */
 uint64_t dm_media_cipher_size(uint64_t plain_size);
+
 /* В переданной db проверить200-байтовую квитанцию receipt: подпись устройства и при msg!=NULL соответствие сообщению msg/len.
  * Проверяются UUID и SHA256; для GROUPS ключ берётся из закреплённого списка устройств сообщения,иначе из nodes.
  * SQLITE_OK=верна,AUTH=отказ/ключ ещё неизвестен,иначе код SQL-ошибки. В БД ничего не меняет,транзакция у вызывающего. */
 int dm_media_verify_receipt(sqlite3* db, const uint8_t* receipt, const uint8_t* msg, size_t len);
+
 /* Для локального A проверить 200-байтовую квитанцию и сохранить её в точном исходящем dm_files.
  * FILE/RW: копирует receipt и ставит WRITE,0=принят,-1=неверный запрос/нет памяти; проверка/сохранение асинхронны.
  * RAM:0=сохранена/повтор либо точное подтверждение уже удалённого файла;-1=ошибка/неизвестное тело.
@@ -183,28 +198,36 @@ int dm_media_accept_receipt(struct UTUN_INSTANCE* inst, const uint8_t* receipt);
 /* Legacy RAM/READONLY внутри dm_history_delete: сохранить пути в манифесте поколения и удалить dm_files беседы.
  * 0=успех,-1=ошибка/FILE-RW; требует живого dm_media,commit/rollback делает caller. Для RW — dm_media_forget_write. */
 int dm_media_forget_prepare(struct UTUN_INSTANCE* inst, const char* conv, uint64_t generation);
+
 /* Worker/WRITE: записать манифест из frozen root и удалить file-метаданные conv текущего generation.
  * SQLITE_OK/положительный код; root — копия каталога endpoint, runtime/BEGIN/COMMIT не используются. */
 int dm_media_forget_write(sqlite3* db, const char* root, const char* conv, uint64_t generation);
+
 /* После commit удаления: READ-снимок UUID, отмена providers в uasync, затем WRITE-claim и файловый worker.
  * conv копируется до возврата; NULL повторяет отмену всех tombstones после OOM. SQL в uasync не выполняется.
  * Очистка ждёт holds; FULL/OOM/BUSY повторяются таймером. Stop оставляет durable manifest для startup recovery. */
 void dm_media_forget_committed(struct UTUN_INSTANCE* inst, const char* conv);
+
 /* Legacy RAM/READONLY в транзакции выхода: пометить пути незавершённых closed-бесед для очистки.
  * Готовые файлы сохраняются.0=успех,-1=ошибка/FILE-RW;без media — no-op. Для RW — dm_media_close_write. */
 int dm_media_close_prepare(struct UTUN_INSTANCE* inst);
+
 /* Worker/WRITE: пометить пути незавершённых closed-бесед для очистки. Готовые файлы сохраняются.
  * SQLITE_OK/положительный код, db/активная транзакция обязательны; runtime не используется. */
 int dm_media_close_write(sqlite3* db);
+
 /* После commit выхода: READ-снимок closed-бесед и отмена transfers в uasync, затем фоновая очистка.
  * Незавершённые workers теряют допуск публикации; готовые локальные файлы сохраняются. FULL/OOM повторяет таймер. */
 void dm_media_close_committed(struct UTUN_INSTANCE* inst);
+
 /* Legacy RAM/READONLY: зарегистрировать path и увеличить busy до worker/transfer.
  * conv/generation текущие и видимые;0=захват,-1=ошибка/FILE-RW. Для RW — dm_media_paths_write. */
 int dm_media_file_hold(struct UTUN_INSTANCE* inst, const char* conv, uint64_t generation, const char* path);
+
 /* Legacy RAM/READONLY: снять один hold после callback; SQL/счётчик логируются. FILE/RW вызов отвергается.
  * Уборка старого поколения ждёт всех holds;busy=-1 — захват уборщиком. Для RW — dm_media_paths_write. */
 void dm_media_file_release(struct UTUN_INSTANCE* inst, const char* path);
+
 /* Worker в caller WRITE: acquire (release=0) либо release=1 всего набора paths[0..count), count=0..4.
  * Строки заимствованы до возврата. Один элемент — один hold; повторы пути считаются отдельно. count=0 — no-op.
  * При acquire caller сначала проверяет текущую видимую history generation в той же транзакции (dm_history_state_read).
@@ -220,6 +243,7 @@ int dm_media_paths_write(sqlite3* db, const char* conv, uint64_t generation, con
  * body нужен только до возврата; len должен соответствовать формату команды. */
 int dm_media_send_key(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t peer[32],
                       uint8_t cmd, const uint8_t* body, size_t len);
+
 /* Обёртка для локальных задач с числовой проекцией адреса. */
 /* Опубликовать CHAT_EVT_DM_MSG_RECEIVED [conv_len:1][conv:decimal][local Ed25519:32] для обновления снимка UI. */
 void dm_media_notify(struct UTUN_INSTANCE* inst, uint64_t conv);

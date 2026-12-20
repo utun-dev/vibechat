@@ -19,6 +19,7 @@
 #define FT_DATA    2 /* tid:16, offset:8, bytes */
 #define FT_DONE    3 /* tid:16 */
 #define FT_REFUSE  4 /* tid:16 */
+#define FT_CANCEL  5 /* tid:16, отмена попытки */
 #define FT_CHUNK 8192u /* Вместе с подписью и полным путём помещается в кодограмму router (16 КиБ). */
 #define FT_MAX_OPS 16
 
@@ -65,9 +66,20 @@ static int ft_allowed(struct file_transfer* ft, uint64_t group, const uint8_t ed
     return ft->allowed(ft->inst, group, ed) == 1;
 }
 
+static int ft_send(struct file_transfer* ft, uint64_t group, const uint8_t ed[32],
+                   uint8_t cmd, const uint8_t* data, size_t size);
+
+static void ft_cancel_request(struct file_transfer_op* op) {
+    if (!op->request_tb || op->ft->closing || !ft_allowed(op->ft,op->group,op->ed)) return;
+    if (ft_send(op->ft,op->group,op->ed,FT_CANCEL,op->tid,16))
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"file_transfer: cannot cancel request peer=%s",sc_public_key_hex(op->ed,(char[65]){0}));
+    op->request_tb = 0;
+}
+
 /* Очистить все локальные триггеры до callback владельца. */
 static void ft_finish(struct file_transfer_op* op, int error) {
     struct file_transfer* ft = op->ft;
+    if (op->receiving && error) ft_cancel_request(op);
     if (!op->receiving) ft_lookup_cancel_tid(ft, op->group, op->ed, op->tid);
     if (op->timer) uasync_cancel_timeout(ft->inst->ua, op->timer);
     if (op->pump) uasync_call_soon_cancel(ft->inst->ua, op->pump);
@@ -147,7 +159,7 @@ static void ft_pump(void* arg) {
     struct file_transfer_op* op = arg;
     op->pump = NULL;
     if (!ft_active(op)) return;
-    if (!op->up || op->receiving) return;
+    if (!op->cm || !op->up || op->receiving) return;
     struct file_transfer* ft = op->ft;
     if (op->offset < op->size) {
         struct ETCP_ROUTER_CONN* route = etcp_router_conn_lookup(ft->inst, op->group, op->ed, ft->service);
@@ -174,16 +186,32 @@ static void ft_pump(void* arg) {
     if (op->offset < op->size) ft_ready(NULL, op);
 }
 
-/* DOWN/TIMEOUT сохраняет CM handle; таймер проверяет позднее восстановление. */
+/* Приём ждёт восстановления с новым UUID, выдача завершается до нового REQUEST. */
 static void ft_connected(struct CONN_MGR_HANDLE* h, const uint8_t peer[32], uint64_t group,
                           enum conn_mgr_event event, void* arg) {
-    (void)h; (void)peer; (void)group;
     struct file_transfer_op* op = arg;
+    if (!h || op->cm != h || group != op->group || memcmp(peer,op->ed,32)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"file_transfer: stale CM event=%d",event);
+        return;
+    }
     if (!ft_active(op)) return;
+    int was_up = op->up;
     op->up = event == CONN_EVENT_UP;
     DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "file_transfer: CM event=%d peer=%s receive=%d offset=%llu",
                 event, sc_public_key_hex(op->ed, (char[65]){0}), op->receiving, (unsigned long long)op->offset);
-    if (op->up) {
+    if (!op->up && !op->receiving) {
+        ft_finish(op,-1);
+        return;
+    }
+    if (!op->up && was_up) {
+        ft_cancel_request(op);
+        if (RAND_bytes(op->tid,sizeof(op->tid)) != 1) {
+            DEBUG_ERROR(DEBUG_CATEGORY_MEDIA,"file_transfer: retry UUID failed");
+            ft_finish(op,-1);
+        }
+        return;
+    }
+    if (op->up && !was_up) {
         if (op->receiving) ft_request(op);
         else ft_ready(NULL, op);
     }
@@ -201,7 +229,6 @@ static void ft_tick(void* arg) {
         ft_finish(op, -1);
         return;
     }
-    if (!op->cm) op->up = etcp_router_peer_reachable(op->ft->inst, op->group, op->ed, op->ft->service);
     if (op->up) {
         if (op->receiving && now - op->request_tb >= 50000 && now - op->progress_tb >= 50000) ft_request(op);
         else if (!op->receiving && !op->pump && !op->waiter.internal) ft_ready(NULL, op);
@@ -244,9 +271,11 @@ static struct file_transfer_op* ft_open(struct file_transfer* ft, uint64_t group
         ft_finish(op, -1);
         return NULL;
     }
-    if (topo_group_chat_key_allowed(ft->inst, group, ed))
-        conn_mgr_open(ft->inst, group, ed, ft_connected, op, &op->cm);
-    if (!op->cm) DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "file_transfer: tracking exact router path peer=%s", sc_public_key_hex(ed, (char[65]){0}));
+    if (conn_mgr_open(ft->inst,group,ed,ft_connected,op,&op->cm) || !op->cm) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"file_transfer: CM launch failed peer=%s",sc_public_key_hex(ed,(char[65]){0}));
+        ft_finish(op,-1);
+        return NULL;
+    }
     DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "file_transfer: start svc=%u group=%llu peer=%s receive=%d size=%llu active=%u",
                ft->service, (unsigned long long)group, sc_public_key_hex(ed, (char[65]){0}), receiving, (unsigned long long)size, ft->count);
     return op;
@@ -389,16 +418,16 @@ static void ft_recv(struct ETCP_CONN* conn, struct ll_entry* e) {
     uint8_t cmd = *p++;
     size_t len = e->len - ROUTER_SVC_PAYLOAD_OFF - 1;
     if (cmd == FT_REQUEST && len == 48) ft_serve(ft, group, ed, p);
-    else if (cmd == FT_DONE && len == 16) {
+    else if ((cmd == FT_DONE || cmd == FT_CANCEL) && len == 16) {
         ft_lookup_cancel_tid(ft, group, ed, p);
         struct file_transfer_op* op = ft_find(ft, group, ed, p, 0);
-        if (op && op->offset == op->size) ft_finish(op, 0);
+        if (op && (cmd == FT_CANCEL || op->offset == op->size)) ft_finish(op, cmd == FT_CANCEL ? -1 : 0);
     } else if (cmd == FT_REFUSE && len == 16) {
         struct file_transfer_op* op = ft_find(ft, group, ed, p, 1);
         if (op) { DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "file_transfer: source refused peer=%s", sc_public_key_hex(ed, (char[65]){0})); ft_finish(op, -1); }
     } else if (cmd == FT_DATA && len > 24 && len <= 24 + FT_CHUNK) {
         struct file_transfer_op* op = ft_find(ft, group, ed, p, 1);
-        if (!op) goto done; /* Поздний пакет завершённой/отменённой операции. */
+        if (!op || !op->up || !op->request_tb) goto done; /* Поздний пакет завершённой/отменённой операции. */
         uint64_t offset;
         memcpy(&offset, p + 16, 8);
         size_t n = len - 24;
@@ -503,6 +532,8 @@ struct file_transfer_op* file_transfer_pull(struct file_transfer* ft, uint64_t g
     op->done = done; op->arg = arg;
     return op;
 }
+
+uint64_t file_transfer_received(const struct file_transfer_op* op) { return op ? op->offset : 0; }
 
 void file_transfer_cancel(struct file_transfer_op* op) {
     if (op) ft_finish(op, -2);

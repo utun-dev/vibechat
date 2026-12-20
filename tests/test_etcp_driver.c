@@ -88,7 +88,7 @@ static void setup(void) {
     for (int i = 0; i < 2; i++) {
         struct endpoint* ep = &endpoints[i];
         ep->inst.ua = ua; ep->inst.config = &ep->config;
-        ep->config.global.bbr_max_cwnd = INFLIGHT_LIM_MAX;
+        ep->config.global.bbr_max_cwnd = INFLIGHT_LIM_DEFAULT;
         ep->inst.keepalive_interval = ep->config.global.keepalive_interval = 200;
         ep->config.global.keepalive_timeout = 2000;
         assert(!sc_identity_generate(ep->inst.my_keys.public_key, ep->inst.my_keys.private_key, ep->inst.my_ed25519_pubkey, ep->inst.my_ed25519_privkey));

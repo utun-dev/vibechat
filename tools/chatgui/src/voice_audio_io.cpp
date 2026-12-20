@@ -1,3 +1,4 @@
+#include "audio_path.h"
 #include "voice_audio_io.h"
 #include "voice_capture_clock.h"
 #include "voice_playback_buffer.h"
@@ -14,6 +15,7 @@ extern "C" {
 #include <cmath>
 #include <cstring>
 #include <system_error>
+#include <vector>
 
 static int64_t voice_time_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -51,13 +53,15 @@ bool VoiceAudioIo::start(Kind kind, uint64_t session, unsigned bufferMs) {
     }
     m_playbackBufferMs = bufferMs;
     m_kind = kind; m_session = session;
-    m_captureEvents.reset(); m_references.reset(); m_playback.reset(); m_playProgress.reset();
+    m_captureEvents.reset(); m_references.reset(); m_directReferences.reset(); m_playback.reset(); m_playProgress.reset();
+    m_progressFrames = 0;
     m_progressDropped = 0;
     { std::lock_guard lock(m_latencyMutex); m_outputLatency = {}; }
     m_playPosition = 960; m_playEpoch = 1;
     m_referenceEpoch = 1;
     m_referenceEndUs = m_referenceSilenceSince = 0;
     m_outputStartedEpoch = 0;
+    m_expired = 0; m_skipped = 0;
     m_captureDropped = m_referenceDropped = m_playbackUnderruns = 0;
     m_running = true;
     try { m_playbackThread = std::thread(&VoiceAudioIo::playbackLoop, this); }
@@ -87,7 +91,7 @@ bool VoiceAudioIo::startCapture(int channels, bool aecEnabled, int noiseSuppress
     }
     m_captureEvents.reset(); m_channels = channels; m_captureSequence = 0;
     ++m_referenceEpoch;
-    m_aecRequested = aecEnabled; m_capturing = true;
+    m_aecRequested = aecEnabled; m_firstUnmutedUs = 0; m_capturing = true;
     m_noiseSuppressDb = noiseSuppressDb;
     try { m_captureThread = std::thread(&VoiceAudioIo::captureLoop, this); }
     catch (const std::system_error& error) {
@@ -118,7 +122,10 @@ void VoiceAudioIo::command(EventKind kind, int value) {
     m_capturing = false; m_wake.notify_all();
 }
 void VoiceAudioIo::setPtt(bool pressed) { command(EventKind::Ptt, pressed); }
-void VoiceAudioIo::setMuted(bool muted) { command(EventKind::Mute, muted); }
+void VoiceAudioIo::setMuted(bool muted, int64_t firstUnmutedUs) {
+    if (!muted) m_firstUnmutedUs = firstUnmutedUs;
+    command(EventKind::Mute, muted);
+}
 void VoiceAudioIo::setAecEnabled(bool enabled) {
     if (enabled == m_aecRequested) return;
     m_aecRequested = enabled; command(EventKind::Aec, enabled);
@@ -134,9 +141,10 @@ void VoiceAudioIo::resetPlayback() {
     ++m_playEpoch; ++m_referenceEpoch; m_playPosition = 960; m_wake.notify_all();
 }
 
-void VoiceAudioIo::capture(const int16_t* pcm, unsigned frames, int64_t firstTimeUs, uint64_t route, bool missing) {
-    if (!pcm || !m_capturing) return;
+void VoiceAudioIo::capture(const int16_t* pcm, unsigned frames, int64_t firstTimeUs, uint64_t route, bool missing, bool gapBefore) {
+    if (!m_capturing) return;
     if (missing) { m_captureSequence += frames; m_captureDropped.fetch_add(frames); return; }
+    if (!pcm) return;
     int64_t enqueued = voice_time_us();
     if (!firstTimeUs) firstTimeUs = enqueued - (int64_t)frames * 1000000 / 48000;
     unsigned offset = 0;
@@ -145,6 +153,7 @@ void VoiceAudioIo::capture(const int16_t* pcm, unsigned frames, int64_t firstTim
         event.time = firstTimeUs + (int64_t)offset * 1000000 / 48000;
         event.sequence = m_captureSequence; m_captureSequence += event.frames;
         event.route = route;
+        event.gapBefore = gapBefore && offset == 0;
         event.enqueued = enqueued;
         memcpy(event.pcm, pcm + offset * m_channels, event.frames * m_channels * sizeof(int16_t));
         if (!m_captureEvents.push(event)) m_captureDropped.fetch_add(event.frames, std::memory_order_relaxed);
@@ -158,7 +167,7 @@ void VoiceAudioIo::reference(const float* pcm, unsigned frames, int64_t firstTim
     if (!firstTimeUs) firstTimeUs = voice_time_us();
     m_referenceEndUs = firstTimeUs + ((int64_t)frames * 1000000 + 47999) / 48000;
     m_referenceSilenceSince = 0;
-    if (!m_capturing) return;
+    if (!m_capturing || !m_aecRequested) return;
     for (unsigned offset = 0; offset < frames;) {
         Event event{}; event.frames = std::min(frames - offset, 960u);
         event.time = firstTimeUs + (int64_t)offset * 1000000 / 48000;
@@ -168,6 +177,20 @@ void VoiceAudioIo::reference(const float* pcm, unsigned frames, int64_t firstTim
             event.pcm[i] = (int16_t)std::clamp(sample * 32768.0f, -32768.0f, 32767.0f);
         }
         if (!m_references.push(event)) m_referenceDropped.fetch_add(event.frames, std::memory_order_relaxed);
+        offset += event.frames;
+    }
+    m_wake.notify_all();
+}
+
+void VoiceAudioIo::referenceDirect(const int16_t* pcm, unsigned frames, int64_t firstTimeUs) {
+    if (!m_capturing || !m_aecRequested) return;
+    for (unsigned offset = 0; offset < frames;) {
+        Event event{};
+        event.frames = std::min(frames - offset, 960u);
+        event.time = firstTimeUs + (int64_t)offset * 1000000 / 48000;
+        event.sequence = m_referenceEpoch.load();
+        memcpy(event.pcm, pcm + offset * 2, event.frames * 2 * sizeof(*pcm));
+        if (!m_directReferences.push(event)) m_referenceDropped.fetch_add(event.frames, std::memory_order_relaxed);
         offset += event.frames;
     }
     m_wake.notify_all();
@@ -191,7 +214,8 @@ void VoiceAudioIo::referenceSilence(int64_t firstTimeUs) {
 }
 
 /* Выход всегда обслуживается независимо от capture/VAD. Уже потреблённый PCM становится референсом у владельца микшера. */
-void VoiceAudioIo::mix(float* stereo, unsigned frames, int64_t firstTimeUs, bool measured, unsigned callbackFrames) {
+void VoiceAudioIo::mix(float* stereo, unsigned frames, int64_t firstTimeUs, bool measured, unsigned callbackFrames,
+                       bool aggregateProgress, bool dropLate) {
     uint64_t epoch = m_playEpoch.load();
     if (!firstTimeUs) firstTimeUs = voice_time_us();
     if (m_kind == Kind::Call && m_outputStartedEpoch != epoch) {
@@ -204,24 +228,36 @@ void VoiceAudioIo::mix(float* stereo, unsigned frames, int64_t firstTimeUs, bool
         if (ready < required) {
             // PREBUFFER: устройство работает, но речь ещё не началась. Это не starvation.
             PlaybackProgress waiting{}; waiting.epoch = epoch; waiting.callbackFrames = callbackFrames ? callbackFrames : frames;
-            if (!m_playProgress.push(waiting)) m_progressDropped.fetch_add(1, std::memory_order_relaxed);
-            m_wake.notify_all();
+            publishProgress(waiting, frames, aggregateProgress);
             return;
         }
         m_outputStartedEpoch = epoch;
+        m_expired = 0;
     }
+    constexpr float volume = 1.f / 32768.f;
     unsigned consumed = 0;
     for (unsigned i = 0; i < frames; ++i) {
         if (m_playCurrent.epoch != epoch) m_playPosition = 960;
         if (m_playPosition == 960) {
             bool available = false;
             for (int attempt = 0; attempt < 12 && m_playback.pop(m_playCurrent); ++attempt) {
-                if (m_playCurrent.epoch == epoch) { available = true; m_playPosition = 0; break; }
+                if (m_playCurrent.epoch != epoch) continue;
+                if (!dropLate || m_playCurrent.first || m_outputStartedEpoch != epoch) m_expired = 0;
+                m_outputStartedEpoch = epoch;
+                const auto skip = std::min(m_expired, 960u);
+                if (skip) { m_skipped += skip; m_expired -= skip; }
+                if (skip == 960) continue;
+                available = true; m_playPosition = skip; break;
             }
-            if (!available) { m_playbackUnderruns.fetch_add(frames - i, std::memory_order_relaxed); break; }
+            if (!available) {
+                if (dropLate && m_outputStartedEpoch == epoch) m_expired = std::min(3840u, m_expired + frames - i);
+                m_playbackUnderruns.fetch_add(frames - i, std::memory_order_relaxed);
+                break;
+            }
+            if (m_kind == Kind::Radio && m_radioPcm) m_radioPcm(false, m_playCurrent.pcm, 960, 2);
         }
-        stereo[2*i] += m_playCurrent.pcm[2*m_playPosition] / 32768.0f;
-        stereo[2*i+1] += m_playCurrent.pcm[2*m_playPosition+1] / 32768.0f;
+        stereo[2*i] += m_playCurrent.pcm[2*m_playPosition] * volume;
+        stereo[2*i+1] += m_playCurrent.pcm[2*m_playPosition+1] * volume;
         ++m_playPosition;
         ++consumed;
     }
@@ -231,6 +267,24 @@ void VoiceAudioIo::mix(float* stereo, unsigned frames, int64_t firstTimeUs, bool
                               firstTimeUs + (int64_t)consumed * 1000000 / 48000, measured,
                               consumed, frames - consumed, unsigned(m_playback.size() * 960) + remaining,
                               callbackFrames ? callbackFrames : frames};
+    publishProgress(progress, frames, aggregateProgress);
+}
+
+void VoiceAudioIo::publishProgress(PlaybackProgress progress, unsigned frames, bool aggregate) {
+    if (aggregate) {
+        if (m_pendingProgress.epoch == progress.epoch && m_progressFrames) {
+            if (!progress.consumed && m_pendingProgress.consumed) {
+                progress.endTimeUs = m_pendingProgress.endTimeUs;
+                progress.position = m_pendingProgress.position;
+            }
+            progress.consumed += m_pendingProgress.consumed;
+            progress.missing += m_pendingProgress.missing;
+        } else m_progressFrames = 0;
+        m_pendingProgress = progress;
+        m_progressFrames += frames;
+        if (m_progressFrames < 240) return;
+    }
+    m_progressFrames = 0;
     if (!m_playProgress.push(progress)) m_progressDropped.fetch_add(1, std::memory_order_relaxed);
     m_wake.notify_all();
 }
@@ -245,6 +299,7 @@ void VoiceAudioIo::playbackLoop() {
     PlaybackProgress lastProgress{};
     int64_t lastProgressUs = 0;
     bool outputStarted = false;
+    bool first = true;
     call_clock_snapshot clock{};
     if (m_kind == Kind::Call && call_audio_get_clock(m_session, voice_time_us(), &clock) != 0)
         DEBUG_WARN(DEBUG_CATEGORY_CALL, "voice-io: call clock unavailable session=%llu", (unsigned long long)m_session);
@@ -261,7 +316,7 @@ void VoiceAudioIo::playbackLoop() {
             position = 0;
             epoch = requested;
             buffering.reset(); lastProgress = {};
-            outputStarted = false;
+            outputStarted = false; first = true;
             { std::lock_guard lock(m_latencyMutex); m_outputLatency = {}; }
         }
         PlaybackProgress progress{};
@@ -296,8 +351,13 @@ void VoiceAudioIo::playbackLoop() {
         if (lost) DEBUG_WARN(DEBUG_CATEGORY_CALL, "voice-io: playback progress overflow session=%llu dropped=%u",
                             (unsigned long long)m_session, lost);
         int64_t reportTime = voice_time_us();
-        if (m_kind == Kind::Call && reportTime - lastClockReport >= 1000000) {
+        const bool report = reportTime - lastClockReport >= 1000000;
+        if (report) {
             lastClockReport = reportTime;
+            if (const auto skipped = m_skipped.exchange(0))
+                DEBUG_WARN(DEBUG_CATEGORY_CALL, "voice-io: expired PCM session=%llu skipped_frames=%u", (unsigned long long)m_session, skipped);
+        }
+        if (report && m_kind == Kind::Call) {
             if (missing) DEBUG_WARN(DEBUG_CATEGORY_CALL, "voice-io: output starved session=%llu missing_samples=%u ready_blocks=%u",
                                     (unsigned long long)m_session, missing, buffering.blocks);
             if (queueUs.count || pullUs.count)
@@ -316,6 +376,7 @@ void VoiceAudioIo::playbackLoop() {
                             (long long)snapshot.pts_us, snapshot.valid, snapshot.measured, snapshot.held_back_us);
         }
         if (m_kind == Kind::Radio && !radio_audio_output_needed()) {
+            first = true;
             std::unique_lock lock(m_waitMutex);
             m_wake.wait_for(lock, std::chrono::milliseconds(5));
             continue;
@@ -329,6 +390,7 @@ void VoiceAudioIo::playbackLoop() {
                 call_audio_render state{};
                 int count = std::clamp(call_audio_render_pcm(m_session, mono, 960, &state), 0, 960);
                 if (!count && state.phase == CALL_AUDIO_WAITING) {
+                    first = true;
                     std::unique_lock lock(m_waitMutex);
                     m_wake.wait_for(lock, std::chrono::milliseconds(5));
                     continue;
@@ -337,7 +399,9 @@ void VoiceAudioIo::playbackLoop() {
             } else radio_audio_pull_pcm(m_session, block.pcm, 1920);
             if (m_kind == Kind::Call) pullUs.add(voice_time_us() - pullAt);
             position += 960;
+            block.first = first;
             if (!m_playback.push(block)) DEBUG_WARN(DEBUG_CATEGORY_CALL, "voice-io: playback queue contention");
+            else first = false;
         } else {
             std::unique_lock lock(m_waitMutex);
             m_wake.wait_for(lock, std::chrono::milliseconds(5));
@@ -356,6 +420,8 @@ void VoiceAudioIo::playbackLoop() {
 void VoiceAudioIo::captureLoop() {
     std::array<Event, 96> history{};
     size_t historyHead = 0, historyCount = 0;
+    std::vector<Event> directHistory;
+    size_t directHead = 0, directCount = 0;
     uint64_t referenceEpoch = m_referenceEpoch.load(), referenceDrops = m_referenceDropped.load();
     speex_aec_t* aec = nullptr;
     auto configureAec = [&](bool enabled) {
@@ -414,6 +480,7 @@ void VoiceAudioIo::captureLoop() {
             DEBUG_DEBUG(DEBUG_CATEGORY_AEC, "voice-io: reference reset epoch=%llu->%llu dropped=%llu",
                        (unsigned long long)referenceEpoch, (unsigned long long)epoch, (unsigned long long)(drops - referenceDrops));
             historyHead = historyCount = 0;
+            directHead = directCount = 0;
             if (aec) speex_aec_reset(aec);
             referenceEpoch = epoch; referenceDrops = drops;
         }
@@ -428,6 +495,12 @@ void VoiceAudioIo::captureLoop() {
             if (historyCount == history.size()) { historyHead = (historyHead + 1) % history.size(); --historyCount; }
             history[(historyHead + historyCount++) % history.size()] = event;
         }
+        for (unsigned drained = 0; drained < 96 && m_directReferences.pop(event); ++drained) {
+            if (event.sequence != referenceEpoch) continue;
+            if (directHistory.empty()) directHistory.resize(192);
+            if (directCount == directHistory.size()) { directHead = (directHead + 1) % directHistory.size(); --directCount; }
+            directHistory[(directHead + directCount++) % directHistory.size()] = event;
+        }
         // При restart capture маркер мог быть прочитан предыдущим worker, а idle всё ещё продолжается.
         int64_t silenceSince = m_referenceSilenceSince.load();
         if (silenceSince && (!historyCount || history[(historyHead + historyCount - 1) % history.size()].time < silenceSince)) {
@@ -436,7 +509,7 @@ void VoiceAudioIo::captureLoop() {
             history[(historyHead + historyCount++) % history.size()] = silence;
         }
     };
-    auto alignReference = [&]() {
+    auto alignMixedOutput = [&]() {
         referenceReason = "empty_history"; referenceGapUs = 0; silenceSamples = 0;
         if (!historyCount) return false;
         size_t index = 0;
@@ -473,17 +546,45 @@ void VoiceAudioIo::captureLoop() {
         referenceReason = silenceSamples == 960 ? "idle_silence" : silenceSamples ? "mixed_idle" : "aligned";
         return true;
     };
+    auto alignReference = [&]() {
+        bool base = alignMixedOutput(), direct = false;
+        if (!directCount) return base;
+        int32_t sums[1920] = {};
+        for (unsigned i = 0; base && i < 1920; i++) sums[i] = referencePcm[i];
+        for (size_t i = 0; i < directCount; i++) {
+            const auto& item = directHistory[(directHead + i) % directHistory.size()];
+            int64_t offset = std::llround((item.time - frameTime) * 0.048);
+            int64_t from = std::max<int64_t>(0, -offset), to = std::min<int64_t>(item.frames, 960 - offset);
+            for (int64_t frame = from; frame < to; frame++) {
+                sums[(frame + offset) * 2] += item.pcm[frame * 2];
+                sums[(frame + offset) * 2 + 1] += item.pcm[frame * 2 + 1];
+            }
+            direct |= from < to;
+        }
+        if (!direct) return base;
+        for (unsigned i = 0; i < 1920; i++) referencePcm[i] = (int16_t)std::clamp(sums[i], -32768, 32767);
+        referenceReason = base ? "mixed_direct" : "direct"; silenceSamples = 0; return true;
+    };
     auto deliver = [&](unsigned frames) {
         unsigned begin = 0;
         for (size_t mark = 0; mark <= markerCount; ++mark) {
             unsigned end = mark < markerCount ? markers[mark].position : frames;
             if (m_kind == Kind::Call) memset(muteMask + begin, muted, end - begin);
-            else if (end > begin) radio_audio_feed_pcm(m_session, cleaned + begin * m_channels, (end - begin) * m_channels);
+            else if (end > begin) {
+                const auto* pcm = cleaned + begin * m_channels;
+                const int result = radio_audio_feed_pcm(m_session, pcm, (end - begin) * m_channels);
+                if (!result && m_radioPcm) m_radioPcm(true, pcm, end - begin, m_channels);
+            }
             if (mark < markerCount) applyMarker(markers[mark].kind, markers[mark].value);
             begin = end;
         }
         if (m_kind == Kind::Call && frames == 960) {
             int64_t now = voice_time_us();
+            const auto until = m_firstUnmutedUs.load();
+            if (until > frameTime) {
+                const auto n = std::min(int64_t(frames), ((until - frameTime) * 48 + 999) / 1000);
+                memset(muteMask, 1, size_t(n));
+            }
             captureAge.add(now - frameTime); // Возраст первого сэмпла; включает длительность самого блока.
             call_audio_feed_prepared_pcm(m_session, cleaned, muteMask, frameTime);
             feedUs.add(voice_time_us() - now);
@@ -567,10 +668,10 @@ void VoiceAudioIo::captureLoop() {
         }
         lastCapture = received;
         bool clockJump = expectedCaptureTime && std::abs(event.time - expectedCaptureTime) > 20000;
-        if (event.sequence != expectedSequence || (captureRoute && event.route != captureRoute) || clockJump) {
-            DEBUG_WARN(DEBUG_CATEGORY_CALL, "voice-io: capture discontinuity expected=%llu actual=%llu pending=%u route=%016llx->%016llx",
+        if (event.gapBefore || event.sequence != expectedSequence || (captureRoute && event.route != captureRoute) || clockJump) {
+            DEBUG_WARN(DEBUG_CATEGORY_CALL, "voice-io: capture discontinuity expected=%llu actual=%llu pending=%u route=%016llx->%016llx gap=%d",
                        (unsigned long long)expectedSequence, (unsigned long long)event.sequence, filled,
-                       (unsigned long long)captureRoute, (unsigned long long)event.route);
+                       (unsigned long long)captureRoute, (unsigned long long)event.route, event.gapBefore);
             if (clockJump) DEBUG_WARN(DEBUG_CATEGORY_AEC, "voice-io: capture clock jump=%lldus", (long long)(event.time - expectedCaptureTime));
             for (size_t i = 0; i < markerCount; ++i) applyMarker(markers[i].kind, markers[i].value);
             filled = 0; markerCount = 0;

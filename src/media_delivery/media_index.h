@@ -18,6 +18,7 @@ extern "C" {
 #include "../../lib/db_async.h"
 
 struct media_async;
+struct ma_progress;
 struct UASYNC;
 struct media_index_result;
 
@@ -31,32 +32,43 @@ struct media_index_result;
  * Проверяется строковая принадлежность базе с тем же написанием, а не переходы через ссылки файловой системы. 0/-1. */
 int media_index_location(const char* path, const char* base, char location[MEDIA_PATH_MAX]);
 int media_index_path(const char* base, const char* location, char path[MEDIA_PATH_MAX]);
+
+/* Канонический приватный путь для частей и проверенных блоков. 0/-1. */
+int media_index_block_path(const char* base, const char* channel, const uint8_t media[16], const uint8_t hash[32],
+    unsigned chunk, const uint8_t block[16], char path[MEDIA_PATH_MAX]);
+
 /* Общая база БД в ui_state: set создаёт отсутствующую запись, существующая должна совпадать после нормализации.
  * get возвращает проверенную базу; 0/-1. Смена базы при работающем ядре не поддерживается. */
 int media_index_set_base(sqlite3* db, const char* base);
 int media_index_get_base(sqlite3* db, char base[MEDIA_BASE_MAX]);
+
 /* SQL-only caller snapshot: прочитать и нормализовать media_base, без runtime/I/O/границ транзакции.
  * db/base обязательны; base вмещает MEDIA_BASE_MAX байт, при любой ошибке пуст.
  * SQLITE_OK либо точный положительный prepare/step/finalize код; отсутствующая запись — NOTFOUND,
  * неверный TEXT/путь/встроенный NUL — MISMATCH, превышение буфера — TOOBIG. */
 int media_index_base_read(sqlite3* db, char base[MEDIA_BASE_MAX]);
+
 /* SQL-only: создать ui_state/отсутствующую media_base либо проверить неизменность нормализованного base.
  * Не выполняет runtime/I/O/BEGIN/COMMIT; caller завершает свою WRITE. Строка заимствована до возврата.
  * SQLITE_OK либо точный положительный schema/prepare/bind/step/finalize/readback код;
  * другой сохранённый base — CONSTRAINT, аргументы/синтаксис — MISUSE/MISMATCH, длина — TOOBIG. */
 int media_index_base_set(sqlite3* db, const char* base);
+
 /* Учесть назначение до файловой подготовки. Ошибка подготовки оставляет запись для delete_channel;
  * успешная регистрация файла удаляет её в той же транзакции. Сам файл здесь не меняется. 0/-1. */
 int media_index_track_preparation(sqlite3* db, const char* chat_id, const char* path, const char* base);
+
 /* SQL-owner: тот же INSERT preparation с положительным SQLite-кодом; не открывает/закрывает транзакцию.
  * Использовать внутри WRITE перед запуском файлового worker; строки заимствованы до возврата. */
 int media_index_track_preparation_write(sqlite3* db, const char* chat_id, const char* path, const char* base);
+
 /* Uasync: копирует chat/path/base, WRITE затем один done(arg,result), включая FULL/OOM/close.
  * RW owner не использует legacy (можно NULL); readonly owner/RAM сохраняют общий legacy writer.
  * Caller проверяет свой lifetime в done до запуска I/O. При legacy rollback с открытой транзакцией приходит IOERR,
  * caller останавливает legacy database owner. worker/legacy и arg живут до callback. */
 void media_index_track_preparation_async(struct db_async* worker, sqlite3* legacy, const char* chat,
     const char* path, const char* base, db_async_done_fn done, void* arg);
+
 /* READ перед записью: SQLITE_CONSTRAINT для пути с другими байтами. file=NULL требует свободный путь. */
 int media_index_path_access_read(sqlite3* db, const char* path, const char* base, const struct media_index_result* file);
 
@@ -98,6 +110,7 @@ int media_index_register_downloaded(sqlite3* db, const uint8_t* media_id, const 
                                     const uint8_t* content_hash, const char* chat_id,
                                     const char* location, const uint8_t holder[32],
                                     int64_t file_size, int64_t chunk_size, int chunk, int64_t offset);
+
 /* Подготовить и зарегистрировать файл; пути/ключ/chat_id копируются до возврата, cb_arg заимствован до callback.
  * При copy_file!=0 копирует src_path в dest_path; при 0 dest_path уже должен содержать готовый файл.
  * src/dest < MEDIA_PATH_MAX, media_base < MEDIA_BASE_MAX, chat_id <64 байт; dest проверяется до запуска worker.
@@ -113,13 +126,15 @@ void media_index_register_async(
     void* cb_arg);
 
 /* Uasync: copied inputs, WRITE track → file worker → WRITE commit → один callback с прежним result-форматом.
+ * progress заимствован до callback, NULL отключает индикацию этапа подготовки.
  * valid(arg) опционален, вызывается только в uasync до SQL dispatch/I/O и после них; stop возвращает0.
  * RW legacy=NULL допустим; failed/closed RW не переключается на legacy. При valid=NULL ma живёт до callback.
  * err=0 только после commit и живого valid; иначе err<0, result=NULL. Файлы при отказе/неоднозначном IOERR
  * сохраняются с durable preparation/index для последующей уборки. Секрет копируется и очищается при завершении. */
 void media_index_register_db_async(struct media_async* ma, struct UASYNC* ua, struct db_async* worker, sqlite3* legacy,
     const uint8_t holder[32], const uint8_t* key, const char* chat, const char* source, const char* destination, int copy,
-    const char* base, int (*valid)(void*), void (*done)(void*, int, const struct media_index_result*), void* arg);
+    const char* base, struct ma_progress* progress, int (*valid)(void*),
+    void (*done)(void*, int, const struct media_index_result*), void* arg);
 
 /* SQL-owner/WRITE: все блоки и снятие preparation атомарно в транзакции caller.
  * Аргументы как commit; result/строки/ключ заимствованы до возврата. SQLITE_OK/положительный код, без runtime/I/O/BEGIN/COMMIT. */

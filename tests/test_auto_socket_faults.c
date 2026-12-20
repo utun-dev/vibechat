@@ -1,5 +1,7 @@
 /* Пропуск недоступных автосокетов, восстановление, ошибки ОС и владение ресурсами на настоящем ядре. */
 #include "nat_fixture.h"
+#include "test_membership.h"
+#include "chat/chat_setting.h"
 #include "../src/transport_layer/auto_socket.h"
 #include "../src/transport_layer/stcp_link.h"
 #include "../lib/sqlite3.h"
@@ -7,6 +9,7 @@
 #include <net/if.h>
 
 static int fake_network, present = 1, fail_udp, fail_tcp, fail_random, deny_save, creates;
+static unsigned address_scans;
 static int fail_scan, fail_bind_type, fail_bind_family, bind_error, bind_failures, bind_remaining, clobber_close, fake_ipv6;
 static uint32_t address = 0x7f000001;
 static struct sockaddr_in fake_address;
@@ -17,6 +20,7 @@ extern int __real_getifaddrs(struct ifaddrs**);
 extern void __real_freeifaddrs(struct ifaddrs*);
 int __wrap_getifaddrs(struct ifaddrs** out) {
     if (!fake_network) return __real_getifaddrs(out);
+    address_scans++;
     if (fail_scan) { errno = EIO; return -1; }
     memset(&fake_address, 0, sizeof(fake_address));
     fake_address.sin_family = AF_INET; fake_address.sin_addr.s_addr = htonl(address);
@@ -109,6 +113,105 @@ static void rescan(struct nat_fixture* fixture, struct UTUN_INSTANCE* instance) 
     auto_socket_on_network_change(instance); uasync_poll(fixture->ua, 0);
 }
 
+/* A получает подписанные адреса B через C. У B отдельный, скрытый сокет для связи с C. */
+static void check_chat_address_recovery(void) {
+    struct nat_fixture fixture; nat_fixture_init(&fixture);
+    fixture.transport_only = 1;
+    /* Один удерживаемый запрос проверяет восстановление транспорта и группового обмена. */
+    struct UTUN_INSTANCE* a = nat_fixture_node(&fixture, "127.0.0.5", NULL, "[global]\nhide_my_sockets=yes\n");
+    struct UTUN_INSTANCE* c = nat_fixture_node(&fixture, "127.0.0.6", NULL, NULL);
+    fake_network = 1; address = 0x7f000002;
+    struct UTUN_INSTANCE* b = nat_fixture_node(&fixture, "127.0.0.4", NULL,
+        "[global]\nauto_sockets=yes\nauto_socket_protocols=udp\nauto_socket_skip_no_default_route=no\nconnection_order=TU2-1\n");
+    nat_fixture_add_public_socket(b, "carrier", "127.0.0.4")->type = CFG_SERVER_TYPE_PRIVATE;
+
+    struct UTUN_INSTANCE* nodes[] = {a, b, c};
+    struct TOPO_GROUP* groups[3];
+    char channel[65]; sc_public_key_hex(c->my_ed25519_pubkey, channel);
+    const char* name = "CHAT address recovery";
+    uint8_t signature[64];
+    assert(!test_group_signature(channel, name, c->my_ed25519_pubkey, c->my_keys.public_key,
+        c->my_ed25519_pubkey, c->my_ed25519_privkey, signature));
+    for (unsigned i = 0; i < 3; i++) {
+        assert(!chat_setting_set(nodes[i], "group_autoconnect", "0"));
+        nat_detection_set_automatic(nodes[i]->nat_det, 0);
+        assert(!member_sync_init(nodes[i]));
+        assert(!topo_node_sqlite_channel_put(nodes[i]->topo_sqlite_db, channel, name, c->my_ed25519_pubkey,
+            c->my_keys.public_key, NULL, c->my_ed25519_pubkey, NULL, signature));
+        for (unsigned j = 0; j < 3; j++) {
+            assert(test_member_seed(nodes[i], channel, nodes[j]->my_keys.public_key, nodes[j]->my_ed25519_pubkey,
+                nodes[j]->my_ed25519_privkey, c->my_ed25519_privkey, "{}", NULL, NULL) >= 0);
+        }
+        groups[i] = topo_groups_create_group(nodes[i]->topo_groups, 42, TOPO_GROUP_TYPE_CHAT, channel);
+        assert(groups[i]);
+    }
+    assert(!topo_group_new_conn(groups[0], nat_fixture_connect(&fixture, a, "udp", c)));
+    assert(!topo_group_new_conn(groups[1], nat_fixture_connect(&fixture, b, "carrier", c)));
+    uint64_t deadline = get_time_tb() + 50000;
+    while (get_time_tb() < deadline && !topo_node_find_by_id(groups[0], b->node_id)) uasync_poll(fixture.ua, 10);
+    assert(topo_node_find_by_id(groups[0], b->node_id) && !instance_find_conn(a, b->node_id));
+
+    const struct ETCP_SOCKET* socket = owned_socket(b, 0); assert(socket);
+    struct sockaddr_storage old_endpoint = socket->local_addr;
+    uint64_t old_generation = socket->generation;
+    struct TOPO_PEER_REQUEST* request = NULL;
+    assert(!topo_group_peer_open_ed(groups[0], b->my_ed25519_pubkey, &request));
+    deadline = get_time_tb() + 50000;
+    while (get_time_tb() < deadline && topo_group_peer_phase(request) != TOPO_PEER_READY) uasync_poll(fixture.ua, 10);
+    struct ETCP_CONN* direct = topo_group_peer_conn(request);
+    assert(topo_group_peer_phase(request) == TOPO_PEER_READY && direct && direct->links_up == 1);
+    assert(!etcp_conn_ref_take(direct));
+    assert(route_ping_addr_equal(&direct->links->remote_addr, &old_endpoint, 1));
+    const struct TOPO_NODE* known = topo_node_registry_find(a->topo_groups, b->node_id);
+    uint64_t old_timestamp = known->timestamp;
+    DEBUG_INFO(DEBUG_CATEGORY_SOCKET, "CHAT address test READY node=%016llx endpoint=%s timestamp=%llu",
+        (unsigned long long)b->node_id, sockaddr_storage_to_str(&old_endpoint).str, (unsigned long long)old_timestamp);
+
+    present = 0; rescan(&fixture, b);
+    assert(!owned_socket(b, 0));
+    deadline = get_time_tb() + 120000;
+    do { uasync_poll(fixture.ua, 10); known = topo_node_registry_find(a->topo_groups, b->node_id); }
+    while (get_time_tb() < deadline && (!known || known->v4_addrs || direct->links_up));
+    assert(known && known->timestamp > old_timestamp && !known->v4_addrs && !direct->links_up);
+    uint64_t offline_timestamp = known->timestamp;
+    /* Дождаться выбора протокола после DOWN, пока в новом NODEINFO нет ни одного адреса. */
+    deadline = get_time_tb() + 2000;
+    while (get_time_tb() < deadline) uasync_poll(fixture.ua, 10);
+    assert(topo_group_peer_conn(request) == direct && topo_group_peer_ready(groups[0], c->node_id));
+    assert(topo_group_peer_ready(groups[1], c->node_id));
+
+    address = 0x7f000003; present = 1; rescan(&fixture, b);
+    socket = owned_socket(b, 0); assert(socket && socket->generation != old_generation);
+    struct sockaddr_storage new_endpoint = socket->local_addr;
+    assert(!route_ping_addr_equal(&new_endpoint, &old_endpoint, 0));
+    DEBUG_INFO(DEBUG_CATEGORY_SOCKET, "CHAT address test rebound node=%016llx old=%s new=%s offline_timestamp=%llu",
+        (unsigned long long)b->node_id, sockaddr_storage_to_str(&old_endpoint).str, sockaddr_storage_to_str(&new_endpoint).str,
+        (unsigned long long)offline_timestamp);
+
+    uint64_t rebound = get_time_tb();
+    deadline = rebound + 30000;
+    while (get_time_tb() < deadline &&
+        (topo_group_peer_phase(request) != TOPO_PEER_READY || !topo_group_peer_ready(groups[1], a->node_id))) uasync_poll(fixture.ua, 10);
+    known = topo_node_registry_find(a->topo_groups, b->node_id);
+    const struct TOPO_ADDR4* advertised = known ? known->v4_addrs : NULL;
+    DEBUG_INFO(DEBUG_CATEGORY_SOCKET, "CHAT address test result node=%016llx timestamp=%llu port=%u links_up=%u phase=%d elapsed_ms=%llu",
+        (unsigned long long)b->node_id, (unsigned long long)(known ? known->timestamp : 0), advertised ? advertised->port : 0,
+        direct->links_up, topo_group_peer_phase(request), (unsigned long long)((get_time_tb() - rebound) / 10));
+    assert(known && known->timestamp > offline_timestamp && topo_node_verify(known) == 0);
+    assert(advertised && advertised->port == ss_get_port(&new_endpoint) &&
+        !memcmp(advertised->addr, &((const struct sockaddr_in*)&new_endpoint)->sin_addr, 4));
+    assert(topo_group_peer_phase(request) == TOPO_PEER_READY && topo_group_peer_ready(groups[1], a->node_id));
+    assert(topo_group_peer_conn(request) == direct && direct->links_up == 1 &&
+        route_ping_addr_equal(&direct->links->remote_addr, &new_endpoint, 1));
+    assert(topo_group_peer_ready(groups[0], c->node_id) && topo_group_peer_ready(groups[1], c->node_id));
+
+    topo_group_peer_close(request);
+    etcp_conn_ref_free(direct);
+    for (unsigned i = 0; i < 3; i++) member_sync_destroy(nodes[i]);
+    nat_fixture_cleanup(&fixture);
+    fake_network = 0; address = 0x7f000001;
+}
+
 /* Скрытие проверяем на настоящих UDP/TCP endpoints и опубликованном снимке во всех режимах. */
 static void check_hidden_sockets(void) {
     struct nat_fixture fixture; nat_fixture_init(&fixture);
@@ -158,6 +261,11 @@ static void check_hidden_sockets(void) {
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN);
     debug_set_category_level(DEBUG_CATEGORY_SOCKET, DEBUG_LEVEL_INFO);
+    if (getenv("UTUN_TEST_DEBUG")) {
+        debug_set_category_level(DEBUG_CATEGORY_BGP, DEBUG_LEVEL_INFO);
+        debug_set_category_level(DEBUG_CATEGORY_ETCP, DEBUG_LEVEL_INFO);
+    }
+    check_chat_address_recovery();
     check_hidden_sockets();
     struct nat_fixture fixture; nat_fixture_init(&fixture);
     struct UTUN_INSTANCE* instance = nat_fixture_node(&fixture, "127.0.0.9", NULL, NULL);
@@ -202,7 +310,9 @@ int main(void) {
     DEBUG_INFO(DEBUG_CATEGORY_SOCKET, "PASS failed port save does not leave a SQLite transaction open");
 
     fail_random = 1;
+    address_scans = 0;
     assert(auto_socket_init(instance) == 0 && instance->auto_socket_state && !owned_socket(instance, 0));
+    assert(address_scans == 1); /* Единый снимок для списка интерфейсов и классификации, сокеты ещё не создаются. */
     fail_random = 0;
     rescan(&fixture, instance); assert(owned_socket(instance, 0));
     auto_socket_destroy(instance);

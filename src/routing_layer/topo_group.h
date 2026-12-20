@@ -115,6 +115,7 @@ struct nodeinfo_cbk_entry {
 int utun_add_nodeinfo_cbk(struct UTUN_INSTANCE* instance, nodeinfo_cbk_fn fn, void* arg);
 void utun_remove_nodeinfo_cbk(struct UTUN_INSTANCE* instance, nodeinfo_cbk_fn fn, void* arg);
 void topo_fire_nodeinfo_cbk(struct UTUN_INSTANCE* instance, struct TOPO_GROUP* group, struct TOPO_GROUP_NODE* node);
+
 /* Уведомить подписчиков о RTT/метриках без события изменения топологии для NAT-детектора. */
 void topo_fire_node_metrics_cbk(struct UTUN_INSTANCE* instance, struct TOPO_GROUP* group, struct TOPO_GROUP_NODE* node);
 
@@ -311,10 +312,12 @@ struct TOPO_GROUPS {
  * @return TOPO_GROUPS или NULL при ошибке
  */
 struct TOPO_GROUPS* topo_groups_init(struct UTUN_INSTANCE* instance);
+
 /* Uasync: создать только контейнер/пулы/подписки, без открытия SQLite и собственного NODEINFO.
  * Для асинхронного bootstrap: caller сохраняет и проверяет self в worker, затем устанавливает registry.
  * Возврат контейнер/NULL; destroy через topo_groups_destroy, instance должен быть новым. */
 struct TOPO_GROUPS* topo_groups_init_runtime(struct UTUN_INSTANCE* instance);
+
 /* Только uasync. 1 — точный X25519-ключ действующего участника хотя бы одной своей CHAT-группы.
  * Без БД/групп, при SQL-ошибке, заглушке, удалённом мембере — 0. Объявления/реестр nodes не дают допуска. */
 int topo_groups_peer_key_known(struct UTUN_INSTANCE* instance, const uint8_t key[32]);
@@ -346,6 +349,7 @@ struct TOPO_GROUP* topo_groups_find(struct TOPO_GROUPS* g, uint64_t group_id);
 /* Адрес CHAT — подтверждённый Ed25519. Адрес UTUN — BE64 в первых восьми байтах с нулевым хвостом.
  * Только uasync. Нули означают отсутствие известного адреса. Полученный указатель принадлежит group. */
 const uint8_t* topo_group_wire_id(struct TOPO_GROUP* group);
+
 /* Найти активную группу по всем 32 байтам. Неизвестный или неоднозначный адрес даёт NULL. */
 /* CHAT-группа, в том числе удерживающая ключ во время удаления. */
 struct TOPO_GROUP* topo_groups_find_channel(struct TOPO_GROUPS* groups, const char* channel);
@@ -360,6 +364,7 @@ const char* topo_groups_channel(struct TOPO_GROUPS* groups, uint64_t index);
 struct TOPO_GROUP* topo_groups_create_channel(struct TOPO_GROUPS* groups, const char* channel);
 
 struct TOPO_GROUP* topo_groups_find_wire(struct TOPO_GROUPS* groups, const uint8_t key[32]);
+
 /* Сформировать зарезервированный адрес UTUN. id — номер маршрутизирующей группы. */
 void topo_group_utun_wire_id(uint8_t key[32], uint64_t id);
 
@@ -402,6 +407,7 @@ int topo_group_new_conn(struct TOPO_GROUP* group, struct ETCP_CONN* conn);
  * начинает новый обмен с новым поколением. Старый TABLE_COMPLETE игнорируется.
  * Это состояние обмена таблицами, а не добавление мембера (см. chat_join.h). */
 int topo_group_peer_ready(const struct TOPO_GROUP* group, uint64_t peer_id);
+
 /* READY именно этого прямого соединения группы. 1/0, NULL допустим. */
 int topo_group_connection_ready(const struct TOPO_GROUP* group, const struct ETCP_CONN* conn);
 
@@ -424,17 +430,23 @@ enum topo_peer_phase { TOPO_PEER_FAILED, TOPO_PEER_CONNECTING, TOPO_PEER_SYNCING
  * При холодном файловом snapshot CONNECTING включает ожидание SQL; до NCD peer_conn возвращает NULL.
  * Последний close и удаление группы отменяют SQL callback, поздний результат не создаёт транспорт. */
 int topo_group_peer_open(struct TOPO_GROUP* group, uint64_t node_id, struct TOPO_PEER_REQUEST** out);
+
 /* Открыть запрос по полному X25519 из конфига или проверенной записи участника. */
 int topo_group_peer_open_key(struct TOPO_GROUP* group, uint64_t node_id, const uint8_t* x, struct TOPO_PEER_REQUEST** out);
+
 /* Открыть CHAT-запрос для полного Ed25519, полученного из списка участников. */
 int topo_group_peer_open_ed(struct TOPO_GROUP* group, const uint8_t ed[32], struct TOPO_PEER_REQUEST** out);
+
 /* Освободить свой запрос; после вызова request недействителен. NULL допустим. */
 void topo_group_peer_close(struct TOPO_PEER_REQUEST* request);
 struct ETCP_CONN* topo_group_peer_conn(const struct TOPO_PEER_REQUEST* request); /* borrowed, including CONNECTING */
+
 /* Завершить всю сессию этой пары: LEAVE, удаление путей, отсоединение всех запросов. */
 void topo_group_peer_leave(struct TOPO_GROUP* group, uint64_t node_id);
+
 /* Текущая фаза; NULL или отсоединённый запрос дают FAILED. */
 enum topo_peer_phase topo_group_peer_phase(const struct TOPO_PEER_REQUEST* request);
+
 /* Время последнего прогресса в единицах 0.1 ms; 0, если сессии нет. */
 uint64_t topo_group_peer_progress(const struct TOPO_PEER_REQUEST* request);
 
@@ -450,13 +462,17 @@ enum topo_group_remove_reason {
  * При DOWN живые запросы сохраняют NCD для повторного UP. Только потеря транспорта
  * запускает recovery каскадно потерянных маршрутов. */
 void topo_group_remove_conn(struct TOPO_GROUP* group, struct ETCP_CONN* conn, enum topo_group_remove_reason reason);
+
 /* После пересчёта admitted: закрыть недопущенные сессии/запросы только этой группы. Общий транспорт сохраняется. */
 void topo_group_revalidate_members(struct TOPO_GROUP* group);
+
 /* Допуск сервиса CHAT: существующая работающая группа, self и peer имеют активное admitted-членство.
  * Готовность прямой сессии не требуется. Только чтение БД в uasync; 1 — разрешено, 0 — отказ/ошибка. */
 int topo_group_chat_allowed(struct UTUN_INSTANCE* inst, uint64_t group_id, uint64_t peer);
+
 /* Проверить по MEMBERS полный ключ своего узла и этого прямого пира; 1 — есть допуск обоих к CHAT. */
 int topo_group_chat_connection_allowed(const struct TOPO_GROUP* group, struct ETCP_CONN* conn);
+
 /* Проверить допуск своего устройства и участника по полному Ed25519 в активной CHAT-группе. 1/0. */
 int topo_group_chat_key_allowed(struct UTUN_INSTANCE* inst, uint64_t group_id, const uint8_t ed[32]);
 
@@ -485,8 +501,10 @@ int topo_group_data_allowed(struct TOPO_GROUP* group, struct ETCP_CONN* conn);
  * @return 0 при применении/игнорировании собственного объявления, -1 при ошибке
  */
 int topo_group_process_nodeinfo(struct TOPO_GROUP* group, struct ETCP_CONN* from, const uint8_t* data, size_t len);
+
 /* Присоединить UP-транспорт; переданный handle остаётся у вызывающего. 0/-1. */
 int topo_group_join_peer(struct TOPO_GROUP* group, struct NODE_CONN_DIRECT* handle);
+
 /* Отсоединить пира и запланировать LEAVE. Чужой handle не забирает. 0/-1. */
 int topo_group_leave_peer(struct TOPO_GROUP* group, struct NODE_CONN_DIRECT* handle);
 

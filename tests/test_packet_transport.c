@@ -14,7 +14,10 @@ struct observer { pthread_t owner; unsigned tx, rx; };
 static void event(void *arg, const struct packet_transport_event *e) {
     struct observer *o = arg;
     CHECK(pthread_equal(pthread_self(), o->owner) && !e->error);
-    if (e->type == PACKET_TRANSPORT_TX) { CHECK(e->tag.attempt_id == o->tx++); return; }
+    if (e->type == PACKET_TRANSPORT_TX) {
+        CHECK(e->tag.attempt_id == o->tx && e->tag.link_generation == 17 && e->tag.feedback_ordinal == 2 * o->tx + 1);
+        o->tx++; return;
+    }
     CHECK(e->socket_generation == 2 && e->received_us && e->size == 1200 && !e->init);
     for (size_t i = 0; i < e->size; ++i) CHECK(e->data[i] == (uint8_t)(o->rx + i));
     o->rx++;
@@ -47,7 +50,7 @@ static void check_mode(struct UASYNC *ua, unsigned tx, unsigned rx) {
         while (submitted < 256 && submitted - o.rx < 16 && packet_transport_ready(as, &b)) {
             uint8_t plain[1200];
             for (size_t i = 0; i < sizeof(plain); ++i) plain[i] = (uint8_t)(submitted + i);
-            struct packet_transport_tag tag = {0, 0, submitted, 0};
+            struct packet_transport_tag tag = {.attempt_id = submitted, .link_generation = 17, .feedback_ordinal = 2 * submitted + 1};
             CHECK(!packet_transport_send(as, &b, &key, plain, sizeof(plain), NULL, 0, &tag)); submitted++;
         }
         uasync_poll(ua, 100);

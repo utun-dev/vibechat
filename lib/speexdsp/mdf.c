@@ -520,37 +520,18 @@ EXPORT SpeexEchoState *speex_echo_state_init_mc(int frame_size, int filter_lengt
    return st;
 }
 
-/** Resets echo canceller state */
-EXPORT void speex_echo_state_reset(SpeexEchoState *st)
+/* Перед паузой удаляем сигнал и отложенный градиент. W и foreground описывают
+   акустическую пару и остаются применимы после новой привязки времени. */
+EXPORT void speex_echo_state_clear_history(SpeexEchoState *st)
 {
-   int i, M, N, C, K;
-   st->cancel_count=0;
+   int i;
+   const int N = st->window_size, C = st->C, K = st->K;
    st->screwed_up = 0;
-   N = st->window_size;
-   M = st->M;
-   C=st->C;
-   K=st->K;
-   for (i=0;i<N*M;i++)
-      st->W[i] = 0;
-#ifdef TWO_PATH
-   for (i=0;i<N*M;i++)
-      st->foreground[i] = 0;
-#endif
-   for (i=0;i<N*(M+1);i++)
+   for (i=0;i<N*(st->M+1)*K;i++)
       st->X[i] = 0;
-   for (i=0;i<=st->frame_size;i++)
-   {
-      st->power[i] = 0;
-      st->power_1[i] = FLOAT_ONE;
-      st->Eh[i] = 0;
-      st->Yh[i] = 0;
-   }
-   for (i=0;i<st->frame_size;i++)
-   {
-      st->last_y[i] = 0;
-   }
    for (i=0;i<N*C;i++)
    {
+      st->last_y[i] = 0;
       st->E[i] = 0;
    }
    for (i=0;i<N*K;i++)
@@ -565,6 +546,32 @@ EXPORT void speex_echo_state_reset(SpeexEchoState *st)
       st->memX[i]=0;
 
    st->saturated = 0;
+   for (i=0;i<K*(PLAYBACK_DELAY+1)*st->frame_size;i++)
+      st->play_buf[i] = 0;
+   st->play_buf_pos = PLAYBACK_DELAY*st->frame_size;
+   st->play_buf_started = 0;
+}
+
+/** Resets echo canceller state */
+EXPORT void speex_echo_state_reset(SpeexEchoState *st)
+{
+   int i;
+   speex_echo_state_clear_history(st);
+   st->cancel_count = 0;
+   for (i=0;i<st->window_size*st->M*st->K*st->C;i++)
+   {
+      st->W[i] = 0;
+#ifdef TWO_PATH
+      st->foreground[i] = 0;
+#endif
+   }
+   for (i=0;i<=st->frame_size;i++)
+   {
+      st->power[i] = 0;
+      st->power_1[i] = FLOAT_ONE;
+      st->Eh[i] = 0;
+      st->Yh[i] = 0;
+   }
    st->adapted = 0;
    st->sum_adapt = 0;
    st->Pey = st->Pyy = FLOAT_ONE;
@@ -572,11 +579,6 @@ EXPORT void speex_echo_state_reset(SpeexEchoState *st)
    st->Davg1 = st->Davg2 = 0;
    st->Dvar1 = st->Dvar2 = FLOAT_ZERO;
 #endif
-   for (i=0;i<3*st->frame_size;i++)
-      st->play_buf[i] = 0;
-   st->play_buf_pos = PLAYBACK_DELAY*st->frame_size;
-   st->play_buf_started = 0;
-
 }
 
 /** Destroys an echo canceller state */

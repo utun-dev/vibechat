@@ -367,6 +367,33 @@ static void test_stream(void) {
     puts("[PASS] reed_solomon: external stream splitting and exact reassembly with two losses per batch and padded tail");
 }
 
+static void test_incremental_symbols(void) {
+    enum { K = 12, R = 3, N = K + R, SIZE = 73 };
+    struct fixture f;
+    fixture_init(&f, N, R, SIZE + RS_HEADER_SIZE, 42);
+    uint8_t parity_data[R][SIZE] = {{0}}, recovered[K][SIZE];
+    uint8_t* parity[R], *output[K];
+    const uint8_t* symbols[N];
+    for (unsigned i = 0; i < R; i++) parity[i] = parity_data[i];
+    for (unsigned i = 0; i < K; i++) {
+        unsigned len = 1 + (i * 19) % SIZE;
+        uint8_t* symbol = f.input + i * SIZE;
+        memset(symbol + len, 0, SIZE - len);
+        CHECK(rs_accumulate_symbol(f.ctx, i, symbol, len, parity, SIZE) == RS_OK);
+        symbols[i] = symbol; output[i] = recovered[i];
+    }
+    size_t wire_size = 0;
+    CHECK(rs_encode(f.ctx, 42, f.input, f.input_size, f.blocks, &wire_size) == RS_OK && wire_size == SIZE + RS_HEADER_SIZE);
+    for (unsigned i = 0; i < R; i++) {
+        CHECK(!memcmp(parity[i], f.blocks[K + i] + RS_HEADER_SIZE, SIZE)); symbols[K + i] = parity[i];
+    }
+    symbols[2] = symbols[9] = symbols[K + 1] = NULL;
+    CHECK(rs_recover_symbols(f.ctx, symbols, output, SIZE) == RS_OK);
+    CHECK(!memcmp(recovered[2], f.input + 2 * SIZE, SIZE) && !memcmp(recovered[9], f.input + 9 * SIZE, SIZE));
+    fixture_free(&f);
+    puts("[PASS] Reed–Solomon incremental parity and recovery with a missing parity symbol");
+}
+
 int main(void) {
     debug_config_init();
     debug_set_level(DEBUG_LEVEL_WARN);
@@ -378,6 +405,7 @@ int main(void) {
     test_configurations();
     test_errors();
     test_variable_lengths();
+    test_incremental_symbols();
     debug_set_category_level(DEBUG_CATEGORY_GENERAL, DEBUG_LEVEL_TRACE);
     test_stream();
     CHECK(u_get_allocated_count() == baseline);

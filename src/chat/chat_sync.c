@@ -1,3 +1,4 @@
+#include "../../lib/chat_timing.h"
 #include "chat_sync.h"
 #include "../db_changes.h"
 #include "../group/admin_state.h"
@@ -243,6 +244,7 @@ void chat_sync_join_result(struct UTUN_INSTANCE* inst, uint64_t request, uint64_
     memcpy(data, peer, 32); memcpy(data + CHAT_CONNECT_RESULT_CODE_OFF, &code, 4);
     if (group_ed) memcpy(data + CHAT_CONNECT_RESULT_GROUP_OFF, group_ed, 32);
     memcpy(data + CHAT_CONNECT_RESULT_REQUEST_OFF, &request, 8);
+    CHAT_PROFILE(DEBUG_CATEGORY_CHAT_SYNC, "join_result rc=%d", result);
     DEBUG_INFO(DEBUG_CATEGORY_MEMBER_SYNC, "join result request=%llu group=%s peer=%s result=%d",
         (unsigned long long)request, sc_public_key_hex(group_ed, (char[65]){0}), sc_public_key_hex(peer, (char[65]){0}), result);
     chat_event_post(inst, CHAT_EVT_CONNECT_RESULT, data, sizeof(data));
@@ -258,6 +260,8 @@ static void cs_join_end(struct chat_sync* cs, int result, int notify) {
     struct chat_invite_build* build = cs->join.offer_build;
     uint64_t origin = cs->join.origin_operation;
     uint8_t group_ed[32]; memcpy(group_ed, cs->join.expected_group, 32);
+    DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN finish t=%llu attempt=%016llx phase=%u result=%d notify=%d",
+        (unsigned long long)get_time_us(), (unsigned long long)cs->join.attempt, cs->join.phase, result, notify);
     cs_cancel_proto_timers(cs);
     cs_accept_drop_retry(cs);
     if (cs->join.transport_timer) uasync_cancel_timeout(inst->ua, cs->join.transport_timer);
@@ -900,8 +904,8 @@ static int cs_start_channel_join(struct chat_sync* cs, uint64_t peer) {
     cs->join.phase = 2;
     if (cs_guest_send(cs, CS_MSG_JOIN_INFO_REQ, (const uint8_t*)&key, sizeof(key))) return -1;
     if (cs->join.transport_timer) { uasync_cancel_timeout(cs->inst->ua, cs->join.transport_timer); cs->join.transport_timer = NULL; }
-    DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC, "join info requested channel=%s attempt=%016llx", channel,
-        (unsigned long long)cs->join.attempt);
+    DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN info requested t=%llu attempt=%016llx channel=%s deadline_ms=%u",
+        (unsigned long long)get_time_us(), (unsigned long long)cs->join.attempt, *channel ? channel : "pending", timeout);
     return 0;
 }
 
@@ -1054,7 +1058,13 @@ static struct chat_sync* cs_group_read_current(struct cs_group_read_job* job) {
     if (job->route.handle) {
         if (!job->inst->join_carrier || cs->carrier_generation != job->carrier_generation) return NULL;
     } else {
-        if (!cs_find_conn_for_key(job->inst, job->route.public_key)) return NULL;
+        const struct ETCP_CONN* c = instance_find_conn_by_key(job->inst, job->route.public_key);
+        if (!cs_online(c)) {
+            DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "JOIN read lost route attempt=%016llx peer=%016llx present=%d initialized=%d links=%d closing=%d",
+                (unsigned long long)job->attempt, (unsigned long long)job->peer, !!c, c ? c->initialized : 0,
+                c ? c->links_up : 0, c ? c->close_requested : 0);
+            return NULL;
+        }
     }
     return cs;
 }
@@ -1107,6 +1117,9 @@ static int cs_group_read_send(struct chat_sync* cs, struct cs_group_read_job* jo
     } else { memcpy(buf + off, &key, 8); off += 8; }
     int rc = job->kind == CS_GROUP_INFO ? chat_join_send(cs->inst, &job->path, CS_MSG_JOIN_INFO_RESP, buf, off)
         : cs_send_key(cs, job->channel, job->peer, buf, off, &job->route, record->ed);
+    if (job->kind == CS_GROUP_INFO)
+        DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN info reply t=%llu attempt=%016llx status=%d",
+            (unsigned long long)get_time_us(), (unsigned long long)job->path.attempt, rc);
     if (!rc && job->kind == CS_GROUP_OFFER && cs->join.transport_timer) {
         uasync_cancel_timeout(cs->inst->ua, cs->join.transport_timer); cs->join.transport_timer = NULL;
     }
@@ -1121,8 +1134,10 @@ static void cs_join_reply_error(struct UTUN_INSTANCE* inst, const struct chat_jo
 
 static void cs_group_read_done(void* data, const struct db_async_result* result) {
     struct cs_group_read_job* job = data; struct chat_sync* cs = cs_group_read_current(job);
-    if (result->status) DEBUG_WARN(DEBUG_CATEGORY_MEMBER_SYNC, "JOIN group READ failed ch=%s kind=%d status=%d rc=%d: %s",
-        job->channel, job->kind, result->status, result->sqlite_code, result->message);
+    if (result->status || !cs) DEBUG_WARN(DEBUG_CATEGORY_MEMBER_SYNC,
+        "JOIN group READ dropped ch=%s attempt=%016llx kind=%d current=%d status=%d rc=%d detail=%s",
+        job->channel, (unsigned long long)job->attempt, job->kind, !!cs, result->status, result->sqlite_code,
+        result->message[0] ? result->message : "context unavailable");
     if (!cs) return;
     int authorized = cs_group_read_authorized(job);
     if (!result->status && authorized && !cs_group_read_send(cs, job)) return;
@@ -1212,6 +1227,7 @@ static int cs_join_start_if_ready(struct chat_sync* cs, const char* source) {
     if (cs->join.transport_timer) {
         uasync_cancel_timeout(cs->inst->ua, cs->join.transport_timer); cs->join.transport_timer = NULL;
     }
+    CHAT_PROFILE(DEBUG_CATEGORY_CHAT_SYNC, "transport");
     DEBUG_INFO(DEBUG_CATEGORY_MEMBER_SYNC, "JOIN transport ready peer=%016llx channel=%llu source=%s role=%s",
         (unsigned long long)cs->join.peer, (unsigned long long)cs->join.channel, source, cs->join.inviter ? "inviter" : "joiner");
     return cs->join.inviter ? cs_start_channel_offer(cs, cs->join.peer) : cs_start_channel_join(cs, cs->join.peer);
@@ -1483,9 +1499,13 @@ static void cs_refresh_done(void* data, const struct db_async_result* result) {
     struct cs_refresh_job* job = data; struct chat_sync* cs = cs_refresh_current(job);
     if (!cs) return;
     cs->refresh_running = 0;
-    if (result->status) DEBUG_WARN(DEBUG_CATEGORY_MEMBER_SYNC, "channel catalog READ failed status=%d rc=%d: %s",
-        result->status, result->sqlite_code, result->message);
-    else if (cs->refresh_revision == job->revision) cs_catalog_install(cs, job->catalog);
+    if (result->status) {
+        // При переполнении db_async вызывает done до guard. Повтор из done рекурсивно заполнил бы стек.
+        DEBUG_WARN(DEBUG_CATEGORY_MEMBER_SYNC, "channel catalog READ deferred until next refresh status=%d rc=%d pending=%u: %s",
+            result->status, result->sqlite_code, db_async_pending(job->inst->db_worker), result->message);
+        return;
+    }
+    if (cs->refresh_revision == job->revision) cs_catalog_install(cs, job->catalog);
     cs = cs_refresh_current(job);
     if (cs && cs->refresh_revision != job->revision && !cs->refresh_running) cs_refresh_submit(cs);
 }
@@ -2261,6 +2281,7 @@ static int cs_recovery_complete(struct chat_sync* cs, const char* channel) {
     struct UTUN_INSTANCE* inst = cs->inst;
     uint64_t group = topo_groups_channel_slot(inst->topo_groups, channel);
     if (!item || (item->admin_attempt && !item->admin_confirmed) || !topo_group_chat_key_allowed(inst, group, inst->my_ed25519_pubkey)) return 0;
+    CHAT_PROFILE(DEBUG_CATEGORY_CHAT_SYNC, "admitted ch=%s", channel);
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN local admission published ch=%s", channel);
     cs_recovery_remove(cs, channel);
     if (cs->join.channel == group && (cs->join.phase == CS_JOIN_WAIT_READY || cs->join.phase == CS_JOIN_WAIT_MEMBERS))
@@ -2292,6 +2313,7 @@ static void cs_recovery_admin_done(void* arg, const char* channel, int sqlite_co
     cs_recovery_stop_round(cs, item);
     if (!sqlite_code) {
         item->admin_confirmed = 1;
+        CHAT_PROFILE(DEBUG_CATEGORY_CHAT_SYNC, "admin ch=%s", channel);
         DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN confirmed in administrative journal ch=%s attempt=%016llx",
             channel, (unsigned long long)item->admin_attempt);
         cs_recovery_wake(cs, item);
@@ -2529,6 +2551,7 @@ static void cs_join_begin_members(struct chat_sync* cs, const char* reason, int 
         item->transport = cs->join.handle; cs->join.handle = NULL;
         node_conn_direct_set_callback(item->transport, cs_recovery_transport, cs);
     }
+    CHAT_PROFILE(DEBUG_CATEGORY_CHAT_SYNC, "members ch=%s", channel);
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN start MEMBERS ch=%s attempt=%016llx source=%s",
         channel, (unsigned long long)cs->join.attempt, reason);
     cs_recovery_wake(cs, item);
@@ -2643,6 +2666,10 @@ static void cs_join_inviter_receive(struct chat_sync* cs, const struct chat_join
         cs_join_reply_error(inst, path, CHAT_CONNECT_AUTH);
         return;
     }
+    const struct ETCP_CONN* direct = path->group || path->handle ? NULL : instance_find_conn_by_key(inst, path->hop_x);
+    DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN inviter t=%llu attempt=%016llx received=%s pending_sql=%u path=%s present=%d links=%d",
+        (unsigned long long)get_time_us(), (unsigned long long)path->attempt, cs_msg_name(type), db_async_pending(inst->db_worker),
+        path->group ? "group" : path->handle ? "carrier" : "direct", !!direct, direct ? direct->links_up : 0);
     if (type == CS_MSG_JOIN_INFO_REQ) {
         struct chat_join_route route = {.handle = path->handle, .peer = sc_derive_node_id_from_pubkey(path->hop_x)};
         memcpy(route.public_key, path->hop_x, 32);
@@ -2684,6 +2711,8 @@ void chat_sync_join_receive(struct UTUN_INSTANCE* inst, const struct chat_join_p
             (unsigned long long)path->attempt, type, cs->join.phase);
         return;
     }
+    DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN guest t=%llu attempt=%016llx received=%s phase=%u pending_sql=%u",
+        (unsigned long long)get_time_us(), (unsigned long long)path->attempt, cs_msg_name(type), cs->join.phase, db_async_pending(inst->db_worker));
     if (type == CS_MSG_JOIN_INFO_RESP && cs->join.phase == 2) {
         cs_handle_join_info_resp(cs, sc_derive_node_id_from_pubkey(cs->join.inviter_pubkey), data, size);
         return;

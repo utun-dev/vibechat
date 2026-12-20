@@ -60,32 +60,41 @@ struct call_video_frame {
 /* 1 — все limits структурно корректны, включая полностью нулевые CAPS; 0 — ошибка/NULL.
  * Не проверяет реальные codec и совместимость сочетания независимых границ. */
 int call_video_caps_valid(const struct call_video_caps *caps);
+
 /* После успешных платформенных проб width×height и height×width расширяет обе осевые
  * границы limit до длинной стороны, сохраняя pixel-rate/FPS/bitrate/profile/level.
  * codec — 1/2; limit — ненулевые проверенные возможности одного направления.
  * 0 — успех, -1 — неверный limit/codec (limit не меняется). */
 int call_video_limit_orientations(struct call_video_limit *limit, int codec);
+
 /* format задаёт generation/размер/FPS/rotation/maximum_bps, level=0, profile=0 для auto.
  * codec=0: H.265, затем H.264. Успех: codec (1/2), заполняются codec/profile и минимальный level.
  * 0 — нет совместимого режима, -1 — неверные аргументы; на отказе format не меняется. */
 int call_video_choose(const struct call_video_caps *sender, const struct call_video_caps *receiver,
                       struct call_video_format *format);
+
 /* 1 — формат допустим для sender.encode и receiver.decode, 0 — нет/неверный аргумент. */
 int call_video_format_supported(const struct call_video_caps *sender, const struct call_video_caps *receiver,
                                 const struct call_video_format *format);
+
 /* 1/0: проверка полей и таблиц level по padded geometry/FPS/bitrate, без открытия codec. */
 int call_video_format_valid(const struct call_video_format *format);
+
 /* Нормативный предел DPB в кадрах по coded geometry и level; 0 при неверном уровне. */
 unsigned call_video_dpb_limit(int codec, unsigned level, unsigned width, unsigned height);
+
 /* 1/0: ненулевые HRD bitrate (бит/с) и cpb (биты) в пределах таблицы уровня.
  * nal!=0 включает NAL-множитель; для HEVC используется консервативная таблица Main tier. */
 int call_video_hrd_valid(int codec, unsigned level, int nal, uint64_t bitrate, uint64_t cpb);
+
 /* Сравнение всех полей format, включая generation; оба указателя обязательны. */
 int call_video_same_format(const struct call_video_format *a, const struct call_video_format *b);
+
 /* CAPS: четыре 16-байтовых limits (encode AVC/HEVC, decode AVC/HEVC), integers BE.
  * 0/-1; при ошибке выход не меняется. Parse требует ровно CALL_VIDEO_CAPS_BYTES. */
 int call_video_caps_encode(const struct call_video_caps *caps, uint8_t out[CALL_VIDEO_CAPS_BYTES]);
 int call_video_caps_parse(const uint8_t *data, size_t length, struct call_video_caps *out);
+
 /* Header 56 байт BE + 1..1200 байт payload; size всего кадра <=2 МиБ.
  * Encode копирует fragment.data[0..length); parse возвращает view внутри data.
  * Успех 0; весь header проверяется до записи/публикации view. Отказ -1, выход не меняется. */
@@ -95,9 +104,11 @@ int call_video_fragment_parse(const uint8_t *data, size_t length, struct call_vi
 struct call_video_receiver;
 /* Создать пустую сборку, изначально требующую KEY; NULL — ошибка выделения. */
 struct call_video_receiver *call_video_receiver_create(void);
+
 /* Destroy/reset допускают NULL. Reset освобождает буфер и забывает ID/PTS/формат. */
 void call_video_receiver_destroy(struct call_video_receiver *receiver);
 void call_video_receiver_reset(struct call_video_receiver *receiver);
+
 /* 1 — полный кадр, 0 — частичный/пропущенный, -1 — неверный поток; после пропуска нужен KEY.
  * fragment — валидный заголовок и payload одного фрагмента, call_id/peer/group проверяет владелец.
  * now_us — неубывающее локальное время. Частичная сборка сохраняется во время паузы.
@@ -106,6 +117,7 @@ void call_video_receiver_reset(struct call_video_receiver *receiver);
  * Новый формат принимается только с KEY. Старые готовые кадры вызывающий сохраняет до их PTS. */
 int call_video_receiver_push(struct call_video_receiver *receiver, const struct call_video_frame *fragment,
                              uint64_t now_us, struct call_video_frame *complete);
+
 /* 1 — нужен независимый KEY (также для NULL), 0 — цепочка сборки непрерывна. */
 int call_video_receiver_needs_key(const struct call_video_receiver *receiver);
 #ifdef __cplusplus

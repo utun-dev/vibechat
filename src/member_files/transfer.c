@@ -28,6 +28,7 @@ struct mf_transfer {
     char group_key[65];
     struct mf_pending* pending;
     struct CONN_MGR_HANDLE* cm;
+    int up; /* Для локальной операции сеть не используется. */
     struct mf_work* cleanup;
     struct queue_waiter_handle waiter;
     void* pump;
@@ -320,6 +321,7 @@ static void transfer_pump(void* arg) {
     struct mf_transfer* t = arg; t->pump = NULL;
     if (t->files->closing) return;
     if (!t->stopping && !transfer_allowed(t)) { transfer_stop(t, MF_ACCESS_DENIED); return; }
+    if (!t->up && !t->stopping) return;
     if (t->starting) {
         t->starting = 0;
         if (t->sending || t->server) transfer_submit(t, TRANSFER_PREPARE);
@@ -403,11 +405,20 @@ static void transfer_send_open(struct mf_transfer* t, uint8_t command) {
 }
 
 static void transfer_connected(struct CONN_MGR_HANDLE* h, const uint8_t peer[32], uint64_t group, enum conn_mgr_event event, void* arg) {
-    (void)h; (void)peer; (void)group;
     struct mf_transfer* t = arg;
+    if (!h || h != t->cm || group != t->request.group || memcmp(peer,t->request.server,MF_ADDRESS_SIZE)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"member_files: stale stream CM event=%d",event);
+        return;
+    }
+    if (t->stopping) return;
+    t->up = event == CONN_EVENT_UP;
     DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "member_files: stream CM id=%llu event=%d stopping=%d",
                 (unsigned long long)t->request.id, event, t->stopping);
-    if (event == CONN_EVENT_UP) transfer_wake(t);
+    if (t->up) transfer_wake(t);
+    else {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"member_files: stream CM lost id=%llu event=%d",(unsigned long long)t->request.id,event);
+        transfer_stop(t,MF_TIMEOUT);
+    }
 }
 
 static struct mf_transfer* transfer_create(struct member_files* f, const struct mf_transfer_request* q, int server) {
@@ -416,6 +427,7 @@ static struct mf_transfer* transfer_create(struct member_files* f, const struct 
     t->cleanup = mf_worker_reserve();
     if (!t->cleanup) { u_free(t); return NULL; }
     strcpy(t->group_key, topo_groups_channel(f->inst->topo_groups, q->group));
+    t->up = !memcmp(q->server,f->inst->my_ed25519_pubkey,MF_ADDRESS_SIZE);
     t->files = f; t->request = *q; t->fd = -1; t->server = server; t->sending = server ? !q->upload : q->upload;
     t->progress_tb = t->last_log = get_time_tb();
     t->next = f->transfers; f->transfers = t;
@@ -487,6 +499,11 @@ void mf_transfer_dispatch(struct member_files* f, uint64_t group, const uint8_t 
         t = transfer_create(f, &request, 1);
         if (!t) { mf_reply(f, group, peer, q, MF_BUSY); return; }
         t->open = *q; t->size = q->size; memcpy(t->upload, q->upload, 16); memcpy(t->version, q->version, 16); memcpy(t->hash, q->hash, 32);
+        if (mf_open_cm(f->inst,group,peer,transfer_connected,t,&t->cm)) {
+            DEBUG_WARN(DEBUG_CATEGORY_MEDIA,"member_files: server CM failed id=%llu",(unsigned long long)id);
+            transfer_stop(t,MF_IO_ERROR);
+            return;
+        }
         f->used_storage = 1;
         t->starting = 1; transfer_wake(t);
         DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "member_files: server stream opened id=%llu peer=%s sending=%d bytes=%llu active=%u",
@@ -505,7 +522,7 @@ void mf_transfer_dispatch(struct member_files* f, uint64_t group, const uint8_t 
     if (q->status || q->command == MF_STREAM_CANCEL) { transfer_stop(t, q->status ? q->status : MF_CANCELLED); return; }
     if (!transfer_allowed(t)) { transfer_stop(t, MF_ACCESS_DENIED); return; }
     if (q->command == MF_STREAM_DATA) {
-        if (t->sending || !t->active || t->end_received || !q->data_len || q->size != q->data_len ||
+        if (!t->up || t->sending || !t->active || t->end_received || !q->data_len || q->size != q->data_len ||
             q->offset != t->received || q->data_len > t->size - t->received || t->count == TRANSFER_SLOTS) {
             DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: stream DATA invalid id=%llu offset=%llu expected=%llu bytes=%u buffered=%u",
                 (unsigned long long)id, (unsigned long long)q->offset, (unsigned long long)t->received, q->data_len, t->count);

@@ -112,11 +112,8 @@ SoundSettingsPage::SoundSettingsPage(DbManager* db, QWidget* parent)
 
     layout->addStretch();
 
-    connect(m_enabledCheck, &QCheckBox::stateChanged, this, [this](int state) {
-        bool on = (state == Qt::Checked);
-        m_volumeSlider->setEnabled(on);
-        m_volumeLabel->setEnabled(on);
-    });
+    connect(m_enabledCheck, &QCheckBox::toggled, m_volumeSlider, &QWidget::setEnabled);
+    connect(m_enabledCheck, &QCheckBox::toggled, m_volumeLabel, &QWidget::setEnabled);
     connect(m_volumeSlider, &QSlider::valueChanged, this, [this](int val) {
         m_volumeLabel->setText(QString::number(val) + "%");
     });

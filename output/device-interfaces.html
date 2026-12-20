@@ -1,0 +1,223 @@
+<div id="vc-device" class="viz-carousel viz-dotted-background" aria-label="Это устройство" data-previous-label="Назад" data-next-label="Далее">
+  <section data-variant="Узкая · Linux" aria-label="Список интерфейсов Linux"><div class="dv-stage"><article aria-label="Компактная карточка"></article></div></section>
+  <section data-variant="Средняя · Linux" aria-label="Интерфейсы и IP под именем" hidden><div class="dv-stage"><article aria-label="Средняя панель"></article></div></section>
+  <section data-variant="Широкая · Windows" aria-label="Интерфейсы Windows" hidden><div class="dv-stage"><article aria-label="Список с IP-адресами"></article></div></section>
+</div>
+<style>
+#vc-device .dv-stage{min-height:596px;display:grid;align-content:center;justify-items:center;padding:18px 0;grid-template-columns:minmax(0,1fr)}
+#vc-device article{
+ --paper:light-dark(#fff,#181f2b);--ink:light-dark(#192637,#ebf1fa);--sub:light-dark(#53677e,#adbed2);
+ --line:light-dark(#dee7f1,#344153);--blue:light-dark(#1766bd,#88c4ff);--wire:light-dark(#76ace6,#5288bd);
+ --tint:light-dark(#f2f7fd,#222e3e);--ok:light-dark(#007961,#69dec2);--green:light-dark(#299b55,#66d494);
+ --violet:light-dark(#7041b8,#c5a5ff);--pressed:light-dark(#e6f0fc,#273950);
+ container-type:inline-size;max-width:100%;margin:auto;border-radius:16px;background:var(--paper);color:var(--ink);
+ font:13px/1.35 "Segoe UI","Noto Sans",system-ui,sans-serif;box-shadow:0 6px 26px #112c5115,0 0 0 1px var(--line);overflow:hidden;
+}
+#vc-device article *{box-sizing:border-box}
+#vc-device article :is(header,.dv-flex,.dv-name,.dv-chip,.dv-type,.dv-family,.dv-head,.dv-order,.dv-trigger,.dv-go,.dv-index,.dv-group,.dv-ports){display:flex;align-items:center;gap:6px}
+#vc-device article button{font:inherit;color:inherit;background:transparent;border:0;text-align:left;width:100%;padding:0;cursor:pointer}
+#vc-device article button:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+#vc-device article button:hover{background:var(--tint)}
+#vc-device article svg{flex:none;width:16px;height:16px;stroke-width:1.9}
+#vc-device article header{padding:12px 13px 10px;gap:9px}
+#vc-device article .dv-avatar{display:grid;place-items:center;position:relative;width:32px;height:32px;border-radius:50%;background:var(--pressed);color:var(--blue)}
+#vc-device article .dv-avatar svg{width:19px;height:19px}
+#vc-device article .dv-avatar:after{content:"";position:absolute;right:-1px;bottom:0;background:var(--green);border:2px solid var(--paper);border-radius:50%;width:8px;height:8px}
+#vc-device article .dv-system{margin-left:auto;color:var(--sub);font-size:12px}
+#vc-device article .dv-title{font-size:14px;font-weight:650}
+#vc-device article .dv-orderbox{margin:0 8px;padding:10px 11px 12px;background:var(--tint);border-radius:11px}
+#vc-device article .dv-head{justify-content:space-between;font-size:12px;font-weight:600;gap:4px}
+#vc-device article .dv-note{color:var(--sub);font-weight:400;font-size:11.5px}
+#vc-device article .dv-note svg{width:13px;height:13px}
+#vc-device article .dv-order{margin-top:10px;gap:0}
+#vc-device article .dv-arrow{height:1.5px;flex:1;background:var(--wire);position:relative;min-width:9px;margin:0 5px}
+#vc-device article .dv-arrow:after{content:"";position:absolute;width:5px;height:5px;border-right:1.5px solid var(--blue);border-top:1.5px solid var(--blue);right:0;top:50%;transform:translateY(-50%) rotate(45deg)}
+#vc-device article .dv-chip{font-size:11.5px;font-weight:650;gap:3px;white-space:nowrap;border-radius:6px;padding:3px 6px;background:color-mix(in srgb,currentColor 8%,var(--paper));justify-content:center}
+#vc-device article .dv-chip svg{width:14px;height:14px;stroke-width:2}
+#vc-device article .dv-order .dv-chip{background:var(--paper);box-shadow:0 1px 3px #162c5410;padding:6px 7px;font-size:12px}
+#vc-device article .dv-UDP{color:var(--blue)}
+#vc-device article .dv-TCP{color:var(--ok)}
+#vc-device article .dv-REA{color:var(--violet)}
+#vc-device article .dv-list{padding:0 8px}
+#vc-device article .dv-heading{padding:12px 5px 7px;font-weight:600;font-size:12px;color:var(--sub)}
+#vc-device article .dv-count{color:var(--sub);background:var(--tint);padding:1px 6px;border-radius:5px;font-weight:500}
+#vc-device article .dv-item{border-top:1px solid var(--line)}
+#vc-device article .dv-trigger{padding:9px 5px;gap:8px}
+#vc-device article .dv-index{justify-content:center;flex:none;width:25px;height:25px;border:1px solid color-mix(in srgb,var(--wire) 57%,var(--line));border-radius:50%;color:var(--blue);font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;background:var(--tint)}
+#vc-device article .dv-main{flex:1;min-width:0}
+#vc-device article .dv-name{font-weight:600;min-width:0;gap:5px}
+#vc-device article .dv-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#vc-device article .dv-type{color:var(--sub);font-size:11px;font-weight:600;gap:3px;flex:none}
+#vc-device article .dv-type svg{color:var(--blue);width:17px;height:17px}
+#vc-device article .dv-virt svg{color:var(--violet)}
+#vc-device article .dv-family{gap:3px;flex:none}
+#vc-device article .dv-family span{padding:1px 4px;background:var(--tint);color:var(--sub);border-radius:4px;font-size:11px;font-weight:600}
+#vc-device article .dv-name .dv-family{margin-left:auto}
+#vc-device article .dv-group{gap:5px;margin-top:5px;flex-wrap:wrap}
+#vc-device article .dv-end{display:flex;color:var(--sub);flex:none}
+#vc-device article .dv-end svg{width:13px;height:13px}
+#vc-device article .dv-trigger[aria-expanded=true] .dv-end{transform:rotate(90deg)}
+#vc-device article .dv-details{font-size:12px;background:var(--tint);border-radius:8px;padding:9px;margin:0 3px 8px;overflow-wrap:anywhere}
+#vc-device article .dv-full{font-weight:600;margin-bottom:3px}
+#vc-device article .dv-ports{justify-content:space-between;margin-top:6px;font-size:11.5px;gap:4px;flex-wrap:wrap}
+#vc-device article .dv-ports code{color:var(--ink);font:11.5px/1.5 ui-monospace,monospace}
+#vc-device article .dv-go{background:var(--pressed);color:var(--blue);margin:7px 8px 8px;width:calc(100% - 16px);padding:9px 10px;font-size:12px;font-weight:500;border-radius:8px}
+#vc-device article .dv-go svg:last-child{margin-left:auto}
+#vc-device article .dv-listname{display:flex;align-items:center;gap:6px}
+#vc-device article .dv-ips{display:grid;gap:3px;justify-items:start;visibility:hidden;position:absolute;pointer-events:none;width:max-content}
+#vc-device article .dv-inline .dv-ips{position:static;visibility:visible;margin-top:5px}
+#vc-device article .dv-columns .dv-main{display:flex;align-items:center;gap:10px}
+#vc-device article .dv-columns .dv-ips{margin:0;flex:none}
+#vc-device article .dv-columns .dv-name{flex:1}
+#vc-device article .dv-inline .dv-ips{gap:5px}
+#vc-device article .dv-ips .dv-family span{color:var(--sub);background:var(--tint)}
+#vc-device article .dv-ip{display:flex;align-items:center;gap:6px;white-space:nowrap}
+#vc-device article .dv-ip code{font:12px/1.35 ui-monospace,monospace;color:var(--ink);background:none;padding:0}
+#vc-device article .dv-stack{display:grid;gap:4px;flex:none}
+#vc-device article .dv-stack .dv-group{gap:7px;margin:0;flex-wrap:nowrap}
+#vc-device article .dv-stack .dv-chip{width:53px;justify-content:flex-start;padding:3px 5px}
+#vc-device article .dv-stack .dv-family{display:grid;grid-template-columns:repeat(2,23px);gap:3px}
+#vc-device article .dv-family span{text-align:center;background:var(--pressed);color:var(--blue)}
+#vc-device article .dv-family .dv-six{grid-column:2}
+#vc-device article .dv-trigger{position:relative;overflow:hidden}
+#vc-device article .dv-trigger .dv-chip{pointer-events:none}
+#vc-device article .dv-item{position:relative}
+#vc-device article .dv-hover{display:none;position:absolute;z-index:5;top:calc(100% - 4px);left:6px;right:6px;border-radius:9px;padding:10px 12px;color:var(--ink);background:var(--paper);box-shadow:0 3px 18px #132f5330,0 0 0 1px var(--line);pointer-events:none;font-size:12px}
+#vc-device article .dv-item:nth-last-child(-n+2) .dv-hover{top:auto;bottom:calc(100% - 4px)}
+#vc-device article .dv-hover .dv-ip{margin-top:5px;white-space:normal;overflow-wrap:anywhere}
+#vc-device article .dv-trigger:not(.dv-inline)[aria-expanded=false]:is(:focus-visible,:hover) + .dv-hover{display:block}
+#vc-device article .dv-trigger.dv-inline[data-full]:not([data-full=""])[aria-expanded=false]:is(:focus-visible,:hover) + .dv-hover{display:block}
+#vc-device article .dv-trigger.dv-inline + .dv-hover .dv-ip{display:none}
+#vc-device article .dv-hover strong{font-weight:600;overflow-wrap:anywhere}
+#vc-device article .dv-ports code{background:none;padding:0}
+@container(max-width:300px){
+ #vc-device article .dv-stack .dv-chip{width:48px}
+ #vc-device article .dv-stack .dv-group{gap:4px}
+ #vc-device article .dv-stack .dv-family{grid-template-columns:repeat(2,21px)}
+ #vc-device article .dv-name:has(.dv-virt){align-items:flex-start;flex-direction:column;gap:2px}
+}
+@container (min-width:420px){
+ #vc-device article .dv-orderbox{padding:12px 16px}
+ #vc-device article .dv-order .dv-chip{padding:6px 14px}
+ #vc-device article .dv-arrow{margin:0 9px}
+ #vc-device article .dv-list{padding:0 12px}
+ #vc-device article .dv-trigger{padding:12px 4px}
+ #vc-device article .dv-details{margin-left:37px}
+ #vc-device article .dv-head{font-size:13px}
+ #vc-device article .dv-note{font-size:12px}
+}
+@container (max-width:280px){
+ #vc-device article .dv-chip{padding:3px 4px;gap:2px;font-size:11px}
+ #vc-device article .dv-order .dv-chip{padding:5px;font-size:11.5px}
+ #vc-device article .dv-trigger{gap:5px;padding:8px 3px}
+ #vc-device article .dv-heading{padding-top:10px}
+ #vc-device article .dv-head{font-size:11.5px}
+ #vc-device article .dv-index{width:23px;height:23px}
+ #vc-device article .dv-name{font-size:12px}
+ #vc-device article .dv-group{gap:4px}
+ #vc-device article .dv-orderbox{padding:9px}
+}
+#vc-device article .dv-family span.dv-ll{background:transparent;color:var(--sub);border:1px dashed var(--sub);padding:0 3px}
+#vc-device article .dv-ll-note{display:flex;align-items:flex-start;gap:6px;color:var(--sub);font-size:11.5px;margin-top:7px}
+#vc-device article .dv-ll-note svg{width:14px;height:14px;margin-top:1px}
+#vc-device article .dv-trigger.dv-inline[data-ll="true"][aria-expanded=false]:is(:focus-visible,:hover) + .dv-hover{display:block}
+#vc-device article .dv-trigger.dv-inline[data-ll="true"] + .dv-hover .dv-ip{display:flex}
+</style>
+<script>
+(()=>{
+const root=document.getElementById('vc-device')
+const ico=n=>'<i data-lucide="'+n+'" aria-hidden="true"></i>'
+const glyph={UDP:'zap',TCP:'cable',REA:'shield-check'}
+const chip=p=>'<span class="dv-chip dv-'+p+'">'+ico(glyph[p])+p+'</span>'
+const isLL=ip=>/^fe[89ab][0-9a-f]:/i.test(ip)
+const fam=(f,limited=false)=>'<span class="dv-family">'+[...f].map(v=>{
+ const local=v==='6'&&limited
+ return '<span class="'+(v==='6'?'dv-six':'')+(local?' dv-ll':'')+'"'+(local?' aria-label="IPv6 только link-local"':'')+'>v'+v+'</span>'
+}).join('')+'</span>'
+const devs=[
+ [3,12,'wifi','Wi-Fi','wlo1','Wi-Fi 2','Беспроводная сеть 2','46','46','46','192.168.40.250','2001:db8:40::25'],
+ [2,6,'ethernet-port','Ethernet','enp3s0','Ethernet','Ethernet','46','46','','10.0.0.12','fe80::a42:31ff'],
+ [7,21,'bluetooth','Bluetooth PAN','bnep0','Bluetooth','Сетевое подключение Bluetooth','4','','','192.168.44.2',''],
+ [11,34,'waypoints','TUN','tun0','Работа','Работа','46','4','','10.8.0.4','fd00:8::4'],
+ [14,39,'network','TAP','tap0','Ethernet 3','Подключение по локальной сети 3','4','4','','172.16.0.9','']
+]
+const protocols=['UDP','TCP','REA']
+
+root.querySelectorAll('article').forEach((el,k)=>{
+ const opts={width:[267,357,510][k],os:k===2?'Windows':'Linux',count:5,order:'REA → UDP → TCP'}
+ let active=-1,all=false
+ function fit(){
+  const triggers=[...el.querySelectorAll('.dv-trigger')]
+  if(!el.clientWidth||!triggers.length)return
+  for(const t of triggers){
+   t.classList.remove('dv-columns','dv-inline')
+   t.querySelector('.dv-ips').style.width=''
+  }
+  const widths=triggers.map(t=>t.querySelector('.dv-ips').scrollWidth+2)
+  const column=Math.max(...widths)
+  const space=triggers.map(t=>t.querySelector('.dv-main').clientWidth)
+  const names=triggers.map(t=>t.querySelector('.dv-type').offsetWidth+t.querySelector('.dv-text').scrollWidth+5)
+  const align=triggers.every((t,i)=>space[i]>=column+names[i]+18)
+  triggers.forEach((t,i)=>{
+   const separate=align||space[i]>=widths[i]+names[i]+18
+   t.classList.toggle('dv-columns',separate)
+   if(align)t.querySelector('.dv-ips').style.width=column+'px'
+   t.classList.toggle('dv-inline',el.clientWidth>=300&&space[i]>=widths[i]+4)
+  })
+ }
+ let lastWidth=0
+ new ResizeObserver(()=>{if(el.clientWidth!==lastWidth){lastWidth=el.clientWidth;fit()}}).observe(el)
+ function render(){
+  const win=opts.os==='Windows'
+  const order=opts.order.split(' → ')
+  const items=devs.slice(0,opts.count)
+  el.style.width=opts.width+'px'
+  el.innerHTML='<header><span class="dv-avatar">'+ico('monitor')+'</span><span class="dv-title">Это устройство</span><span class="dv-system">'+opts.os+'</span></header>'+
+   '<div class="dv-orderbox"><div class="dv-head"><span>Порядок подключения</span><span class="dv-note dv-flex">'+ico('timer')+'Шаг 2 с</span></div><div class="dv-order">'+order.map(chip).join('<span class="dv-arrow" aria-hidden="true"></span>')+'</div></div>'+
+   '<div class="dv-list"><div class="dv-heading"><span class="dv-listname">Интерфейсы <span class="dv-count">'+items.length+'</span></span></div>'+
+  items.map((d,i)=>{
+   const id=d[+win],name=d[win?5:4],full=d[win?6:4],kind=d[3],virt=i>=3
+   const opened=all||active===i
+   const ips=d.slice(10).filter(Boolean)
+   const v6=ips.filter(ip=>ip.includes(':'))
+   const limited=v6.length>0&&v6.every(isLL)
+   const note=limited?'<div class="dv-ll-note">'+ico('link-2')+'<span>IPv6 только link-local. Доступен в пределах одного сегмента сети.</span></div>':''
+   const ipRows=ips.map(ip=>'<span class="dv-ip">'+fam(ip.includes(':')?'6':'4',limited)+'<code>'+ip+'</code></span>').join('')
+   const stack=protocols.map((p,j)=>d[7+j]?'<span class="dv-group">'+chip(p)+fam(d[7+j],limited)+'</span>':'').join('')
+   const addresses=protocols.flatMap((p,j)=>ips.filter(ip=>d[7+j].includes(ip.includes(':')?'6':'4')).map(ip=>{
+     const six=ip.includes(':')
+     const host=six?'['+ip+(isLL(ip)?'%'+(win?id:name):'')+']':ip
+     const port=(j===0?3382:46918)+i*10+(six?1:0)
+     return '<div class="dv-ports">'+chip(p)+'<code>'+host+':'+port+'</code></div>'
+   })).join('')
+   return '<div class="dv-item"><button type="button" class="dv-trigger" data-ll="'+limited+'" data-full="'+(full===name?'':full)+'" data-index="'+i+'" aria-expanded="'+opened+'" aria-label="'+full+', '+kind+', интерфейс '+id+', адреса и порты'+(limited?', IPv6 только link-local':'')+'">'+
+   '<span class="dv-index" >'+id+'</span><span class="dv-main"><span class="dv-name"><span class="dv-type '+(virt?'dv-virt':'')+'">'+ico(d[2])+(virt?kind:'')+'</span><span class="dv-text">'+name+'</span>'+'</span><span class="dv-ips">'+ipRows+'</span></span>'+
+   '<span class="dv-stack">'+stack+'</span><span class="dv-end">'+ico('chevron-right')+'</span></button>'+
+   '<div class="dv-hover" role="tooltip"><strong>'+full+'</strong> · '+kind+ipRows+note+'</div>'+
+   (opened?'<div class="dv-details"><div class="dv-full">'+full+'</div><div class="dv-note">'+kind+' · ifIndex '+id+'</div>'+note+addresses+'</div>':'')+'</div>'
+  }).join('')+'</div>'+
+  '<button type="button" class="dv-go" aria-expanded="'+all+'">'+ico('network')+(all?'Скрыть адреса и порты':'Адреса и подключения')+ico(all?'chevron-up':'chevron-down')+'</button>'
+  if(globalThis.lucide)lucide.createIcons({attrs:{width:16,height:16}})
+  fit()
+  requestAnimationFrame(fit)
+ }
+ el.addEventListener('click',event=>{
+  const button=event.target.closest('button')
+  if(!button)return
+  const idx=button.dataset.index
+  if(idx===undefined){all=!all;active=-1}
+  else {active=active===+idx&&!all?-1:+idx;all=false}
+  render()
+  el.querySelector(idx===undefined?'.dv-go':'[data-index="'+idx+'"]').focus({preventScroll:true})
+ })
+ render()
+ if(globalThis.Tweak){
+  const t=new Tweak({container:el,onChange:render})
+  t.addSlider(opts,'width',{min:250,max:560,step:1,unit:'px',label:'Ширина'})
+  t.addSelect(opts,'os',{options:['Linux','Windows'],label:'Имена интерфейсов'})
+  t.addSlider(opts,'count',{min:1,max:5,step:1,label:'Интерфейсы'})
+  t.addSelect(opts,'order',{options:['REA → UDP → TCP','UDP → TCP → REA','TCP → UDP → REA'],label:'Порядок'})
+ }
+})
+})()
+</script>

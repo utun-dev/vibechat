@@ -34,11 +34,15 @@ class UtunConnection(
     private val availableEndpoints = CopyOnWriteArrayList<CallEndpoint>()
     var onRouteChanged: ((AudioRoute) -> Unit)? = null
     var onEndpointsChanged: (() -> Unit)? = null
-    val headsetAvailable: Boolean? get() = if (Build.VERSION.SDK_INT >= 34) {
-        if (availableEndpoints.isEmpty()) null else availableEndpoints.any {
-            it.endpointType == CallEndpoint.TYPE_BLUETOOTH || it.endpointType == CallEndpoint.TYPE_WIRED_HEADSET
-        }
-    } else callAudioState?.let { it.supportedRouteMask and (CallAudioState.ROUTE_BLUETOOTH or CallAudioState.ROUTE_WIRED_HEADSET) != 0 }
+    // До первого ответа Telecom список неизвестен. В это время router использует AudioManager.
+    private fun available(type: Int, legacy: Int): Boolean? = if (Build.VERSION.SDK_INT >= 34) {
+        if (availableEndpoints.isEmpty()) null else availableEndpoints.any { it.endpointType == type }
+    } else callAudioState?.let { it.supportedRouteMask and legacy != 0 }
+    val earpieceAvailable get() = available(CallEndpoint.TYPE_EARPIECE, CallAudioState.ROUTE_EARPIECE)
+    val bluetoothAvailable get() = available(CallEndpoint.TYPE_BLUETOOTH, CallAudioState.ROUTE_BLUETOOTH)
+    val headsetAvailable: Boolean? get() = bluetoothAvailable?.let {
+        it || available(CallEndpoint.TYPE_WIRED_HEADSET, CallAudioState.ROUTE_WIRED_HEADSET) == true
+    }
     var confirmedRoute: AudioRoute? = null
         private set
     private var wantedRoute: AudioRoute? = null
@@ -47,10 +51,12 @@ class UtunConnection(
     private var requestedLegacyRoute = 0
     private var lastRequestedRoute: AudioRoute? = null // SDK result может опередить callback фактического маршрута.
     private var ended = false
+    @Volatile var held = false
+        private set
 
     init {
         setConnectionProperties(PROPERTY_SELF_MANAGED)
-        setConnectionCapabilities(CAPABILITY_MUTE) // Hold не реализован приложением и не рекламируется Telecom.
+        setConnectionCapabilities(CAPABILITY_MUTE or CAPABILITY_SUPPORT_HOLD)
         setAudioModeIsVoip(true)
         setAddress(Uri.fromParts("node", peer, null), TelecomManager.PRESENTATION_UNKNOWN)
         if (displayName.isNotEmpty()) setCallerDisplayName(displayName, TelecomManager.PRESENTATION_UNKNOWN)
@@ -125,7 +131,7 @@ class UtunConnection(
         this.availableEndpoints.clear()
         this.availableEndpoints.addAll(availableEndpoints)
         if (changed) LogManager.addLog("INFO", "UtunConn",
-            "endpoints id=$callId types=${availableEndpoints.map { it.endpointType }} headset=$headsetAvailable confirmed=$confirmedRoute")
+            "endpoints id=$callId types=${availableEndpoints.map { it.endpointType }} earpiece=$earpieceAvailable headset=$headsetAvailable bt=$bluetoothAvailable confirmed=$confirmedRoute")
         notifyEndpointsChanged()
         wantedRoute?.let { routeTo(it) }
     }
@@ -140,7 +146,24 @@ class UtunConnection(
     fun markRinging() = setRinging()
 
     /** Вызов пошёл (принят или исходящий дозвонился). */
-    fun markActive() = setActive()
+    fun markActive() {
+        if (held) return
+        setConnectionCapabilities(CAPABILITY_MUTE or CAPABILITY_SUPPORT_HOLD or CAPABILITY_HOLD)
+        setActive()
+    }
+
+    override fun onHold() = systemInput("hold") {
+        held = true
+        setOnHold()
+        LogManager.addLog("INFO", "UtunConn", "Telecom hold id=$callId")
+    }
+
+    override fun onUnhold() = systemInput("unhold") {
+        setActive()
+        held = false
+        LogManager.addLog("INFO", "UtunConn", "Telecom resumed id=$callId pendingRoute=$wantedRoute")
+        wantedRoute?.let { routeTo(it) }
+    }
 
     /** Завершение с причиной (коды приложения: 0 — отбой, 2 — отклонено, 7 — ошибка). */
     fun markDisconnected(reason: Int) {
@@ -160,6 +183,7 @@ class UtunConnection(
     fun routeTo(route: AudioRoute) {
         if (ended) { LogManager.addLog("WARN", "UtunConn", "route after disconnect ignored id=$callId route=$route"); return }
         wantedRoute = route
+        if (held) return
         if (confirmedRoute == route && requestedEndpoint == null && requestedLegacyRoute == 0 &&
             (lastRequestedRoute == null || lastRequestedRoute == route)) { wantedRoute = null; return }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

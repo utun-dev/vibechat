@@ -68,6 +68,7 @@ struct pbuf {
 struct pbuf* pbuf_alloc(uint16_t layer, uint16_t length);
 void  pbuf_free(struct pbuf *p);
 void  pbuf_ref(struct pbuf *p);
+
 // Укоротить корректную цепочку p до length байт. Сохраняет голову при length=0 и снимает ссылку на отрезанный хвост.
 void  pbuf_truncate(struct pbuf *p, uint16_t length);
 int   pbuf_header(struct pbuf *p, int16_t increment);

@@ -15,8 +15,11 @@ public:
         timer.setInterval(50);
         connect(&timer, &QTimer::timeout, this, [this] { advance(); });
     }
+
     ~PhoneMediaDispatcher() override { timer.stop(); }
+
     bool blocked() const { return id != 0; }
+
     void enter(quint64 call, std::function<void()> begin, std::function<bool()> ready,
                std::function<void()> activate, std::function<void()> failed) {
         if (id == call) return;
@@ -28,6 +31,7 @@ public:
         DEBUG_INFO(DEBUG_CATEGORY_CALL, "media transition begins id=%llu", id);
         begin();
     }
+
     void finish(quint64 call, std::function<bool()> ready, std::function<void()> restore) {
         if (id != call) return;
         wanted = false; phoneReleased = std::move(ready); restored = std::move(restore); timer.start();

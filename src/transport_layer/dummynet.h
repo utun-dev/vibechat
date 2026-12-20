@@ -8,7 +8,7 @@
  * Неизвестные источники не пересылаются и не входят в статистику направлений.
  *
  * Архитектура:
- *   UDP recv -> size/DROP/loss/queue limit -> delay timer -> очередь -> shaper timer -> UDP send
+ *   UDP recv -> size/DROP/queue limit -> delay timer -> очередь -> shaper timer -> loss -> UDP send
  *
  * Поток данных:
  * - Слушаем на bind_ip:listen_port
@@ -86,9 +86,12 @@ struct dummynet_stats {
     uint64_t sent;           // Отправлено пакетов
     uint64_t dropped;        // Слишком большой пакет, переполнение очереди, отказ выделения/таймера или ошибка отправки
     uint64_t lost;           // Случайные потери; FULL: DROP, INLINE: блокировки адреса
+    uint64_t recv_line_bytes, sent_line_bytes; // Занятость Ethernet в байтах с преамбулой и IFG, включая короткие UDP.
+    uint64_t serialized_packets, serialized_line_bytes; // FULL. Прошли шейпер, включая последующие случайные потери.
     uint64_t recv_bytes;     // Принято UDP-байт, без IP/UDP заголовков
     uint64_t sent_bytes;     // Передано UDP-байт, без IP/UDP заголовков; пустой пакет увеличивает sent, но не sent_bytes
     uint64_t blocked;        // FULL: режим DROP; INLINE: блокировка IP:порта; включены в lost
+    uint64_t queue_delay_sum_us; // Сумма времени ожидания и передачи всех serialized_packets.
     uint64_t max_queue_delay_us; // максимум времени до отправки минус заданная propagation delay; включает сериализацию/HOLD
     uint32_t queue_size;     // Все ожидающие пакеты, включая delay и HOLD
     uint32_t queue_max;      // Максимальный размер очереди (пиковый)
@@ -98,6 +101,21 @@ struct dummynet_stats {
  * @brief Контекст dummynet
  */
 struct dummynet;
+
+/* Необязательный наблюдатель стенда. Для каждого начала обслуживания сообщает направление,
+ * момент постановки в шейпер, ожидание до начала сериализации (мкс) и занятость линии в байтах. NULL отключает. */
+typedef void (*dummynet_wait_fn)(struct dummynet* dn, int direction, uint64_t queued_us, uint64_t wait_us, size_t bytes);
+void dummynet_set_wait_observer(struct dummynet* dn, dummynet_wait_fn observe);
+
+/* После успешной отправки сообщает плановый и фактический момент выпуска в мкс. data действует только внутри вызова.
+ * Передать NULL, чтобы отключить наблюдение. */
+typedef void (*dummynet_release_fn)(struct dummynet* dn, int dir, uint64_t planned_us, uint64_t sent_us, const void* data, size_t size);
+void dummynet_set_release_observer(struct dummynet* dn, dummynet_release_fn observe);
+
+/* FULL: задаёт полную задержку каждой датаграммы до шейпера в мс (0..DUMMYNET_MAX_DELAY_MS).
+ * Вызывается для направления FORWARD/BACKWARD после проверки лимита очереди. NULL возвращает fixed+random. */
+typedef uint32_t (*dummynet_delay_fn)(struct dummynet* dn, int direction);
+void dummynet_set_delay_sampler(struct dummynet* dn, dummynet_delay_fn sample);
 
 /**
  * @brief Создаёт dummynet контекст
@@ -132,9 +150,9 @@ void dummynet_destroy(struct dummynet* dn);
  * @param direction Направление: DUMMYNET_FORWARD или DUMMYNET_BACKWARD
  * @param delay_fixed_ms Фиксированная задержка (мс)
  * @param delay_random_ms Случайная составляющая задержки (0..random_ms, мс)
- * @param bandwidth_kbps Пропускная способность (кбит/с, 0 = unlimited)
+ * @param bandwidth_kbps Скорость Ethernet без VLAN (кбит/с линии, 0 = unlimited)
  * @param max_queue_pkts Максимум всех ожидающих пакетов, включая delay/HOLD; 0 отбрасывает все
- * @param loss_permille Вероятность потери пакета (0.1%, 0-1000)
+ * @param loss_permille Вероятность потери после полной передачи кадра (0.1%, 0-1000)
  * @param dest_ip IP адрес назначения
  * @param dest_port Порт назначения
  * @return 0 при успехе, -1 при ошибке
@@ -240,18 +258,24 @@ struct dummynet_filter;
 
 /* Создать фильтр для ua (обязателен); NULL при ошибке. ua заимствован, сокетов/таймеров у фильтра нет. */
 struct dummynet_filter* dummynet_filter_create(struct UASYNC* ua);
+
 /* Установить вероятность 0..1000; превышение ограничивается до 1000 с WARN. */
 void dummynet_filter_set_loss(struct dummynet_filter* df, uint32_t loss_permille);
+
 /* Присоединить к живому native UDP link того же ua; 0/-1. Занятый hook не заменяется.
  * Повтор к своему link идемпотентен. При переходе к другому прежний отвязывается после проверки нового.
  * Фильтр не владеет линком; link close отвязывает фильтр, сохраняя сам фильтр/статистику для повторного attach. */
 int dummynet_filter_attach(struct dummynet_filter* df, struct ETCP_LINK* link);
+
 /* Снять свой hook; NULL/уже отвязанный допустимы. При внешней подмене сохранить чужие fn/ctx и выдать WARN. */
 void dummynet_filter_detach(struct dummynet_filter* df);
+
 /* Отвязать и освободить фильтр; NULL допустим. Линк/ядро могли быть уже уничтожены. */
 void dummynet_filter_destroy(struct dummynet_filter* df);
+
 /* Заимствованная статистика или NULL. INLINE: queue_size/queue_max/max_queue_delay_us всегда 0. */
 const struct dummynet_stats* dummynet_filter_get_stats(struct dummynet_filter* df);
+
 /* Добавить/снять блокировку IPv4 IP:порта в network byte order, оба ненулевые.
  * 0 — выполнено/повтор, -1 — неверный аргумент или заполнены 4 различных слота (только block).
  * Block проверяется до случайной потери. Отсутствующий unblock идемпотентен. */

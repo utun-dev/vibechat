@@ -24,8 +24,32 @@ import android.os.SystemClock
 import android.util.Range
 import android.view.OrientationEventListener
 import android.view.Surface
+import java.nio.ByteBuffer
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
+
+internal fun CameraCharacteristics.streamCameraPose() = StreamPreviewCamera(get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
+    get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT)
+
+/** До старта и в эфире сохраняем пропорции сенсора. Только constrained session требует полного размера видео. */
+internal fun CameraCharacteristics.streamPreviewFormat(mode: StreamCaptureMode, constrained: Boolean, gpu: Boolean = false): StreamPreviewFormat {
+    val map = get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: error("Missing preview stream map")
+    val size = if (constrained) android.util.Size(mode.width, mode.height) else
+        map.getOutputSizes(SurfaceTexture::class.java).orEmpty().filter {
+            it.width <= minOf(mode.width, 1280) && it.height <= minOf(mode.height, 720) &&
+                it.width.toLong() * mode.height == it.height.toLong() * mode.width
+        }.maxByOrNull { it.width * it.height } ?: error("No compatible camera preview size for ${mode.label}")
+    return StreamPreviewFormat(size.width, size.height, streamCameraPose(),
+        get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME,
+        gpu = gpu)
+}
+
+internal fun CaptureRequest.Builder.streamExposure(iso: Int, fps: Int) {
+    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+    set(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / fps)
+    set(CaptureRequest.SENSOR_EXPOSURE_TIME, 4_000_000L)
+    set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+}
 
 /** Пассивный владелец: сервис сохраняет его до start на main. Camera/codec принадлежат HandlerThread;
  * микрофон и origin сохраняются при смене видео. Поколения отсеивают старые callbacks.
@@ -44,6 +68,8 @@ class StreamCaptureEngine(
     private val manager = context.getSystemService(CameraManager::class.java)
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
+    private var encoderDrops: StreamEncoderDrops? = null
+    private var rawCapture: StreamRawCapture? = null
     private var encoderResources: VideoCodecResources? = null
     private val encoder: MediaCodec? get() = encoderResources?.codec
     @Volatile internal var projection: ScreenProjection? = null
@@ -56,6 +82,8 @@ class StreamCaptureEngine(
     private var audioThread: Thread? = null
     @Volatile private var audioRunning = false
     @Volatile private var audioMuted = false
+    @Volatile private var audioUnmutedAtNs = 0L // Не отправляем PCM, уже накопленный до снятия mute.
+    private val audioAdmission = Any() // Мьют не должен оставить активным VAD кадра, который уже кодируется.
     @Volatile var audioCompressorSettings = initialAudioCompressor
     @Volatile private var stopped = false
     @Volatile private var stopping = false
@@ -78,6 +106,11 @@ class StreamCaptureEngine(
     private var generation = 0L
     private var videoRevision = 0L
     private var videoRotation = 0
+    private var turnKeyRequested = false
+    private var lastSingleKey = -1L
+    private var singleDeltaSeen = false
+    private var bestEncodeAge = Long.MAX_VALUE
+    private var backlogSince = 0L
     private val orientation = CallVideoOrientation()
     private var orientationEnabled = false
     private val orientationListener = object : OrientationEventListener(context) {
@@ -92,6 +125,7 @@ class StreamCaptureEngine(
     private var waitingFirst = true
     private var confirming = false
     private var confirmStartNs = 0L
+    private var confirmPts = 0L
     private var confirmFrames = 0L
     private var switchStartedNs = 0L
     private var originNs = 0L
@@ -106,11 +140,35 @@ class StreamCaptureEngine(
     private var dropped = 0L
     private var encodedFrames = 0L
     private var bytesSent = 0L
+    private var sensorToFeedUs = 0L
+    private var timedFrames = 0
     private var reportNs = 0L
     private var reportFrames = 0L
     private var reportBytes = 0L
     private var lastPts = -1L
     private var appliedBitrate = 0
+    private var previewGpu: StreamCameraPreviewGpu? = null
+    private var directTiming: StreamFrameTrace? = null
+
+    /** Счётчики одной попытки захвата, включая время ожидания первого кадра. Обновляет только capture handler. */
+    private class CaptureProgress(val mode: StreamCaptureMode, val encodedBase: Long, val sentBase: Long) {
+        var starts = 0L
+        var results = 0L
+        var failures = 0L
+        var lostEncoder = 0L
+        var lostPreview = 0L
+        var batch = 0
+        var preview = false
+        var gaps = 0L
+        var maxIntervalUs = 0L
+    }
+    private var progress = CaptureProgress(initialConfig.mode, 0, 0)
+
+    private fun captureProgress(): String = with(progress) {
+        "batch=$batch preview=$preview starts=$starts results=$results failures=$failures lostEncoder=$lostEncoder " +
+            "lostPreview=$lostPreview encoded=${encodedFrames - encodedBase} sent=${frames - sentBase} " +
+            "ptsGaps=$gaps maxPtsIntervalUs=$maxIntervalUs"
+    }
 
     private fun logOrientation() {
         LogManager.addLog("INFO", "video", "stream device orientation id=$id degrees=${orientation.degrees} mode=${activeConfig?.orientation}")
@@ -139,7 +197,10 @@ class StreamCaptureEngine(
                 val config = activeConfig; val device = camera
                 LogManager.videoTrace("preview output change id=$id target=${target?.let(System::identityHashCode)} " +
                     "generation=$generation camera=${device != null} opening=$opening")
-                if (device != null && config != null && current(generation)) createSession(device, config, generation)
+                if (config != null && (config.stripeCount > 0 || config.gpuInput)) {
+                    if (!videoReleasing) previewGpu?.attach(target?.retain())
+                    preview.update(preview.state.value.format, active = target != null && progress.preview, failed = preview.state.value.failed)
+                } else if (device != null && config != null && current(generation)) createSession(device, config, generation)
             }) {
                 LogManager.addLog("WARN", "video", "preview command rejected id=$id capture handler stopped")
                 target?.release()
@@ -149,10 +210,11 @@ class StreamCaptureEngine(
             if (stopping || stopped) return@post
             try {
                 val mode = initialConfig.mode
-                val pose = if (mode.screen) StreamPreviewCamera(0, false) else cameraPose(mode.camera)
+                val pose = if (mode.screen) StreamPreviewCamera(0, false) else manager.getCameraCharacteristics(mode.camera).streamCameraPose()
                 val rotation = if (mode.screen) 0 else initialConfig.orientation.sensorRotation(pose.sensor, pose.front, orientation.degrees)
-                check(NativeLib.streamOpen(id, group, width = mode.width, height = mode.height,
-                    rotation = rotation, audio = microphone, videoCodec = mode.videoCodec.id)) { "Publisher open rejected" }
+                check(!initialConfig.fastVideo || (!microphone && mode.fastCapable)) { "Fast video requires hardware AVC 720p60 without audio" }
+                check(NativeLib.streamOpen(id, group, width = mode.width, height = mode.height, rotation = rotation, audio = microphone,
+                    videoCodec = mode.videoCodec.id, fastVideo = initialConfig.fastVideo, stripes = initialConfig.stripeCount)) { "Publisher open rejected" }
                 originNs = System.nanoTime()
                 if (microphone) startAudio()
                 configure(initialConfig)
@@ -168,28 +230,34 @@ class StreamCaptureEngine(
             }
             if (config == lastGood) { ready(config, false); return@post }
             val previous = lastGood
-            if (previous != null && config.mode == previous.mode && config.copy(videoBitrate = previous.videoBitrate) == previous) {
+            if (previous != null && config.mode == previous.mode &&
+                config.copy(orientation = previous.orientation, videoBitrate = previous.videoBitrate) == previous) {
                 try {
-                    val target = videoRate(config)
-                    encoder!!.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target) })
-                    appliedBitrate = target
+                    if (config.videoBitrate != previous.videoBitrate) {
+                        val target = videoRate(config)
+                        rawCapture?.bitrate(target) ?: encoder!!.setParameters(Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target)
+                        })
+                        appliedBitrate = target
+                    }
+                    observeOrientation(!config.mode.screen && config.orientation == StreamOrientation.AUTO)
+                    if (config.stripeCount > 0 && config.orientation != previous.orientation) {
+                        requestKey(immediate = true)
+                        turnKeyRequested = true
+                    }
                     lastGood = config; activeConfig = config; ready(config, false)
-                    LogManager.addLog("INFO", "video", "bitrate changed id=$id revision=$videoRevision nominal=${config.bitrate} target=$target")
+                    LogManager.addLog("INFO", "video", "live capture settings id=$id revision=$videoRevision orientation=${config.orientation} " +
+                        "nominal=${config.bitrate} target=$appliedBitrate")
                     return@post
                 } catch (e: Exception) {
-                    LogManager.addLog("WARN", "video", "live bitrate refused id=$id target=${config.bitrate}; reconfigure: ${e.message}")
+                    LogManager.addLog("WARN", "video", "live capture settings refused id=$id target=${config.bitrate}; reconfigure: ${e.message}")
                 }
             }
             waitingFirst = true; reverting = false; switchStartedNs = System.nanoTime()
-            LogManager.addLog("INFO", "video", "switch capture id=$id camera=${config.mode.camera} ${config.mode.label} orientation=${config.orientation}")
+            LogManager.addLog("INFO", "video", "switch capture id=$id camera=${config.mode.camera} ${config.mode.label} " +
+                "orientation=${config.orientation} latency=${config.latency} stripeInput=${previous?.stripeInput}->${config.stripeInput}")
             releaseVideo { configure(config) }
         }) { LogManager.addLog("ERROR", "video", "capture change post rejected id=$id"); "Capture change rejected" }
-    }
-
-    private fun cameraPose(cameraId: String): StreamPreviewCamera {
-        val c = manager.getCameraCharacteristics(cameraId)
-        return StreamPreviewCamera(c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
-            c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT)
     }
 
     @SuppressLint("MissingPermission")
@@ -197,75 +265,44 @@ class StreamCaptureEngine(
         if (stopping || stopped || terminalFailure) return
         val mode = config.mode
         val token = ++generation
+        progress = CaptureProgress(mode, encodedFrames, frames)
         try {
+            check(config.latency == initialConfig.latency && config.fastVideo == initialConfig.fastVideo &&
+                (!config.fastVideo || mode.fastCapable)) { "Incompatible capture profile latency=${config.latency} fast=${config.fastVideo}" }
             val target = videoRate(config)
             check(++videoRevision <= 0xffffffffL) { "Video revision exhausted" }
-            val cameraPose = if (mode.screen) StreamPreviewCamera(0, false) else cameraPose(mode.camera)
+            val cameraPose = if (mode.screen) StreamPreviewCamera(0, false) else manager.getCameraCharacteristics(mode.camera).streamCameraPose()
             videoRotation = if (mode.screen) 0 else config.orientation.sensorRotation(cameraPose.sensor, cameraPose.front, orientation.degrees)
             activeConfig = config
+            encoderDrops = if (mode.screen) null else StreamEncoderDrops(config.stripeCount.coerceAtLeast(1),
+                directCamera = config.directCamera, fixedFps = if (mode.minimumFps == mode.fps && !config.directCamera) mode.outputFps else 0)
+            StreamController.encoderLoss(id, 0, 0, 0)
+            encoderDrops?.let { monitorDrops(token, it) }
             observeOrientation(!mode.screen && config.orientation == StreamOrientation.AUTO)
             preview.update(null)
             LogManager.videoTrace("capture camera id=$id revision=$videoRevision generation=$token camera=${mode.camera} " +
                 "sensor=${cameraPose.sensor} front=${cameraPose.front} orientation=${config.orientation} broadcastRotation=$videoRotation")
             csd = byteArrayOf(); partial.reset(); partialConfig.reset(); requireKey = true; lastKeyRequest = 0; waitingFirst = true
-            confirming = mode.highSpeed; confirmStartNs = 0
+            turnKeyRequested = false; lastSingleKey = -1L; singleDeltaSeen = false
+            bestEncodeAge = Long.MAX_VALUE; backlogSince = 0L
+            confirming = mode.highSpeed || config.gpuInput || config.raw60 || (config.stripeCount > 0 && mode.software)
+            confirmStartNs = 0
+            sensorToFeedUs = 0L; timedFrames = 0
             reportNs = System.nanoTime(); reportFrames = encodedFrames; reportBytes = bytesSent
             if (switchStartedNs == 0L) switchStartedNs = reportNs
-            val format = MediaFormat.createVideoFormat(mode.videoCodec.mime, mode.width, mode.height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                if (mode.screen) {
-                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
-                    if (Build.VERSION.SDK_INT >= 29) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, mode.fps.toFloat())
-                }
-                mode.encoderProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
-                setInteger(MediaFormat.KEY_BIT_RATE, target)
-                setInteger(MediaFormat.KEY_FRAME_RATE, mode.fps); setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            }
-            encoderResources = VideoCodecResources(MediaCodec.createByCodecName(mode.codec), mode.codec)
-            appliedBitrate = target
-            encoder!!.also { codec ->
-                codec.setCallback(object : MediaCodec.Callback() {
-                    override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
-                    override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) { captureError(token, "encoder: ${error.diagnosticInfo}") }
-                    override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-                        if (!current(token)) return
-                        try {
-                            csd = listOf("csd-0", "csd-1").mapNotNull { name -> format.getByteBuffer(name)?.duplicate()?.let { b ->
-                                ByteArray(b.remaining()).also { b.get(it) }.let(mode.videoCodec::normalize)
-                            } }.fold(byteArrayOf()) { a, b -> a + b }
-                            check(csd.size <= StreamVideoCodec.MAX_CONFIG) { "Codec configuration too large" }
-                            LogManager.addLog("INFO", "video", "encoder format id=$id generation=$token codec=${codec.name} csd=${csd.size} format=$format")
-                        } catch (e: Exception) { captureError(token, "encoder format: ${e.message}") }
-                    }
-                    override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                        if (!current(token)) return
-                        var problem: String? = null
-                        try {
-                            if (info.size > 0) {
-                                val buffer = codec.getOutputBuffer(index) ?: error("Missing video encoder output")
-                                buffer.position(info.offset); buffer.limit(info.offset + info.size)
-                                val bytes = ByteArray(info.size).also { buffer.get(it) }
-                                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                                    check(partialConfig.size() + bytes.size <= StreamVideoCodec.MAX_CONFIG)
-                                    partialConfig.write(bytes)
-                                    if (info.flags and MediaCodec.BUFFER_FLAG_PARTIAL_FRAME == 0) {
-                                        csd = mode.videoCodec.mergeConfig(csd, partialConfig.toByteArray()); partialConfig.reset()
-                                    }
-                                } else encoded(bytes, info, config, cameraPose, token)
-                            }
-                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) problem = "unexpected encoder EOS"
-                        } catch (e: Exception) { problem = "encoded frame: ${e.message}" }
-                        finally {
-                            try { codec.releaseOutputBuffer(index, false) }
-                            catch (e: Exception) { problem = "encoder output release: ${e.message}" }
-                        }
-                        problem?.let { captureError(token, it) }
-                    }
-                }, handler)
-                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                input = codec.createInputSurface(); codec.start()
-            }
+            if (config.stripeInput != null) {
+                val raw = StreamRawCapture(handler, config, { current(token) }, { captureError(token, it) },
+                    { stamp, lane, key, full, data -> publishStripe(config, cameraPose, stamp, lane, key, full, data) },
+                    { reason ->
+                        if (++dropped == 1L || dropped % 30 == 0L) LogManager.addLog("WARN", "video", "stripes recovery id=$id drops=$dropped $reason")
+                        requestKey()
+                    })
+                raw.timing.stats = preview.stats
+                raw.drops = encoderDrops
+                rawCapture = raw
+                appliedBitrate = target
+                input = raw.open(manager.getCameraCharacteristics(mode.camera), target)
+            } else openEncoder(config, token, target, cameraPose)
             if (mode.screen) {
                 checkNotNull(projection).attach(checkNotNull(input), mode.width, mode.height)
                 monitorScreen(token, mode)
@@ -308,7 +345,181 @@ class StreamCaptureEngine(
         } catch (e: Exception) { captureError(token, "video setup: ${e.message}") }
     }
 
-    /** Статичный экран может перестать обновлять Surface. Обновляем вывод для нового KEY позднему зрителю. */
+    private fun monitorDrops(token: Long, drops: StreamEncoderDrops) {
+        val timer = object : Runnable {
+            override fun run() {
+                if (!current(token)) return
+                drops.poll(System.nanoTime()) { sample ->
+                    if (sample.overload) {
+                        val percent = "%.2f".format(100.0 * sample.lost / sample.expected)
+                        LogManager.addLog("ERROR", "video", "video frame loss id=$id codec=${progress.mode.codec} mode=${progress.mode.label} " +
+                            "lost=${sample.lost}/${sample.expected} ($percent%) beforeEncoder=${sample.expected - sample.submitted} encoder=${sample.encoderLost}")
+                    }
+                    StreamController.encoderLoss(id, sample.lost, sample.expected, sample.encoderLost)
+                }
+                if (!handler.postDelayed(this, 250)) LogManager.addLog("ERROR", "video", "encoder drop timer rejected id=$id")
+            }
+        }
+        timer.run()
+    }
+
+    private fun openEncoder(config: StreamCaptureConfig, token: Long, target: Int, cameraPose: StreamPreviewCamera) {
+        val mode = config.mode
+        val cbr = config.singleStripe && mode.outputFps == 60 && mode.supportsCbr
+        val format = MediaFormat.createVideoFormat(mode.videoCodec.mime, mode.width, mode.height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            if (mode.screen) {
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
+                if (Build.VERSION.SDK_INT >= 29) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, mode.fps.toFloat())
+            }
+            mode.encoderProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
+            mode.encoderLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
+            setInteger(MediaFormat.KEY_BIT_RATE, target)
+            if (cbr) setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            setInteger(MediaFormat.KEY_FRAME_RATE, mode.outputFps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, if (config.singleStripe) mode.stripeInterval else 1)
+            if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            if (config.singleStripe) {
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, mode.operatingRate)
+            }
+            if (config.fastVideo || config.singleStripe) setInteger(MediaFormat.KEY_LATENCY, 0)
+        }
+        encoderResources = VideoCodecResources(MediaCodec.createByCodecName(mode.codec), mode.codec)
+        appliedBitrate = target
+        encoder!!.also { codec ->
+            codec.setCallback(object : MediaCodec.Callback() {
+                override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
+                override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) { captureError(token, "encoder: ${error.diagnosticInfo}") }
+                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+                    if (!current(token)) return
+                    try {
+                        csd = listOf("csd-0", "csd-1").mapNotNull { name -> format.getByteBuffer(name)?.duplicate()?.let { b ->
+                            if (b.hasRemaining()) ByteArray(b.remaining()).also { b.get(it) }.let(mode.videoCodec::normalize) else null
+                        } }.fold(byteArrayOf()) { a, b -> a + b }
+                        check(csd.size <= StreamVideoCodec.MAX_CONFIG) { "Codec configuration too large" }
+                        if (config.fastVideo || config.singleStripe) {
+                            fun actual(key: String) = if (format.containsKey(key)) format.getInteger(key) else null
+                            val latency = actual(MediaFormat.KEY_LATENCY); val bFrames = actual(MediaFormat.KEY_MAX_B_FRAMES)
+                            val profile = actual(MediaFormat.KEY_PROFILE)
+                            LogManager.addLog(if (latency == 0) "INFO" else "WARN", "video", "fast encoder id=$id codec=${codec.name} " +
+                                "cbr=$cbr requestedLatency=0 actualLatency=${latency ?: "unreported"} requestedB=0 actualB=${bFrames ?: "unreported"} " +
+                                "requestedProfile=${mode.encoderProfile} actualProfile=$profile requestedOperatingRate=${if (config.singleStripe) mode.operatingRate else "default"} surface=true")
+                            check(bFrames == null || bFrames == 0) { "Fast encoder reports B frames=$bFrames" }
+                            check(!config.fastVideo || profile == null || profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline ||
+                                profile == MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline) { "Fast encoder used profile=$profile" }
+                        }
+                        LogManager.addLog("INFO", "video", "encoder format id=$id generation=$token codec=${codec.name} csd=${csd.size} format=$format")
+                    } catch (e: Exception) { captureError(token, "encoder format: ${e.message}") }
+                }
+                override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                    if (!current(token)) return
+                    var problem: String? = null
+                    try {
+                        if (info.size > 0) {
+                            val buffer = codec.getOutputBuffer(index) ?: error("Missing video encoder output")
+                            buffer.position(info.offset); buffer.limit(info.offset + info.size)
+                            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                                val bytes = ByteArray(info.size).also { buffer.get(it) }
+                                check(partialConfig.size() + bytes.size <= StreamVideoCodec.MAX_CONFIG)
+                                partialConfig.write(bytes)
+                                if (info.flags and MediaCodec.BUFFER_FLAG_PARTIAL_FRAME == 0) {
+                                    csd = mode.videoCodec.mergeConfig(csd, partialConfig.toByteArray()); partialConfig.reset()
+                                }
+                            } else encoded(buffer, info, config, cameraPose, token)
+                        }
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) problem = "unexpected encoder EOS"
+                    } catch (e: Exception) { problem = "encoded frame: ${e.message}" }
+                    finally {
+                        try { codec.releaseOutputBuffer(index, false) }
+                        catch (e: Exception) { problem = "encoder output release: ${e.message}" }
+                    }
+                    problem?.let { captureError(token, it) }
+                }
+            }, handler)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            input = codec.createInputSurface(); codec.start()
+        }
+    }
+
+    /** Угол фиксируем один раз на PTS. Кодер продолжает выдавать кадры в координатах сенсора. */
+    private fun updateRotation(pose: StreamPreviewCamera, pts: Long, fullKey: Boolean) {
+        val config = checkNotNull(activeConfig)
+        if (config.mode.screen) return
+        if (orientationEnabled && orientation.confirm(SystemClock.elapsedRealtime())) logOrientation()
+        val rotation = config.orientation.sensorRotation(pose.sensor, pose.front, orientation.degrees)
+        if (rotation == videoRotation) { turnKeyRequested = false; return }
+        if (config.stripeCount > 0 && !fullKey) {
+            // До первого общего KEY продолжаем публиковать все опоры в прежнем повороте.
+            requestKey(immediate = !turnKeyRequested)
+            turnKeyRequested = true
+            return
+        }
+        turnKeyRequested = false
+        LogManager.addLog("INFO", "video", "stream rotation id=$id revision=$videoRevision device=${orientation.degrees} " +
+            "sensor=${pose.sensor} front=${pose.front} rotation=$videoRotation->$rotation pts=$pts stripes=${config.stripeCount}")
+        videoRotation = rotation
+    }
+
+    private fun publishStripe(config: StreamCaptureConfig, pose: StreamPreviewCamera, stamp: Long,
+                              lane: Int, key: Boolean, full: Boolean, data: ByteBuffer): Boolean {
+        val pts = stamp - originNs / 1000
+        if (lane == 0) {
+            check(pts > lastPts && pts >= 0) { "stripes pts=$pts last=$lastPts" }
+            lastPts = pts
+            updateRotation(pose, pts, full)
+        }
+        check(pts == lastPts)
+        val sensorUs = if (config.raw60 && lane + 1 == config.stripeCount) rawCapture?.sensorUs(stamp) ?: 0L else 0L
+        val mode = config.mode
+        val size = data.remaining()
+        val direct = if (data.isDirect) NativeLib.streamFeedDelta(id, pts, data, data.position(), size, videoRevision,
+            mode.width, mode.height, videoRotation, microphone, mode.videoCodec.id, config.stripeCount, lane, sensorUs, stamp) else 2
+        val rc = if (direct != 2) direct else {
+            // Отложенный пакет уже нормализован. Для length-prefixed из слота это первая копия.
+            val packet = if (data.isDirect) mode.videoCodec.normalizeOwned(ByteArray(size).also { data.get(it) }) else data.array()
+            NativeLib.streamStripe(id, pts, key, full, packet, videoRevision, mode.width, mode.height, videoRotation, microphone,
+                mode.videoCodec.id, config.stripeCount, lane, sensorUs, stamp)
+        }
+        LogManager.videoTrace { "stripes feed id=$id pts=$pts lane=$lane key=$key full=$full bytes=$size direct=${direct != 2} " +
+            "status=$rc elapsedUs=${System.nanoTime()/1000-stamp}" }
+        check(rc >= 0) { "stripes publisher detached" }
+        if (rc == 0) return false
+        bytesSent += size
+        if (lane + 1 == config.stripeCount) {
+            preview.stats.sent.incrementAndGet()
+            frames++
+            encodedFrames++
+            if (waitingFirst) {
+                check(full)
+                waitingFirst = false
+                confirmStartNs = System.nanoTime(); confirmFrames = encodedFrames; confirmPts = pts
+                if (!confirming) confirmed(config, videoRevision, pts)
+            }
+            val now = System.nanoTime()
+            if (sensorUs > 0) {
+                sensorToFeedUs += now / 1000 - sensorUs
+                timedFrames++
+            }
+            if (!checkRate(config, generation, pts, now)) return true
+            if (now - reportNs >= 1_000_000_000L) {
+                LogManager.addLog("INFO", "video", "stripes id=$id count=${config.stripeCount} frames=$frames drops=$dropped " +
+                    "fps=${"%.1f".format((frames - reportFrames) * 1e9 / (now - reportNs))} bytes=$bytesSent")
+                if (config.raw60) {
+                    val average = if (timedFrames > 0) sensorToFeedUs / timedFrames else null
+                    LogManager.addLog(if (average == null) "WARN" else "INFO", "video",
+                        "RAW60 sensor to publisher id=$id meanUs=$average matched=$timedFrames frames=${frames - reportFrames}")
+                    sensorToFeedUs = 0L; timedFrames = 0
+                }
+                reportNs = now
+                reportFrames = frames
+            }
+            if (!confirming) adaptBitrate()
+        }
+        return true
+    }
+
+    /** Обновляем вывод статичного экрана для KEY позднему зрителю. */
     private fun monitorScreen(token: Long, mode: StreamCaptureMode) {
         val count = encodedFrames
         check(handler.postDelayed({
@@ -339,7 +550,8 @@ class StreamCaptureEngine(
     private fun createSession(device: CameraDevice, config: StreamCaptureConfig, token: Long, withPreview: Boolean = true) {
         val mode = config.mode
         val serial = ++sessionGeneration
-        val output = if (withPreview) previewTarget?.retain() else null
+        val gpuPreview = config.stripeCount > 0 || config.gpuInput
+        val output = if (withPreview && !gpuPreview) previewTarget?.takeIf { it.window == null }?.retain() else null
         var format: StreamPreviewFormat? = null
         var completed = false
         fun complete(reason: String) {
@@ -352,28 +564,47 @@ class StreamCaptureEngine(
         fun valid() = current(token) && serial == sessionGeneration
         fun rejected(detail: String) {
             if (!valid()) { LogManager.videoTrace("stale camera session failure id=$id session=$serial: $detail"); return }
-            if (output == null) { captureError(token, detail); return }
+            if (config.gpuInput || !withPreview || (!gpuPreview && output == null)) { captureError(token, detail); return }
             LogManager.addLog("ERROR", "video", "direct preview failed id=$id session=$serial; keep encoder output: $detail")
             preview.update(format, failed = true)
             createSession(device, config, token, withPreview = false)
         }
         var submitted = false
         try {
-            if (output != null) {
-                val characteristics = manager.getCameraCharacteristics(mode.camera)
-                val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                    ?: error("Missing preview stream map")
-                val size = if (mode.highSpeed) android.util.Size(mode.width, mode.height) else
-                    map.getOutputSizes(SurfaceTexture::class.java).orEmpty().filter {
-                        it.width <= minOf(mode.width, 1280) && it.height <= minOf(mode.height, 720)
-                            && it.width.toLong() * mode.height == it.height.toLong() * mode.width
-                    }.maxByOrNull { it.width * it.height } ?: error("No compatible camera preview size")
-                output.texture.setDefaultBufferSize(size.width, size.height)
-                format = StreamPreviewFormat(size.width, size.height, cameraPose(mode.camera),
-                    characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
+            if (output != null || (withPreview && gpuPreview)) {
+                format = manager.getCameraCharacteristics(mode.camera).streamPreviewFormat(mode, mode.highSpeed || config.gpuInput, gpuPreview)
+                    .copy(rolling = config.raw60, sensorBuffer = config.gpuInput && Build.VERSION.SDK_INT >= 29)
+                if (gpuPreview) {
+                    val gpu = StreamCameraPreviewGpu(format.width, format.height, format.realtimeTimestamp && !format.sensorBuffer)
+                    previewGpu = gpu
+                    val striped = rawCapture.takeIf { config.gpuInput || config.raw60 }
+                    if (config.raw60) gpu.onRawPreview = { active ->
+                        if (!handler.post { if (valid()) preview.update(format.copy(sensorBuffer = active), active = previewTarget != null) })
+                            LogManager.addLog("WARN", "video", "RAW preview format rejected after stop")
+                    }
+                    val encoder = if (config.gpuInput) striped?.outputs?.first() ?: checkNotNull(input) else null
+                    if (encoder != null && striped == null) gpu.onEncoderInput = { pts ->
+                        if (!handler.post { if (current(token)) encoderDrops?.input(pts, System.nanoTime()) })
+                            LogManager.addLog("ERROR", "video", "encoder input accounting rejected id=$id")
+                    }
+                    gpu.open(encoder, striped, mode.divideFrames) { issue ->
+                        if (!handler.post { captureError(token, issue) }) LogManager.addLog("ERROR", "video", "late GPU failure: $issue")
+                    }
+                    gpu.timing?.stats = preview.stats
+                    gpu.attach(previewTarget?.retain())
+                } else output!!.texture.setDefaultBufferSize(format.width, format.height)
                 preview.update(format)
             } else if (withPreview) preview.update(preview.state.value.format)
-            val targets = listOfNotNull(checkNotNull(input) { "Missing encoder surface" }, output?.surface)
+            val previewSurface = if (gpuPreview && withPreview) previewGpu?.input else output?.surface
+            val videoSurface = checkNotNull(if (config.gpuInput) previewSurface else input) { "Missing camera video surface" }
+            val targets = if (config.gpuInput) listOf(videoSurface) else listOfNotNull(videoSurface, previewSurface)
+            progress.preview = previewSurface != null
+            progress.batch = 0
+            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                targets.forEach(::addTarget)
+                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(mode.minimumFps, mode.fps))
+                if (config.exposure4ms) streamExposure(checkNotNull(mode.exposure4msIso), mode.fps)
+            }.build()
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(configured: CameraCaptureSession) {
                     if (completed) { LogManager.addLog("WARN", "video", "closed capture session callback ignored id=$id serial=$serial"); return }
@@ -381,21 +612,59 @@ class StreamCaptureEngine(
                     if (!valid()) { closingSessions.add(configured); queueCleanup(0); return }
                     session = configured
                     try {
-                        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                            targets.forEach(::addTarget)
-                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(mode.minimumFps, mode.fps))
-                        }.build()
+                        val checkExposureAfter = System.nanoTime() + 1_000_000_000L
+                        var checkExposure = config.exposure4ms
                         var sensorResults = 0L
                         var sensorReportCount = 0L
                         var sensorReportNs = System.nanoTime()
+                        var lastFailureLog = 0L
+                        val direct = if (config.directCamera) encoderDrops else null
+                        val characteristics = manager.getCameraCharacteristics(mode.camera)
+                        val realtime = characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+                        val offset = if (realtime) SystemClock.elapsedRealtimeNanos() - System.nanoTime() else 0L
+                        directTiming = if (config.directCamera) StreamFrameTrace(handler, "direct", 1) else null
+                        directTiming?.stats = preview.stats
+                        if (directTiming != null) previewGpu?.timing = directTiming
                         val diagnostics = object : CameraCaptureSession.CaptureCallback() {
+                            override fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest,
+                                                          timestamp: Long, frameNumber: Long) {
+                                if (!valid()) return
+                                val mono = timestamp - offset
+                                direct?.input(mono / 1000, System.nanoTime(), frameNumber)
+                                directTiming?.begin(mono / 1000, if (realtime) mono else 0)?.let { sample ->
+                                    sample.cameraNs = timestamp
+                                    output?.recordPreview(timestamp, sample)
+                                }
+                                StreamFrameTrace.mark { "VC capture $timestamp $mono $frameNumber" }
+                                if (++progress.starts == 1L) LogManager.addLog("DEBUG", "video",
+                                    "first camera exposure id=$id session=$serial frame=$frameNumber timestampNs=$timestamp")
+                            }
                             override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                                 if (!valid()) return
+                                rawCapture?.color(result)
                                 sensorResults++
+                                if (++progress.results == 1L)
+                                    LogManager.addLog("INFO", "video", "first camera result id=$id session=$serial requestedFps=${mode.fps} " +
+                                        "aeRange=${result.get(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)} " +
+                                        "durationNs=${result.get(CaptureResult.SENSOR_FRAME_DURATION)} exposureNs=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)} " +
+                                        "iso=${result.get(CaptureResult.SENSOR_SENSITIVITY)} requested4ms=${config.exposure4ms}")
                                 val now = System.nanoTime()
+                                if (checkExposure && now >= checkExposureAfter) {
+                                    checkExposure = false
+                                    val measured = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                                    if (measured == null || measured !in 3_800_000L..4_200_000L) {
+                                        LogManager.addLog("WARN", "video", "4 ms exposure unconfirmed id=$id camera=${mode.camera} " +
+                                            "actualNs=$measured; restoring automatic exposure")
+                                        reverting = true; waitingFirst = true; switchStartedNs = now
+                                        releaseVideo { configure(config.copy(exposure4ms = false)) }
+                                        return
+                                    }
+                                    LogManager.addLog("INFO", "video", "4 ms exposure confirmed id=$id actualNs=$measured")
+                                }
                                 if (now - sensorReportNs < 1_000_000_000) return
                                 val fps = (sensorResults - sensorReportCount) * 1_000_000_000.0 / (now - sensorReportNs)
-                                LogManager.videoTrace("sensor id=$id generation=$token session=$serial results=$sensorResults " +
+                                LogManager.addLog("DEBUG", "video", "sensor id=$id generation=$token session=$serial results=$sensorResults " +
                                     "callbackFps=${"%.1f".format(fps)} range=${result.get(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)} " +
                                     "durationNs=${result.get(CaptureResult.SENSOR_FRAME_DURATION)} " +
                                     "exposureNs=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)} timestamp=${result.get(CaptureResult.SENSOR_TIMESTAMP)}")
@@ -403,18 +672,41 @@ class StreamCaptureEngine(
                             }
                             override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest,
                                                          failed: android.hardware.camera2.CaptureFailure) {
-                                if (valid()) LogManager.addLog("WARN", "video", "sensor capture failed id=$id generation=$token " +
-                                    "session=$serial frame=${failed.frameNumber} reason=${failed.reason} captured=${failed.wasImageCaptured()}")
+                                if (!valid()) return
+                                if (!failed.wasImageCaptured()) direct?.cameraLost(failed.frameNumber)
+                                progress.failures++
+                                val now = System.nanoTime()
+                                val detail = "camera request failed id=$id session=$serial frame=${failed.frameNumber} reason=${failed.reason} " +
+                                    "captured=${failed.wasImageCaptured()} failures=${progress.failures}"
+                                if (progress.failures == 1L || now - lastFailureLog >= 1_000_000_000) {
+                                    LogManager.addLog("WARN", "video", detail); lastFailureLog = now
+                                } else LogManager.videoTrace(detail)
+                            }
+                            override fun onCaptureBufferLost(session: CameraCaptureSession, request: CaptureRequest,
+                                                             target: Surface, frameNumber: Long) {
+                                if (!valid()) return
+                                val encoderTarget = target === videoSurface
+                                if (encoderTarget) direct?.cameraLost(frameNumber)
+                                val count = if (encoderTarget) ++progress.lostEncoder else ++progress.lostPreview
+                                val detail = "camera buffer lost id=$id session=$serial frame=$frameNumber " +
+                                    "target=${if (encoderTarget) "encoder" else "preview"} count=$count"
+                                if (count == 1L) LogManager.addLog("WARN", "video", detail) else LogManager.videoTrace(detail)
                             }
                         }
                         if (mode.highSpeed) {
                             val highSpeed = configured as CameraConstrainedHighSpeedCaptureSession
-                            highSpeed.setRepeatingBurst(highSpeed.createHighSpeedRequestList(request), diagnostics, handler)
-                        } else configured.setRepeatingRequest(request, diagnostics, handler)
-                        if (output != null) preview.update(format, active = true)
+                            val burst = highSpeed.createHighSpeedRequestList(request)
+                            progress.batch = burst.size
+                            highSpeed.setRepeatingBurst(burst, diagnostics, handler)
+                        } else {
+                            progress.batch = 1
+                            configured.setRepeatingRequest(request, diagnostics, handler)
+                        }
+                        if (previewSurface != null) preview.update(format, active = previewTarget != null)
                         LogManager.addLog("INFO", "video", "capture started id=$id generation=$token session=$serial camera=${mode.camera} ${mode.label} " +
-                            "range=${mode.minimumFps}..${mode.fps} highSpeed=${mode.highSpeed} encoder=${encoder?.name} " +
-                            "preview=${output != null} previewSize=${format?.let { "${it.width}x${it.height}" }} origin=$originNs")
+                            "range=${mode.minimumFps}..${mode.fps} highSpeed=${mode.highSpeed} sendFps=${mode.outputFps} outputs=${targets.size} batch=${progress.batch} encoder=${encoder?.name} " +
+                            "latency=${config.latency} stripes=${config.stripeCount} stripeInput=${config.stripeInput} preferRaw=${config.preferRaw} " +
+                            "preview=${previewSurface != null} previewSize=${format?.let { "${it.width}x${it.height}" }} origin=$originNs")
                     } catch (e: Exception) { closingSessions.add(configured); queueCleanup(0); rejected("camera request: ${e.message}") }
                 }
                 override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -428,7 +720,8 @@ class StreamCaptureEngine(
             }
             LogManager.videoTrace("camera session configuring id=$id generation=$token session=$serial outputs=${targets.size}")
             submitted = true
-            if (mode.highSpeed) device.createConstrainedHighSpeedCaptureSession(targets, callback, handler)
+            if (mode.gpuHighSpeed || config.raw60) createTimedSession(device, targets, mode.highSpeed, request, callback, handler)
+            else if (mode.highSpeed) device.createConstrainedHighSpeedCaptureSession(targets, callback, handler)
             else device.createCaptureSession(targets, callback, handler)
         } catch (e: Exception) {
             if (!submitted) { complete("exception before submit"); rejected("camera session: ${e.message}") }
@@ -441,7 +734,9 @@ class StreamCaptureEngine(
 
     private fun captureError(token: Long, detail: String) {
         if (!current(token)) { LogManager.videoTrace("stale capture error generation=$token: $detail"); return }
-        LogManager.addLog("ERROR", "video", "capture error id=$id generation=$token: $detail")
+        val mode = progress.mode
+        LogManager.addLog("ERROR", "video", "capture error id=$id generation=$token session=$sessionGeneration camera=${mode.camera} " +
+            "mode=${mode.label} waitingFirst=$waitingFirst confirming=$confirming ${captureProgress()}: $detail")
         val previous = lastGood
         if (previous == null || reverting) { failed(detail); return }
         waitingFirst = true; reverting = true
@@ -449,39 +744,110 @@ class StreamCaptureEngine(
         releaseVideo { configure(previous) }
     }
 
-    private fun encoded(bytes: ByteArray, info: MediaCodec.BufferInfo, config: StreamCaptureConfig, pose: StreamPreviewCamera, token: Long) {
+    private fun checkRate(config: StreamCaptureConfig, token: Long, pts: Long, now: Long): Boolean {
         val mode = config.mode
-        if (partial.size() == 0) { partialPts = info.presentationTimeUs; partialKey = false }
-        check(info.presentationTimeUs == partialPts) { "Partial video frame PTS changed" }
-        check(partial.size() + bytes.size <= H264AnnexB.MAX_FRAME) { "Video frame exceeds limit" }
-        partial.write(bytes); partialKey = partialKey || info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-        if (info.flags and MediaCodec.BUFFER_FLAG_PARTIAL_FRAME != 0) return
-        val data = mode.videoCodec.normalize(partial.toByteArray()); partial.reset()
-        val key = partialKey
-        val pts = partialPts - originNs / 1000
+        if (config.stripeCount > 0 && mode.software) {
+            // Отсчёт от лучшего времени текущей сессии исключает постоянное смещение часов Camera2.
+            val age = now / 1000 - originNs / 1000 - pts
+            bestEncodeAge = minOf(bestEncodeAge, age)
+            val backlog = age - bestEncodeAge
+            if (backlog <= 100_000) backlogSince = 0L
+            else if (backlogSince == 0L) backlogSince = now
+            else if (now - backlogSince >= 500_000_000) {
+                val detail = "CPU encoder ${mode.codec} backlog=${backlog / 1000} ms stripes=${config.stripeCount} target=${mode.outputFps} fps"
+                if (confirming) captureError(token, detail) else failed(detail)
+                return false
+            }
+        }
+        if (confirming && confirmStartNs != 0L && now - confirmStartNs >= 3_000_000_000) {
+            // После медленного открытия кодера первый burst догоняет камеру. PTS сохраняют реальный период кадров.
+            val wallFps = (encodedFrames - confirmFrames) * 1_000_000_000.0 / (now - confirmStartNs)
+            val actualFps = (encodedFrames - confirmFrames) * 1_000_000.0 / (pts - confirmPts)
+            LogManager.addLog("INFO", "video", "camera rate check id=$id requested=${mode.fps} target=${mode.outputFps} " +
+                "encodedFps=${"%.1f".format(actualFps)} wallFps=${"%.1f".format(wallFps)} ${captureProgress()}")
+            if (config.singleStripe && !singleDeltaSeen) {
+                captureError(token, "No delta frames from ${mode.codec} in 3 s")
+                return false
+            }
+            if (minOf(actualFps, wallFps) < mode.outputFps * 0.8 || actualFps > mode.outputFps * 1.2) {
+                captureError(token, "camera=${mode.camera} requested=${mode.fps} target=${mode.outputFps} " +
+                    "encoded=${"%.1f".format(actualFps)} wall=${"%.1f".format(wallFps)} fps")
+                return false
+            }
+            confirmed(config, videoRevision, pts)
+        }
+        return true
+    }
+
+    private fun encoded(buffer: ByteBuffer, info: MediaCodec.BufferInfo, config: StreamCaptureConfig, pose: StreamPreviewCamera, token: Long) {
+        val encodedAtUs = System.nanoTime() / 1000
+        val mode = config.mode
+        val end = info.flags and MediaCodec.BUFFER_FLAG_PARTIAL_FRAME == 0
+        val slotKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+        val direct = mode.videoCodec != StreamVideoCodec.H266 && end && !slotKey && partial.size() == 0 && buffer.isDirect
+        check(info.size > 0 && info.size <= H264AnnexB.MAX_FRAME - partial.size()) { "Video frame exceeds limit" }
+        var key = slotKey
+        var output: ByteArray? = null
+        if (!direct) {
+            var bytes = ByteArray(info.size).also { buffer.get(it) }
+            if (!end || partial.size() != 0) {
+                if (partial.size() == 0) { partialPts = info.presentationTimeUs; partialKey = false }
+                check(info.presentationTimeUs == partialPts) { "Partial video frame PTS changed" }
+                partial.write(bytes); partialKey = partialKey || slotKey
+                if (!end) return
+                bytes = partial.toByteArray(); partial.reset(); key = partialKey
+            }
+            output = if (key) mode.videoCodec.keyFrame(bytes, csd, checkStream = true) else mode.videoCodec.normalizeOwned(bytes)
+        }
+        val stage = (directTiming ?: previewGpu?.timing)?.find(info.presentationTimeUs)?.lanes?.firstOrNull()
+        stage?.encoded = encodedAtUs * 1000
+        stage?.bytes = output?.size ?: info.size
+        StreamFrameTrace.mark { "VC encoded ${info.presentationTimeUs} 0 ${encodedAtUs * 1000}" }
+        encoderDrops?.output(info.presentationTimeUs, 0)
+        val pts = info.presentationTimeUs - originNs / 1000
         check(pts >= 0 && pts > lastPts) { "Video PTS outside timeline pts=$pts last=$lastPts" }
+        if (mode.divideFrames && encodedFrames > progress.encodedBase) {
+            val interval = pts - lastPts
+            progress.maxIntervalUs = maxOf(progress.maxIntervalUs, interval)
+            if (interval !in 12_500L..20_833L && ++progress.gaps == 1L) {
+                LogManager.addLog("WARN", "video", "irregular 120→60 PTS id=$id intervalUs=$interval pts=$pts")
+            }
+        }
         lastPts = pts; encodedFrames++
-        if (orientationEnabled && orientation.confirm(SystemClock.elapsedRealtime())) logOrientation()
-        val rotation = if (mode.screen) 0 else config.orientation.sensorRotation(pose.sensor, pose.front, orientation.degrees)
-        // Новый угол передаём с KEY и отдельной revision, не перезапуская камеру и микрофон.
-        if (rotation != videoRotation) {
-            if (key) {
-                check(++videoRevision <= 0xffffffffL) { "Video revision exhausted" }
-                LogManager.addLog("INFO", "video", "stream rotation id=$id revision=$videoRevision device=${orientation.degrees} " +
-                    "sensor=${pose.sensor} front=${pose.front} rotation=$videoRotation->$rotation pts=$pts")
-                videoRotation = rotation
-            } else requestKey()
+        if (config.fastVideo) LogManager.videoTrace("fast encode output id=$id revision=$videoRevision pts=$pts " +
+            "surfacePtsUs=${info.presentationTimeUs} encodedAtUs=$encodedAtUs bytes=${info.size} key=$key")
+        updateRotation(pose, pts, key)
+        if (config.singleStripe) {
+            if (!key) singleDeltaSeen = true
+            if (key) lastSingleKey = pts
+            else if (lastSingleKey >= 0 && pts - lastSingleKey >= 1_000_000L - 1_000_000L / mode.outputFps) {
+                check(pts - lastSingleKey < 2_000_000L) { "Missing KEY encoder=${mode.codec} pts=$pts last=$lastSingleKey" }
+                requestKey()
+            }
         }
         if (requireKey && !key) { dropped++; requestKey() }
         else {
-            val output = if (key) mode.videoCodec.keyFrame(data, csd) else data
-            if (key) mode.videoCodec.unpackKey(output)
-            when (NativeLib.streamFeed(id, true, pts, key, output, videoRevision, mode.width, mode.height, videoRotation, microphone, mode.videoCodec.id)) {
+            var result = if (direct) NativeLib.streamFeedDelta(id, pts, buffer, info.offset, info.size,
+                videoRevision, mode.width, mode.height, videoRotation, microphone, mode.videoCodec.id, config.stripeCount, 0, 0, 0) else 2
+            val usedDirect = direct && result != 2
+            if (result == 2) {
+                val packet = output ?: mode.videoCodec.normalizeOwned(ByteArray(info.size).also { buffer.get(it) })
+                result = NativeLib.streamFeed(id, true, pts, key, packet, videoRevision, mode.width, mode.height, videoRotation, microphone,
+                    mode.videoCodec.id, singleStripe = config.singleStripe)
+            }
+            val feedUs = System.nanoTime() / 1000
+            stage?.feed = feedUs * 1000
+            stage?.accepted = result == 1
+            StreamFrameTrace.mark { "VC feed ${info.presentationTimeUs} 0 ${result == 1}" }
+            LogManager.videoTrace { "encoder to publisher id=$id pts=$pts surfaceToAvcUs=${encodedAtUs - info.presentationTimeUs} " +
+                "outputToFeedUs=${feedUs - encodedAtUs} encodedAtUs=$encodedAtUs feedAtUs=$feedUs bytes=${info.size} direct=$usedDirect result=$result" }
+            when (result) {
                 1 -> {
-                    requireKey = false; frames++; bytesSent += output.size
+                    preview.stats.sent.incrementAndGet()
+                    requireKey = false; frames++; bytesSent += output?.size ?: info.size
                     if (waitingFirst) {
                         check(key); waitingFirst = false
-                        confirmStartNs = System.nanoTime(); confirmFrames = encodedFrames
+                        confirmStartNs = System.nanoTime(); confirmFrames = encodedFrames; confirmPts = pts
                         if (!confirming) confirmed(config, videoRevision, pts)
                     }
                 }
@@ -490,18 +856,11 @@ class StreamCaptureEngine(
             }
         }
         val now = System.nanoTime()
-        if (confirming && confirmStartNs != 0L && now - confirmStartNs >= 3_000_000_000) {
-            val actualFps = (encodedFrames - confirmFrames) * 1_000_000_000.0 / (now - confirmStartNs)
-            if (actualFps < mode.fps * 0.8) {
-                captureError(token, "high speed rate insufficient: camera=${mode.camera} target=${mode.fps} actual=${"%.1f".format(actualFps)} fps")
-                return
-            }
-            confirmed(config, videoRevision, pts)
-        }
+        if (!checkRate(config, token, pts, now)) return
         if (!waitingFirst && !confirming) adaptBitrate()
         if (now - reportNs >= 1_000_000_000) {
             val seconds = (now - reportNs) / 1_000_000_000.0
-            LogManager.videoTrace("capture id=$id revision=$videoRevision targetFps=${mode.fps} " +
+            LogManager.videoTrace("capture id=$id revision=$videoRevision cameraFps=${mode.fps} targetFps=${mode.outputFps} " +
                 "fps=${"%.1f".format((encodedFrames - reportFrames) / seconds)} bitrate=${((bytesSent - reportBytes) * 8 / seconds).toLong()} " +
                 "frames=$frames dropped=$dropped pts=$pts waitingKey=$requireKey")
             reportNs = now; reportFrames = encodedFrames; reportBytes = bytesSent
@@ -517,7 +876,7 @@ class StreamCaptureEngine(
         val target = videoRate(config)
         if (target == appliedBitrate || stopping || stopped || terminalFailure || releaseDone != null) return
         try {
-            encoder!!.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target) })
+            rawCapture?.bitrate(target) ?: encoder!!.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target) })
             LogManager.addLog("INFO", "video", "automatic bitrate id=$id $appliedBitrate->$target nominal=${config.bitrate}")
             appliedBitrate = target
         } catch (e: Exception) {
@@ -536,11 +895,11 @@ class StreamCaptureEngine(
         ready(config, reverting); reverting = false; switchStartedNs = 0
     }
 
-    private fun requestKey() {
+    private fun requestKey(immediate: Boolean = false) {
         val now = System.nanoTime()
-        if (now - lastKeyRequest < 500_000_000) return
+        if (!immediate && now - lastKeyRequest < 500_000_000) return
         lastKeyRequest = now
-        encoder?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+        rawCapture?.requestKey() ?: encoder?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
         LogManager.videoTrace("requested video keyframe id=$id encoder=${encoder?.name} revision=$videoRevision")
     }
 
@@ -584,16 +943,27 @@ class StreamCaptureEngine(
         }
         val cameraClosed = !opening && camera == null && closingCameras.isEmpty() && ownedSessions.isEmpty() && cameraSessions.isEmpty()
         if (videoReleasing && cameraClosed) {
+            directTiming = null
+            try { previewGpu?.close(); previewGpu = null } catch (e: Exception) {
+                LogManager.addLog("ERROR", "video", "capture preview close pending id=$id: $e")
+            }
+            // EGL-поток пишет в кодер. До завершения worker его Surface должна жить.
+            if (previewGpu != null) { queueCleanup(cleanupDelay); return }
+            try { rawCapture?.close(); rawCapture = null } catch (e: Exception) {
+                LogManager.addLog("ERROR", "video", "stripes cleanup pending id=$id: $e")
+                queueCleanup(cleanupDelay)
+                return
+            }
             try { projection?.detach(); encoderResources?.close(); encoderResources = null } catch (e: Exception) {
                 LogManager.addLog("ERROR", "video", "capture encoder close failed id=$id; input Surface retained: $e")
             }
             if (encoderResources == null) try { input?.release(); input = null } catch (e: Exception) {
                 LogManager.addLog("ERROR", "video", "capture input Surface close failed id=$id; retained: $e")
             }
-            if (encoderResources == null && input == null) {
+            if (encoderResources == null && input == null && previewGpu == null) {
                 videoReleasing = false; partial.reset(); partialConfig.reset(); csd = byteArrayOf()
                 val done = releaseDone; releaseDone = null
-                LogManager.addLog("INFO", "video", "capture video cleanup confirmed id=$id generation=$generation")
+                LogManager.addLog("INFO", "video", "capture video cleanup confirmed id=$id generation=$generation ${captureProgress()}")
                 if (!stopping) try { done?.invoke() } catch (e: Exception) { failed("capture continuation: $e") }
             }
         }
@@ -634,13 +1004,17 @@ class StreamCaptureEngine(
         if (!microphone || stopping || stopped) {
             LogManager.addLog("WARN", "stream", "audio change without capture id=$id enabled=$enabled"); return false
         }
-        val previous = audioMuted
-        audioMuted = !enabled
-        val accepted = try { NativeLib.streamSetAudioEnabled(id, enabled) } catch (e: Exception) {
-            LogManager.addLog("ERROR", "stream", "audio change failed id=$id enabled=$enabled: $e"); false
+        val accepted = synchronized(audioAdmission) {
+            val previous = audioMuted
+            if (enabled && previous) audioUnmutedAtNs = System.nanoTime()
+            audioMuted = !enabled
+            val changed = try { NativeLib.streamSetAudioEnabled(id, enabled) } catch (e: Exception) {
+                LogManager.addLog("ERROR", "stream", "audio change failed id=$id enabled=$enabled: $e"); false
+            }
+            if (!changed) audioMuted = previous
+            changed
         }
         if (!accepted) {
-            audioMuted = previous
             LogManager.addLog("ERROR", "stream", "audio change refused id=$id enabled=$enabled"); return false
         }
         LogManager.addLog("INFO", "stream", "source audio id=$id enabled=$enabled")
@@ -649,15 +1023,25 @@ class StreamCaptureEngine(
 
     @SuppressLint("MissingPermission")
     private fun startAudio() {
-        val subscription = MediaAudioController.subscribe("stream")
+        val lc3plus = initialConfig.stripeCount > 0
+        val subscription = MediaAudioController.subscribe("stream", lowLatency = lc3plus)
         audioCapture = subscription
         audioRunning = true
-        LogManager.addLog("INFO", "stream", "shared audio subscribed id=$id rate=48000 channels=2 compressor=$audioCompressorSettings")
+        val blockFrames = if (lc3plus) 480 else 960
+        val blockNs = blockFrames * 1_000_000_000L / 48000
+        val codec = if (lc3plus) "LC3plus" else "Opus"
+        LogManager.addLog("INFO", "stream", "shared audio subscribed id=$id codec=$codec rate=48000 channels=2 block=$blockFrames compressor=$audioCompressorSettings")
         audioThread = Thread({
-            var opus = 0L
+            var encoder = 0L
             try {
-                opus = NativeLib.streamOpusCreate(true); check(opus != 0L)
+                try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) } catch (e: Exception) {
+                    LogManager.addLog("WARN", "stream", "audio encoder priority unavailable id=$id: $e")
+                }
+                encoder = NativeLib.streamAudioEncoderCreate(lc3plus); check(encoder != 0L)
                 var waitingStamp = true; var last = -1L; var expected = -1L
+                var skipped = 0; var retryFirst = false; var waitingCapture = true
+                var latencyReportNs = 0L
+                val vad = BooleanArray(1)
                 while (audioRunning) {
                     val frame = subscription.poll() as? MicrophoneCapture.Frame ?: continue
                     if (!audioRunning) break
@@ -666,18 +1050,51 @@ class StreamCaptureEngine(
                         continue
                     }
                     waitingStamp = false
-                    if (expected >= 0 && frame.sequence != expected) {
-                        LogManager.addLog("WARN", "stream", "audio queue discontinuity id=$id expected=$expected sequence=${frame.sequence}")
-                        NativeLib.streamOpusClose(opus); opus = 0
-                        opus = NativeLib.streamOpusCreate(true); check(opus != 0L)
+                    // При долгом запуске аппаратуры InputBridge может выдать сразу весь резерв тишины.
+                    // Держим для неё только текущий период с запасом на DSP. Время настоящего PCM не сдвигаем.
+                    if (frame.timeNs < originNs || (waitingCapture && subscription.framePending)) { skipped++; continue }
+                    val stamp = if (waitingCapture && !frame.hasCapture) {
+                        val late = (System.nanoTime() - frame.timeNs) / blockNs - 2
+                        frame.timeNs + late.coerceAtLeast(0) * blockNs
+                    } else frame.timeNs
+                    val pts = (stamp - originNs) / 1000
+                    if (waitingCapture && last >= 0 && pts < last + blockNs / 1000) { skipped++; continue }
+                    check(pts > last) { "Audio timestamp discontinuity pts=$pts last=$last" }
+                    if (retryFirst || (expected >= 0 && frame.sequence != expected)) {
+                        if (!waitingCapture) LogManager.addLog("WARN", "stream", "audio queue discontinuity id=$id expected=$expected sequence=${frame.sequence}")
+                        check(NativeLib.streamAudioEncoderReset(encoder)) { "Stream $codec reset failed after capture gap" }
                     }
-                    expected = frame.sequence + 960
-                    val pts = (frame.timeNs - originNs) / 1000
-                    if (pts < 0) continue // Общий захват мог начаться раньше эфира; его запас времени ещё дренируется.
-                    check(pts >= 0 && pts > last) { "Audio timestamp discontinuity pts=$pts last=$last" }; last = pts
-                    if (audioMuted) frame.pcm.fill(0)
-                    val packet = NativeLib.streamOpusEncode(opus, frame.pcm, audioCompressorSettings) ?: error("Stream compressor/Opus encode failed")
-                    check(NativeLib.streamFeed(id, false, pts, false, packet) >= 0) { "Stream audio publisher detached" }
+                    val muted = audioMuted || frame.timeNs < audioUnmutedAtNs
+                    if (muted) frame.pcm.fill(0)
+                    val reportLatency = lc3plus && frame.hasCapture && frame.createdNs >= latencyReportNs
+                    val encodeStart = if (reportLatency) System.nanoTime() else 0L
+                    val packet = NativeLib.streamAudioEncode(encoder, frame.pcm, audioCompressorSettings, vad)
+                        ?: error("Stream compressor/$codec encode failed")
+                    val encodeEnd = if (reportLatency) System.nanoTime() else 0L
+                    // При долгом первом вызове берём свежий блок с чистым состоянием кодера. Повторяем только один раз.
+                    if (waitingCapture && !retryFirst && subscription.framePending) { skipped++; retryFirst = true; continue }
+                    retryFirst = false
+                    val admitted = synchronized(audioAdmission) {
+                        // Кнопка могла измениться во время кодирования. Не передаём уже закодированный старый голос.
+                        if (!muted && (audioMuted || frame.timeNs < audioUnmutedAtNs)) 0
+                        else NativeLib.streamFeed(id, false, pts, false, packet, vadActive = vad[0] && !muted)
+                    }
+                    check(admitted >= 0) { "Stream audio publisher detached" }
+                    if (admitted == 0) { skipped++; retryFirst = true; continue }
+                    if (reportLatency) {
+                        val fed = System.nanoTime()
+                        LogManager.addLog("DEBUG", "stream", "source audio latency id=$id codec=$codec sequence=${frame.sequence} " +
+                            "pcmAgeUs=${(frame.createdNs - stamp) / 1000} queueUs=${(encodeStart - frame.createdNs) / 1000} " +
+                            "encodeUs=${(encodeEnd - encodeStart) / 1000} feedUs=${(fed - encodeEnd) / 1000} ptsAgeUs=${(fed - stamp) / 1000}")
+                        latencyReportNs = fed + 5_000_000_000L
+                    }
+                    if (last < 0 || (waitingCapture && frame.hasCapture)) {
+                        val now = System.nanoTime()
+                        LogManager.addLog("INFO", "stream", "first source audio id=$id codec=$codec capture=${frame.hasCapture} ptsUs=$pts " +
+                            "ptsAgeUs=${(now - stamp) / 1000} inputToFeedUs=${(now - frame.createdNs) / 1000} skippedBlocks=$skipped")
+                        waitingCapture = !frame.hasCapture
+                    }
+                    last = pts; expected = frame.sequence + blockFrames
                 }
             } catch (e: Exception) {
                 LogManager.addLog(if (audioRunning) "ERROR" else "WARN", "stream", "capture audio worker ended id=$id running=$audioRunning: $e")
@@ -685,11 +1102,11 @@ class StreamCaptureEngine(
                     LogManager.addLog("ERROR", "stream", "capture audio failure notification rejected id=$id")
             } finally {
                 var delay = 250L
-                if (Thread.interrupted()) LogManager.addLog("WARN", "stream", "capture audio interrupted before Opus release id=$id")
-                while (opus != 0L) try { NativeLib.streamOpusClose(opus); opus = 0 } catch (e: Exception) {
-                    LogManager.addLog("ERROR", "stream", "capture Opus close failed id=$id handle=$opus; retained: $e")
+                if (Thread.interrupted()) LogManager.addLog("WARN", "stream", "capture audio interrupted before $codec release id=$id")
+                while (encoder != 0L) try { NativeLib.streamAudioEncoderClose(encoder); encoder = 0 } catch (e: Exception) {
+                    LogManager.addLog("ERROR", "stream", "capture $codec close failed id=$id handle=$encoder; retained: $e")
                     try { Thread.sleep(delay) } catch (interrupted: InterruptedException) {
-                        LogManager.addLog("WARN", "stream", "capture Opus cleanup wait interrupted id=$id; retrying")
+                        LogManager.addLog("WARN", "stream", "capture $codec cleanup wait interrupted id=$id; retrying")
                     }
                     delay = (delay * 2).coerceAtMost(30_000)
                 }

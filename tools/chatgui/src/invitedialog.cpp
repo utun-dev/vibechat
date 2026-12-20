@@ -16,6 +16,7 @@
 #include <QSignalBlocker>
 #include <QPointer>
 #include <QtEndian>
+#include <QTimer>
 #include <cstring>
 
 extern "C" {
@@ -108,8 +109,6 @@ ShareInviteDialog::ShareInviteDialog(const QString& channelId, DbManager* db, QW
     gui_bridge_set_local_delivery_cb([](const uint8_t* data, int len) {
         if (s_shareInviteDialog) s_shareInviteDialog->onLocalDelivery(data, len);
     });
-    if (gui_bridge_is_uasync_ready() && gui_bridge_get_inst())
-        gui_bridge_post_uasync_fn(chat_local_peers_trampoline, gui_bridge_get_inst());
 
     m_qrLabel = new QLabel(this);
     m_qrLabel->setAlignment(Qt::AlignCenter);
@@ -125,9 +124,9 @@ ShareInviteDialog::ShareInviteDialog(const QString& channelId, DbManager* db, QW
             this, &ShareInviteDialog::onNodeSelected);
 
     /* колбэки результатов (по образцу JoinDialog) */
-    gui_bridge_set_invite_link_ready_cb([](const char* chId, int chIdLen, uint64_t requestId, int result, const char* link) {
+    gui_bridge_set_invite_link_ready_cb([](const char* chId, int chIdLen, uint64_t requestId, int result, const uint8_t* selected, const char* link) {
         ShareInviteDialog* dlg = s_shareInviteDialog;
-        if (dlg) dlg->onLinkReady(chId, chIdLen, requestId, result, link);
+        if (dlg) dlg->onLinkReady(chId, chIdLen, requestId, result, selected, link);
     });
     gui_bridge_set_invite_candidates_cb([](const char* chId, int chIdLen, const uint8_t* data, int len) {
         ShareInviteDialog* dlg = s_shareInviteDialog;
@@ -152,15 +151,21 @@ ShareInviteDialog::~ShareInviteDialog() {
 
 void ShareInviteDialog::onNodeSelected(int index) {
     if (index < 0) return;
+    m_pendingRecipient.clear(); m_waitDiscovery = false;
+    m_devices->setEnabled(true); m_delivery->clear();
     requestLink(m_nodeCombo->itemData(index).toByteArray());
 }
 
-void ShareInviteDialog::requestLink(const QByteArray& target) {
+void ShareInviteDialog::requestLink(const QByteArray& target, const QByteArray& recipient) {
     if (m_finished) return;
     if (target.size() != 32) { GUI_ERROR("invite: invalid target size=%d", int(target.size())); return; }
+    const auto fail = [this] {
+        revokeLink(); m_pendingRecipient.clear(); m_waitDiscovery = false; m_devices->setEnabled(true);
+        setLinkError(QCoreApplication::translate("ChatGui", "Failed to build the link (see log)"));
+    };
     struct chat_invite_build_req* req = (struct chat_invite_build_req*)u_malloc(sizeof(*req));
     if (!req) {
-        GUI_ERROR("invite: requestLink — alloc failed");
+        GUI_ERROR("invite: requestLink — alloc failed"); fail();
         return;
     }
     memset(req, 0, sizeof(*req));
@@ -170,9 +175,13 @@ void ShareInviteDialog::requestLink(const QByteArray& target) {
     const uint64_t requestId = ++nextRequestId;
     req->request_id = requestId;
     memcpy(req->target, target.constData(), sizeof(req->target));
+    if (!recipient.isEmpty() && (recipient.size() != CHAT_LOCAL_ADDRESS_SIZE ||
+        chat_local_address_decode(&req->recipient, reinterpret_cast<const uint8_t*>(recipient.constData())))) {
+        GUI_ERROR("invite: invalid automatic destination"); u_free(req); fail(); return;
+    }
     if (gui_bridge_post_bound_fn(chat_invite_build_link_trampoline, req, &req->inst)) {
         u_free(req);
-        GUI_ERROR("invite: link request rejected request=%llu", (unsigned long long)requestId);
+        GUI_ERROR("invite: link request rejected request=%llu", (unsigned long long)requestId); fail();
         return;
     }
     m_requestId = requestId;
@@ -218,7 +227,7 @@ void ShareInviteDialog::setLinkError(const QString& error) {
 
 void ShareInviteDialog::onCandidates(const char* chId, int chIdLen, const uint8_t* data, int len) {
     QString cid = QString::fromUtf8(chId, chIdLen);
-    if (cid != m_channelId) return;
+    if (cid != m_channelId || m_requestId || m_finished) return;
     if (!data || len < 34 || len != 34 + qFromLittleEndian<uint16_t>(data + 32) * 32) {
         GUI_ERROR("invite: invalid candidate snapshot bytes=%d", len); return;
     }
@@ -232,19 +241,19 @@ void ShareInviteDialog::onCandidates(const char* chId, int chIdLen, const uint8_
     };
     QSignalBlocker blocker(m_nodeCombo);
     m_nodeCombo->clear();
-    m_nodeCombo->addItem(label(automatic) + QCoreApplication::translate("ChatGui", " (auto)"), automatic);
+    m_nodeCombo->addItem(label(automatic) + QCoreApplication::translate("ChatGui", " (auto)"), QByteArray(32, '\0'));
     const QByteArray self = m_db ? m_db->localEd25519() : QByteArray();
     for (int offset = 34; offset < len; offset += 32) {
         const QByteArray ed(reinterpret_cast<const char*>(data + offset), 32);
-        if (ed == automatic) continue;
         QString name = label(ed);
         if (ed == self) name += QCoreApplication::translate("ChatGui", " (self)");
         m_nodeCombo->addItem(name, ed);
     }
-    requestLink(automatic);
+    if (m_nodeCombo->findData(automatic) < 0) m_nodeCombo->addItem(label(automatic), automatic);
+    requestLink(QByteArray(32, '\0'));
 }
 
-void ShareInviteDialog::onLinkReady(const char* chId, int chIdLen, uint64_t requestId, int result, const char* link) {
+void ShareInviteDialog::onLinkReady(const char* chId, int chIdLen, uint64_t requestId, int result, const uint8_t* selected, const char* link) {
     if (m_finished || !m_requestId || requestId != m_requestId) return;
     QString cid = QString::fromUtf8(chId, chIdLen);
     if (cid != m_channelId) return;
@@ -253,17 +262,57 @@ void ShareInviteDialog::onLinkReady(const char* chId, int chIdLen, uint64_t requ
         setLinkError(result == CHAT_INVITE_LOCAL_SOCKETS_HIDDEN
             ? QCoreApplication::translate("ChatGui", "Could not create a link through this node. “Hide my sockets” is enabled in Network settings.")
             : QCoreApplication::translate("ChatGui", "Failed to build the link (see log)"));
+        m_delivery->clear();
+        if (result == CHAT_INVITE_LOCAL_SOCKETS_HIDDEN && allowSockets) {
+            const QByteArray target(reinterpret_cast<const char*>(selected), 32);
+            QTimer::singleShot(0, this, [this, requestId, target] {
+                if (m_finished || requestId != m_requestId) return;
+                QPointer<ShareInviteDialog> guard(this);
+                bool allowed = allowSockets();
+                if (!guard || m_finished || requestId != m_requestId) return;
+                if (allowed) retryAfterRestart(target);
+                else { m_pendingRecipient.clear(); m_devices->setEnabled(true); }
+            });
+        } else { m_pendingRecipient.clear(); m_devices->setEnabled(true); }
         return;
     }
+    if (m_nodeCombo->currentIndex() == 0) {
+        const QByteArray ed(reinterpret_cast<const char*>(selected), 32);
+        const auto label = m_db ? m_db->getDisplayName(ed, m_channelId) : QString::fromLatin1(ed.toHex());
+        m_nodeCombo->setItemText(0, label + QCoreApplication::translate("ChatGui", " (auto)"));
+        if (m_nodeCombo->findData(ed) < 0) m_nodeCombo->addItem(label, ed);
+    }
     setLink(QString::fromUtf8(link));
+    if (!m_pendingRecipient.isEmpty() && !m_waitDiscovery) {
+        const QByteArray address = m_pendingRecipient;
+        m_pendingRecipient.clear(); m_devices->setEnabled(true);
+        deliver(address);
+    }
+}
+
+void ShareInviteDialog::retryAfterRestart(const QByteArray& target) {
+    m_waitDiscovery = !m_pendingRecipient.isEmpty();
+    m_devices->clear();
+    requestLink(target);
+    if (!m_waitDiscovery) return;
+    m_delivery->setText(QCoreApplication::translate("ChatGui", "Sending invitation…"));
+    QTimer::singleShot(30000, this, [this, request = m_requestId] {
+        if (m_finished || request != m_requestId || !m_waitDiscovery) return;
+        GUI_WARN("invite: recipient not rediscovered after restart");
+        m_waitDiscovery = false; m_pendingRecipient.clear(); m_devices->setEnabled(true);
+        m_delivery->setText(QCoreApplication::translate("ChatGui", "Could not deliver invitation"));
+        updateLocalSend();
+    });
 }
 
 void ShareInviteDialog::updateLocalSend() {
-    m_sendLocal->setEnabled(!m_localRequest && m_devices->currentIndex() >= 0 && !m_linkEdit->text().isEmpty());
+    m_sendLocal->setEnabled(!m_localRequest && m_pendingRecipient.isEmpty() && m_devices->currentIndex() >= 0 && !m_linkEdit->text().isEmpty());
 }
 
 void ShareInviteDialog::onLocalDevices(const uint8_t* data, int len) {
-    if (len < 2) { GUI_ERROR("discovery: invalid device list bytes=%d", len); return; }
+    if (len < 10) { GUI_ERROR("discovery: invalid device list bytes=%d", len); return; }
+    if (m_finished || !m_requestId || qFromBigEndian<quint64>(data) != m_requestId) return;
+    data += 8; len -= 8;
     struct Device { QByteArray address; QString name; };
     QList<Device> devices;
     int count = qFromBigEndian<quint16>(data), offset = 2;
@@ -286,18 +335,35 @@ void ShareInviteDialog::onLocalDevices(const uint8_t* data, int len) {
     QSignalBlocker blocker(m_devices);
     m_devices->clear();
     for (const auto& device : devices) {
-        QByteArray id = device.address.right(8) == QByteArray(8, '\0') ? device.address.left(32) : device.address.right(8);
+        QByteArray id = device.address.left(32);
         const QString suffix = QString::fromLatin1(id.toHex().right(6));
-        m_devices->addItem(device.name + QStringLiteral(" [%1]").arg(suffix), device.address);
+        const auto transport = device.address.at(32) ? QStringLiteral("Bluetooth") : QStringLiteral("LAN");
+        m_devices->addItem(device.name + QStringLiteral(" [%1] · %2").arg(suffix, transport), device.address);
     }
     int index = m_devices->findData(selected);
     if (index >= 0) m_devices->setCurrentIndex(index);
-    m_localRow->setVisible(!devices.isEmpty()); updateLocalSend();
+    m_localRow->setVisible(!devices.isEmpty());
+    if (m_waitDiscovery && !m_pendingRecipient.isEmpty() && !m_linkEdit->text().isEmpty() && m_devices->findData(m_pendingRecipient) >= 0) {
+        m_waitDiscovery = false;
+        m_devices->setCurrentIndex(m_devices->findData(m_pendingRecipient));
+        const auto address = m_pendingRecipient;
+        m_pendingRecipient.clear(); m_devices->setEnabled(true);
+        deliver(address);
+    }
+    updateLocalSend();
 }
 
 void ShareInviteDialog::sendLocalInvite() {
+    if (m_localRequest || !m_pendingRecipient.isEmpty() || m_devices->currentIndex() < 0 || m_linkEdit->text().isEmpty()) return;
+    const auto address = m_devices->currentData().toByteArray();
+    if (m_nodeCombo->currentIndex() != 0) { deliver(address); return; }
+    m_pendingRecipient = address; m_devices->setEnabled(false);
+    m_delivery->setText(QCoreApplication::translate("ChatGui", "Sending invitation…"));
+    requestLink(QByteArray(32, '\0'), address);
+}
+
+void ShareInviteDialog::deliver(const QByteArray& address) {
     QByteArray link = m_linkEdit->text().toUtf8();
-    if (m_localRequest || m_devices->currentIndex() < 0 || link.isEmpty()) return;
     if (!gui_bridge_is_uasync_ready() || !gui_bridge_get_inst()) {
         GUI_ERROR("discovery: core stopped before local send");
         m_delivery->setText(QCoreApplication::translate("ChatGui", "Could not deliver invitation")); return;
@@ -309,16 +375,20 @@ void ShareInviteDialog::sendLocalInvite() {
     auto* req = (struct chat_local_send_request*)u_calloc(1, sizeof(struct chat_local_send_request));
     if (!req) { GUI_ERROR("discovery: send request allocation failed"); return; }
     static uint64_t nextRequest = 0;
-    const auto address = m_devices->currentData().toByteArray();
+    req->window_request = m_requestId;
     if (address.size() != CHAT_LOCAL_ADDRESS_SIZE ||
         chat_local_address_decode(&req->address, reinterpret_cast<const uint8_t*>(address.constData()))) {
         GUI_ERROR("discovery: invalid invitation destination"); u_free(req); return;
     }
-    req->inst = gui_bridge_get_inst(); m_localAddress = address;
+    m_localAddress = address;
     req->request_id = m_localRequest = ++nextRequest;
     memcpy(req->link, link.constData(), (size_t)link.size());
     m_delivery->setText(QCoreApplication::translate("ChatGui", "Sending invitation…")); updateLocalSend();
-    gui_bridge_post_uasync_fn(chat_local_send_trampoline, req);
+    if (gui_bridge_post_bound_fn(chat_local_send_trampoline, req, &req->inst)) {
+        u_free(req); m_localRequest = 0; m_localAddress.clear(); updateLocalSend();
+        GUI_ERROR("discovery: delivery rejected by core");
+        m_delivery->setText(QCoreApplication::translate("ChatGui", "Could not deliver invitation"));
+    }
 }
 
 void ShareInviteDialog::onLocalDelivery(const uint8_t* data, int len) {

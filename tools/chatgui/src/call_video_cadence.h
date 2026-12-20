@@ -8,6 +8,7 @@ class CallVideoCadence {
     int64_t lastPts = -1, next = -1;
 public:
     explicit CallVideoCadence(int rate = 30) : fps(rate) {}
+
     bool accept(int64_t pts) {
         if (fps < 1 || fps > 60 || pts < 0 || pts <= lastPts || pts > (INT64_MAX - 1250000) / fps) return false;
         lastPts = pts;

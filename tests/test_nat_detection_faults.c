@@ -450,9 +450,9 @@ static void run_budget_resume(void) {
             &test_etcp_bound_socket(fixture.nodes[i], "udp")->local_addr, 500, ignored_ping, NULL, NULL, 0, 0));
     assert(!nat_detection_request_check_socket(owner->nat_det, fault.socket, observer->my_ed25519_pubkey));
     struct nat_check_status status = {0}; uint64_t end = get_time_tb() + 500000;
-    /* Все UDP-ответы формируются в общем uasync без crypto workers; потери задаёт фикстура. */
-    DEBUG_INFO(DEBUG_CATEGORY_NAT, "fault fixture: local I/O for budget and retry timers on the shared UDP loop");
-    do { test_clock_poll_local_io(fixture.ua, 1000); assert(!nat_detection_get_status(owner->nat_det, fault.socket, &status)); }
+    /* UDP работает в uasync, но подписанные отчёты проходят через потоки роутера. Дать им время до перевода часов. */
+    DEBUG_INFO(DEBUG_CATEGORY_NAT, "fault fixture: waiting for router workers between NAT budget timer advances");
+    do { test_clock_poll(fixture.ua, 1000); assert(!nat_detection_get_status(owner->nat_det, fault.socket, &status)); }
     while (get_time_tb() < end && (status.phase || !status.cycling || status.reason != NAT_REASON_BUDGET));
     assert(!status.phase && status.cycling && status.reason == NAT_REASON_BUDGET);
     assert(status.helper_reselections >= 2 && fault.dropped && fault.delayed_length);
@@ -474,7 +474,7 @@ static void run_budget_resume(void) {
     struct ETCP_CONN *connection = instance_find_conn(owner, observer->node_id); assert(connection);
     do {
         for (struct ETCP_LINK *link = connection->links; link; link = link->next) link->rtt_last = 60000;
-        test_clock_poll_local_io(fixture.ua, 1000); assert(!nat_detection_get_status(owner->nat_det, fault.socket, &status));
+        test_clock_poll(fixture.ua, 1000); assert(!nat_detection_get_status(owner->nat_det, fault.socket, &status));
         if (status.round != paused_round && !resumed_rounds) {
             assert(!memcmp(status.helper, paused_helper, 32) && status.helper_reselections == completed_pairs);
             resumed_rounds = status.rounds;

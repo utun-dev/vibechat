@@ -9,6 +9,7 @@ import android.opengl.EGLDisplay;
 import android.opengl.EGLExt;
 import android.opengl.EGLSurface;
 import android.opengl.GLES20;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -102,13 +103,22 @@ public final class VideoSurfaceProbeActivity extends Activity implements Texture
         render.postDelayed(this::send, Math.max(0, (next - System.nanoTime() + 999_999) / 1_000_000));
     }
 
+    private void registerCommit() {
+        if (Build.VERSION.SDK_INT >= 29) view.getViewTreeObserver().registerFrameCommitCallback(this::committed);
+        else if (!cancelled) {
+            cancelled = true;
+            Log.e(TAG, "Frame commit measurement requires API 29+");
+            finish();
+        }
+    }
+
     @Override public boolean onPreDraw() {
-        if (!cancelled && !legacy) view.getViewTreeObserver().registerFrameCommitCallback(this::committed);
+        if (!cancelled && !legacy) registerCommit();
         return true;
     }
     @Override public void onSurfaceTextureUpdated(SurfaceTexture source) {
         updates++;
-        if (legacy) view.getViewTreeObserver().registerFrameCommitCallback(this::committed);
+        if (legacy) registerCommit();
     }
     @Override public void onSurfaceTextureSizeChanged(SurfaceTexture source, int width, int height) {}
     @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture source) {

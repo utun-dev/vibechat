@@ -22,33 +22,41 @@ class AudioFormat {
 /** Только JVM: SDK output остаётся наблюдаемым до подтверждённого release. */
 class AudioTrack {
     companion object {
+        const val PERFORMANCE_MODE_LOW_LATENCY = 1
         const val STATE_INITIALIZED = 1; const val MODE_STREAM = 1; const val WRITE_NON_BLOCKING = 1
         val created = CopyOnWriteArrayList<AudioTrack>()
         var nextFailures = emptySet<String>()
         fun getMinBufferSize(rate: Int, channels: Int, encoding: Int) = 3840
     }
     class Builder {
+        private var mode = 0
+        fun setPerformanceMode(value: Int) = apply { mode = value }
         fun setAudioAttributes(value: AudioAttributes) = this
         fun setAudioFormat(value: AudioFormat) = this
         fun setBufferSizeInBytes(value: Int) = this
         fun setTransferMode(value: Int) = this
-        fun build() = AudioTrack().also { created.add(it) }
+        fun build() = AudioTrack().also {
+            if (mode != 0 && "fast" in nextFailures) throw UnsupportedOperationException("No fast output")
+            it.performanceMode = mode
+            created.add(it)
+        }
     }
-    var failures = nextFailures
+    var performanceMode = 0
+    @Volatile var failures = nextFailures
     var released = false
         private set
     val state get() = STATE_INITIALIZED
-    var playState = 0
+    @Volatile var playState = 0
         private set
     val bufferSizeInFrames = 960
     private var threshold = 1
     val startThresholdInFrames get() = threshold
-    var playbackHeadPosition = 0
-        private set
+    private var accepted = 0
+    val playbackHeadPosition get() = if ("warming" in failures) 0 else accepted
     val underrunCount = 0
     fun setStartThresholdInFrames(value: Int) { check("threshold" !in failures); threshold = value }
     fun write(pcm: ShortArray, offset: Int, count: Int, mode: Int): Int {
-        check(!released); check("write" !in failures); playbackHeadPosition += count / 2; return count
+        check(!released); check("write" !in failures); accepted += count / 2; return count
     }
     fun pause() { check(!released); playState = 0 }
     fun play() { check(!released); check("play" !in failures); playState = 1 }

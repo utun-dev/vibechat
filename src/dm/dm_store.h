@@ -50,6 +50,7 @@ struct dm_start_write {
  * created_at — секунды; при обновлении сохраняется исходное время создания. Все bind/step/finalize проверяются.
  * SQLITE_OK либо положительный код SQLite/формата/crypto; commit/rollback делает caller. */
 int dm_store_conv_save(sqlite3* db, const uint8_t local_x[32], const struct dm_conv* c, uint64_t created_at);
+
 /* В одной транзакции записи создать/проверить беседу и снять hidden, не меняя её поколение.
  * write — копии входных данных, runtime не используется. GROUPS проверяет текущие стороны и локальные секреты.
  * Существующие имя/ключи/счётчики сохраняются; отсутствующая область может дополняться.
@@ -60,14 +61,17 @@ int dm_store_start(sqlite3* db, struct dm_start_write* write);
 /* Нормализовать len байт имени: полный UTF-8 префикс до 63 байт, обрыв/внутренний NUL отсекают суффикс.
  * out обязателен; name=NULL только при len=0, conv — метка для диагностики. SQL/выделений памяти нет. */
 void dm_store_copy_name(char out[DM_PEER_NAME_MAX + 1], const char* name, size_t len, const char* conv);
+
 /* Канонические info-байты HPKE локального ключа: домен/conv/обе стороны. Буфер192 байта;
  * вернуть длину, 0 при неверных аргументах/сторонах; SQL/секреты не использует. */
 size_t dm_store_key_info(const struct dm_conv* conv, uint8_t info[192]);
+
 /* В транзакции чтения db загрузить беседу conv и раскрыть её content_key с помощью копии ключей identity.
  * SQLITE_OK либо точный положительный SQLite-код; found=0 при отсутствии/ошибке,1 при успехе.
  * out/found обязательны; out меняется после завершения SQL и проверки ключа. Секреты в out очищает вызывающий. */
 int dm_store_conv_read(sqlite3* db, const struct dm_store_identity* identity, const char* conv,
     struct dm_conv* out, int* found);
+
 /* Собрать зашифрованное подписанное тело по копиям identity/ключа подписи и загруженной беседе.
  * GROUPS читает проверенный snapshot устройств из db в транзакции caller; DEVICE не использует db.
  * type до255 байт, data до DM_DATA_MAX, file включает descriptor. seq=1..INT64_MAX, ts — миллисекунды.
@@ -76,6 +80,7 @@ int dm_store_conv_read(sqlite3* db, const struct dm_store_identity* identity, co
 int dm_store_build_body(sqlite3* db, const struct dm_store_identity* identity, const uint8_t signing_key[32],
     const struct dm_conv* conv, uint64_t seq, uint64_t ts, const char* type, const uint8_t* data, uint32_t size,
     uint8_t** body, size_t* body_size);
+
 /* В WRITE сохранить проверенное каноническое тело. Точный повтор допустим, конфликт одного ключа запрещён.
  * SQLITE_OK и inserted=0/1 либо положительный код; inserted обязателен и0 при ошибке.
  * Подпись проверяет caller; commit/rollback также у caller. Runtime не используется. */
@@ -116,27 +121,33 @@ struct dm_receive_write {
  * SQLITE_OK либо положительный код; update пуст при ошибке. Точный удалённый повтор не восстанавливает историю.
  * Runtime/сеть не используются; транзакция и очистка копий ключей принадлежат caller. */
 int dm_store_receive(sqlite3* db, struct dm_receive_write* write);
+
 /* В транзакции чтения db сформировать JSON до200 видимых бесед: имена, поколения, последние проверенные имена групп устройств.
  * buf/length обязательны, capacity>=3. SQLITE_OK/положительный код; ошибка очищает весь результат. */
 int dm_store_conversations_read(sqlite3* db, char* buf, size_t capacity, size_t* length);
+
 /* В транзакции чтения db расшифровать историю беседы conv в JSON-буфер buf; include_hidden разрешает скрытый архив.
  * generation:0 — прочитать текущий, иначе требуется совпадение; на успехе получает фактический.
  * count вне1..200 означает200, offset>=0. SQLITE_OK/точный положительный код, выход пуст при ошибке.
  * identity/conv/buf/length/generation обязательны; транзакцией и очисткой копии секретов identity управляет вызывающий. */
 int dm_store_messages_read(sqlite3* db, const struct dm_store_identity* identity, const char* conv,
     int count, int offset, int include_hidden, uint64_t* generation, char* buf, size_t capacity, size_t* length);
+
 /* Прочитать из nodes оба публичных ключа устройства node; x/ed меняются только после завершения SQL-запроса.
  * db/node/x/ed обязательны. SQLITE_NOTFOUND — неизвестный node/ещё не полученный ключ (SQL NULL).
  * Иначе SQLITE_OK либо точный положительный код ошибки SQL/формата. */
 int dm_store_node_keys(sqlite3* db, uint64_t node, uint8_t x[32], uint8_t ed[32]);
+
 /* Получить точный Ed25519 адресата из подписанного списка либо каталога устройств. */
 int dm_store_message_target_key(sqlite3* db, const struct dm_message_view* view, uint64_t node, uint8_t ed[32]);
+
 /* В переданной db проверить подпись сообщения msg/len и адресата recipient; GROUPS использует сертификаты из самого сообщения.
  * SQLITE_OK — корректно, SQLITE_AUTH — неверный пакет/подпись, иначе положительный SQL-код.
  * recipient/msg обязательны, len — полная длина без лишнего хвоста. Вызывать внутри транзакции чтения или записи. */
 /* Проверить тело для известного полного адресата; NULL ed разрешает числовой SQL-запрос. */
 int dm_store_verify_message_for(sqlite3* db, uint64_t recipient, const uint8_t* recipient_ed, const uint8_t* msg, size_t len);
 int dm_store_verify_message(sqlite3* db, uint64_t recipient, const uint8_t* msg, size_t len);
+
 /* В переданной db проверить136-байтовую квитанцию receipt; при msg!=NULL также сверить её с сообщением msg/len.
  * SQLITE_OK=верна,AUTH=отказ,иначе положительный код SQL-ошибки. Вызывать в транзакции чтения или записи. */
 int dm_store_verify_receipt(sqlite3* db, const uint8_t receipt[DM_RECEIPT_SIZE], const uint8_t* msg, size_t len);
@@ -172,6 +183,7 @@ struct dm_outbox_batch {
  * now=0..INT64_MAX-5, self_ed обязателен, count=0. SQLITE_OK/положительный код; ошибка очищает копии, rollback делает caller.
  * Передавать items сети можно только после commit. Список адресатов/тела/квитанции не изменяются. */
 int dm_outbox_batch_claim(sqlite3* db, struct dm_outbox_batch* batch);
+
 /* Освободить собственные тела и обнулить items/count, без SQL. self_ed/now сохраняются, NULL допустим. */
 void dm_outbox_batch_clear(struct dm_outbox_batch* batch);
 #ifdef __cplusplus

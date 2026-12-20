@@ -75,8 +75,10 @@ struct socks_udp *socks_udp_associate(struct UASYNC *ua, const struct socks_cfg 
 // -1 пока ассоциация не готова или при ошибке. Удалённая доставка не гарантируется.
 ssize_t socks_udp_sendto(struct socks_udp *s, const uint8_t *data, size_t len,
                          const struct sockaddr_storage *dst);
+
 /* Готовность relay; NULL — не готов. После reconnect ready_cb уведомляет о восстановлении. */
 int socks_udp_is_ready(const struct socks_udp *s);
+
 /* Скопировать готовый relay endpoint без заимствования состояния SOCKS; 1 — готов, 0 — нет. Только uasync. */
 int socks_udp_get_relay(const struct socks_udp *s, struct sockaddr_storage *relay);
 

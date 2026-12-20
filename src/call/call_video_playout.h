@@ -57,8 +57,10 @@ void call_video_playout_log_event(const struct call_video_playout_event *event);
 
 /* Локальное MONOTONIC время, мкс (Windows использует get_time_us); не capture PTS удалённого узла. */
 int64_t call_video_playout_now_us(void);
+
 /* Обнулить состояние и logger, задать id. p обязателен; вызывать до первого poll/после остановки владельца. */
 void call_video_playout_init(struct call_video_playout *p, uint64_t call_id);
+
 /* frame==NULL обновляет состояние без снятия временной привязки.
  * deadline_us — абсолютный срок при WAIT, проверять аудиочасы не реже чем раз в 5мс.
  * queued учитывает encoded, decoder, decoded и GUI каждый ровно один раз; reserve обычно 1.
@@ -68,6 +70,7 @@ void call_video_playout_init(struct call_video_playout *p, uint64_t call_id);
 enum call_video_playout_action call_video_playout_poll(struct call_video_playout *p,
     const struct call_video_playout_frame *frame, int64_t now_us, const struct call_clock_snapshot *audio,
     unsigned queued, unsigned reserve);
+
 /* Подтверждение выбранного PTS в MONOTONIC, не раньше выбора. Повторный/чужой ACK логируется и игнорируется. */
 void call_video_playout_presented(struct call_video_playout *p, int64_t pts_us, int64_t now_us);
 #ifdef __cplusplus

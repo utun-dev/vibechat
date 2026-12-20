@@ -171,19 +171,19 @@ static void snapshot(sqlite3* db, uint8_t out[32]) {
     unsigned length; assert(EVP_DigestFinal_ex(hash, out, &length) == 1 && length == 32); EVP_MD_CTX_free(hash);
 }
 
-extern int __real_EVP_DigestSign(EVP_MD_CTX*, unsigned char*, size_t*, const unsigned char*, size_t);
-int __wrap_EVP_DigestSign(EVP_MD_CTX* ctx, unsigned char* signature, size_t* length, const unsigned char* data, size_t size) {
+extern sc_status_t __real_sc_ed25519_sign(const uint8_t seed[32], const uint8_t* data, size_t size, uint8_t signature[64]);
+sc_status_t __wrap_sc_ed25519_sign(const uint8_t seed[32], const uint8_t* data, size_t size, uint8_t signature[64]) {
     if (data && fail_sign_number && active && size == MEMBER_JOIN_MSG_SIZE && !memcmp(data + MEMBER_JOIN_MSG_SIZE - 32, active->my_keys.public_key, 32) && !--fail_sign_number) {
-        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "channel test: injected signature failure bytes=%zu", size); return 0;
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "channel test: injected signature failure bytes=%zu", size); return SC_ERR_CRYPTO;
     }
     if (data && active && size >= sizeof("{\"type\":\"utun.invite.v4\"") - 1 &&
-        !memcmp(data, "{\"type\":\"utun.invite.v4\"", sizeof("{\"type\":\"utun.invite.v4\"") - 1) && take_crypto(K_INVITATION)) return 0;
-    if (data && size >= 48 && !memcmp(data + 40, "{\"name\":", 8) && take_crypto(K_PROFILE)) return 0;
+        !memcmp(data, "{\"type\":\"utun.invite.v4\"", sizeof("{\"type\":\"utun.invite.v4\"") - 1) && take_crypto(K_INVITATION)) return SC_ERR_CRYPTO;
+    if (data && size >= 48 && !memcmp(data + 40, "{\"name\":", 8) && take_crypto(K_PROFILE)) return SC_ERR_CRYPTO;
     const char domain[] = "utun.group.info.v3", initial[] = "{\"name\":\"crypto refusal\"";
     size_t json_offset = sizeof(domain) + 96;
     if (data && size >= json_offset + sizeof(initial) - 1 && !memcmp(data, domain, sizeof(domain)) &&
-        !memcmp(data + json_offset, initial, sizeof(initial) - 1) && take_crypto(K_DESCRIPTION)) return 0;
-    return __real_EVP_DigestSign(ctx, signature, length, data, size);
+        !memcmp(data + json_offset, initial, sizeof(initial) - 1) && take_crypto(K_DESCRIPTION)) return SC_ERR_CRYPTO;
+    return __real_sc_ed25519_sign(seed, data, size, signature);
 }
 
 static int channels(void) {

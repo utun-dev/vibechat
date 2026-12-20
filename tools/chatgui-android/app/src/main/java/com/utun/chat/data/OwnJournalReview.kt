@@ -9,6 +9,7 @@ data class OwnJournalReview(
     val first: Long,
     val through: Long,
     val actions: List<Action>,
+    val conflict: Boolean = false,
     val waiting: Boolean = false,
     val failed: Boolean = false,
 ) {
@@ -20,15 +21,17 @@ data class OwnJournalReview(
             val first = json.getString("first").toLong()
             val through = json.getString("through").toLong()
             val rows = json.getJSONArray("actions")
+            val conflict = json.optBoolean("conflict")
             require(channel.length == 64 && channel.all { it in '0'..'9' || it in 'a'..'f' })
-            require(first > 0 && through >= first && through - first < 8 && rows.length().toLong() == through - first + 1)
+            require(first > 0 && through >= first && through - first < 8)
+            require(if (conflict) first == through && rows.length() == 0 else rows.length().toLong() == through - first + 1)
             val actions = List(rows.length()) { index ->
                 val row = rows.getJSONObject(index)
                 val seq = row.getString("seq").toLong()
                 require(seq == first + index)
                 Action(seq, row.getString("action"), row.getString("target"), row.getString("preview"))
             }
-            return OwnJournalReview(channel, json.getString("name"), first, through, actions)
+            return OwnJournalReview(channel, json.getString("name"), first, through, actions, conflict)
         }
     }
 }

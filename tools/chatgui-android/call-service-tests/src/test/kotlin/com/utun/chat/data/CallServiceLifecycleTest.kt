@@ -183,6 +183,32 @@ class CallServiceLifecycleTest {
         assertEquals(attempts, NativeLib.callCommands.size)
     }
 
+    @Test fun unavailableEarpieceDoesNotQueueOrSaveARequestOnWiredHeadset() {
+        val router = active().audio.router
+        val connection = UtunConnection().apply {
+            headsetAvailable = true; bluetoothAvailable = false; earpieceAvailable = false
+        }
+        router.bindTelecom(connection)
+        try {
+            router.start()
+            assertTrue(CallController.headset.value); assertFalse(CallController.earpiece.value)
+            val previous = context.configProvider.getCallAudioRoute()
+            val requests = connection.routeRequests.toList()
+            CallController.setRoute(AudioRoute.EARPIECE); dispatcher.scheduler.runCurrent()
+            diagnostic("Unavailable call output ignored")
+            assertEquals(previous, context.configProvider.getCallAudioRoute())
+            connection.earpieceAvailable = true
+            connection.onEndpointsChanged!!.invoke()
+            assertTrue(CallController.earpiece.value)
+            connection.headsetAvailable = false
+            connection.onEndpointsChanged!!.invoke()
+            assertFalse(CallController.headset.value)
+            assertEquals(requests, connection.routeRequests)
+            CallController.setRoute(AudioRoute.EARPIECE); dispatcher.scheduler.runCurrent()
+            assertEquals(AudioRoute.EARPIECE, connection.routeRequests.last())
+        } finally { router.stop() }
+    }
+
     @Test fun failedRoutePreferenceWriteDoesNotEscapeTheControllerScope() {
         active(); val previous = context.configProvider.getCallAudioRoute()
         context.configProvider.failCallRouteSave = true

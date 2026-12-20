@@ -1,7 +1,10 @@
 #include <QCoreApplication>
 #include "messagedelegate.h"
+#include "video_preview.h"
 #include <QTextBoundaryFinder>
 #include "gui_theme.h"
+#include "chat_icons.h"
+#include <chrono>
 #include "message_links.h"
 #include "message_text.h"
 #include "chatview.h"
@@ -122,7 +125,7 @@ int MessageDelegate::codeCopyAt(const QStyleOptionViewItem& option, const QModel
 
 MessageDelegate::MessageDelegate(QObject *parent)
     : QStyledItemDelegate(parent) {
-    GUI_DEBUG("MessageDelegate: avatar size=%dpx, light bubble outline=1px palette(mid)", kAvatar);
+    GUI_DEBUG("MessageDelegate: avatar=%dpx, media progress rings, 3px voice bars with continuous cursor", kAvatar);
 }
 
 struct VoicePlayState {
@@ -166,6 +169,76 @@ static void ensureVoiceTimer() {
     }
 }
 
+static void drawPreviewBase(QPainter& painter, const QRect& rect, const QPalette& palette, bool video);
+
+static qreal videoBadgeOpacity(const QModelIndex& index) {
+    const auto start = index.data(MsgVideoPosterTimeRole).toLongLong();
+    if (!start) return 1;
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return VideoPreview::smooth(75, 455, std::chrono::duration_cast<std::chrono::milliseconds>(now).count() - start);
+}
+
+VideoOrigin MessageDelegate::videoOrigin(const QStyleOptionViewItem& option, const QModelIndex& index) {
+    if (auto active = m_currentVideo.lock(); active && active->active && active->matches(index)) return active;
+    auto* view = qobject_cast<const QAbstractItemView*>(option.widget);
+    if (!view) {
+        GUI_WARN("Video: missing item view, opening without transition row=%d", index.row());
+        return {};
+    }
+    auto origin = std::make_shared<VideoSource>();
+    origin->viewport = view->viewport();
+    origin->author = index.data(MsgAuthorRole).toString();
+    origin->avatar = index.data(MsgAvatarRole).value<QPixmap>();
+    if (origin->avatar.isNull()) origin->avatar = index.data(MsgAvatarPlaceholderRole).value<QPixmap>();
+    origin->poster = index.data(MsgImagePreviewRole).value<QImage>();
+    if (origin->poster.isNull()) {
+        origin->poster = QImage(calcLayout(option, index).videoThumbRect.size(), QImage::Format_RGB32);
+        QPainter background(&origin->poster);
+        drawPreviewBase(background, origin->poster.rect(), option.palette, true);
+    }
+    origin->badgeOpacity = videoBadgeOpacity(index);
+    origin->duration = index.data(MsgVideoDurationMsRole).toLongLong();
+    origin->name = index.data(MsgFileDisplayNameRole).toString();
+    origin->date = index.data(MsgTimeRole).toString();
+    // В карточках доски подпись уже включает дату.
+    if (origin->date.size() == 5 && index.data(MsgRawTimestampRole).isValid()) {
+        const auto day = QDateTime::fromMSecsSinceEpoch(index.data(MsgRawTimestampRole).toLongLong()).date();
+        const auto today = QDate::currentDate();
+        const auto label = day == today ? QCoreApplication::translate("ChatGui", "Today")
+            : day == today.addDays(-1) ? QCoreApplication::translate("ChatGui", "Yesterday") : day.toString("dd.MM.yyyy");
+        origin->date.prepend(label + ", ");
+    }
+    const QPersistentModelIndex original(index);
+    const auto key = index.data(MsgMessageKeyRole).toString(), channel = index.data(MsgChannelIdRole).toString();
+    const auto path = index.data(MsgVoiceFileRole).toString();
+    if (channel.size() == 64 && QByteArray::fromHex(channel.toLatin1()).size() == 32) origin->group = channel;
+    if (index.data(MsgIdRole).isValid()) { origin->chat = channel; origin->messageKey = key; }
+    origin->matches = [original, key, channel, path](const QModelIndex& item) {
+        return item.isValid() && item.data(MsgVoiceFileRole).toString() == path && item.data(MsgChannelIdRole).toString() == channel
+            && (key.isEmpty() ? original == item : key == item.data(MsgMessageKeyRole).toString());
+    };
+    origin->bounds = [self = QPointer<MessageDelegate>(this), list = QPointer<const QAbstractItemView>(view),
+                      original, matches = origin->matches]() -> QRect {
+        if (!self || !list || !list->isVisible() || list->window()->isMinimized() || !list->model()) return {};
+        QModelIndex item = original;
+        if (item.model() != list->model() || !matches(item)) {
+            item = {};
+            for (int i = 0; i < list->model()->rowCount(); ++i) {
+                auto candidate = list->model()->index(i, 0);
+                if (matches(candidate)) { item = candidate; break; }
+            }
+        }
+        if (!item.isValid()) return {};
+        QStyleOptionViewItem opt;
+        opt.initFrom(list); opt.widget = list; opt.rect = list->visualRect(item);
+        const auto rect = self->calcLayout(opt, item).videoThumbRect.translated(opt.rect.topLeft());
+        if (!rect.isValid() || !list->viewport()->rect().contains(rect.center())) return {};
+        return QRect(list->viewport()->mapToGlobal(rect.topLeft()), rect.size());
+    };
+    m_currentVideo = origin;
+    return origin;
+}
+
 bool MessageDelegate::editorEvent(QEvent *event, QAbstractItemModel *model,
                                    const QStyleOptionViewItem &option,
                                    const QModelIndex &index) {
@@ -180,7 +253,7 @@ bool MessageDelegate::editorEvent(QEvent *event, QAbstractItemModel *model,
     int reaction = -2;
     for (const auto& chip : L.reactionChips) if (chip.rect.contains(point)) { reaction = chip.id; break; }
     const bool onReaction = mouse->button() == Qt::LeftButton && reaction != -2;
-    const bool onAvatar = !L.narrow && L.avatarRect.contains(point) && !index.data(MsgAvatarRole).value<QPixmap>().isNull();
+    const bool onAvatar = L.showAvatar && L.avatarRect.contains(point) && !index.data(MsgAvatarRole).value<QPixmap>().isNull();
     const bool onFooter = L.reactionChips.isEmpty() ? L.statusRect.contains(point)
         : point.y() >= L.reactionChips.first().rect.top();
     const bool onPoll = !onQuote && index.data(MsgContentTypeRole).toString() == "poll"
@@ -189,7 +262,7 @@ bool MessageDelegate::editorEvent(QEvent *event, QAbstractItemModel *model,
         && !onFooter;
     const bool onMedia = (L.isVoice || L.isFile || L.isVideo || L.isImage) && L.bubbleRect.contains(point);
     const bool mediaAction = onMedia && !onFooter
-        && (!L.isVoice || L.voicePlayBtnRect.contains(point) || L.voiceWaveformRect.contains(point));
+        && (!L.isVoice || L.mediaControl.contains(point) || L.voiceWaveformRect.contains(point));
     const bool onMenu = (L.bubbleRect.contains(point) || L.emojiArea.contains(point)) && !onQuote && !onAvatar
         && !onReaction && !onPoll && !mediaAction && codeBlock < 0;
     if (event->type()==QEvent::MouseButtonPress) {
@@ -256,7 +329,14 @@ bool MessageDelegate::editorEvent(QEvent *event, QAbstractItemModel *model,
     if (openMenu && !index.data(MsgChannelIdRole).toString().isEmpty()
         && !index.data(MsgChannelIdRole).toString().startsWith("dm:")
         && index.data(MsgMessageKeyRole).toString().size() == 64) {
-        emit messageMenuRequested(index, mouse->globalPos()); return true;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        const QPoint global = mouse->globalPosition().toPoint();
+#else
+        const QPoint global = mouse->globalPos();
+#endif
+        GUI_DEBUG("message menu requested: row=%d global=(%d,%d)", index.row(), global.x(), global.y());
+        emit messageMenuRequested(index, global);
+        return true;
     }
     if (onFooter) return true;
 
@@ -272,93 +352,37 @@ bool MessageDelegate::editorEvent(QEvent *event, QAbstractItemModel *model,
         return true;
     }
 
-    if ((L.isVoice || L.isFile || L.isVideo || L.isImage) && !activateMedia) return false;
-
-    if (L.isVideo) {
-        int dlState = index.data(MsgFileDownloadStateRole).toInt();
-
-        if (dlState == 2) {  /* скачано — открыть плеер */
-            QString fp = index.data(MsgVoiceFileRole).toString();
-            if (!fp.isEmpty() && QFile::exists(fp) && m_videoOpenCb) {
-                emit attachmentOpening(index);
-                m_videoOpenCb(fp);
-                return true;
-            }
-            /* файл пропал (вычистка кеша/удаление) — перекачиваем ниже */
-        }
-        if (dlState == 1) return false; /* скачивается */
-
-        return m_downloadCb && m_downloadCb(index);
+    if (!activateMedia || !mediaAction) return false;
+    const int dlState = index.data(MsgFileDownloadStateRole).toInt();
+    const QString filePath = index.data(MsgVoiceFileRole).toString();
+    if (dlState == 1) {
+        // До первого блока клик повышает приоритет автоматической загрузки через attachment_chat_download_promote.
+        // У ожидающих ключа и личных вложений нет счётчика блоков.
+        const auto blocks = index.data(MsgMediaBlocksDoneRole);
+        if (!blocks.isValid() || blocks.toInt() != 0 || index.data(MsgVoiceDownloadPendingRole).toBool()) return false;
     }
-
-    if (L.isImage) {
-        int dlState = index.data(MsgFileDownloadStateRole).toInt();
-
-        if (dlState == 2) {  /* скачано — открыть просмотрщик */
-            QString fp = index.data(MsgVoiceFileRole).toString();
-            if (!fp.isEmpty() && QFile::exists(fp) && m_imageOpenCb) {
-                emit attachmentOpening(index);
-                m_imageOpenCb(fp);
-                return true;
-            }
-            /* файл пропал (вычистка кеша/удаление) — перекачиваем ниже */
-        }
-        if (dlState == 1) return false; /* скачивается */
-
-        return m_downloadCb && m_downloadCb(index);
-    }
-
-    if (L.isFile) {
-        int dlState = index.data(MsgFileDownloadStateRole).toInt();
-        qint64 msgId = index.data(MsgIdRole).toLongLong();
-        QString chId = index.data(MsgChannelIdRole).toString();
-
-        if (dlState == 2) {  /* downloaded: open file */
-            QString fp = index.data(MsgVoiceFileRole).toString();
-            if (!fp.isEmpty() && QFile::exists(fp)) {
-                emit attachmentOpening(index);
-                if (QDesktopServices::openUrl(QUrl::fromLocalFile(fp))) emit attachmentOpened(fp);
-                else GUI_WARN("Attachment open failed path=%s", qPrintable(fp));
-                return true;
-            }
-            /* файл пропал (вычистка кеша/удаление) — перекачиваем ниже */
-        }
-        if (dlState == 1) return false; /* downloading — no action */
-
-        return m_downloadCb && m_downloadCb(index);
-    }
-
-    if (!L.isVoice) return false;
-
-    QMouseEvent* me = static_cast<QMouseEvent*>(event);
-    QPoint localPos = me->pos() - option.rect.topLeft();
-
-    bool onPlayBtn = L.voicePlayBtnRect.contains(localPos);
-    bool onWaveform = L.voiceWaveformRect.contains(localPos);
-    if (!onPlayBtn && !onWaveform) return false;
-
-    QString filePath = index.data(MsgVoiceFileRole).toString();
-    int dlState = index.data(MsgFileDownloadStateRole).toInt();
-    qint64 msgId = index.data(MsgIdRole).toLongLong();
-    QString chId = index.data(MsgChannelIdRole).toString();
-
-    GUI_DEBUG("editorEvent voice: playBtn=%d wave=%d file='%s' exists=%d dlState=%d msgId=%lld",
-              (int)onPlayBtn, (int)onWaveform, qPrintable(filePath), QFile::exists(filePath),
-              dlState, (long long)msgId);
-
-    /* not downloaded (or file evicted): start download (play will start on completion) */
-    bool fileMissing = filePath.isEmpty() || !QFile::exists(filePath);
-    if (fileMissing && dlState != 1) {
+    const bool ready = dlState == 2 && !filePath.isEmpty() && QFile::exists(filePath);
+    GUI_DEBUG("Attachment click: row=%d type=%s state=%d local=%d", index.row(), qPrintable(index.data(MsgContentTypeRole).toString()),
+              dlState, int(ready));
+    if (!ready || (L.isVideo && !m_videoOpenCb) || (L.isImage && !m_imageOpenCb)) {
         if (!m_downloadCb || !m_downloadCb(index)) return false;
-        model->setData(index, true, MsgVoiceDownloadPendingRole);
+        if (L.isVoice) model->setData(index, true, MsgVoiceDownloadPendingRole);
+        return true;
+    }
+    if (!L.isVoice) {
+        if (L.isVideo) {
+            m_videoOpenCb(filePath, videoOrigin(option, index));
+            return true;
+        }
+        emit attachmentOpening(index);
+        if (L.isFile) {
+            if (QDesktopServices::openUrl(QUrl::fromLocalFile(filePath))) emit attachmentOpened(filePath);
+            else GUI_WARN("Attachment open failed path=%s", qPrintable(filePath));
+        } else m_imageOpenCb(filePath);
         return true;
     }
 
-    if (fileMissing) return false;
-    GUI_DEBUG("editorEvent voice click: filePath=%s exists=%d wave=%d",
-              qPrintable(filePath), QFile::exists(filePath), (int)onWaveform);
-    if (filePath.isEmpty()) return false;
-
+    const bool onWaveform = L.voiceWaveformRect.contains(point);
     ensureVoiceTimer();
     VoicePlayState& st = s_voiceStates[filePath];
     if (st.loading) return true;
@@ -369,8 +393,7 @@ bool MessageDelegate::editorEvent(QEvent *event, QAbstractItemModel *model,
     if (!std::isfinite(dur) || dur <= 0) dur = 1.0f;
 
     if (onWaveform) {
-        float clickFrac = (float)(localPos.x() - L.voiceWaveformRect.x()) / L.voiceWaveformRect.width();
-        if (clickFrac < 0) clickFrac = 0; if (clickFrac > 1) clickFrac = 1;
+        const float clickFrac = float(point.x() - L.voiceWaveformRect.x()) / qMax(1, L.voiceWaveformRect.width() - 1);
         float targetSec = clickFrac * dur;
 
         if (!st.playing && !st.paused) {
@@ -509,7 +532,7 @@ static int calcMaxLineWidth(const QFont &font, const QString &text, int availW) 
                 if (!line.isValid()) break;
                 line.setLineWidth(availW);
                 line.setPosition(QPointF(0, 0));
-                maxW = qMax(maxW, (int)line.naturalTextWidth());
+                maxW = qMax(maxW, int(std::ceil(line.naturalTextWidth())));
             }
             layout.endLayout();
         }
@@ -521,6 +544,14 @@ static int calcMaxLineWidth(const QFont &font, const QString &text, int availW) 
 MessageDelegate::Layout MessageDelegate::calcLayout(
     const QStyleOptionViewItem& option, const QModelIndex& index) const {
     Layout layout = calcBodyLayout(option, index);
+    auto shiftBody = [&layout](int offset) {
+        for (QRect* rect : {&layout.bubbleRect, &layout.avatarRect, &layout.authorRect, &layout.textRect, &layout.statusRect,
+             &layout.deliveryRect, &layout.emojiArea, &layout.mediaControl, &layout.voiceWaveformRect,
+             &layout.voiceDurationRect, &layout.voiceTimeRect,
+             &layout.videoThumbRect, &layout.imageThumbRect,
+             &layout.imageBadgeRect}) if (rect->isValid()) rect->translate(0, offset);
+        layout.totalHeight += offset;
+    };
     // Медиа и крупные emoji получают ту же цитату над своим содержимым.
     if (index.data(MsgHasQuoteRole).toBool() && !layout.quoteRect.isValid()) {
         const int line = QFontMetrics(option.font).height();
@@ -537,12 +568,21 @@ MessageDelegate::Layout MessageDelegate::calcLayout(
                                       width - 2 * kQuotePadH - kQuoteBarW, line);
         layout.quoteTextRect = layout.quoteAuthorRect.translated(0, line + 2);
         layout.quoteTextRect.setHeight(textHeight);
-        for (QRect* rect : {&layout.bubbleRect, &layout.avatarRect, &layout.authorRect, &layout.textRect, &layout.statusRect,
-             &layout.deliveryRect, &layout.emojiArea, &layout.voicePlayBtnRect, &layout.voiceWaveformRect,
-             &layout.voiceDurationRect, &layout.voiceTimeRect, &layout.mediaBarRect, &layout.progressBarRect,
-             &layout.videoThumbRect, &layout.videoPlayBtnRect, &layout.videoDurBadgeRect, &layout.imageThumbRect,
-             &layout.imageBadgeRect}) if (rect->isValid()) rect->translate(0, height + kQuoteGap);
-        layout.totalHeight += height + kQuoteGap;
+        shiftBody(height + kQuoteGap);
+    }
+    const auto timestamp = index.data(MsgRawTimestampRole);
+    if (timestamp.isValid()) {
+        const auto day = QDateTime::fromMSecsSinceEpoch(timestamp.toLongLong()).date();
+        const auto previous = index.sibling(index.row() - 1, index.column()).data(MsgRawTimestampRole);
+        if (!previous.isValid() || QDateTime::fromMSecsSinceEpoch(previous.toLongLong()).date() != day) {
+            const auto today = QDate::currentDate();
+            if (day == today) layout.dayLabel = QCoreApplication::translate("ChatGui", "Today");
+            else if (day == today.addDays(-1)) layout.dayLabel = QCoreApplication::translate("ChatGui", "Yesterday");
+            else layout.dayLabel = day.toString("dd.MM.yyyy");
+            shiftBody(kDayHeight);
+            for (auto* rect : {&layout.quoteRect, &layout.quoteBarRect, &layout.quoteAuthorRect, &layout.quoteTextRect})
+                if (rect->isValid()) rect->translate(0, kDayHeight);
+        }
     }
     const QString channel = index.data(MsgChannelIdRole).toString();
     if (!m_reactionsEnabled || layout.emojiOnly || channel.isEmpty() || channel.startsWith("dm:")
@@ -588,174 +628,95 @@ MessageDelegate::Layout MessageDelegate::calcBodyLayout(
         if (v) L.viewWidth = v->viewport()->width();
     }
     if (L.viewWidth <= 0) L.viewWidth = 300;
-    L.narrow = L.viewWidth - 2 * kMarginH - kAvatar - kGap < 400;
 
     bool hasQuote = index.data(MsgHasQuoteRole).toBool();
     QString text  = index.data(MsgTextRole).toString();
     L.isOutgoing = index.data(MsgIsOutgoingRole).toBool();
+    L.showAvatar = L.viewWidth - 2 * kMarginH - kAvatar - kGap >= 400 &&
+                   (!L.isOutgoing || !index.data(MsgAvatarRole).value<QPixmap>().isNull());
+    const int inset = kMarginH + (L.showAvatar ? kAvatar + kGap : 0);
+    const int contentEdge = L.isOutgoing ? L.viewWidth - inset : inset;
+    const int mediaWidth = qMax(1, L.viewWidth - inset - kMarginH);
+    const int mediaAuthor = L.isOutgoing ? 0 : QFontMetrics(option.font).height() + 4;
 
-    /* Voice message detection */
-    QString contentType = index.data(MsgContentTypeRole).toString();
-    L.isVoice = (contentType == "audio/opus");
+    const QString contentType = index.data(MsgContentTypeRole).toString();
+    L.isVoice = contentType == "audio/opus";
+    L.isVideo = contentType.startsWith("video/");
+    L.isImage = contentType.startsWith("image/");
+    L.isFile = contentType == "application/octet-stream";
+    // Состояние передачи не влияет на размеры сообщения или область клика.
+    auto mediaBubble = [&](int width, int height) {
+        L.bubbleWidth = qMin(width, mediaWidth);
+        const int x = L.isOutgoing ? contentEdge - L.bubbleWidth : contentEdge;
+        L.bubbleRect = QRect(x, 0, L.bubbleWidth, height);
+        L.totalHeight = qMax(height, kAvatar) + kItemGap;
+        if (L.showAvatar)
+            L.avatarRect = QRect(L.isOutgoing ? L.viewWidth - kMarginH - kAvatar : kMarginH, qMax(0, height - kAvatar), kAvatar, kAvatar);
+        return x;
+    };
+    auto centeredControl = [](const QRect& thumb) {
+        const int size = qMin(56, qMin(thumb.width(), thumb.height()) - 8);
+        return QRect(thumb.x() + (thumb.width() - size) / 2, thumb.y() + (thumb.height() - size) / 2, size, size);
+    };
     if (L.isVoice) {
         L.voiceDuration = index.data(MsgVoiceDurationRole).toString();
-        int pbs = 16;     // play button size
-        int wh = 25;      // waveform height
-        int th = 14;      // text line height
-        L.bubbleWidth = 220;
-        int barW = 3, barPad = 4;
-        int bubbleH = kPadTop + wh + 4 + th + kPadBot;
-        L.totalHeight = qMax(bubbleH, kAvatar) + kItemGap;
-
-        int contentEdge = L.isOutgoing
-            ? L.viewWidth - (L.narrow ? kMarginH : (kMarginH + kAvatar + kGap))
-            : (L.narrow ? kMarginH : (kMarginH + kAvatar + kGap));
-        int bx = L.isOutgoing ? (contentEdge - L.bubbleWidth - barW - barPad) : contentEdge;
-        L.bubbleRect = QRect(bx, 0, L.bubbleWidth, bubbleH);
-        L.mediaBarRect = QRect(L.isOutgoing ? bx + L.bubbleWidth + 1 : bx - barW - 1, 0, barW, bubbleH);
-
-        int dlState = index.data(MsgFileDownloadStateRole).toInt();
-        int bd = index.data(MsgMediaBlocksDoneRole).toInt();
-        int nb = index.data(MsgMediaNumBlocksRole).toInt();
-        L.mediaBarColor = (dlState == 2) ? 2 : (dlState == 1 || (bd > 0 && nb > 0)) ? 1 : 0;
-        if (dlState == 1 && nb > 0) L.progressFrac = (float)bd / nb;
-        if (dlState == 1) { L.progressBarRect = QRect(bx, bubbleH - 3, L.bubbleWidth, 3); }
-
-        L.voicePlayBtnRect = QRect(bx + kPadH, kPadTop + 4, pbs, pbs);
-        int wx = bx + kPadH + pbs + 4;
-        int ww = L.bubbleWidth - 2*kPadH - pbs - 4;
-        L.voiceWaveformRect = QRect(wx, kPadTop + 1, ww, wh);
-        L.voiceDurationRect = QRect(wx, kPadTop + wh + 4, ww - 40, th);
-        L.voiceTimeRect = QRect(wx + ww - 40, kPadTop + wh + 4, 40, th);
+        const int pbs = 36, wh = 30, th = 16;
+        const int top = kPadTop + mediaAuthor;
+        const int bubbleH = top + wh + 2 + th + kPadBot;
+        const int bx = mediaBubble(314, bubbleH);
+        if (!L.isOutgoing) L.authorRect = QRect(bx + kPadH, kPadTop, L.bubbleWidth - 2 * kPadH, mediaAuthor - 4);
+        L.mediaControl = QRect(bx + kPadH, top + (wh + 2 + th - pbs) / 2, pbs, pbs);
+        const int wx = bx + kPadH + pbs + 12;
+        const int ww = qMax(1, L.bubbleWidth - 2 * kPadH - pbs - 12);
+        L.voiceWaveformRect = QRect(wx, top, ww, wh);
+        L.voiceDurationRect = QRect(wx, top + wh + 2, qMax(0, ww - 44), th);
+        L.voiceTimeRect = QRect(wx + ww - 44, top + wh + 2, 44, th);
         if (!index.data(MsgDeliveryStateRole).toString().isEmpty()) {
             L.deliveryRect = QRect(bx, bubbleH + 2, L.bubbleWidth, th);
             L.totalHeight += th + 2;
         }
 
-        if (!L.narrow) {
-            int avatarY = qMax(0, L.bubbleRect.bottom() + 1 - kAvatar);
-            if (!L.isOutgoing)
-                L.avatarRect = QRect(kMarginH, avatarY, kAvatar, kAvatar);
-            else
-                L.avatarRect = QRect(L.viewWidth - kMarginH - kAvatar, avatarY, kAvatar, kAvatar);
-        }
         return L;
     }
 
-    /* Video message detection */
-    L.isVideo = (contentType.startsWith("video/"));
     if (L.isVideo) {
-        int barW = 3, barPad = 4;
-        int thW = 200, thH = 112;   /* 16:9 превью */
-        int infoH = 16;             /* строка под пузырём: res·size·bitrate + время */
-        L.bubbleWidth = thW;
-        L.totalHeight = qMax(thH, kAvatar) + infoH + kItemGap;
-
-        int contentEdge = L.isOutgoing
-            ? L.viewWidth - (L.narrow ? kMarginH : (kMarginH + kAvatar + kGap))
-            : (L.narrow ? kMarginH : (kMarginH + kAvatar + kGap));
-        int bx = L.isOutgoing ? (contentEdge - thW - barW - barPad) : contentEdge;
-        L.bubbleRect = QRect(bx, 0, thW, thH);
-        L.videoThumbRect = L.bubbleRect;
-        L.mediaBarRect = QRect(L.isOutgoing ? bx + thW + 1 : bx - barW - 1, 0, barW, thH);
-        L.statusRect = QRect(bx, thH + 2, thW, infoH - 2);
+        constexpr int inset = 7, infoH = 18;
+        const int thW = qMax(1, qMin(440, mediaWidth) - 2 * inset);
+        const int thH = qRound(thW * 9. / 16);
+        const int height = 3 * inset + mediaAuthor + thH + infoH;
+        const int bx = mediaBubble(440, height);
+        if (!L.isOutgoing) L.authorRect = QRect(bx + kPadH, inset, L.bubbleWidth - 2 * kPadH, mediaAuthor - 4);
+        L.videoThumbRect = QRect(bx + inset, inset + mediaAuthor, thW, thH);
+        L.mediaControl = centeredControl(L.videoThumbRect);
+        L.statusRect = QRect(bx + kPadH, height - infoH - inset, L.bubbleWidth - 2 * kPadH, infoH);
         if (!index.data(MsgDeliveryStateRole).toString().isEmpty()) {
-            L.deliveryRect = QRect(bx, thH + infoH + 2, thW, infoH - 2);
+            L.deliveryRect = QRect(bx, height + 2, L.bubbleWidth, infoH - 2);
             L.totalHeight += infoH;
         }
-
-        int dlState = index.data(MsgFileDownloadStateRole).toInt();
-        int bd = index.data(MsgMediaBlocksDoneRole).toInt();
-        int nb = index.data(MsgMediaNumBlocksRole).toInt();
-        L.mediaBarColor = (dlState == 2) ? 2 : (dlState == 1 || (bd > 0 && nb > 0)) ? 1 : 0;
-        if (dlState == 1 && nb > 0) L.progressFrac = (float)bd / nb;
-        if (dlState == 1) { L.progressBarRect = QRect(bx, thH - 3, thW, 3); }
-
-        L.videoPlayBtnRect = QRect(bx + thW / 2 - 24, thH / 2 - 24, 48, 48);
-        L.videoDurBadgeRect = QRect(bx + thW - 66, thH - 26, 58, 18);
-
-        if (!L.narrow) {
-            int avatarY = qMax(0, L.bubbleRect.bottom() + 1 - kAvatar);
-            if (!L.isOutgoing)
-                L.avatarRect = QRect(kMarginH, avatarY, kAvatar, kAvatar);
-            else
-                L.avatarRect = QRect(L.viewWidth - kMarginH - kAvatar, avatarY, kAvatar, kAvatar);
-        }
         return L;
     }
 
-    /* Image message detection */
-    L.isImage = contentType.startsWith("image/");
     if (L.isImage) {
-        int barW = 3, barPad = 4;
-        int thW = 220, thH = 160;
+        const int insetImage = 7;
+        const int thW = qMax(1, qMin(400, mediaWidth) - 2 * insetImage);
         const int iw = index.data(MsgImageWidthRole).toInt(), ih = index.data(MsgImageHeightRole).toInt();
-        if (iw > 0 && ih > 0) thH = qBound(80, qRound((double)thW * ih / iw), 300);
-        L.bubbleWidth = thW;
-        L.totalHeight = qMax(thH, kAvatar) + kItemGap;
-
-        int contentEdge = L.isOutgoing
-            ? L.viewWidth - (L.narrow ? kMarginH : (kMarginH + kAvatar + kGap))
-            : (L.narrow ? kMarginH : (kMarginH + kAvatar + kGap));
-        int bx = L.isOutgoing ? (contentEdge - thW - barW - barPad) : contentEdge;
-        L.bubbleRect = QRect(bx, 0, thW, thH);
-        L.imageThumbRect = L.bubbleRect;
-        L.mediaBarRect = QRect(L.isOutgoing ? bx + thW + 1 : bx - barW - 1, 0, barW, thH);
-
-        int dlState = index.data(MsgFileDownloadStateRole).toInt();
-        int bd = index.data(MsgMediaBlocksDoneRole).toInt();
-        int nb = index.data(MsgMediaNumBlocksRole).toInt();
-        L.mediaBarColor = (dlState == 2) ? 2 : (dlState == 1 || (bd > 0 && nb > 0)) ? 1 : 0;
-        if (dlState == 1 && nb > 0) L.progressFrac = (float)bd / nb;
-        if (dlState == 1) { L.progressBarRect = QRect(bx, thH - 3, thW, 3); }
-
-        L.imageBadgeRect = QRect(bx + thW - 150, thH - 26, 142, 18);
-
-        if (!L.narrow) {
-            int avatarY = qMax(0, L.bubbleRect.bottom() + 1 - kAvatar);
-            if (!L.isOutgoing)
-                L.avatarRect = QRect(kMarginH, avatarY, kAvatar, kAvatar);
-            else
-                L.avatarRect = QRect(L.viewWidth - kMarginH - kAvatar, avatarY, kAvatar, kAvatar);
-        }
+        const int thH = iw > 0 && ih > 0 ? qRound(qBound(80., double(thW) * ih / iw, 300.)) : 160;
+        const int bx = mediaBubble(400, thH + mediaAuthor + 2 * insetImage);
+        if (!L.isOutgoing) L.authorRect = QRect(bx + kPadH, insetImage, L.bubbleWidth - 2 * kPadH, mediaAuthor - 4);
+        L.imageThumbRect = QRect(bx + insetImage, insetImage + mediaAuthor, thW, thH);
+        L.mediaControl = centeredControl(L.imageThumbRect);
+        const int badgeWidth = qBound(0, thW - 16, 142);
+        L.imageBadgeRect = QRect(L.imageThumbRect.right() - badgeWidth - 7, L.imageThumbRect.bottom() - 25, badgeWidth, 18);
         return L;
     }
 
-    /* File attachment detection */
-    L.isFile = (contentType == "application/octet-stream");
     if (L.isFile) {
-        QFontMetrics fm(option.font);
-        int th = fm.height();
-        int ih = 24;      /* icon height */
-        L.bubbleWidth = 230;
-        int barW = 3, barPad = 4;
-        int bubbleH = kPadTop + ih + 2 + th + kPadBot;
-        L.totalHeight = qMax(bubbleH, kAvatar) + kItemGap;
-
-        int contentEdge = L.isOutgoing
-            ? L.viewWidth - (L.narrow ? kMarginH : (kMarginH + kAvatar + kGap))
-            : (L.narrow ? kMarginH : (kMarginH + kAvatar + kGap));
-        int bx = L.isOutgoing ? (contentEdge - L.bubbleWidth - barW - barPad) : contentEdge;
-        L.bubbleRect = QRect(bx, 0, L.bubbleWidth, bubbleH);
-        L.mediaBarRect = QRect(L.isOutgoing ? bx + L.bubbleWidth + 1 : bx - barW - 1, 0, barW, bubbleH);
-
-        int dlState = index.data(MsgFileDownloadStateRole).toInt();
-        int bd = index.data(MsgMediaBlocksDoneRole).toInt();
-        int nb = index.data(MsgMediaNumBlocksRole).toInt();
-        L.mediaBarColor = (dlState == 2) ? 2 : (dlState == 1 || (bd > 0 && nb > 0)) ? 1 : 0;
-        if (dlState == 1 && nb > 0) L.progressFrac = (float)bd / nb;
-        if (dlState == 1) { L.progressBarRect = QRect(bx, bubbleH - 3, L.bubbleWidth, 3); }
-
-        L.textRect = QRect(bx + kPadH + ih + 8, kPadTop, L.bubbleWidth - 2*kPadH - ih - 8, th);
-        L.statusRect = QRect(bx + kPadH + ih + 8 - 48, kPadTop + th + 2, L.bubbleWidth - 2*kPadH - ih - 8 + 48 - 40, th);
-
-        if (!L.narrow) {
-            int avatarY = qMax(0, L.bubbleRect.bottom() + 1 - kAvatar);
-            if (!L.isOutgoing)
-                L.avatarRect = QRect(kMarginH, avatarY, kAvatar, kAvatar);
-            else
-                L.avatarRect = QRect(L.viewWidth - kMarginH - kAvatar, avatarY, kAvatar, kAvatar);
-        }
+        const int line = QFontMetrics(option.font).height(), height = qMax(38, 2 * line + 2);
+        const int bx = mediaBubble(260, kPadTop + height + kPadBot);
+        L.mediaControl = QRect(bx + kPadH, kPadTop + (height - 36) / 2, 36, 36);
+        const int left = bx + kPadH + 48, width = qMax(0, L.bubbleWidth - 2 * kPadH - 48);
+        L.textRect = QRect(left, kPadTop, width, line);
+        L.statusRect = QRect(left, kPadTop + line + 2, width, line);
         return L;
     }
 
@@ -766,12 +727,6 @@ MessageDelegate::Layout MessageDelegate::calcBodyLayout(
     if (L.emojiOnly) {
         QFontMetrics fm(option.font);
         int lineH = fm.lineSpacing();
-
-        int availW = L.viewWidth - kMarginH - kAvatar - kGap - kMarginH;
-        bool narrow = (availW < 400);
-        int contentEdge = !L.isOutgoing
-            ? (narrow ? kMarginH : (kMarginH + kAvatar + kGap))
-            : L.viewWidth - (narrow ? kMarginH : (kMarginH + kAvatar + kGap));
 
         int eSize = (L.emojiCount == 1) ? lineH * 4 : lineH * 2;
         int emojiGap = lineH / 2;
@@ -788,9 +743,7 @@ MessageDelegate::Layout MessageDelegate::calcBodyLayout(
     QString qText = hasQuote ? index.data(MsgQuoteTextRole).toString() : QString();
     if (L.formattedText) text = L.formattedText->text;
 
-    int availW = L.viewWidth - kMarginH - kAvatar - kGap - kMarginH;
-    L.narrow = (availW < 400);
-    if (L.narrow) availW = L.viewWidth - 2 * kMarginH;
+    const int availW = L.viewWidth - inset - kMarginH;
     int textLimitW = availW - 2 * kPadH;
     int limitW = text.contains(' ') ? qMin(textLimitW, 700)
                                     : qMin(textLimitW, 1200);
@@ -803,7 +756,12 @@ MessageDelegate::Layout MessageDelegate::calcBodyLayout(
         for (int i = 0; i < layout.lineCount(); ++i) contentW = qMax(contentW, int(std::ceil(layout.lineAt(i).naturalTextWidth())));
     } else contentW = calcMaxLineWidth(option.font, text, limitW);
     QFont statusFont = option.font; statusFont.setPointSize(qMax(1, statusFont.pointSize() - 2));
-    contentW = qMax(contentW, QFontMetrics(statusFont).horizontalAdvance(index.data(MsgTimeRole).toString()) + 4);
+    const int timeWidth = QFontMetrics(statusFont).horizontalAdvance(index.data(MsgTimeRole).toString()) + 4;
+    // У короткой реплики время занимает конец той же строки, не попадая в область выделения текста.
+    const bool inlineTime = !hasQuote && !L.formattedText && !text.contains(QLatin1Char('\n')) && !text.isEmpty() &&
+        index.data(MsgReactionsRole).toList().isEmpty() && messageLinks(text).isEmpty() &&
+        fm.horizontalAdvance(text) + timeWidth + 16 <= limitW;
+    contentW = inlineTime ? contentW + timeWidth + 16 : qMax(contentW, timeWidth);
 
     if (!L.isOutgoing) {
         QString author = index.data(MsgAuthorRole).toString();
@@ -825,7 +783,7 @@ MessageDelegate::Layout MessageDelegate::calcBodyLayout(
         contentW = qMax(contentW, qWidth + kQuoteBarW + kQuotePadH + 4);
     }
 
-    int textW = qMax(200 - 2 * kPadH, contentW);
+    int textW = qMax((inlineTime ? 105 : 200) - 2 * kPadH, contentW);
     textW = qMin(textW, textLimitW);
     int bubbleW = textW + 2 * kPadH;
     L.bubbleWidth = bubbleW;
@@ -840,20 +798,17 @@ MessageDelegate::Layout MessageDelegate::calcBodyLayout(
         qH = kQuotePadV + qOneLineH + (qText.isEmpty() ? 0 : 2 + qTextH) + kQuotePadV;
     }
 
+    const int bodyWidth = inlineTime ? textW - timeWidth - 14 : textW;
     int textH;
     if (L.formattedText) {
         QTextLayout layout; layout.setFont(option.font);
         textH = std::ceil(layoutFormattedMessage(layout, *L.formattedText, textW, false));
-    } else textH = measureTextHeight(option.font, text, textW, index.data(MsgInviteLinkRole).toString());
+    } else textH = measureTextHeight(option.font, text, bodyWidth, index.data(MsgInviteLinkRole).toString());
     int authorH = fm.height();
-    int bubbleH = L.isOutgoing
-        ? kPadTop + (hasQuote ? qH + kQuoteGap : 0) + textH + kStatusH + kPadBot
-        : kPadTop + authorH + 2 + (hasQuote ? qH + kQuoteGap : 0) + textH + kStatusH + kPadBot;
+    const int bubbleH = kPadTop + (L.isOutgoing ? 0 : authorH + 2) + (hasQuote ? qH + kQuoteGap : 0)
+                        + textH + (inlineTime ? 0 : kStatusH) + kPadBot;
     L.totalHeight = qMax(bubbleH, kAvatar) + kItemGap;
 
-    int contentEdge = L.isOutgoing
-        ? L.viewWidth - (L.narrow ? kMarginH : (kMarginH + kAvatar + kGap))
-        : (L.narrow ? kMarginH : (kMarginH + kAvatar + kGap));
 
     if (!L.isOutgoing)
         L.bubbleRect = QRect(contentEdge, 0, bubbleW, bubbleH);
@@ -892,10 +847,11 @@ MessageDelegate::Layout MessageDelegate::calcBodyLayout(
     int txRect = !L.isOutgoing
         ? (contentEdge + kPadH)
         : (contentEdge - kPadH - textW);
-    L.textRect   = QRect(txRect, contentTop, textW, textH);
-    L.statusRect = QRect(txRect, contentTop + textH + 2, textW, kStatusH);
+    L.textRect = QRect(txRect, contentTop, bodyWidth, textH);
+    L.statusRect = inlineTime ? QRect(txRect + textW - timeWidth, contentTop, timeWidth, textH)
+                              : QRect(txRect, contentTop + textH + 2, textW, kStatusH);
 
-    if (!L.narrow) {
+    if (L.showAvatar) {
         int avatarY = qMax(0, L.bubbleRect.bottom() + 1 - kAvatar);
         if (!L.isOutgoing)
             L.avatarRect = QRect(kMarginH, avatarY, kAvatar, kAvatar);
@@ -1175,6 +1131,15 @@ void MessageDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
     paintBody(painter, option, index, layout);
     painter->save(); painter->translate(option.rect.topLeft());
     painter->setClipRect(QRect(QPoint(0, 0), option.rect.size()));
+    if (!layout.dayLabel.isEmpty()) {
+        painter->save(); painter->setRenderHint(QPainter::Antialiasing);
+        QFont font = option.font; font.setPixelSize(12); font.setWeight(QFont::Medium); painter->setFont(font);
+        const int width = painter->fontMetrics().horizontalAdvance(layout.dayLabel) + 28;
+        const QRect badge((layout.viewWidth - width) / 2, (kDayHeight - 26) / 2, width, 26);
+        painter->setBrush(option.palette.window()); painter->setPen(Qt::NoPen); painter->drawRoundedRect(badge, 13, 13);
+        painter->setPen(guiSecondaryText(option.palette)); painter->drawText(badge, Qt::AlignCenter, layout.dayLabel);
+        painter->restore();
+    }
     if (layout.quoteRect.isValid()) drawQuote(painter, layout, index, option);
     if (layout.reactionTime.isValid()) drawReactions(painter, layout, option);
     if (index.data(MsgHighlightRole).toBool()) {
@@ -1182,6 +1147,119 @@ void MessageDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
         painter->fillRect(QRect(QPoint(0, 0), option.rect.size()), color);
     }
     painter->restore();
+}
+
+// Общий индикатор для всех вложений. Круг и проценты читают только подтверждённые блоки.
+// Световой штрих движется независимо от прогресса, в том числе при ожидании первого блока.
+static void drawDownload(QPainter& p, const QStyleOptionViewItem& option, const QModelIndex& index,
+                         const QRect& button, bool overlay) {
+    if (button.width() < 12) return;
+    const bool downloading = index.data(MsgFileDownloadStateRole).toInt() == 1;
+    const int total = index.data(MsgMediaNumBlocksRole).toInt();
+    const QVariant blocks = index.data(MsgMediaBlocksDoneRole);
+    const int done = blocks.toInt();
+    const bool keyPending = downloading && index.data(MsgEncryptedRole).toBool() && !blocks.isValid();
+    const QColor ink = overlay ? QColor(Qt::white) : option.palette.link().color();
+    const auto center = QRectF(button).center();
+    const qreal size = button.width(), stroke = size > 40 ? 2.8 : 2.1;
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(Qt::NoPen);
+    QColor fill = overlay ? QColor(8, 17, 33, 108) : ink;
+    if (!overlay) fill.setAlpha(28);
+    p.setBrush(fill);
+    p.drawEllipse(QRectF(button));
+    if (!downloading || keyPending || total <= 0) {
+        const qreal d = size * .5;
+        ChatStyle::drawIcon(p, QRectF(center.x() - d/2, center.y() - d/2, d, d),
+                            keyPending ? ChatStyle::Shield : ChatStyle::Download, ink);
+    }
+    if (downloading && !keyPending) {
+        using namespace std::chrono;
+        const auto ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+        const int angle = 90 * 16 - int(ms % 1500) * 360 * 16 / 1500;
+        const QRectF ring = QRectF(button).adjusted(stroke, stroke, -stroke, -stroke);
+        QColor track = ink; track.setAlpha(60);
+        p.setBrush(Qt::NoBrush); p.setPen(QPen(track, stroke)); p.drawEllipse(ring);
+        if (total > 0) {
+            const qreal fraction = qBound(0., double(done) / total, 1.);
+            p.setPen(QPen(ink, stroke, Qt::SolidLine, Qt::RoundCap));
+            p.drawArc(ring, 90 * 16, -qRound(360 * 16 * fraction));
+            QFont font = option.font; font.setPixelSize(size > 40 ? 14 : 10); font.setWeight(QFont::DemiBold);
+            p.setFont(font); p.setPen(overlay ? QColor(Qt::white) : option.palette.text().color());
+            p.drawText(button, Qt::AlignCenter, QStringLiteral("%1%").arg(int(100LL * qBound(0, done, total) / total)));
+        }
+        // Короткий блик на том же контуре. Без счётчика известна лишь активность загрузки.
+        const QColor head = overlay ? QColor("#88edff") : ink.lightness() > 150 ? ink.lighter(140) : ink.darker(165);
+        p.setPen(QPen(head, stroke + .6, Qt::SolidLine, Qt::RoundCap));
+        p.drawArc(ring, angle, (total > 0 ? 14 : 84) * 16);
+        if (const auto* view = qobject_cast<const ChatView*>(option.widget))
+            view->animateMedia(button.translated(option.rect.topLeft()));
+    }
+    p.restore();
+}
+
+// Снимок ещё не получен: метаданные содержат только размеры, без пикселей будущего изображения.
+static void drawPreviewBase(QPainter& p, const QRect& rect, const QPalette& palette, bool video) {
+    QLinearGradient sky(rect.topLeft(), rect.bottomRight());
+    sky.setColorAt(0, palette.midlight().color()); sky.setColorAt(1, palette.base().color());
+    p.fillRect(rect, sky);
+    QColor tint = palette.link().color(); tint.setAlpha(42);
+    p.save();
+    p.translate(rect.topLeft()); p.scale(rect.width() / 100., rect.height() / 100.);
+    p.setPen(Qt::NoPen); p.setBrush(tint);
+    QPainterPath hills;
+    hills.moveTo(0, 68); hills.cubicTo(32, 87, 67, 14, 100, 51); hills.lineTo(100, 100); hills.lineTo(0, 100);
+    p.drawPath(hills);
+    hills = QPainterPath(); hills.moveTo(0, 50); hills.cubicTo(24, 28, 62, 107, 100, 67);
+    hills.lineTo(100, 100); hills.lineTo(0, 100); p.drawPath(hills);
+    p.restore();
+    ChatStyle::drawIcon(p, QRectF(rect.x() + 12, rect.y() + 10, 19, 19), video ? ChatStyle::Video : ChatStyle::Camera,
+                        palette.color(QPalette::PlaceholderText));
+}
+
+static void drawPreviewDownload(QPainter& p, const QStyleOptionViewItem& option, const QModelIndex& index,
+                                const QRect& thumb, const QRect& button, bool hasImage) {
+    if (index.data(MsgFileDownloadStateRole).toInt() == 2) return;
+    if (hasImage) {
+        // Один полупрозрачный слой поверх превью, без изменения исходника или копирования QImage.
+        QColor tint = option.palette.window().color().lightness() < 128 ? QColor("#1b2b42") : QColor("#e6effc");
+        tint.setAlpha(116);
+        p.fillRect(thumb, tint);
+    }
+    drawDownload(p, option, index, button, true);
+}
+
+static void drawVoiceWave(QPainter& p, const QRect& wave, const QVariantList& levels, const QPalette& palette,
+                          bool ready, qreal fraction) {
+    // Макет: 3 px ширина, 2 px зазор. При отсутствии уровней оставляем ряд точек тишины.
+    const int count = qMax(1, (wave.width() + 2) / 5);
+    const qreal pitch = (wave.width() + 2.) / count;
+    const int samples = int(levels.size());
+    QPainterPath bars;
+    for (int i = 0; i < count; ++i) {
+        const int first = i * samples / count, end = qMin(samples, qMax(first + 1, (i + 1) * samples / count));
+        float peak = 0;
+        for (int n = first; n < end; ++n) peak = qMax(peak, levels.at(n).toFloat());
+        const qreal h = 3 + qMin(1.f, peak) * (wave.height() - 3);
+        bars.addRoundedRect(QRectF(wave.x() + i * pitch, wave.y() + (wave.height() - h) / 2., 3, h), 1.5, 1.5);
+    }
+    const auto accent = palette.link().color();
+    QColor remaining = ready ? accent : palette.color(QPalette::PlaceholderText);
+    remaining.setAlpha(ready ? (palette.window().color().lightness() < 128 ? 107 : 97) : 146);
+    if (!ready || fraction <= 0) { p.fillPath(bars, remaining); return; }
+    // Курсор идёт по времени, включая позиции между отсчётами. Зазор отделяет его от соседних полос.
+    const qreal cursor = wave.x() + qBound(0., double(fraction), 1.) * (wave.width() - 1) + .5;
+    p.save();
+    p.setClipRect(QRectF(wave.x(), wave.y(), qMax(0., cursor - wave.x() - 2.), wave.height()), Qt::IntersectClip);
+    p.fillPath(bars, accent);
+    p.restore();
+    p.save();
+    p.setClipRect(QRectF(cursor + 2, wave.y(), qMax(0., wave.x() + wave.width() - cursor - 2.), wave.height()), Qt::IntersectClip);
+    p.fillPath(bars, remaining);
+    p.restore();
+    p.setPen(QPen(palette.text().color(), 1.5, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(cursor, wave.top() + 1), QPointF(cursor, wave.bottom()));
 }
 
 void MessageDelegate::paintBody(QPainter* painter, const QStyleOptionViewItem& option,
@@ -1253,6 +1331,15 @@ void MessageDelegate::paintBody(QPainter* painter, const QStyleOptionViewItem& o
         return;
     }
 
+    auto drawAuthor = [&] {
+        if (!L.authorRect.isValid()) return;
+        painter->save();
+        QFont font = option.font; font.setWeight(QFont::DemiBold); painter->setFont(font);
+        painter->setPen(option.palette.link().color());
+        const auto author = painter->fontMetrics().elidedText(index.data(MsgAuthorRole).toString(), Qt::ElideRight, L.authorRect.width());
+        painter->drawText(L.authorRect, Qt::AlignLeft | Qt::AlignVCenter, author);
+        painter->restore();
+    };
     if (L.isVoice) {
         auto* view = qobject_cast<QAbstractItemView*>(const_cast<QWidget*>(option.widget));
         if (view && s_voiceView != view) {
@@ -1265,18 +1352,19 @@ void MessageDelegate::paintBody(QPainter* painter, const QStyleOptionViewItem& o
                 GUI_DEBUG("voice delegate: view=%p destroyed, playback state released", static_cast<void*>(view));
             });
         }
-        drawBubble(painter, L, option);
-        if (!L.narrow) drawAvatar(painter, L, index);
+        drawBubble(painter, L, option); drawAuthor();
+        if (L.showAvatar) drawAvatar(painter, L, index);
 
         QString filePath = index.data(MsgVoiceFileRole).toString();
         VoicePlayState copySt;
         VoicePlayState* st = &copySt;
         if (!filePath.isEmpty() && s_voiceStates.contains(filePath)) {
             st = &s_voiceStates[filePath];
-        } else {
+        } else if (filePath.isEmpty()) {
             int stateVal = index.data(MsgVoicePlayStateRole).toInt();
-            copySt.playing = (stateVal == 1);
-            st = &copySt;
+            copySt.playing = stateVal == 1;
+            copySt.paused = stateVal == 2;
+            copySt.displayFrac = index.data(MsgVoicePlayPosRole).toFloat();
         }
 
         bool isPlaying = st->playing;
@@ -1288,100 +1376,66 @@ void MessageDelegate::paintBody(QPainter* painter, const QStyleOptionViewItem& o
             QString ds = index.data(MsgVoiceDurationRole).toString();
             ds.remove('s'); durSec = ds.toFloat();
         }
-        float frac = st->displayFrac;
+        if (!std::isfinite(durSec) || durSec < 0) durSec = 0;
+        if (st == &copySt) copySt.displayElapsed = durSec * qBound(0.f, copySt.displayFrac, 1.f);
+        const bool ready = index.data(MsgFileDownloadStateRole).toInt() == 2;
 
-        QRectF playR = L.voicePlayBtnRect;
-
-        /* Play/Pause icon (small — 10px triangle) */
-        painter->setPen(Qt::NoPen);
-        painter->setBrush(QColor(0x33, 0x90, 0xEC));
-        if (isPlaying || isPaused) {
-            qreal bw = playR.width() / 5.0;
-            qreal gap = playR.width() / 8.0;
-            qreal top = playR.center().y() - playR.height() / 3.0;
-            qreal bot = playR.center().y() + playR.height() / 3.0;
-            painter->drawRoundedRect(QRectF(playR.center().x() - gap - bw, top, bw, bot - top), 1, 1);
-            painter->drawRoundedRect(QRectF(playR.center().x() + gap, top, bw, bot - top), 1, 1);
+        painter->setRenderHint(QPainter::Antialiasing);
+        if (!ready) {
+            drawDownload(*painter, option, index, L.mediaControl, false);
         } else {
-            QPainterPath path;
-            qreal cx = playR.center().x() - playR.width() / 6.0;
-            qreal cy = playR.center().y();
-            qreal hs = playR.height() / 2.5;
-            path.moveTo(cx, cy - hs);
-            path.lineTo(cx + hs * 1.5, cy);
-            path.lineTo(cx, cy + hs);
-            path.closeSubpath();
-            painter->drawPath(path);
-        }
+            QRectF playR = L.mediaControl;
 
-        /* Waveform (25px) */
-        QList<QVariant> wf = index.data(MsgVoiceWaveformRole).toList();
-        int wfN = wf.size();
-        QRect wfR = L.voiceWaveformRect;
-        if (wfN > 0) {
-            float barW = (float)wfR.width() / wfN;
-            int ph = wfR.height() - 3;
-            for (int i = 0; i < wfN; i++) {
-                float logV = wf[i].toFloat();  /* already 0..1 normalized */
-                int barH = 2 + (int)(logV * (ph - 2));
-                int x = wfR.left() + (int)(i * barW);
-                int y = wfR.top() + ph - barH;
-                int bw = qMax(2, (int)(barW * 0.8f));
-                bool before = wfN > 0 && (float)i / wfN <= frac;
-                QColor played(0x33, 0x90, 0xEC);
-                QColor unplayed(0x33, 0x90, 0xEC, 80);
-                QColor idle(0x70, 0x70, 0x78, 130);
-                painter->setBrush((isPlaying || isPaused) ? (before ? played : unplayed) : idle);
-                painter->drawRect(QRect(x, y, bw, barH));
+            painter->setPen(Qt::NoPen); painter->setBrush(option.palette.highlight()); painter->drawEllipse(playR);
+            painter->setBrush(option.palette.highlightedText());
+            playR.adjust(10, 10, -10, -10);
+            if (isPlaying) {
+                qreal bw = playR.width() / 5.0;
+                qreal gap = playR.width() / 8.0;
+                qreal top = playR.center().y() - playR.height() / 3.0;
+                qreal bot = playR.center().y() + playR.height() / 3.0;
+                painter->drawRoundedRect(QRectF(playR.center().x() - gap - bw, top, bw, bot - top), 1, 1);
+                painter->drawRoundedRect(QRectF(playR.center().x() + gap, top, bw, bot - top), 1, 1);
+            } else {
+                QPainterPath path;
+                qreal cx = playR.center().x() - playR.width() / 6.0;
+                qreal cy = playR.center().y();
+                qreal hs = playR.height() / 2.5;
+                path.moveTo(cx, cy - hs);
+                path.lineTo(cx + hs * 1.5, cy);
+                path.lineTo(cx, cy + hs);
+                path.closeSubpath();
+                painter->drawPath(path);
             }
         }
-
-        /* Progress bar (3px, at bottom of waveform area) */
-        int ph = 3;
-        int pbY = wfR.bottom() - ph;
-        painter->setBrush(QColor(0x44, 0x44, 0x44));
-        painter->drawRoundedRect(QRect(wfR.left(), pbY, wfR.width(), ph), 2, 2);
-        if (frac > 0) {
-            painter->setBrush(QColor(0x33, 0x90, 0xEC));
-            painter->drawRoundedRect(QRect(wfR.left(), pbY, (int)(wfR.width() * frac), ph), 2, 2);
-        }
+        drawVoiceWave(*painter, L.voiceWaveformRect, index.data(MsgVoiceWaveformRole).toList(), option.palette, ready, st->displayFrac);
 
         /* Duration + elapsed on bottom line */
         QFont timeFont = option.font;
-        timeFont.setPointSize(timeFont.pointSize() - 2);
+        timeFont.setPixelSize(12);
         painter->setFont(timeFont);
         painter->setPen(guiSecondaryText(option.palette));
         int eSec = (int)st->displayElapsed, dSec = (int)durSec;
         QString durText = QString("%1:%2 / %3:%4")
             .arg(eSec / 60).arg(eSec % 60, 2, 10, QChar('0'))
             .arg(dSec / 60).arg(dSec % 60, 2, 10, QChar('0'));
+        if (!isPlaying && !isPaused && !eSec) durText = durText.section(" / ", 1);
         painter->drawText(L.voiceDurationRect, Qt::AlignLeft | Qt::AlignVCenter, durText);
 
         /* Timestamp */
         QFont tsFont = option.font;
-        tsFont.setPointSize(tsFont.pointSize() - 1);
+        tsFont.setPixelSize(12);
         painter->setFont(tsFont);
         if (!L.reactionTime.isValid()) painter->drawText(L.voiceTimeRect, Qt::AlignRight | Qt::AlignVCenter,
             index.data(MsgTimeRole).toString());
-
-        /* media bar (left edge, 3px) */
-        { QColor barC = L.mediaBarColor == 2 ? QColor(0x40, 0xC0, 0x40) : L.mediaBarColor == 1 ? QColor(0xF0, 0xC0, 0x40) : QColor(0x80, 0x80, 0x80);
-          painter->setPen(Qt::NoPen); painter->setBrush(barC); painter->drawRect(L.mediaBarRect); }
-        /* progress bar (bottom edge, 3px) */
-        if (L.progressBarRect.isValid()) {
-            painter->setBrush(QColor(0x44, 0x44, 0x44));
-            painter->drawRoundedRect(L.progressBarRect, 2, 2);
-            int pw = (int)(L.progressBarRect.width() * L.progressFrac);
-            if (pw > 0) { painter->setBrush(QColor(0x33, 0x90, 0xEC)); painter->drawRoundedRect(QRect(L.progressBarRect.left(), L.progressBarRect.top(), pw, 3), 2, 2); }
-        }
 
         painter->restore();
         return;
     }
 
     if (L.isVideo) {
-        drawBubble(painter, L, option);
-        if (!L.narrow) drawAvatar(painter, L, index);
+        drawBubble(painter, L, option); drawAuthor();
+        if (L.showAvatar) drawAvatar(painter, L, index);
 
         int dlState = index.data(MsgFileDownloadStateRole).toInt();
 
@@ -1389,76 +1443,29 @@ void MessageDelegate::paintBody(QPainter* painter, const QStyleOptionViewItem& o
         painter->setRenderHint(QPainter::Antialiasing);
         painter->setRenderHint(QPainter::SmoothPixmapTransform);
         QPainterPath clip;
-        clip.addRoundedRect(L.videoThumbRect, kRadius, kRadius);
-        painter->setClipPath(clip);
-
-        const QImage thumb = index.data(MsgImagePreviewRole).value<QImage>();
-
-        if (!thumb.isNull()) {
-            QSize source = L.videoThumbRect.size().scaled(thumb.size(), Qt::KeepAspectRatio);
-            QRect crop(QPoint((thumb.width() - source.width()) / 2, (thumb.height() - source.height()) / 2), source);
-            painter->drawImage(L.videoThumbRect, thumb, crop);
+        clip.addRoundedRect(L.videoThumbRect, 11, 11);
+        painter->setClipPath(clip, Qt::IntersectClip);
+        const auto source = m_currentVideo.lock();
+        // Пока поверхность плеера готовит первый кадр, постер остаётся на месте.
+        if (source && source->active && source->progress > 0 && source->matches(index)) {
+            VideoPreview::mount(*painter, L.videoThumbRect, option.palette, source->progress);
         } else {
-            painter->fillRect(L.videoThumbRect, QColor(30, 30, 35));
-            QFont iconFont = option.font;
-            iconFont.setPointSize(iconFont.pointSize() + 10);
-            painter->setFont(iconFont);
-            painter->setPen(QColor(150, 150, 150));
-            painter->drawText(L.videoThumbRect, Qt::AlignCenter, QString::fromUtf8("\xF0\x9F\x8E\xAC"));
-        }
-
-        /* play-оверлей */
-        if (dlState == 2) {
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(QColor(0, 0, 0, 110));
-            painter->drawEllipse(L.videoPlayBtnRect);
-            QPainterPath tri;
-            int cx = L.videoPlayBtnRect.center().x() - L.videoPlayBtnRect.width() / 12;
-            int cy = L.videoPlayBtnRect.center().y();
-            int hs = L.videoPlayBtnRect.height() / 4;
-            tri.moveTo(cx, cy - hs);
-            tri.lineTo(cx + hs * 2, cy);
-            tri.lineTo(cx, cy + hs);
-            tri.closeSubpath();
-            painter->setBrush(Qt::white);
-            painter->drawPath(tri);
-        }
-
-        /* бейдж: длительность (m:ss) */
-        QString durStr = index.data(MsgVoiceDurationRole).toString();
-        if (!durStr.isEmpty()) {
-            QFont durFont = option.font;
-            durFont.setPointSize(durFont.pointSize() - 1);
-            painter->setFont(durFont);
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(QColor(0, 0, 0, 160));
-            painter->drawRoundedRect(L.videoDurBadgeRect, 5, 5);
-            painter->setPen(Qt::white);
-            painter->drawText(L.videoDurBadgeRect, Qt::AlignCenter, durStr);
+            const QImage thumb = index.data(MsgImagePreviewRole).value<QImage>();
+            if (!thumb.isNull()) painter->drawImage(VideoPreview::posterRect(L.videoThumbRect, thumb), thumb);
+            else drawPreviewBase(*painter, L.videoThumbRect, option.palette, true);
+            drawPreviewDownload(*painter, option, index, L.videoThumbRect, L.mediaControl, !thumb.isNull());
+            if (dlState == 2) {
+                const auto opacity = videoBadgeOpacity(index);
+                if (opacity < 1) {
+                    painter->setOpacity(opacity);
+                    if (const auto* view = qobject_cast<const ChatView*>(option.widget))
+                        view->animateMedia(L.videoThumbRect.translated(option.rect.topLeft()));
+                }
+                VideoPreview::badges(*painter, L.videoThumbRect, index.data(MsgVideoDurationMsRole).toLongLong(),
+                                     0, option.state.testFlag(QStyle::State_MouseOver));
+            }
         }
         painter->restore();
-
-        /* progress overlay (скачивание) */
-        if (dlState == 1) {
-            painter->setBrush(QColor(0, 0, 0, 140));
-            painter->drawRect(L.videoThumbRect);
-            QFont pfont = option.font;
-            pfont.setPointSize(pfont.pointSize() + 2);
-            painter->setFont(pfont);
-            painter->setPen(Qt::white);
-            painter->drawText(L.videoThumbRect, Qt::AlignCenter,
-                              QStringLiteral("%1%").arg((int)(L.progressFrac * 100)));
-        }
-
-        /* media bar (левая кромка) */
-        { QColor barC = L.mediaBarColor == 2 ? QColor(0x40, 0xC0, 0x40) : L.mediaBarColor == 1 ? QColor(0xF0, 0xC0, 0x40) : QColor(0x80, 0x80, 0x80);
-          painter->setPen(Qt::NoPen); painter->setBrush(barC); painter->drawRect(L.mediaBarRect); }
-        if (L.progressBarRect.isValid()) {
-            painter->setBrush(QColor(0x44, 0x44, 0x44));
-            painter->drawRoundedRect(L.progressBarRect, 2, 2);
-            int pw = (int)(L.progressBarRect.width() * L.progressFrac);
-            if (pw > 0) { painter->setBrush(QColor(0x33, 0x90, 0xEC)); painter->drawRoundedRect(QRect(L.progressBarRect.left(), L.progressBarRect.top(), pw, 3), 2, 2); }
-        }
 
         /* строка под пузырём: res · size · bitrate + время */
         {
@@ -1473,15 +1480,15 @@ void MessageDelegate::paintBody(QPainter* painter, const QStyleOptionViewItem& o
             QString br = formatBitrate(fsz, durMs);
             if (!br.isEmpty()) info << br;
 
-            QFont smallFont = option.font;
-            smallFont.setPointSize(smallFont.pointSize() - 2);
+            QFont smallFont = option.font; smallFont.setPixelSize(12);
             painter->setFont(smallFont);
             painter->setPen(guiSecondaryText(option.palette));
-
-            if (!info.isEmpty())
-                painter->drawText(L.statusRect, Qt::AlignLeft | Qt::AlignVCenter, info.join(" \xC2\xB7 "));
-            if (!L.reactionTime.isValid()) painter->drawText(L.statusRect, Qt::AlignRight | Qt::AlignVCenter,
-                index.data(MsgTimeRole).toString());
+            const auto time = L.reactionTime.isValid() ? QString() : index.data(MsgTimeRole).toString();
+            const int gap = time.isEmpty() ? 0 : painter->fontMetrics().horizontalAdvance(time) + 10;
+            const QRect details = L.statusRect.adjusted(0, 0, -gap, 0);
+            const auto label = painter->fontMetrics().elidedText(info.join(QStringLiteral(" · ")), Qt::ElideRight, details.width());
+            painter->drawText(details, Qt::AlignLeft | Qt::AlignVCenter, label);
+            painter->drawText(L.statusRect, Qt::AlignRight | Qt::AlignVCenter, time);
         }
 
         painter->restore();
@@ -1489,16 +1496,13 @@ void MessageDelegate::paintBody(QPainter* painter, const QStyleOptionViewItem& o
     }
 
     if (L.isImage) {
-        drawBubble(painter, L, option);
-        if (!L.narrow) drawAvatar(painter, L, index);
-
-        int dlState = index.data(MsgFileDownloadStateRole).toInt();
-        QString filePath = index.data(MsgVoiceFileRole).toString();
+        drawBubble(painter, L, option); drawAuthor();
+        if (L.showAvatar) drawAvatar(painter, L, index);
 
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
         QPainterPath clip;
-        clip.addRoundedRect(L.imageThumbRect, kRadius, kRadius);
+        clip.addRoundedRect(L.imageThumbRect, 11, 11);
         painter->setClipPath(clip);
 
         const QImage image = index.data(MsgImagePreviewRole).value<QImage>();
@@ -1510,14 +1514,13 @@ void MessageDelegate::paintBody(QPainter* painter, const QStyleOptionViewItem& o
                           L.imageThumbRect.top() + (L.imageThumbRect.height() - fitted.height()) / 2);
             painter->drawImage(QRect(origin, fitted), image);
         } else {
-            painter->fillRect(L.imageThumbRect, QColor(30, 30, 35));
-            QFont iconFont = option.font;
-            iconFont.setPointSize(iconFont.pointSize() + 10);
-            painter->setFont(iconFont);
-            painter->setPen(QColor(150, 150, 150));
-            painter->drawText(L.imageThumbRect, Qt::AlignCenter, index.data(MsgImageErrorRole).toBool()
-                ? QCoreApplication::translate("ChatGui", "Failed to load photo") : QString::fromUtf8("\xF0\x9F\x93\xB7"));
+            drawPreviewBase(*painter, L.imageThumbRect, option.palette, false);
+            if (index.data(MsgImageErrorRole).toBool() && index.data(MsgFileDownloadStateRole).toInt() == 2) {
+                painter->setPen(option.palette.text().color());
+                painter->drawText(L.imageThumbRect, Qt::AlignCenter, QCoreApplication::translate("ChatGui", "Failed to load photo"));
+            }
         }
+        drawPreviewDownload(*painter, option, index, L.imageThumbRect, L.mediaControl, !image.isNull());
 
         /* бейдж: разрешение · размер */
         qint64 fsz = index.data(MsgFileSizeRole).toLongLong();
@@ -1526,7 +1529,8 @@ void MessageDelegate::paintBody(QPainter* painter, const QStyleOptionViewItem& o
         QString res = (iw > 0 && ih > 0) ? QString("%1×%2").arg(iw).arg(ih) : QString();
         QString sizeStr = formatFileSize(fsz);
         QString badge = res.isEmpty() ? sizeStr : res + " \xC2\xB7 " + sizeStr;
-        if (!badge.isEmpty()) {
+        const bool covered = index.data(MsgFileDownloadStateRole).toInt() != 2 && L.imageBadgeRect.intersects(L.mediaControl);
+        if (!badge.isEmpty() && !covered) {
             QFont durFont = option.font;
             durFont.setPointSize(durFont.pointSize() - 1);
             painter->setFont(durFont);
@@ -1538,87 +1542,36 @@ void MessageDelegate::paintBody(QPainter* painter, const QStyleOptionViewItem& o
         }
         painter->restore();
 
-        /* progress overlay (скачивание) */
-        if (dlState == 1) {
-            painter->setBrush(QColor(0, 0, 0, 140));
-            painter->drawRect(L.imageThumbRect);
-            QFont pfont = option.font;
-            pfont.setPointSize(pfont.pointSize() + 2);
-            painter->setFont(pfont);
-            painter->setPen(Qt::white);
-            painter->drawText(L.imageThumbRect, Qt::AlignCenter,
-                              QStringLiteral("%1%").arg((int)(L.progressFrac * 100)));
-        }
-
-        /* media bar (левая кромка) */
-        { QColor barC = L.mediaBarColor == 2 ? QColor(0x40, 0xC0, 0x40) : L.mediaBarColor == 1 ? QColor(0xF0, 0xC0, 0x40) : QColor(0x80, 0x80, 0x80);
-          painter->setPen(Qt::NoPen); painter->setBrush(barC); painter->drawRect(L.mediaBarRect); }
-        if (L.progressBarRect.isValid()) {
-            painter->setBrush(QColor(0x44, 0x44, 0x44));
-            painter->drawRoundedRect(L.progressBarRect, 2, 2);
-            int pw = (int)(L.progressBarRect.width() * L.progressFrac);
-            if (pw > 0) { painter->setBrush(QColor(0x33, 0x90, 0xEC)); painter->drawRoundedRect(QRect(L.progressBarRect.left(), L.progressBarRect.top(), pw, 3), 2, 2); }
-        }
-
         painter->restore();
         return;
     }
 
-        if (L.isFile) {
+    if (L.isFile) {
         drawBubble(painter, L, option);
-        if (!L.narrow) drawAvatar(painter, L, index);
+        if (L.showAvatar) drawAvatar(painter, L, index);
+        const int state = index.data(MsgFileDownloadStateRole).toInt();
+        if (state == 2) {
+            painter->setRenderHint(QPainter::Antialiasing);
+            QColor fill = option.palette.link().color(); fill.setAlpha(28);
+            painter->setPen(Qt::NoPen); painter->setBrush(fill); painter->drawEllipse(L.mediaControl);
+            ChatStyle::drawIcon(*painter, L.mediaControl.adjusted(8, 8, -8, -8), ChatStyle::Paperclip, option.palette.link().color());
+        } else drawDownload(*painter, option, index, L.mediaControl, false);
 
-        int dlState = index.data(MsgFileDownloadStateRole).toInt();
-
-        /* File icon based on download state: 0=not_started, 1=downloading, 2=downloaded */
-        QFont iconFont = option.font;
-        iconFont.setPointSize(iconFont.pointSize() + 6);
-        painter->setFont(iconFont);
+        QFont fileFont = option.font; fileFont.setWeight(QFont::DemiBold); painter->setFont(fileFont);
         painter->setPen(option.palette.text().color());
-        QRect iconRect(L.bubbleRect.left() + kPadH, L.bubbleRect.top() + kPadTop, 24, 24);
-        if (dlState == 2)
-            painter->drawText(iconRect, Qt::AlignCenter, QString::fromUtf8("\xE2\x9C\x85"));
-        else
-            painter->drawText(iconRect, Qt::AlignCenter, QString::fromUtf8("\xE2\xAC\x87\xEF\xB8\x8F"));
-
-        QFont fileFont = option.font;
-        fileFont.setBold(true);
-        painter->setFont(fileFont);
-        painter->setPen(option.palette.text().color());
-        QString displayName = index.data(MsgFileDisplayNameRole).toString();
-        painter->drawText(L.textRect, Qt::AlignLeft | Qt::AlignVCenter, displayName);
-
-        QFont sizeFont = option.font;
-        sizeFont.setPointSize(sizeFont.pointSize() - 2);
-        painter->setFont(sizeFont);
+        const auto name = index.data(MsgFileDisplayNameRole).toString();
+        painter->drawText(L.textRect, Qt::AlignLeft | Qt::AlignVCenter, painter->fontMetrics().elidedText(name, Qt::ElideMiddle, L.textRect.width()));
+        QFont small = option.font; small.setPixelSize(12); painter->setFont(small);
         painter->setPen(guiSecondaryText(option.palette));
-        qint64 fsz = index.data(MsgFileSizeRole).toLongLong();
-        QString sizeStr = formatFileSize(fsz);
-        QString stateStr = (dlState == 2) ? QString::fromUtf8("\xE2\x9C\x85") : (dlState == 1) ? QCoreApplication::translate("ChatGui",
-            "Downloading...") : QCoreApplication::translate("ChatGui",
-            "Download");
-        QString deliveryState = index.data(MsgDeliveryStateRole).toString();
-        if (!deliveryState.isEmpty()) stateStr = deliveryState;
-        QString info = sizeStr + " \xC2\xB7 " + stateStr;
-        int nameH = QFontMetrics(fileFont).height();
-        QRect sizeRect(L.textRect.left(), L.textRect.top() + nameH, L.textRect.width(), QFontMetrics(sizeFont).height());
-        painter->drawText(sizeRect, Qt::AlignLeft | Qt::AlignVCenter, info);
-
-        /* media bar (left edge, 3px) */
-        { QColor barC = L.mediaBarColor == 2 ? QColor(0x40, 0xC0, 0x40) : L.mediaBarColor == 1 ? QColor(0xF0, 0xC0, 0x40) : QColor(0x80, 0x80, 0x80);
-          painter->setPen(Qt::NoPen); painter->setBrush(barC); painter->drawRect(L.mediaBarRect); }
-        /* progress bar (bottom edge, 3px) */
-        if (L.progressBarRect.isValid()) {
-            painter->setBrush(QColor(0x44, 0x44, 0x44));
-            painter->drawRoundedRect(L.progressBarRect, 2, 2);
-            int pw = (int)(L.progressBarRect.width() * L.progressFrac);
-            if (pw > 0) { painter->setBrush(QColor(0x33, 0x90, 0xEC)); painter->drawRoundedRect(QRect(L.progressBarRect.left(), L.progressBarRect.top(), pw, 3), 2, 2); }
-        }
-
+        const auto size = formatFileSize(index.data(MsgFileSizeRole).toLongLong());
+        QString status = index.data(MsgDeliveryStateRole).toString();
+        if (status.isEmpty() && state == 0) status = QCoreApplication::translate("ChatGui", "Download");
+        if (state == 1 && (status.isEmpty() || index.data(MsgMediaBlocksDoneRole).isValid()))
+            status = QCoreApplication::translate("ChatGui", "Downloading…");
+        const QString info = size.isEmpty() || status.isEmpty() ? size + status : size + QStringLiteral(" · ") + status;
+        painter->drawText(L.statusRect, Qt::AlignLeft | Qt::AlignVCenter, painter->fontMetrics().elidedText(info, Qt::ElideRight, L.statusRect.width()));
         painter->restore();
         return;
-
-
     }
 
     auto *cv = qobject_cast<const ChatView *>(option.widget);
@@ -1644,18 +1597,10 @@ void MessageDelegate::paintBody(QPainter* painter, const QStyleOptionViewItem& o
         painter->restore();
     }
 
-    if (!L.narrow)
+    if (L.showAvatar)
         drawAvatar(painter, L, index);
 
-    if (!L.isOutgoing) {
-        QFont authorFont = option.font;
-        authorFont.setBold(true);
-        painter->setFont(authorFont);
-        painter->setPen(option.palette.link().color());
-        painter->drawText(L.authorRect, Qt::AlignLeft | Qt::AlignVCenter,
-                          index.data(MsgAuthorRole).toString());
-    }
-
+    drawAuthor();
     painter->setPen(option.palette.text().color());
     QFont textFont = option.font;
     textFont.setPointSize(textFont.pointSize());
@@ -1769,35 +1714,20 @@ void MessageDelegate::drawBubble(QPainter *p, const Layout &L, const QStyleOptio
     const bool dark = opt.palette.window().color().lightness() < 128;
     QRectF b = L.bubbleRect;
     if (!dark) b.adjust(0.5, 0.5, -0.5, -0.5); // Контур 1px внутри bubbleRect, прямые участки совпадают с сеткой пикселей.
-    qreal r = kRadius;
-    qreal t = kTail;
+    // Угол со стороны автора чуть острее остальных, как в макете.
+    const qreal radius = qMin<qreal>(kRadius, qMin(b.width(), b.height()) / 2);
+    const qreal left = L.isOutgoing ? radius : qMin<qreal>(radius, 5);
+    const qreal right = L.isOutgoing ? qMin<qreal>(radius, 5) : radius;
+    QPainterPath combined;
+    combined.moveTo(b.left() + radius, b.top());
+    combined.lineTo(b.right() - radius, b.top()); combined.quadTo(b.topRight(), b.topRight() + QPointF(0, radius));
+    combined.lineTo(b.right(), b.bottom() - right); combined.quadTo(b.bottomRight(), b.bottomRight() - QPointF(right, 0));
+    combined.lineTo(b.left() + left, b.bottom()); combined.quadTo(b.bottomLeft(), b.bottomLeft() - QPointF(0, left));
+    combined.lineTo(b.left(), b.top() + radius); combined.quadTo(b.topLeft(), b.topLeft() + QPointF(radius, 0));
+    combined.closeSubpath();
 
-    QPainterPath body;
-    body.addRoundedRect(b, r, r);
-
-    QPainterPath tail;
-    if (!L.isOutgoing) {
-        qreal tx = b.left();
-        qreal ty = b.bottom();
-        tail.moveTo(tx, ty - r);
-        tail.lineTo(tx - t, ty - t / 2.0);
-        tail.lineTo(tx + r, ty);
-    } else {
-        qreal tx = b.right();
-        qreal ty = b.bottom();
-        tail.moveTo(tx, ty - r);
-        tail.lineTo(tx + t, ty - t / 2.0);
-        tail.lineTo(tx - r, ty);
-    }
-    tail.closeSubpath();
-
-    QPainterPath combined = body.united(tail);
-
-    QColor bubbleFill = opt.palette.base().color();
-    if (dark) {
-        const QColor incoming(24, 37, 51);
-        bubbleFill = L.isOutgoing ? incoming.lighter(120) : incoming;
-    }
+    const QColor bubbleFill = L.isOutgoing ? opt.palette.midlight().color()
+        : (dark ? opt.palette.alternateBase().color() : opt.palette.window().color());
     p->setPen(dark ? QPen(Qt::NoPen) : QPen(opt.palette.mid().color(), 1));
     p->setBrush(bubbleFill);
     p->drawPath(combined);

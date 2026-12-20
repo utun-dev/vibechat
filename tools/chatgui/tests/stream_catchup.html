@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VibeChat · Догон видео и звука</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--base:#0b111a;--panel:#111b27;--line:#253446;--light:#eff5ff;--muted:#a6b8ce;--teal:#48e0c3;--orange:#ffc477}
+body{margin:0;background:var(--base);color:var(--light);font:14px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1550px,97%);margin:24px auto 60px}
+header,.bar,.nav,.metrics,.wrap,.key,.tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}
+header{margin-bottom:20px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(23px,2.1vw,34px);letter-spacing:-.7px;font-weight:650}
+h2{font-size:17px;font-weight:620}
+.brand{font-size:12px;font-weight:700;letter-spacing:1.9px;color:var(--teal);display:flex;gap:10px;align-items:center}
+p,.hint,small{color:var(--muted)}
+small,.hint{font-size:12px}
+button,select{background:#152132;border:1px solid #2a3c53;border-radius:8px;color:#c9d8eb;cursor:pointer;font:inherit;padding:7px 12px}
+button:hover,select:hover{border-color:var(--teal);color:white}
+button.active{background:#223e40;border-color:#50cbb4;color:#94ffe6}
+select{min-width:212px;color:white}
+.nav{gap:7px}
+.tools{gap:6px}
+.tools button{padding:5px 10px}
+.metrics{display:grid;grid-template-columns:repeat(5,1fr);margin:16px 0 12px}
+.metric{padding:12px 16px}
+.metric b{display:block;font-size:23px;font-weight:580;letter-spacing:-.4px}
+.metric span{font-size:12px;color:var(--muted)}
+section,.metric,details{border-radius:13px;border:1px solid var(--line);background:var(--panel);overflow:hidden}
+section{margin-bottom:16px}
+.bar{padding:12px 16px}
+#overview{position:relative;margin:0 12px 12px;background:#0b141f;overflow:hidden;border-radius:5px}
+canvas{display:block;width:100%;touch-action:none;cursor:crosshair}
+#mini{cursor:pointer;height:44px}
+#chart{position:relative}
+#cursor,#selection{position:absolute;pointer-events:none;top:0;bottom:0;display:none}
+#cursor{width:1px;background:#dfedf7b8}
+#selection{background:#7dbeff26;border-left:1px solid #7dbeff;border-right:1px solid #7dbeff}
+#tip{position:fixed;z-index:3;display:none;pointer-events:none;width:285px;border:1px solid #415771;border-radius:10px;
+ background:#0a1320f7;box-shadow:0 12px 28px #02071088;padding:12px;font-size:12px}
+#tip div{display:flex;justify-content:space-between;gap:12px}
+#tip strong{font-size:15px}
+#tip b{font-weight:550}
+#tip span{color:var(--muted)}
+hr{border:0;border-bottom:1px solid var(--line);margin:7px 0}
+.key{padding:10px 16px;font-size:12px;gap:9px 16px;border-top:1px solid var(--line);color:#c3d1df}
+i{display:inline-block;width:10px;height:10px;margin-right:6px;border-radius:3px}
+#gapPlot{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,395px),1fr));gap:22px;padding:0 16px}
+#gapPlot article{min-width:0}
+#gapPlot b{font-size:16px}
+#gapPlot small{display:block;margin-bottom:6px}
+#gapSlider{flex:1;min-width:130px;accent-color:var(--teal);cursor:pointer}
+#snap{width:7em;font-weight:600;text-align:right}
+#gapPlot canvas{background:#0b141f;border-radius:6px}
+#gapPanel .key{justify-content:space-between}
+#alert{color:#ffc49e;padding:4px 0 12px}
+#alert:empty{display:none}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:13px}
+th,td{text-align:right;font-weight:430;padding:9px 14px;border-top:1px solid var(--line)}
+th{color:var(--muted);font-size:12px;background:#0d1621}
+td:first-child,th:first-child{text-align:left}
+tbody tr{cursor:pointer}
+tbody tr:hover{background:#1d3043}
+td:first-child{color:#a7e8ff}
+.scroll{overflow:auto;max-height:430px}
+details{margin-top:16px;padding:14px 18px}
+summary{cursor:pointer;font-weight:620}
+details p{margin:12px 0 4px;max-width:1100px}
+details b{color:#e0e9fa}
+@media(max-width:850px){.metrics{grid-template-columns:repeat(2,1fr);gap:6px}.metric:last-child{grid-column:span 2}
+.metric{padding:8px 12px}.metric b{font-size:19px}main{width:98%}.bar{padding:10px}button{padding:6px 9px}}
+</style>
+<main>
+<header>
+ <div>
+  <div class="brand"><svg viewBox="0 0 33 20" width="31" height="19"><path d="M1 10h5l3-6 4 12 4-15 5 18 4-12 2 3h4" fill="none" stroke="currentColor" stroke-width="2.1"/></svg> VIBECHAT &nbsp; / &nbsp; LOW LATENCY</div>
+  <h1>Догон видео и звука</h1>
+  <p>H.264 · 640 × 360 · 30 кадр/с &nbsp; / &nbsp; LC3plus · 48 кГц · стерео · 1,25 мс &nbsp; / &nbsp; ETCP по UDP</p>
+ </div>
+ <label><small>Сетевой прогон &nbsp;</small><select id="runs" aria-label="Сетевой прогон"></select></label>
+</header>
+<nav class="nav" id="nav"></nav>
+<div class="metrics" id="metrics"></div>
+<div id="alert"></div>
+<section id="gapPanel" hidden>
+ <div class="bar"><h2>Суммарное время разрывов</h2>
+  <select id="weight" aria-label="Вес разрывов"><option value="0">С учётом давности · полувес за 4 с</option>
+  <option value="1">Без затухания · с начала наблюдения</option></select></div>
+ <div id="gapPlot">
+  <article><b id="aChoice"></b><small id="aValue"></small><canvas id="aGap" aria-label="Время недобора звука при разном запасе"></canvas></article>
+  <article><b id="vChoice"></b><small id="vValue"></small><canvas id="vGap" aria-label="Время недобора видео при разном запасе"></canvas></article>
+ </div>
+ <div class="bar"><label for="gapSlider">Момент прогона</label><input type="range" min="0" step="1" id="gapSlider"><output id="snap"></output>
+ <button id="gapPeak">Пик разрывов</button></div>
+ <div class="key"><span>По горизонтали — дополнительный запас в мс. По вертикали — сколько мс нехватки осталось бы.</span>
+ <span>Яркий столбик показывает выбор плеера. Наведите на любой столбик для сравнения.</span></div>
+</section>
+<section>
+ <div class="bar"><div class="wrap"><h2 id="period"></h2><span class="hint">Выделите интервал мышью. Двойной щелчок вернёт весь прогон.</span></div>
+ <div class="tools"><button id="back" title="Сдвинуть влево">←</button><button id="minus" title="Отдалить">−</button>
+ <button id="plus" title="Приблизить">+</button><button id="next" title="Сдвинуть вправо">→</button><button id="reset">Весь прогон</button></div></div>
+ <div id="overview"><canvas id="mini" aria-label="Обзор задержки и выбранный участок"></canvas></div>
+ <div id="chart"><canvas id="plot" aria-label="Синхронные графики канала, буфера, времени, скорости и режимов"></canvas>
+ <div id="cursor"></div><div id="selection"></div></div>
+ <div class="key" id="key"></div>
+</section>
+<section>
+ <div class="bar"><h2>Сценарии</h2><span class="hint">Нажмите строку, чтобы открыть участок. Возраст по PTS указан как медиана.</span></div>
+ <div class="scroll"><table><thead><tr><th>Сценарий</th><th>Кадры</th><th>p99 стенда, мс</th><th>Видео, мс</th><th>Звук, мс</th><th>Без сдвига, шт.</th>
+ <th>Сдвиг видео, мс</th><th>Недобор, мс</th><th>Догон звука, мс</th><th>SoundTouch, с</th><th>Медленно, с</th></tr></thead><tbody id="summary"></tbody></table></div>
+</section>
+<section>
+ <div class="bar"><h2>События в выбранном интервале</h2><span class="hint">Отклик за 1 с от начала события. Нажмите строку для увеличения.</span></div>
+ <div class="scroll"><table><thead><tr><th>Воздействие</th><th>Время, с</th><th>Пауза, мс</th><th>Мин. PCM, мс</th>
+ <th>Без кадра, мс</th><th>Сдвиг, мс</th><th>Недобор, мс</th><th>Копия, мс</th><th>PaulStretch, мс</th><th>Тишина, мс</th><th>Догон звука, мс</th></tr></thead><tbody id="events"></tbody></table></div>
+</section>
+<details open><summary>Как читать измерения</summary>
+<p id="setup"></p>
+<p><b>Канал.</b> Два процесса VibeChat на одном Linux в изолированных сетях. Проход байтов измерен между двумя TUN на общих монотонных часах.
+Эмулятор удерживает очередь в направлении от источника, сохраняет порядок и после паузы выпускает всё, чему подошёл срок.
+Обратный путь без добавленной задержки. Указаны максимум и минимум времени пакетов по окнам 10 мс. В таблице p99 стенда показывает опоздание доставки относительно срока с учётом FIFO и заданных пауз. Подтверждённая скорость ETCP усреднена ядром за секунду, включая служебный обмен.</p>
+<p><b>Время.</b> Источник задаёт PTS с реальным темпом подачи кадров и сэмплов. Возраст видео измерен при выборе кадра в Qt, возраст звука — по позиции воспроизведения в микшере.
+Выход Qt offscreen и miniaudio Null. Нет поправки на монитор, ЦАП, динамик или микрофон. Длинные разрывы наблюдений оставлены пустыми. Красный фон отмечает интервалы дольше 250 мс без показа.</p>
+<p><b>Запас.</b> Для каждого трека берётся край индекса за вычетом позиции его часов. PCM измерен до чтения кванта.
+Допустимый догон звука учитывает минимум PCM за последние 2 с. Защищённый запас определяется режимом выхода. Настраиваемый дополнительный запас обоих треков равен нулю.</p>
+<p><b>Гистограмма.</b> Когда доступный край потока продвинулся, плеер оценивает нехватку материала относительно обычного графика.
+Каждый эпизод глубиной D даёт столбику R величину max(0, D − R). При росте провала добавляется только разница.
+Оценка по входящим данным и фактический недобор PCM могут расходиться из-за уже накопленного запаса, очереди устройства и декодирования.
+Яркий столбик показывает действительную защиту при догоне. Переключатель меняет только вид отчёта. Если срезы недоступны, график скрыт.</p>
+<p><b>Видео.</b> Круиз удерживает 1× при малом избытке после просадки. Маркеры «без сдвига» означают, что кадр опоздал, а плеер сохранил расписание.
+Сдвиг вправо откладывает показ по среднему четырёх кадров или по отдельному опозданию свыше 15 мс. Время физического ожидания и перенос расписания могут различаться.</p>
+<p><b>Звук.</b> Пунктир показывает запрос регулятора. Факт — отношение потреблённых сэмплов к выданным с учётом выигрыша в текущем кванте.
+Медленный догон делится по объёму PCM перед чтением. При менее чем 65 мс его недостаточно для новой задачи SoundTouch. При большем объёме задача может ещё готовиться.
+Круиз звука отмечен при избытке над целью и нулевом разрешённом выигрыше по истории. Лента выделяет недобор в первую очередь, затем SoundTouch и ресемплер. Таблицы учитывают все части смешанного кванта.</p>
+<p><b>Недобор.</b> Зеркальная копия, PaulStretch и затухание до тишины маскируют отсутствие PCM. Их длительность не входит в выигрыш от ускорения.
+Суммы рассчитаны в пределах интервала наблюдений. Пропуски между сеансами не считаются временем подмены. Остановка подачи в PCM не останавливает микшер.</p>
+</details>
+</main><div id="tip"></div>
+<script>
+"use strict";
+const runs=/*DATA*/;
+const $=id=>document.getElementById(id);
+const fmt=(x,n=1)=>x==null?"—":x.toLocaleString("ru-RU",{minimumFractionDigits:n,maximumFractionDigits:n});
+const sec=(x,n=2)=>fmt(x/1000,n)+" с";
+const ms=x=>x==null?"—":fmt(x)+" мс";
+const A="#48e0c3",V="#ffc477",P="#ad9aff",B="#6fb1ff",R="#ff827f",G="#a1b5ce",W="#e2efff";
+const colors=["#384b62","#2b9596","#78aaee","#a195ed","#d893ff","#f58b67","#f6ca7d"];
+const vm=["Цель","Круиз","Разгон 1,2×","Разгон","Предел 1,6×","Ждёт индекс","Ждёт декодер"];
+const am=["Копирование","Круиз","Медленно · мало PCM","Медленно · окно есть","SoundTouch","Недобор","Пополнение"];
+const names={net:"Пауза TX",pcm:"Подача PCM",video:"Декодер",step:"80 → 30 мс"};
+const dot=(c,s)=>'<span><i style="background:'+c+'"></i>'+s+'</span>';
+let D,lo,hi,left,right,width,scale,down=null,visible,compact;
+const x=t=>left+(t-lo)*scale;
+const ts=p=>Math.max(lo,Math.min(hi,lo+(p-left)/scale));
+const sub=(data,a=lo,b=hi)=>data.filter(r=>r[0]>=a&&r[0]<b);
+const sum=(data,i)=>data.length?data.reduce((s,r)=>s+r[i],0):null;
+const peak=(data,i)=>data.reduce((v,r)=>Math.max(v,r[i]||0),0);
+function nearest(data,t,limit=60){
+ let a=0,b=data.length;
+ while(a<b){const m=(a+b)>>1;if(data[m][0]<t)a=m+1;else b=m}
+ const earlier=a===data.length||(a>0&&t-data[a-1][0]<data[a][0]-t);
+ const r=data[earlier?a-1:a];
+ return r&&Math.abs(t-r[0])<=limit?r:null;
+}
+function row(values,fn,table){
+ const tr=$(table).insertRow();tr.onclick=fn;
+ for(const v of values)tr.insertCell().textContent=v??"—";
+}
+function change(index){
+ D=runs[index];
+ $("weight").disabled=!D.hist.length||D.hist[0].length<7;
+ if($("weight").disabled)$("weight").value="0";
+ $("nav").replaceChildren();
+ for(const [i,s] of [{title:"Обзор",start:0,end:D.duration},...D.scenes].entries()){
+  const b=document.createElement("button");b.textContent=(i?"0"+i+"  ":"")+s.title;
+  b.onclick=()=>zoom(s.start,s.end);$("nav").append(b);
+ }
+ $("setup").textContent="Прогон "+sec(D.duration,0)+". "+(D.backlog?"Канал 30 мс. Через 2 с подача PCM останавливается на 1 с.":
+ D.reserve?"Постоянные 30 мс, восемь пауз TX по 50 мс и ровный участок.":D.baseline?"Постоянные 30 мс без искусственных пауз.":D.stepOnly?"Независимое соединение с начальной задержкой 80 мс.":
+ "В начале задержка 30 ± 10 мс. "+({packet:"Розыгрыш для каждого пакета до FIFO. Очередь может увеличить фактическую задержку.",abrupt:"Новая случайная задержка раз в 40 мс.",smooth:"Линейный переход между случайными точками через 150 мс."})[D.mode])+" Seed "+D.seed+".";
+ $("summary").replaceChildren();
+ for(const s of D.summary)row([s.scene,s.video,fmt(s.emulator_p99_ms,3),fmt(s.video_age_ms),fmt(s.audio_age_ms),s.video?s.ignored:null,fmt(s.video_shift_ms),
+  fmt(s.missing_ms),fmt(s.gain_ms),s.quanta?fmt(s.soundtouch_ms/1000,2):null,s.quanta?fmt(s.resample_ms/1000,2):null],
+  ()=>zoom(s.start_ms,s.end_ms),"summary");
+ zoom(0,D.duration);
+}
+function gaps(cursor=-1){
+ if($("gapPanel").hidden)return;
+ const row=D.hist[+$("gapSlider").value], [time,a,v]=row;
+ const offset=$("weight").value==="1"?5:3;
+ const sound=row[offset],picture=row[offset+1];
+ $("snap").textContent=sec(time,3);
+ for(const [id,title,tone,hold,data] of [["a","Звук",A,a,sound],["v","Видео",V,v,picture]]){
+  const canvas=$(id+"Gap"),c=context(canvas,154),w=canvas.clientWidth;
+  const dx=(w-56)/data.length,top=Math.max(1,Math.ceil(data[0]/4)*4),i=cursor<0?hold:cursor;
+  $(id+"Choice").textContent=title+"  ·  защита "+fmt(hold,0)+" мс";
+  $(id+"Choice").style.color=tone;
+  $(id+"Value").textContent="Без добавки "+ms(data[0])+"   →   при +"+fmt(i,0)+" мс осталось бы "+ms(data[i]);
+  c.font="11px system-ui";c.textAlign="right";
+  for(let n=0;n<=4;n++){
+   c.fillStyle="#223549";c.fillRect(46,125-n*27,w-53,1);
+   c.fillStyle=G;c.fillText(fmt(top*n/4,top<4?2:0),40,129-n*27);
+  }
+  c.textAlign="center";
+  for(let j=0;j<data.length;j++){
+   const x=46+j*dx,h=108*data[j]/top;
+   c.fillStyle=j===hold?tone:j===cursor?W:tone+"69";
+   c.fillRect(x+1,125-h,dx-2,h);
+   if(j===hold){c.fillStyle=tone;c.fillRect(x+1,126,dx-2,3)}
+   if(j%5===0){c.fillStyle=G;c.fillText(j,x+dx/2,143)}
+  }
+  canvas.onpointermove=e=>gaps(Math.max(0,Math.min(data.length-1,Math.floor((e.offsetX-46)/dx))));
+  canvas.onpointerleave=()=>gaps();
+ }
+}
+$("weight").onchange=$("gapSlider").oninput=()=>gaps();
+$("gapPeak").onclick=()=>{
+ const slider=$("gapSlider");
+ let idx=+slider.min,peak=-1;
+ for(let i=idx;i<=+slider.max;i++){
+  const offset=$("weight").value==="1"?5:3;
+  const deficit=D.hist[i][offset][0]+D.hist[i][offset+1][0];
+  if(deficit>peak){idx=i;peak=deficit}
+ }
+ slider.value=idx;gaps();
+};
+function zoom(a,b){
+ const span=Math.min(D.duration,Math.max(150,b-a));
+ lo=Math.max(0,Math.min(a,D.duration-span));hi=lo+span;
+ visible={};for(const k of ["a","v","f","net","tx","rx"])visible[k]=sub(D[k]);
+ const {a:sound,f,net}=visible;
+ const cards=[["Показано кадров",fmt(f.length,0),V],["Макс. задержка TX",net.length?ms(peak(net,1)):"—",B],
+  ["Сдвиг видео",ms(sum(f,3)),V],["Недобор PCM",ms(sum(sound,9)),R],["Выигрыш звука",ms(sum(sound,10)),A]];
+ $("metrics").innerHTML=cards.map(([label,value,c])=>'<div class="metric"><span>'+label+'</span><b style="color:'+c+'">'+value+'</b></div>').join("");
+ $("period").textContent=sec(lo)+" — "+sec(hi);
+ $("alert").textContent=D.gaps.filter(([l,r])=>l<hi&&r>lo).map(([l,r])=>"Без показа "+sec(r-l)+" ("+sec(l)+" – "+sec(r)+")").join("  ·  ");
+ [...$("nav").children].forEach((b,i)=>b.classList.toggle("active",i?lo===D.scenes[i-1].start&&hi===D.scenes[i-1].end:lo===0&&hi===D.duration));
+ $("events").replaceChildren();
+ for(const [t,e,k] of D.events.filter(r=>r[0]>=lo&&r[0]<hi)){
+  const a=sub(D.a,t,t+1000),v=sub(D.f,t,t+1000),times=[t,...v.map(r=>r[0]),Math.min(D.duration,t+1000)];
+  row([names[k],fmt(t/1000,3),e===t?null:fmt(e-t),a.length?fmt(Math.min(...a.map(r=>r[2]))):null,
+   fmt(Math.max(...times.slice(1).map((u,i)=>u-times[i]))),fmt(sum(v,3)),...[9,12,13,14,10].map(i=>fmt(sum(a,i)))],
+   ()=>zoom(t-400,t+1700),"events");
+ }
+ if(!$("events").children.length)row(["Нет событий"],null,"events");
+ const first=D.hist.findIndex(r=>r[0]>=lo && r[0]<hi);
+ $("gapPanel").hidden=first<0;
+ if(first>=0){
+  const last=D.hist.findIndex(r=>r[0]>=hi);
+  $("gapSlider").min=first;$("gapSlider").max=(last<0?D.hist.length:last)-1;
+  $("gapPeak").onclick();
+ }
+ hide();draw();
+}
+function context(canvas,h){
+ const dpr=window.devicePixelRatio||1;
+ canvas.style.height=h+"px";canvas.width=canvas.clientWidth*dpr;canvas.height=h*dpr;
+ const c=canvas.getContext("2d");c.scale(dpr,dpr);return c;
+}
+function overview(){
+ const c=context($("mini"),44), w=$("mini").clientWidth, k=w/D.duration;
+ c.fillStyle="#4098c0";for(const r of D.net)c.fillRect(r[0]*k,43,1,-Math.min(40,r[1]*.32));
+ c.fillStyle="#f6787650";for(const [l,r] of D.gaps)c.fillRect(l*k,0,(r-l)*k,44);
+ c.fillStyle="#64d8cb21";c.fillRect(lo*k,0,(hi-lo)*k,44);
+ c.fillStyle="#0309129c";c.fillRect(0,0,lo*k,44);c.fillRect(hi*k,0,w-hi*k,44);
+ c.strokeStyle=A;c.strokeRect(lo*k+.5,.5,(hi-lo)*k-1,43);
+}
+function draw(){
+ gaps();overview();
+ const c=context($("plot"),908);
+ width=$("plot").clientWidth;compact=width<780;left=compact?62:212;right=width-18;scale=(right-left)/(hi-lo);
+ const {a,v,f,net,tx}=visible;
+ const ticks=Math.max(2,Math.floor((right-left)/110));
+ const text=(s,px,py,color=G,size=12,weight=450,align="left")=>{
+  c.fillStyle=color;c.font=weight+" "+size+"px system-ui";c.textAlign=align;c.fillText(s,px,py);
+ };
+ const line=(x1,y1,x2,y2,col,lw=1)=>{
+  c.beginPath();c.moveTo(x1,y1);c.lineTo(x2,y2);c.strokeStyle=col;c.lineWidth=lw;c.stroke();
+ };
+ for(const [l,r] of D.gaps)if(r>lo&&l<hi){
+  c.fillStyle="#ed856317";c.fillRect(x(Math.max(lo,l)),32,(Math.min(hi,r)-Math.max(lo,l))*scale,846);
+ }
+ for(let i=0;i<=ticks;i++){
+  const t=lo+(hi-lo)*i/ticks,p=x(t);
+  line(p,28,p,877,"#263343");
+  for(const y of [18,899])text(sec(t,hi-lo<3000?3:hi-lo<30000?2:1),p,y,G,11,460,i===ticks?"right":i?"center":"left");
+ }
+ if(!compact)text("Воздействие",16,46,W,13,600);
+ let px=-100;
+ for(const [l,r,k,n] of D.events)if(r>=lo&&l<hi){
+  const p=x(Math.max(lo,l)),col=k==="step"?B:k==="net"?R:k==="pcm"?A:V;
+  c.fillStyle=col+"28";c.fillRect(p,36,Math.max(1.2,(r-l)*scale),841);
+  c.fillStyle=col;c.fillRect(p-1,p>px?31:47,2,p>px?18:4);
+  const label=k==="step"?"80→30":n+" мс";
+  const labelWidth=label.length*6+5;
+  if(p>px&&p+labelWidth<right){
+   c.fillStyle="#111b27";c.fillRect(p+2,32,labelWidth,15);
+   text(label,p+4,44,col,10,600);px=p+labelWidth;
+  }
+ }
+ // Сохраняем видимость обычного запаса и хвостов в несколько секунд. Излом отмечен пунктиром.
+ function graph(y,h,title,legends,max,unit="мс",base=0){
+  if(compact){
+   text(title,left,y+12,W,11,600);
+   let pos=right;
+   for(const [label,col] of legends.slice().reverse()){
+    if(pos-left>title.length*7+label.length*6)text(label,pos,y+12,col,10,480,"right");
+    pos-=label.length*6+10;
+   }
+   y+=18;h-=18;
+  }else{
+   text(title,16,y+18,W,13,600);
+   legends.forEach(([label,col],i)=>{
+    c.fillStyle=col;c.fillRect(16,y+31+i*16,10,3);text(label,33,y+36+i*16,col,11);
+   });
+  }
+  const tall=unit==="мс"&&max>400;
+  const fraction=value=>!tall?(value-base)/(max-base):value<=200?value/300:2/3+(value-200)/(3*(max-200));
+  const pos=value=>y+h-Math.max(0,Math.min(1,fraction(value)))*(h-6);
+  for(const value of tall?[0,100,200,max]:[base,(max+base)/2,max]){
+   const yy=pos(value);
+   if(tall&&value===200)c.setLineDash([3,3]);
+   line(left,yy,right,yy,tall&&value===200?"#7c92aa":"#2b394b");
+   c.setLineDash([]);
+   const label=unit==="×"?fmt(value/1000,max>1100?2:3)+unit:fmt(value,value%1?1:0)+(value===max?" "+unit:"");
+   text(label,left-8,yy+4,G,10,440,"right");
+  }
+  return (data,idx,col,kind="line",gap=40,thickness=1.35)=>{
+   c.save();c.beginPath();c.rect(left,y-2,right-left,h+4);c.clip();
+   c.strokeStyle=col;c.fillStyle=col;c.lineWidth=thickness;
+   if(kind==="dash")c.setLineDash([5,4]);
+   c.beginPath();
+   let last=-Infinity;
+
+   for(const r of data){
+    const t=r[0],value=typeof idx==="function"?idx(r):r[idx];
+    if(value==null){last=-Infinity;continue}
+    const p=x(t),q=pos(value);
+    if(kind==="bar"||kind==="point"){
+     if(value<=base)continue;
+     if(kind==="bar")c.fillRect(p-1,q,Math.min(5,Math.max(1.5,scale*4)),Math.max(2,pos(base)-q));
+     else{c.moveTo(p+2.6,q);c.arc(p,q,2.6,0,Math.PI*2)}
+    }else{
+     if(t-last>gap)c.moveTo(p,q);else c.lineTo(p,q);
+     last=t;
+    }
+   }
+   if(kind==="point")c.fill();else c.stroke();
+   c.restore();
+  };
+ }
+ const top=(n,step=25)=>Math.max(step,Math.ceil(n/step)*step);
+ let g=graph(54,85,"Канал TX",[["Пик за 10 мс",B],["Минимум","#5b7ba2"]],top(peak(net,1)));
+ g(net,5,"#5b7ba2");g(net,1,B);
+ g=graph(153,81,"Доставка ETCP",[["Подтверждено",P]],top(peak(tx,8)*8e-6,2),"Мбит/с");
+ g(tx,r=>r[8]*8e-6,P,"line",320,1.7);
+ const limit=value=>value>400?top(value,500):top(value);
+ g=graph(248,119,"Запас",[["Индекс видео",V],["Индекс звука",A],["Готовый PCM",B],["Цель звука",G],["Можно снять",P]],
+  limit(Math.max(peak(a,1),peak(a,2),peak(a,3),peak(v,1),10)));
+ g(a,1,A);g(v,1,V);g(a,2,B);g(a,4,P);g(a,3,G,"dash");
+ g=graph(381,99,"Возраст PTS",[["Кадр в Qt",V],["Позиция звука",A]],limit(Math.max(peak(a,5),peak(f,1))));
+ g(f,1,V,"line",150);g(f,1,V,"point");g(a,5,A);
+ g=graph(494,95,"Темп",[["Часы видео",V],["Запрос звука",P],["Факт звука",A]],Math.max(1600,top(peak(a,7),100)),"×",1000);
+ g(v,4,V);g(a,6,P,"dash");g(a,7,A,"line",30,1.7);
+ g=graph(603,65,"Медленный догон",[["Ресемплер",B]],1024,"×",1000);
+ g(a,r=>r[16]&&!r[15]?r[7]:null,B,"line",20,1.6);g(a,r=>r[16]&&!r[15]?r[7]:null,B,"point");
+ g=graph(682,94,"Коррекции",[["Сдвиг видео",V],["Без сдвига",B],["Недобор PCM",R],["Выигрыш звука",A]],
+  top(Math.max(peak(f,3),peak(a,9),peak(a,10),15),10));
+ g(f,3,V,"bar");g(f,r=>!r[3]&&r[2]>0?r[2]:null,B,"point");g(a,9,R,"bar");g(a,10,A,"bar");
+ function band(data,key,y,label){
+  text(label,compact?left-8:16,y+18,W,compact?10:13,600,compact?"right":"left");
+  c.fillStyle="#080f18";c.fillRect(left,y,right-left,28);
+  data.forEach((r,i)=>{
+   c.fillStyle=colors[r[key]];
+   const delta=Math.min((data[i+1]?.[0]??hi)-r[0],30);
+   c.fillRect(x(r[0]),y,Math.max(.7,delta*scale),28);
+  });
+ }
+ band(v,5,795,"Видео");band(a,8,833,"Звук");
+}
+function hide(){
+ for(const id of ["tip","cursor","selection"])$(id).style.display="none";
+}
+function inspect(p,ev){
+ const t=ts(p),a=nearest(D.a,t,22),v=nearest(D.v,t,18),n=nearest(D.net,t,20),f=nearest(D.f,t,22),tx=nearest(D.tx,t,160);
+ if(!$("gapPanel").hidden){
+  const snapshot=nearest(D.hist,t,60);
+  if(snapshot){$("gapSlider").value=D.hist.indexOf(snapshot);gaps()}
+ }
+ const tip=$("tip");
+ $("cursor").style.cssText="display:block;left:"+p+"px";
+ const entry=(k,s,c=W)=>'<div><span>'+k+'</span><b style="color:'+c+'">'+s+'</b></div>';
+ const rate=r=>r==null?"—":fmt(r/1000,3)+"×";
+ let str="<strong>"+sec(t,3)+"</strong><hr>";
+ const e=D.events.find(r=>r[0]<=t&&t<=Math.max(r[1],r[0]+15));
+ if(e)str+=entry(names[e[2]],e[2]==="step"?"ступень":ms(e[1]-e[0]),R);
+ if(n)str+=entry("TX · мин / макс",fmt(n[5])+" / "+ms(n[1]),B)+entry("Очередь эмулятора",n[2]+" пак.");
+ if(tx)str+=entry("ACK за секунду",fmt(tx[8]*8e-6,2)+" Мбит/с",P)+
+  entry("Очередь / в полёте",fmt(tx[4]/1024,1)+" / "+fmt(tx[5]/1024,1)+" КиБ")+entry("Повторы ETCP",tx[6]);
+ str+="<hr>"+entry("Видео",v?vm[v[5]]:"Нет отсчёта",V);
+ if(v)str+=entry("Запас / темп",ms(v[1])+" / "+rate(v[4]))+entry("Готовых кадров",v[3]);
+ if(f)str+=entry("Возраст кадра",ms(f[1]))+entry("Опоздание / сдвиг",ms(f[2])+" / "+ms(f[3]));
+ str+="<hr>"+entry("Звук",a?am[a[8]]:"Нет отсчёта",A);
+ if(a){
+  str+=entry("Запас / PCM",ms(a[1])+" / "+ms(a[2]))+entry("Цель / можно снять",ms(a[3])+" / "+ms(a[4]))+
+   entry("Возраст звука",ms(a[5]))+entry("Запрос / факт",rate(a[6])+" / "+rate(a[7]))+
+   entry("Догон",ms(a[10]),A)+entry("Недобор",ms(a[9]),R);
+  if(a[9])str+=entry("Копия / PS / тишина",fmt(a[12])+" / "+fmt(a[13])+" / "+ms(a[14]));
+ }
+ tip.innerHTML=str;tip.style.display="block";
+ tip.style.left=Math.max(4,ev.clientX+305<innerWidth?ev.clientX+15:ev.clientX-301)+"px";
+ tip.style.top=Math.max(4,Math.min(innerHeight-tip.offsetHeight-6,ev.clientY-150))+"px";
+}
+const plot=$("plot");
+const local=e=>Math.min(right,Math.max(left,e.clientX-plot.getBoundingClientRect().left));
+plot.onpointerdown=e=>{down=local(e);plot.setPointerCapture(e.pointerId);hide()};
+plot.onpointermove=e=>{
+ const p=local(e);
+ if(down===null)inspect(p,e);
+ else $("selection").style.cssText="display:block;left:"+Math.min(down,p)+"px;width:"+Math.abs(down-p)+"px";
+};
+plot.onpointerup=e=>{
+ const p=local(e),origin=down;down=null;hide();
+ if(origin!==null&&Math.abs(origin-p)>5)zoom(ts(Math.min(origin,p)),ts(Math.max(origin,p)));
+ else inspect(p,e);
+};
+plot.onpointercancel=()=>{down=null;hide()};
+plot.onpointerleave=hide;
+plot.ondblclick=$("reset").onclick=()=>zoom(0,D.duration);
+$("mini").onclick=e=>{
+ const t=e.offsetX/$("mini").clientWidth*D.duration,half=Math.min(hi-lo,D.duration/3)/2;
+ zoom(t-half,t+half);
+};
+$("plus").onclick=()=>zoom(lo+(hi-lo)*.25,hi-(hi-lo)*.25);
+$("minus").onclick=()=>zoom(lo-(hi-lo)*.5,hi+(hi-lo)*.5);
+$("back").onclick=()=>zoom(lo-(hi-lo)/2,hi-(hi-lo)/2);
+$("next").onclick=()=>zoom(lo+(hi-lo)/2,hi+(hi-lo)/2);
+$("key").innerHTML=["Цель / копия","Круиз","1,2× / мало PCM","Разгон / окно есть","1,6× / SoundTouch","Нет индекса / недобор",
+ "Декодер / пополнение"].map((s,i)=>dot(colors[i],s)).join("")+"<span>Пунктир на 200 мс · выше масштаб сжат</span>";
+runs.forEach((r,i)=>{
+ const repeated=runs.filter(t=>t.label===r.label).length>1;
+ const suffix=repeated?" · "+(1+runs.slice(0,i).filter(t=>t.label===r.label).length):"";
+ $("runs").add(new Option(r.label+suffix,i));
+});
+$("runs").onchange=()=>change(+$("runs").value);
+window.onresize=draw;
+change(0);
+</script>
+</html>

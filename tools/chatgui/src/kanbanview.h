@@ -2,6 +2,7 @@
  * Виджет хранит только UI-снимок, drag-and-drop и родительские версии редактора.
  * Уведомления приходят в GUI-потоке; поздние ответы другой группы игнорируются. */
 #pragma once
+#include "video_source.h"
 #include <QWidget>
 #include <cstdint>
 #include <QJsonObject>
@@ -34,10 +35,13 @@ public:
     explicit KanbanView(QWidget* parent = nullptr, DbManager* db = nullptr);
     ~KanbanView() override;
     void setGroup(const QString& group);
+
     // Открыть карточку после свежего снимка; message задаёт окно обсуждения вокруг постоянного ID.
     void openTarget(const QString& card, const QString& message = {});
     void finishEditing(); // Ставит сохранение активной карточки в очередь перед остановкой ядра.
+
     QWidget* detailsPanel() const { return m_details; } // Главное окно размещает справа; один экземпляр на доску.
+
     void setMembers(QAbstractItemModel* members);
     void setVideoRecordingEnabled(bool enabled); // Возможности приложения; открывает запись фиксированной карточки через MainWindow.
     void onMessageSubmitted(const uint8_t* data, int size); // Подтверждения общего sender; чужие request игнорирует composer.
@@ -54,7 +58,7 @@ signals:
     void cardSelected(bool selected); // Выбор/закрытие переключает layout главного окна.
     void inviteRequested(const QString& group);
     void openImageRequested(const QString& path);
-    void openVideoRequested(const QString& path);
+    void openVideoRequested(const QString& path, const VideoOrigin& origin);
     void settingsRequested(const QString& group);
 private:
     quint64 send(QJsonObject command, const QString& group = {});

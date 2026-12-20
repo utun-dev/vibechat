@@ -31,6 +31,7 @@ static int forbid_sql, commits, events, notices[13], stop_send, sign_fault, targ
 static int delete_events;
 static int storage_roles;
 static int fault_point, fault_code, arm_point, late_commit, arm_late;
+static int cycle_row_oom;
 static const char* fault_prefix;
 static __thread int job_oom, submit_oom, lookup_oom, probe_oom, probe_runtime_oom, cycle_oom;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -106,6 +107,11 @@ void* __wrap_u_realloc_impl(void* old, uint32_t bytes, const char* where) {
 }
 void* __real_u_malloc_impl(uint32_t, const char*);
 void* __wrap_u_malloc_impl(uint32_t bytes, const char* where) {
+    if (bytes == sizeof(struct dm_cycle_row) && strstr(where, "dm_media.c:") &&
+        __atomic_load_n(&cycle_row_oom, __ATOMIC_SEQ_CST)) {
+        assert(!pthread_equal(loop_thread, pthread_self()));
+        if (__atomic_sub_fetch(&cycle_row_oom, 1, __ATOMIC_SEQ_CST) == 0) return NULL;
+    }
     if (bytes == 2 * DM_TARGET_MAX * DM_MEDIA_RECEIPT_SIZE && strstr(where, "dm_media.c:") &&
         __atomic_exchange_n(&facts_oom, 0, __ATOMIC_SEQ_CST)) return NULL;
     return __real_u_malloc_impl(bytes, where);
@@ -239,7 +245,7 @@ static int seed(sqlite3* db, void* unused) {
         descriptors[mode][0] = (uint8_t)(41 + mode); uint8_t data[DM_DATA_MAX], key[32];
         assert(!dm_file_keys_create(conv, identities[1].ed, descriptors[mode], c.parties, data + DM_MEDIA_DESC_SIZE + 8, key));
         FILE* in = tmpfile(); FILE* out = fopen(sources[mode], "wb"); assert(in && out && fputs("payload", in) >= 0 && !fseek(in, 0, SEEK_SET));
-        uint64_t bytes = 0; assert(!media_encrypt_stream(key, identities[1].ed, descriptors[mode], in, out, &bytes, descriptors[mode] + 24));
+        uint64_t bytes = 0; assert(!media_encrypt_stream(key, identities[1].ed, descriptors[mode], in, out, &bytes, descriptors[mode] + 24, NULL, 0));
         assert(bytes == 7 && !fclose(in) && !fclose(out)); memcpy(descriptors[mode] + 16, &bytes, 8);
         memcpy(data, descriptors[mode], DM_MEDIA_DESC_SIZE); memcpy(data + DM_MEDIA_DESC_SIZE, "DMKEY001", 8);
         struct attachment_info info = {.kind=ATTACHMENT_FILE, .name="download.bin"};
@@ -577,6 +583,11 @@ static void cycle_tests(struct UTUN_INSTANCE* inst) {
             cycle_check(inst, custody, 0, 0); inst->dm_media->sql_jobs->retry_tb = 0; dm_sql_retry(inst->dm_media); idle(inst);
             assert(!inst->dm_media->sql_jobs); cycle_check(inst, custody, 105, 100);
         }
+        cycle_reset(inst); __atomic_store_n(&cycle_row_oom, 2, __ATOMIC_SEQ_CST);
+        dm_cycle_start(inst->dm_media, 100, custody); idle(inst);
+        assert(!__atomic_load_n(&cycle_row_oom, __ATOMIC_SEQ_CST) && inst->dm_media->sql_jobs && inst->dm_media->sql_jobs->retry);
+        cycle_check(inst, custody, 0, 0); inst->dm_media->sql_jobs->retry_tb = 0; dm_sql_retry(inst->dm_media); idle(inst);
+        assert(!inst->dm_media->sql_jobs); cycle_check(inst, custody, 105, 100);
         cycle_reset(inst); cycle_oom = 1; dm_cycle_start(inst->dm_media, 100, custody); assert(!cycle_oom && !inst->dm_media->sql_jobs);
         submit_oom = 1; dm_cycle_start(inst->dm_media, 100, custody); assert(!submit_oom && inst->dm_media->sql_jobs->retry);
         cycle_check(inst, custody, 0, 0); inst->dm_media->sql_jobs->retry_tb = 0; dm_sql_retry(inst->dm_media); idle(inst);
@@ -782,7 +793,10 @@ static void store_tests(struct UTUN_INSTANCE* inst) {
     store_reset(inst); exec(inst, "UPDATE dm_custody SET cipher_size=1048576");
     assert(!chat_setting_set_state(&inst->chat_settings, "dm_media_storage_mb", "1")); store_request(inst, 1); idle(inst);
     assert(notices[DM_MEDIA_REJECT] == 1); store_check(inst, 0, 1, 1, 0);
+    assert(!chat_setting_set_state(&inst->chat_settings, "dm_mailbox_jobs", "1"));
+    store_request(inst, 2); idle(inst); assert(notices[DM_MEDIA_REJECT] == 1); store_check(inst, 0, 1, 1, 0);
     store_request(inst, 1); idle(inst); assert(notices[DM_MEDIA_REJECT] == 2); store_check(inst, 0, 1, 1, 0);
+    assert(!chat_setting_set_state(&inst->chat_settings, "dm_mailbox_jobs", "16384"));
     assert(!chat_setting_set_state(&inst->chat_settings, "dm_media_storage_mb", "1024"));
     exec(inst, "UPDATE dm_custody SET cipher_size=plain_size+16");
     store_reset(inst); pause_work(1, 0); pause_prefix = queries[0]; store_request(inst, 1); paused(inst);

@@ -211,30 +211,32 @@ static int run(void) {
     f.group[A][6]->stopping = f.group[B][6]->stopping = 1;
     topo_group_revalidate_members(f.group[A][6]); topo_group_revalidate_members(f.group[B][6]);
     REQUIRE(!dm_send(f.node[A], f.conv, "text", (const uint8_t*)"pairwise mailbox", 16));
-    uint8_t packet[2048] = {1};
-    memcpy(packet + 1, f.node[B]->my_ed25519_pubkey, MB_RECIPIENT_SIZE);
+    uint8_t packet[2048] = {MB_PUT};
+    const int prefix = 1 + MB_TOKEN_SIZE + MB_RECIPIENT_SIZE;
+    memcpy(packet + 1 + MB_TOKEN_SIZE, f.node[B]->my_ed25519_pubkey, MB_RECIPIENT_SIZE);
     sqlite3_stmt* st = NULL;
     REQUIRE(sqlite3_prepare_v2(f.node[A]->topo_sqlite_db, "SELECT body FROM dm_outbox", -1, &st, NULL) == SQLITE_OK);
     REQUIRE(sqlite3_step(st) == SQLITE_ROW); int bytes = sqlite3_column_bytes(st, 0);
-    REQUIRE(bytes > 0 && bytes + 1 + MB_RECIPIENT_SIZE <= (int)sizeof(packet)); memcpy(packet + 1 + MB_RECIPIENT_SIZE, sqlite3_column_blob(st, 0), bytes);
+    REQUIRE(bytes > 0 && bytes + prefix <= (int)sizeof(packet)); memcpy(packet + prefix, sqlite3_column_blob(st, 0), bytes);
     REQUIRE(sqlite3_finalize(st) == SQLITE_OK);
     REQUIRE(!member(S, 1, A, "admitted", 0));
-    REQUIRE(!inject(1, packet, bytes + 1 + MB_RECIPIENT_SIZE, 1));
+    REQUIRE(!inject(1, packet, bytes + prefix, 1));
     check("signed PUT through revoked group does not store pending", value(S, "SELECT count(*) FROM dm_pending_messages") == 0);
     REQUIRE(!member(S, 1, A, "admitted", 1));
-    REQUIRE(!inject(1, packet, bytes + 1 + MB_RECIPIENT_SIZE, 0));
+    REQUIRE(!inject(1, packet, bytes + prefix, 0));
     check("unsigned mailbox PUT does not store pending", value(S, "SELECT count(*) FROM dm_pending_messages") == 0);
     struct ETCP_ROUTER_CONN* conn = etcp_router_conn_get(f.node[A], 102, f.node[S]->node_id, ETCP_RT_ID_DM_MAILBOX); REQUIRE(conn);
-    REQUIRE(!etcp_router_conn_send(conn, packet, bytes + 1 + MB_RECIPIENT_SIZE, ROUTER_FLAG_SIGNED));
+    REQUIRE(!etcp_router_conn_send(conn, packet, bytes + prefix, ROUTER_FLAG_SIGNED));
     WAIT(value(B, "SELECT count(*) FROM dm_messages") == 1);
     WAIT(value(A, "SELECT count(*) FROM dm_outbox") == 0);
+    WAIT(value(A, "SELECT count(*) FROM dm_mail_assignments") == 0);
     check("mailbox crosses A/S and S/B groups without common A/S/B group",
-        value(S, "SELECT count(*) FROM dm_pending_messages") == 0 && value(S, "SELECT count(*) FROM dm_mail_receipts") == 1);
+        value(S, "SELECT count(*) FROM dm_pending_messages") == 0 && value(S, "SELECT count(*) FROM dm_mail_receipts") == 0);
     conn = etcp_router_conn_get(f.node[A], 101, f.node[S]->node_id, ETCP_RT_ID_DM_MAILBOX); REQUIRE(conn);
-    REQUIRE(!etcp_router_conn_send(conn, packet, bytes + 1 + MB_RECIPIENT_SIZE, ROUTER_FLAG_SIGNED));
+    REQUIRE(!etcp_router_conn_send(conn, packet, bytes + prefix, ROUTER_FLAG_SIGNED));
     uint64_t end = get_time_tb() + 2000; while (get_time_tb() < end) uasync_poll(f.ua, 1);
-    check("same PUT over another group preserves receipt and single message", value(S, "SELECT count(*) FROM dm_pending_messages") == 0 &&
-        value(B, "SELECT count(*) FROM dm_messages") == 1 && value(S, "SELECT count(*) FROM dm_mail_receipts") == 1);
+    check("PUT without live grant cannot restore a closed job through another group", value(S, "SELECT count(*) FROM dm_pending_messages") == 0 &&
+        value(B, "SELECT count(*) FROM dm_messages") == 1 && value(S, "SELECT count(*) FROM dm_mail_receipts") == 0);
     check("mailbox persists identities without route column", value(S,
         "SELECT count(*) FROM pragma_table_info('dm_pending_messages') WHERE name='group_id'") == 0);
     return 0;

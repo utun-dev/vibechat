@@ -1,6 +1,6 @@
 #!/bin/bash
 # Сборка VibeChat для Windows в MSYS2 UCRT64: устанавливает зависимости, собирает GUI и копирует DLL/Qt-плагины.
-# С --installer дополнительно создаёт установщик Inno Setup; ход работы сохраняется в build_win.log.
+# --tests собирает и запускает тесты, --installer создаёт установщик Inno Setup. Лог: build_win.log.
 set -eo pipefail
 
 LOG_FILE="build_win.log"
@@ -18,12 +18,18 @@ if [ -f "$SRC_DIR/../../proxy.sh" ]; then
     . "$SRC_DIR/../../proxy.sh" || { echo 'ERROR: cannot load proxy.sh' >&2; exit 1; }
 fi
 BUILD_DIR="$SRC_DIR/build"
+POSE=off
 RUNTIME_PREFIX="${MSYSTEM_PREFIX:-/ucrt64}"
 JOBS=$(nproc 2>/dev/null || echo 4)
 BUILD_INSTALLER=0
+RUN_TESTS=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --installer) BUILD_INSTALLER=1 ;;
+        --pose)
+            [[ $# -ge 2 ]] || { echo "ERROR: expected --pose off|compact|quality" >&2; exit 1; }
+            shift; POSE=$1 ;;
+        --tests) RUN_TESTS=1 ;;
         -j)
             [[ $# -gt 1 ]] || { log "ERROR: -j requires a positive job count"; exit 1; }
             shift; JOBS=$1 ;;
@@ -33,7 +39,12 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { log "ERROR: invalid job count: $JOBS"; exit 1; }
-CMAKE_ARGS=()
+case "$POSE" in
+    off) ;;
+    compact|quality) BUILD_DIR="$BUILD_DIR-pose-$POSE" ;;
+    *) echo "ERROR: invalid --pose $POSE, expected off|compact|quality" >&2; exit 1 ;;
+esac
+CMAKE_ARGS=(-DCHATGUI_POSE="$POSE")
 bash "$SRC_DIR/../install_deps_win.sh" --gui 2>&1 | tee -a "$LOG_FILE"
 for component in common wintun; do
     python3 "$SRC_DIR/../prepare_dependencies.py" --only "$component" --if-needed 2>&1 | tee -a "$LOG_FILE" || {
@@ -62,7 +73,7 @@ source "$SRC_DIR/compiler_runtime.sh"
 if [ "${MSYSTEM:-}" = UCRT64 ]; then
     chatgui_refresh_compiler_runtime "$BUILD_DIR" "$RUNTIME_PREFIX/bin" 2>&1 | tee -a "$LOG_FILE"
     if [ -f "$SRC_DIR/ffmpeg/ffmpeg_build/install/lib/pkgconfig/libavcodec.pc" ]; then
-        log "Checking bundled FFmpeg profile (including MJPEG video previews)..."
+        log "Checking bundled FFmpeg profile (MP4, libx264, AAC and MJPEG)..."
         bash "$SRC_DIR/ffmpeg/build_ffmpeg.sh" 2>&1 | tee -a "$LOG_FILE" || {
             log "  ERROR: bundled FFmpeg profile update failed"; exit 1;
         }
@@ -72,15 +83,25 @@ if [ "${MSYSTEM:-}" = UCRT64 ]; then
         log "  ERROR: bundled rlottie preparation failed"; exit 1;
     }
     log "  OK: bundled rlottie ready in $SRC_DIR/rlottie_build"
+    log "Preparing Vulkan frame interpolation (ncnn and RIFE)..."
+    python3 "$SRC_DIR/motion/prepare.py" --build "$BUILD_DIR" -j "$JOBS" 2>&1 | tee -a "$LOG_FILE" || {
+        log "  ERROR: motion helper preparation failed"; exit 1;
+    }
+    CMAKE_ARGS+=(-DCHATGUI_MOTION=ON)
 fi
 
 log "[1/4] Configuring CMake (generator: Ninja)..."
+if [[ "$POSE" != off ]]; then
+    bash "$SRC_DIR/pose/prepare.sh" "$BUILD_DIR" "$POSE" "$JOBS" 2>&1 | tee -a "$LOG_FILE"
+fi
 cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja "${CMAKE_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
 test ${PIPESTATUS[0]} -eq 0 || { log "CMake configure FAILED"; exit 1; }
 
 log ""
-log "[2/4] Building (parallel: $JOBS jobs)..."
-cmake --build "$BUILD_DIR" -j"$JOBS" 2>&1 | tee -a "$LOG_FILE"
+BUILD_TARGETS=(vibechat vibechat_licenses)
+if (( RUN_TESTS )); then BUILD_TARGETS=(all); fi
+log "[2/4] Building ${BUILD_TARGETS[*]} (tests=$RUN_TESTS, jobs=$JOBS)..."
+cmake --build "$BUILD_DIR" -j"$JOBS" --target "${BUILD_TARGETS[@]}" 2>&1 | tee -a "$LOG_FILE"
 test ${PIPESTATUS[0]} -eq 0 || { log "Build FAILED"; exit 1; }
 
 log ""
@@ -95,6 +116,10 @@ runtime_copy "$SRC_DIR/../../lib/wintun.dll" "$BUILD_DIR/wintun.dll"
 RLOTTIE_DLL="$SRC_DIR/rlottie_build/librlottie.dll"
 [ -f "$RLOTTIE_DLL" ] || { log "  ERROR: librlottie.dll not found: $RLOTTIE_DLL"; exit 1; }
 runtime_copy "$RLOTTIE_DLL" "$BUILD_DIR/librlottie.dll"
+for dll in onnxruntime.dll onnxruntime_providers_shared.dll; do
+    [[ -f "$RUNTIME_PREFIX/bin/$dll" ]] || { log "  ERROR: ONNX Runtime DLL missing: $RUNTIME_PREFIX/bin/$dll"; exit 1; }
+    runtime_copy "$RUNTIME_PREFIX/bin/$dll" "$BUILD_DIR/$dll"
+done
 FFMPEG_BIN="$SRC_DIR/ffmpeg/ffmpeg_build/install/bin"
 QT_PACKAGE_FILE="$BUILD_DIR/chatgui_qt_package.txt"
 [ -f "$QT_PACKAGE_FILE" ] || { log "  ERROR: Qt package information missing: $QT_PACKAGE_FILE"; exit 1; }
@@ -106,6 +131,10 @@ esac
 log "  Runtime package: $QT_PACKAGE"
 QT_COMPONENTS=(Core Gui Network Widgets)
 QT_PLUGINS=(platforms/qwindows.dll imageformats/qjpeg.dll imageformats/qwebp.dll)
+if (( RUN_TESTS )); then
+    QT_COMPONENTS+=(Test)
+    QT_PLUGINS+=(platforms/qoffscreen.dll)
+fi
 QT_MULTIMEDIA_RUNTIME=""
 if [ -f "$BUILD_DIR/chatgui_capture_enabled.txt" ] && [ "$(tr -d '\r\n' < "$BUILD_DIR/chatgui_capture_enabled.txt")" = 1 ]; then
     QT_COMPONENTS+=(Multimedia MultimediaWidgets)
@@ -118,6 +147,7 @@ MAIN_DLLS=(
     "Qt${QT_MAJOR}Core.dll" "Qt${QT_MAJOR}Gui.dll" "Qt${QT_MAJOR}Network.dll" "Qt${QT_MAJOR}Widgets.dll"
     "platforms/qwindows.dll" "imageformats/qjpeg.dll" "imageformats/qwebp.dll"
     "libstdc++-6.dll" "libgcc_s_*.dll" "libwinpthread-1.dll" "librlottie.dll" "wintun.dll" "zlib1.dll" "libcrypto-*.dll"
+    "onnxruntime.dll" "onnxruntime_providers_shared.dll"
 )
 if [ -d "$FFMPEG_BIN" ]; then
     MAIN_DLLS+=("avcodec-*.dll" "avformat-*.dll" "avutil-*.dll" "swscale-*.dll" "swresample-*.dll")
@@ -217,7 +247,8 @@ done
     log "  Resolving non-Qt dependencies recursively..."
     log "  Windows system DLLs are provided by the OS and excluded from deployment"
     # Проверяем также уже скопированные DLL: наличие файла не гарантирует наличие его зависимостей.
-    todo=("$BUILD_DIR/vibechat.exe" "$BUILD_DIR/"*.dll "$BUILD_DIR/platforms/"*.dll "$BUILD_DIR/imageformats/"*.dll "$BUILD_DIR/multimedia/"*.dll)
+    todo=("$BUILD_DIR/vibechat.exe" "$BUILD_DIR/vibechat-motion.exe" "$BUILD_DIR/"*.dll "$BUILD_DIR/platforms/"*.dll "$BUILD_DIR/imageformats/"*.dll "$BUILD_DIR/multimedia/"*.dll)
+    if [[ "$POSE" != off ]]; then todo+=("$BUILD_DIR/vibechat-pose.exe"); fi
     declare -A scanned=() required_by=()
     MISSING=0
     IMPORTS_STARTED=$SECONDS
@@ -261,7 +292,7 @@ done
                 iphlpapi.dll|netapi32.dll|dnsapi.dll|winhttp.dll|winmm.dll|imm32.dll|version.dll|\
                 setupapi.dll|crypt32.dll|authz.dll|bcrypt.dll|bcryptprimitives.dll|ncrypt.dll|dbghelp.dll|imagehlp.dll|kernelbase.dll|\
                 rpcrt4.dll|psapi.dll|powrprof.dll|cfgmgr32.dll|userenv.dll|secur32.dll|\
-                uxtheme.dll|dwmapi.dll|d3d9.dll|d3d11.dll|d3d12.dll|dxgi.dll|opengl32.dll|glu32.dll|\
+                uxtheme.dll|dwmapi.dll|d3d9.dll|d3d11.dll|d3d12.dll|dcomp.dll|d3dcompiler_47.dll|dxgi.dll|opengl32.dll|glu32.dll|\
                 wtsapi32.dll|mpr.dll|ntdll.dll|avicap32.dll|msimg32.dll|wldap32.dll|gdiplus.dll|usp10.dll|\
                 dwrite.dll|winspool.drv|api-ms-win-*)
                     continue ;;
@@ -295,11 +326,23 @@ log ""
 log "[4/4] Verifying..."
 EXE="$BUILD_DIR/vibechat.exe"
 if [ -f "$EXE" ]; then
+    log "  Checking deployed FFmpeg DLLs in $BUILD_DIR..."
+    (cd "$BUILD_DIR" && PATH="$PWD:$PATH" ./ffmpeg-check/chatgui_check_video.exe) 2>&1 | tee -a "$LOG_FILE" || {
+        log "  ERROR: deployed FFmpeg DLLs failed video checks"; exit 1
+    }
     SIZE=$(du -h "$EXE" | cut -f1)
     log "  OK: vibechat.exe ($SIZE)"
+    if (( RUN_TESTS )); then
+        log "Running ChatGUI tests in $BUILD_DIR..."
+        (cd "$BUILD_DIR" && ctest --output-on-failure) 2>&1 | tee -a "$LOG_FILE" || {
+            result=$?
+            log "ERROR: ChatGUI tests failed (exit=$result); see $BUILD_DIR/Testing/Temporary/LastTest.log"
+            exit "$result"
+        }
+    fi
     if [[ "$BUILD_INSTALLER" = 1 ]]; then
         log "Creating Windows installer..."
-        bash "$SRC_DIR/package_win.sh" 2>&1 | tee -a "$LOG_FILE"
+        POSE="$POSE" bash "$SRC_DIR/package_win.sh" 2>&1 | tee -a "$LOG_FILE"
     fi
     log ""
     log "================================"

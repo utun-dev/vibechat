@@ -14,6 +14,7 @@
 #ifndef ATTACHMENT_SEND_H
 #define ATTACHMENT_SEND_H
 #include "attachment.h"
+#include "../chat/chat_event.h"
 #include "../chat/db_sync.h"
 struct UTUN_INSTANCE;
 struct audio_compressor;
@@ -44,16 +45,20 @@ struct attachment_send_req {
     void (*pcm_release)(void* owner); /* NULL → u_free(pcm); задача вызывает не более одного раза. */
     struct audio_compressor* compressor; /* Альтернатива PCM: задача flush/читает output/destroy, внешние обращения прекращены. */
     int preset, error; /* preset: 0..2 для voice; error заполняет worker. */
+    struct chat_preparation preparation; /* Внутренний прогресс до публикации. */
     struct attachment_send_owned* owned; /* Внутренний owner SQL/IO фаз; caller оставляет NULL. */
 };
 /* arg — собственный struct attachment_send_req; завершается событиями chat/dm и освобождением req. NULL — no-op. */
 void attachment_send_trampoline(void* arg);
+
 /* Отказ/отмена ДО trampoline: arg — собственный attachment_send_req; освободить PCM/compressor, temporary_source и req.
  * Не обращается к inst/БД; output/dm_paths_held ещё должны быть пусты. NULL допустим, события не отправляет. */
 void attachment_send_discard(void* arg);
+
 /* Uasync вне callbacks: запретить новые подготовки и снять retry timer до media/video drain.
  * SQL/IO запросы сохраняют собственный heap owner; late done не публикует GUI. Повтор допустим. */
 void attachment_send_quiesce(struct UTUN_INSTANCE* inst);
+
 /* После media/video workers, до CC free: отсоединить owner без ожидания общего DB worker.
  * Frozen release продолжает завершаться после chat stop; последний request освобождает owner.
  * После detach таймеров нет, fatal/refused release логируется и восстанавливается следующим startup prepare. */

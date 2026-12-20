@@ -145,6 +145,18 @@ AC_MSG_RESULT([$os_linux])
 
 AM_CONDITIONAL([OS_LINUX], [test "x$os_linux" = "xyes"])
 
+# RTKit через системную шину как fallback, если ядро не даёт выставить SCHED_RR напрямую.
+UASYNC_RT_LIBS=""
+AS_IF([test "x$os_linux" = "xyes"], [
+    AC_CHECK_HEADER([systemd/sd-bus.h], [
+        AC_CHECK_LIB([systemd], [sd_bus_set_method_call_timeout], [
+            UASYNC_RT_LIBS="-lsystemd"
+            AC_DEFINE([HAVE_UASYNC_RTKIT], [1], [Define if uasync can request real-time scheduling from RTKit])
+        ])
+    ])
+])
+AC_SUBST([UASYNC_RT_LIBS])
+
 # Set TUN libs based on platform
 if test "x$os_windows" = "xyes"; then
     TUN_LIBS="-liphlpapi -lws2_32 -ladvapi32 -lbcrypt -ldbghelp"
@@ -257,7 +269,7 @@ AC_TYPE_UINT8_T
 AC_C_INLINE
 
 AC_FUNC_MALLOC
-AC_CHECK_FUNCS([gettimeofday memset socket strchr strdup strerror strstr])
+AC_CHECK_FUNCS([gettimeofday memset socket strchr strdup strerror strstr epoll_pwait2])
 
 # TUN/TAP (только для Linux)
 AC_MSG_CHECKING([for TUN/TAP support])

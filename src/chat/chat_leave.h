@@ -18,10 +18,13 @@ struct chat_leave_request { struct UTUN_INSTANCE* inst; char channel[65]; };
 /* Запустить восстановление очереди, 0/-1. Остановить таймеры и транспорт при stop. */
 int chat_leave_init(struct UTUN_INSTANCE* inst);
 void chat_leave_destroy(struct UTUN_INSTANCE* inst);
+
 /* Uasync: запросить выход. Результат приходит через CHAT_EVT_GROUP_LEAVE. */
 void chat_leave_submit(struct UTUN_INSTANCE* inst, const char* channel);
+
 /* Владеет запросом, выделенным u_malloc/u_calloc. */
 void chat_leave_trampoline(void* request);
+
 /* Принять запрос выхода или подтверждение по authenticated ETCP. Буфер заимствован. */
 void chat_leave_receive(struct ETCP_CONN* conn, const uint8_t group[32], uint8_t type, const uint8_t* wire, size_t size);
 

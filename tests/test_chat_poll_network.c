@@ -1,51 +1,8 @@
 /* Три ядра и UDP: A ↔ B ↔ C, голосование/реакции и возврат C после остановки чата. */
-#include "test_membership.h"
-#include "utun_instance.h"
-#include "chat/chat_core.h"
-#include "chat/chat_event.h"
-#include "chat/chat_poll.h"
-#include "chat/chat_feedback.h"
-#include "chat/chat_log.h"
-#include "chat/group_policy.h"
-#include "chat/member_sync.h"
-#include "chat/merkle_sync.h"
-#include "chat/db_sync.h"
-#include "group/admin_state.h"
-#include "routing_layer/topo_group.h"
-#include "routing_layer/topo_node_sqlite.h"
-#include "transport_layer/node_conn_direct.h"
-#include "transport_layer/etcp_connections.h"
-#include "transport_layer/etcp.h"
-#include "../lib/platform_compat.h"
-#include "../lib/socket_compat.h"
-#include "../lib/debug_config.h"
-#include "test_net.h"
-#include "test_utils.h"
-#include <assert.h>
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
+#include "chat_network_fixture.h"
 
-static struct UASYNC* ua;
-static struct UTUN_INSTANCE* nodes[4];
-static char channel[65], message_hex[65];
+static char message_hex[65];
 static uint8_t message_id[32];
-
-static void hex(const uint8_t* data, size_t len, char* out) {
-    for (size_t i = 0; i < len; i++) snprintf(out + i * 2, 3, "%02x", data[i]);
-}
-
-static struct UTUN_INSTANCE* create_node(unsigned port) {
-    char directory[]="/tmp/utun-poll-network-XXXXXX"; assert(!test_mkdtemp(directory));
-    uint8_t device_x[32], device_seed[32]; assert(sc_identity_generate_config(device_x, device_seed) == SC_OK);
-    char private_key[65], public_key[65], config[1024]; hex(device_seed, 32, private_key); hex(device_x, 32, public_key);
-    snprintf(config, sizeof(config),
-        "[global]\ndb_path=%s\nmy_private_key=%s\nmy_public_key=%s\nkeepalive_adaptive=0\n"
-        "[server: udp]\naddr=127.0.0.1:%u\ntype=public\n[allowed_keys]\nallow_all=1\n"
-        "[chatserver]\ngroup_autoconnect=0\nstorage_autoload=0\n", directory, private_key, public_key, port);
-    struct UTUN_INSTANCE* inst = utun_instance_create_from_str(ua, config);
-    assert(inst && utun_core_start(inst) == 0 && chat_service_start(inst) == 0); return inst;
-}
 
 /* Все три заранее принятых участника имеют настоящие подписи root/join. */
 static void seed_members(uint8_t channel_x[32], uint8_t channel_ed[32], uint8_t owner_private[32], int count) {
@@ -187,6 +144,9 @@ static void journal_message_at(struct UTUN_INSTANCE* inst, uint64_t timestamp) {
     chat_log_local_committed(inst, channel, record.revision.ver, history_changed);
 }
 static uint64_t send_clock_message(struct UTUN_INSTANCE* inst) {
+    uint64_t until = get_time_tb() + 100000;
+    while (db_sync_own_syncing(inst, channel) && get_time_tb() < until) uasync_poll(ua, 2);
+    assert(!db_sync_own_syncing(inst, channel));
     struct chat_msg_submit req = {.data = (uint8_t*)"local clock", .data_len = 11};
     strcpy(req.channel_id, channel);
     strcpy(req.content_type, "text/plain");
@@ -200,7 +160,7 @@ int main(void) {
     debug_set_category_level(DEBUG_CATEGORY_MEMBER_SYNC, getenv("UTUN_TEST_DEBUG") ? DEBUG_LEVEL_DEBUG : DEBUG_LEVEL_INFO);
     ua = uasync_create(); assert(ua); unsigned ports[4];
     for (int i = 0; i < 3; i++) {
-        nodes[i] = create_node(0);
+        nodes[i] = create_node(i);
         ports[i] = ss_get_port(&test_etcp_bound_socket(nodes[i], "udp")->local_addr);
     }
     assert(group_core_create_auto_with_policy(nodes[0], "Poll network", "chat", (struct chat_initial_policy){.allow_unverified_write=1}));
@@ -223,6 +183,11 @@ int main(void) {
     assert(topo_group_peer_open(topo_groups_find(nodes[2]->topo_groups, gid), nodes[1]->node_id, &groups[2]) == 0);
     for (int i = 0; i < 3; i++) assert(wait_ready(groups[i]));
     subscribe(0, 1); subscribe(1, 2);
+    uint64_t until = get_time_tb() + 100000;
+    for (int i = 0; i < 3; i++) {
+        while (!db_sync_own_checked(nodes[i], channel) && get_time_tb() < until) uasync_poll(ua, 2);
+        assert(db_sync_own_checked(nodes[i], channel));
+    }
     struct member_log_head initial_a, initial_b;
     assert(!member_log_head(nodes[0]->topo_sqlite_db, channel, nodes[0]->my_ed25519_pubkey, &initial_a));
     assert(!member_log_head(nodes[1]->topo_sqlite_db, channel, nodes[1]->my_ed25519_pubkey, &initial_b));
@@ -266,5 +231,5 @@ int main(void) {
     node_conn_direct_close(ab); node_conn_direct_close(bc);
     for (int i = 0; i < 3; i++) utun_instance_destroy(nodes[i]);
     uasync_poll(ua, 0); assert(ua->timer_alloc_count == ua->timer_free_count && ua->socket_alloc_count == ua->socket_free_count);
-    uasync_destroy(ua, 0); puts("ALL PASS: network polls and offline recovery"); return 0;
+    uasync_destroy(ua, 0); cleanup_nodes(); puts("ALL PASS: network polls and offline recovery"); return 0;
 }

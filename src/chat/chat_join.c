@@ -859,6 +859,15 @@ int chat_join_store_window_key(struct UTUN_INSTANCE* inst, uint64_t channel, uin
     return _keys_put(inst, channel, key, request);
 }
 
+uint64_t chat_join_window_key(struct UTUN_INSTANCE* inst, uint64_t request, uint64_t next) {
+    for (struct join_key_entry* e = inst->join_keys; request && e; e = e->next) {
+        if (e->window_request != request) continue;
+        if (next) e->window_request = next;
+        return e->join_key;
+    }
+    return 0;
+}
+
 void chat_join_revoke_window_key(struct UTUN_INSTANCE* inst, uint64_t request) {
     for (struct join_key_entry** link = &inst->join_keys; *link; link = &(*link)->next) {
         struct join_key_entry* key = *link;

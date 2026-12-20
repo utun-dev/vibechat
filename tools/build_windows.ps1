@@ -5,7 +5,7 @@ param(
     [switch]$Full,
     [switch]$PrepareOnly,
     [switch]$UpdateTools,
-    [ValidateRange(1, 256)][int]$Jobs = 4
+    [ValidateRange(1, 256)][int]$Jobs
 )
 
 Set-StrictMode -Version Latest
@@ -225,7 +225,9 @@ function Invoke-MsysBuildStep {
 }
 
 function Invoke-WindowsBuild {
-    param([string]$Repository, [switch]$Full, [switch]$GuiOnly, [switch]$PrepareOnly, [switch]$UpdateTools, [int]$Jobs = 4)
+    param([string]$Repository, [switch]$Full, [switch]$GuiOnly, [switch]$GuiTests,
+          [ValidateSet('off','compact','quality')][string]$GuiPose = 'off', [switch]$PrepareOnly, [switch]$UpdateTools, [int]$Jobs)
+    if (!$Jobs) { $Jobs = [Math]::Min(28, [Environment]::ProcessorCount) }
     if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitOperatingSystem) { throw 'Windows x64 is required' }
     $architecture = $env:PROCESSOR_ARCHITECTURE
     if ($env:PROCESSOR_ARCHITEW6432) { $architecture = $env:PROCESSOR_ARCHITEW6432 }
@@ -258,6 +260,7 @@ function Invoke-WindowsBuild {
         if ($GuiOnly) {
             $component = 'VibeChat'
             $mode = 'сборка приложения и установщика'
+            if ($GuiTests) { $mode = 'сборка приложения, тесты и установщик' }
             $depsCommand += ' --gui'
             $launcher = 'tools\chatgui\build.bat'
             $stages += 1
@@ -318,9 +321,12 @@ function Invoke-WindowsBuild {
         $output = 'src/utun.exe'
         if ($Full) { $command = "bash build.sh --full -j$Jobs"; $log = 'build_full.log' }
         if ($GuiOnly) {
-            $command = "(cd tools/chatgui && bash build.sh --installer -j$Jobs)"
+            $guiArguments = "--installer -j$Jobs --pose $GuiPose"
+            if ($GuiTests) { $guiArguments += ' --tests' }
+            $command = "(cd tools/chatgui && bash build.sh $guiArguments)"
             $log = 'build_chatgui.log'
-            $output = 'tools/chatgui/build/installer/VibeChat-*-win64-setup.exe'
+            $suffix = if ($GuiPose -eq 'off') { '' } else { "-pose-$GuiPose" }
+            $output = "tools/chatgui/build$suffix/installer/VibeChat-*-win64$suffix-setup.exe"
         }
         Write-Host "[$stages/$stages] Запуск: $mode. Журнал сборки: $Repository/$log"
         Invoke-MsysBuildStep -Bash $bash -Name "Building $component" `

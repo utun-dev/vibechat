@@ -41,6 +41,7 @@ struct Detail {
 
 /* nullptr head фиксирует новый снимок; from=0 начинает с головы, иначе seq включительно. */
 int readPage(DbReadView& db, const Target& target, const Head* head, qint64 from, Page& page);
+
 /* Читает одну запись из закреплённого снимка; changed означает устаревшую голову/доказательство. */
 int readDetail(DbReadView& db, const Target& target, const Head& head, qint64 seq, Detail& detail);
 QString proofName(int kind);

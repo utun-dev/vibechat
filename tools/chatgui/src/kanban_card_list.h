@@ -68,6 +68,7 @@ public:
         });
         connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] { if (!m_updating) targets(); });
     }
+
     void previewDrag(const QString& id, int height) {
         bool starting = m_dragged.isEmpty() && !id.isEmpty();
         m_restoreMaximum = !m_dragged.isEmpty() && id.isEmpty();
@@ -79,6 +80,7 @@ public:
         if (id.isEmpty()) m_timer->stop();
         targets();
     }
+
     void leavePreview() { m_hover = false; m_before.clear(); targets(); }
 protected:
     void resizeEvent(QResizeEvent* event) override {
@@ -91,6 +93,7 @@ protected:
             card->setSizeHint(QSize(width + 32, qMax(56, height)));
         }
     }
+
     void updateGeometries() override {
         if (m_geometries) return;
         m_geometries = true; QListWidget::updateGeometries();
@@ -100,24 +103,29 @@ protected:
         }
         m_geometries = false;
     }
+
     void mouseMoveEvent(QMouseEvent* event) override {
         m_newHover = writable && !inlineItem && m_dragged.isEmpty() && event->pos().y() >= newCardRect().top();
         viewport()->setCursor(m_newHover ? Qt::PointingHandCursor : Qt::ArrowCursor); viewport()->update();
         QListWidget::mouseMoveEvent(event);
     }
+
     void leaveEvent(QEvent* event) override { m_newHover = false; viewport()->update(); QListWidget::leaveEvent(event); }
+
     void mousePressEvent(QMouseEvent* event) override {
         m_pressed = event->pos(); m_dragHappened = false;
         auto* card = itemAt(event->pos()); m_pressedSelected = card && card->isSelected();
         if (pointerDown) pointerDown(true);
         QListWidget::mousePressEvent(event);
     }
+
     void mouseDoubleClickEvent(QMouseEvent* event) override {
         m_pressed = event->pos(); m_dragHappened = false;
         auto* card = itemAt(event->pos()); m_pressedSelected = card && card->isSelected();
         if (pointerDown) pointerDown(true);
         QListWidget::mouseDoubleClickEvent(event);
     }
+
     void mouseReleaseEvent(QMouseEvent* event) override {
         QPointer<CardList> self(this); QListWidget::mouseReleaseEvent(event); if (!self) return;
         if (event->button() == Qt::LeftButton && !m_dragHappened &&
@@ -128,6 +136,7 @@ protected:
         }
         if (self && pointerDown) pointerDown(false);
     }
+
     void startDrag(Qt::DropActions) override {
         auto* item = currentItem(); if (!item || inlineItem) return;
         m_dragHappened = true;
@@ -141,12 +150,14 @@ protected:
         if (self && pointerDown) pointerDown(false);
         if (self && dragging) dragging(false);
     }
+
     void dragEnterEvent(QDragEnterEvent* event) override {
         auto payload = QJsonDocument::fromJson(event->mimeData()->data(cardMime)).object();
         if (payload["group"].toString() == group && !m_dragged.isEmpty()) {
             m_hover = true; if (hover) hover(this); targets(); event->acceptProposedAction(); m_timer->start();
         } else event->ignore();
     }
+
     void dragMoveEvent(QDragMoveEvent* event) override {
         if (m_dragged.isEmpty()) { event->ignore(); return; }
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -156,7 +167,9 @@ protected:
 #endif
         event->acceptProposedAction();
     }
+
     void dragLeaveEvent(QDragLeaveEvent* event) override { m_timer->stop(); leavePreview(); event->accept(); }
+
     void dropEvent(QDropEvent* event) override {
         m_timer->stop(); auto payload = QJsonDocument::fromJson(event->mimeData()->data(cardMime)).object();
         if (payload["group"].toString() != group || m_dragged.isEmpty()) { event->ignore(); return; }
@@ -168,6 +181,7 @@ protected:
         if (submit) submit({{"action", "card_move"}, {"entity", payload["entity"]}, {"column", column}, {"before", m_before}});
         event->acceptProposedAction();
     }
+
     void paintEvent(QPaintEvent*) override {
         QPainter painter(viewport()); painter.fillRect(viewport()->rect(), palette().window()); painter.setRenderHint(QPainter::Antialiasing);
         if (m_newHover && writable && !inlineItem && m_dragged.isEmpty())
@@ -233,6 +247,7 @@ private:
         }
         painter.restore();
     }
+
     void previewAt(QPoint point) {
         if (m_dragged.isEmpty()) return;
         if (m_hover && m_gap.contains(point)) return;
@@ -243,6 +258,7 @@ private:
         }
         if (before != m_before) { m_before = before; targets(); } else if (m_targets.isEmpty()) targets();
     }
+
     void targets() {
         if (m_updating) return;
         if (m_dragged.isEmpty() && !m_restoreMaximum) { viewport()->update(); return; }

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mp3_remote_speaker">Крупный план</string>
+    <string name="mp3_remote_pin">Закрепить трансляцию № %1$d</string>
+    <string name="mp3_remote_unpin">Снять закрепление трансляции № %1$d и вернуться в авто</string>
+    <string name="mp3_remote_title">MP3-пульт</string>
+    <string name="mp3_remote_unavailable">Плеер недоступен</string>
+    <string name="mp3_remote_idle">Нет активного трека</string>
+    <string name="mp3_remote_mode_single">Режим: Один трек без повтора</string>
+    <string name="mp3_remote_mode_repeat_track">Режим: Повтор одного трека</string>
+    <string name="mp3_remote_mode_repeat_list">Режим: Плейлист по кругу</string>
+    <string name="mp3_remote_mode_shuffle_list">Режим: Случайный порядок по кругу</string>
+    <string name="mp3_remote_next">Следующий трек</string>
+    <string name="mp3_remote_toggle">Воспроизведение или пауза</string>
+    <string name="mp3_remote_play">Воспроизвести</string>
+    <string name="mp3_remote_pause">Пауза</string>
+    <string name="mp3_remote_play_track">Воспроизвести трек</string>
+    <string name="mp3_remote_position">Позиция воспроизведения</string>
+    <string name="mp3_remote_volume">Громкость</string>
+    <string name="mp3_remote_drag">Удерживайте и перетащите трек</string>
+    <string name="mp3_remote_close">Закрыть</string>
+    <string name="mp3_remote_move_too_large">Выберите меньше треков для переноса</string>
+    <string name="mp3_remote_move_unavailable">Не удалось отправить перенос плееру</string>
+    <string name="mp3_remote_speaker_unavailable">Плеер не подтвердил выбор крупного плана</string>
+</resources>

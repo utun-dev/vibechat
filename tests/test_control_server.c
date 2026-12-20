@@ -228,11 +228,60 @@ static void test_metrics(void) {
         struct etcpmon_link_metrics* metrics = (void*)(response->dgram + sizeof(*hdr) + sizeof(struct etcpmon_rsp_metrics));
         for (int i = 0; i < count; i++) {
             assert(metrics[i].local_link_id == 7 + i);
+            assert(metrics[i].bbr_min_rtt_tb == ETCPMON_NO_MIN_RTT);
             const uint8_t* start = &metrics[i].bbr_mode;
             for (size_t j = 0; j < sizeof(*metrics) - offsetof(struct etcpmon_link_metrics, bbr_mode); j++) assert(start[j] == 0);
         }
         queue_dgram_free(response); queue_entry_free(response);
     }
+    struct bbr model = {.bootstrap_active = 1, .min_rtt_us = UINT32_MAX};
+    links[0].bbr = &model;
+    links[0].etcp = &conn;
+    const uint32_t samples[] = {UINT32_MAX, 42, 12345};
+    for (unsigned i = 0; i < 3; i++) {
+        model.min_rtt_us = samples[i];
+        links[0].mtu = i ? 1280 : 1500;
+        model.bw_hi[0] = BW_UNIT / 2;
+        model.bw_hi[1] = i == 2 ? UINT32_MAX : BW_UNIT;
+        model.bw_lo = i ? BW_UNIT / 4 : UINT32_MAX;
+        send_metrics(&f.server, client, 23);
+        struct ll_entry* reply = queue_data_get(client->output_queue); assert(reply);
+        struct etcpmon_link_metrics* link = (void*)(reply->dgram + sizeof(struct etcpmon_msg_header) + sizeof(struct etcpmon_rsp_metrics));
+        assert(link->bbr_min_rtt_tb == (i ? samples[i] / 100 : ETCPMON_NO_MIN_RTT));
+        assert(link->bbr_min_rtt_us == samples[i]);
+        assert(link->bbr_bw_hi == (i == 2 ? UINT32_MAX : 1000000));
+        assert(link->bbr_bw_lo == (i ? 250000 : 0));
+        char text[ETCP_BBR_METRICS_TEXT_SIZE];
+        assert(etcp_bbr_format_metrics(&links[0], 0, " | ", text) > 0);
+        const char* max_bw = strstr(text, "max_bw_Bps=");
+        assert(max_bw);
+        unsigned long long logged = 0;
+        assert(sscanf(max_bw, "max_bw_Bps=%llu", &logged) == 1);
+        assert(logged == (i == 2 ? UINT64_C(65535999984) : 1000000));
+        assert(link->bbr_bw_hi == (logged > UINT32_MAX ? UINT32_MAX : logged));
+        assert(strstr(text, i ? "bw_lo_Bps=250000 " : "bw_lo_Bps=unbounded "));
+        queue_dgram_free(reply); queue_entry_free(reply);
+    }
+    model.min_rtt_us = UINT32_MAX;
+    model.diag_forward_rate_reason = "no-rx-baseline";
+    model.diag_wait = "delivery-rate-Bps"; model.diag_value = 1200; model.diag_limit = 1800;
+    links[0].timeline.eligible = UINT64_C(1) << 35; links[0].timeline.chosen = 35; links[1].timeline.io_blocks = 11;
+    links[0].inflight_lim_bytes = 6504; links[0].bbr_model_cwnd = 6504;
+    links[0].timeline.loss_gap = 2; links[1].timeline.retries = 2; links[1].timeline.data_tx = UINT64_C(1) << 34;
+    send_timeline(&f.server, client, 24);
+    struct ll_entry* entry_t = queue_data_get(client->output_queue); assert(entry_t);
+    struct etcpmon_msg_header* msg = (void*)entry_t->dgram;
+    assert(msg->type == ETCPMON_RSP_TIMELINE && msg->seq_id == 24);
+    assert(msg->size == sizeof(*msg) + sizeof(struct etcpmon_timeline_header) + 2 * sizeof(struct etcpmon_timeline_link));
+    struct etcpmon_timeline_header* h = (void*)(msg + 1);
+    struct etcpmon_timeline_link* r = (void*)(h + 1);
+    assert(h->time_us && r[0].path == 7 && r[1].path == 8);
+    assert(!strcmp(r[0].phase, "BOOTSTRAP") && !r[0].min_rtt_us && r[0].cwnd_bytes == 6504);
+    assert(!strcmp(r[1].phase, "none") && r[0].loss_gap == 2 && !r[0].retries && r[1].retries == 2 && !r[1].loss_gap);
+    assert(r[1].data_tx == (UINT64_C(1) << 34) && r[0].eligible == (UINT64_C(1) << 35) && r[0].chosen == 35 && r[1].io_blocks == 11);
+    assert(!strcmp(r[0].forward_rate_reason, "no-rx-baseline") && !*r[1].forward_rate_reason);
+    assert(!strcmp(r[0].wait_reason, "delivery-rate-Bps") && r[0].wait_value == 1200 && r[0].wait_threshold == 1800 && !*r[1].wait_reason);
+    queue_dgram_free(entry_t); queue_entry_free(entry_t);
     queue_entry_free(queue_data_get(f.inst.connections)); queue_free(f.inst.connections);
     fixture_destroy(&f);
     puts("PASS metrics: one/two links without BBR, zeroed BBR fields and intact allocation guards");

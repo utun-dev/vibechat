@@ -111,6 +111,7 @@ struct NAT_DETECTION {
     uint64_t publish_after;
     unsigned history_refs; /* Владелец и принятые/отказываемые запросы БД; изменяется только в uasync. */
     uint8_t allow_local, stopping, automatic, publish_pending, reservation_dirty;
+    uint64_t topology_due; /* Срок раннего измерения от последнего события, 0 после обновления списка. */
 };
 
 static void owner_ping_cb(int, uint16_t, void *, uint64_t, const uint8_t *, size_t);
@@ -156,7 +157,7 @@ static int random_id(uint64_t *value) {
 const char *nat_check_reason_name(uint8_t reason) {
     static const char *const names[] = {"none", "no_observer", "no_helper", "control_lost", "send_error", "timeout",
         "address_changed", "contact_history", "proxy", "no_listener", "cancelled", "invalid_observation", "dependent_mapping",
-        "cycle_budget"};
+        "cycle_budget", "no_memory"};
     return reason < sizeof(names) / sizeof(names[0]) ? names[reason] : "invalid_reason";
 }
 
@@ -222,9 +223,10 @@ static int participants_allowed(struct NAT_DETECTION *detector, uint64_t group_i
 }
 
 /* Управление допускает транзит и TCP по готовой сессии выбранной группы. */
-static int control_route(struct NAT_DETECTION *detector, uint64_t group_id, const uint8_t ed[32]) {
-    return group_node(detector, group_id, ed) &&
-        etcp_router_group_peer_ready(detector->instance, group_id, ed, ETCP_RT_ID_NAT_DETECTION);
+static const struct TOPO_NODE *control_route(struct NAT_DETECTION *detector, uint64_t group_id, const uint8_t ed[32]) {
+    const struct TOPO_NODE *node = group_node(detector, group_id, ed);
+    if (!node || !etcp_router_group_peer_ready(detector->instance, group_id, ed, ETCP_RT_ID_NAT_DETECTION)) return NULL;
+    return node;
 }
 
 /* Для пары одного пира подходят только публичные интерфейсные адреса из NODEINFO. */
@@ -298,7 +300,7 @@ static int pair_after(struct nat_pair a, struct nat_pair b) {
     return order ? order > 0 : memcmp(a.helper_endpoint, b.helper_endpoint, sizeof(a.helper_endpoint)) > 0;
 }
 
-/* Обходит пары всех групп без ограничения числа узлов и без хранения указателей на топологию. */
+/* Проверяем допуск и маршрут один раз на узел. Список живёт только в синхронном обходе группы. */
 static int select_pair(struct nat_socket *state) {
     struct NAT_DETECTION *detector = state->detector;
     struct nat_pair best = {0};
@@ -311,12 +313,29 @@ static int select_pair(struct nat_socket *state) {
         struct TOPO_GROUP *group = (struct TOPO_GROUP *)e;
         if (group->stopping || !group->local_node) continue;
         groups++;
-        for (struct ll_entry *b = group->nodes->head; b; b = b->next) {
-            const uint8_t *observer = ((struct TOPO_GROUP_NODE *)b)->ed25519;
-            if (!memcmp(observer, detector->instance->my_ed25519_pubkey, 32) ||
-                (!key_empty(state->preferred_observer) && memcmp(observer, state->preferred_observer, 32)) ||
-                !control_route(detector, group->group_id, observer)) continue;
-            const struct TOPO_NODE *bn = group_node(detector, group->group_id, observer);
+        int limit = queue_entry_count(group->nodes);
+        if (limit <= 0) continue;
+        const struct TOPO_NODE **ready = u_calloc(limit, sizeof(*ready));
+        if (!ready) {
+            state->reason = NAT_REASON_NO_MEMORY;
+            DEBUG_ERROR(DEBUG_CATEGORY_NAT, "NAT candidate allocation failed group=%016llx members=%d",
+                        (unsigned long long)group->group_id, limit);
+            return -1;
+        }
+        int count = 0, checked = 0;
+        for (struct ll_entry *item = group->nodes->head; item; item = item->next) {
+            const uint8_t *ed = ((struct TOPO_GROUP_NODE *)item)->ed25519;
+            if (!memcmp(ed, detector->instance->my_ed25519_pubkey, 32)) continue;
+            checked++;
+            const struct TOPO_NODE *node = control_route(detector, group->group_id, ed);
+            if (node) ready[count++] = node;
+        }
+        DEBUG_DEBUG(DEBUG_CATEGORY_NAT, "NAT pair scan group=%016llx checked=%d ready=%d",
+                    (unsigned long long)group->group_id, checked, count);
+        for (int b = 0; b < count; b++) {
+            const struct TOPO_NODE *bn = ready[b];
+            const uint8_t *observer = bn->ed25519_public_key;
+            if (!key_empty(state->preferred_observer) && memcmp(observer, state->preferred_observer, 32)) continue;
             uint8_t previous_b[ROUTE_ADDR_WIRE_SIZE] = {0};
             struct sockaddr_storage ba = {0}; uint8_t bs = 0; int direct_b;
             int more_b = node_udp_endpoint(detector, bn, state->local.ss_family, NAT_ENDPOINT_PUBLIC, previous_b, &ba, &bs, &direct_b);
@@ -331,12 +350,11 @@ static int select_pair(struct nat_socket *state) {
                     (!single.group || pair_after(single, observer_only))) {
                     single = observer_only; single_address = ba; memcpy(single_key, bn->public_key, 32);
                 }
-                for (struct ll_entry *c = group->nodes->head; c; c = c->next) {
-                    const uint8_t *helper = ((struct TOPO_GROUP_NODE *)c)->ed25519;
-                    int shared = !memcmp(helper, observer, 32);
-                    if (!memcmp(helper, detector->instance->my_ed25519_pubkey, 32) ||
-                        (shared ? !direct_b : !control_route(detector, group->group_id, helper))) continue;
-                    const struct TOPO_NODE *cn = shared ? bn : group_node(detector, group->group_id, helper);
+                for (int c = 0; c < count; c++) {
+                    const struct TOPO_NODE *cn = ready[c];
+                    const uint8_t *helper = cn->ed25519_public_key;
+                    int shared = b == c;
+                    if (shared && !direct_b) continue;
                     enum nat_endpoint_kind kind = shared ? NAT_ENDPOINT_DIRECT : NAT_ENDPOINT_ANY;
                     struct sockaddr_storage ca = {0}; uint8_t cs = 0, previous_c[ROUTE_ADDR_WIRE_SIZE] = {0};
                     int more_c = node_udp_endpoint(detector, cn, state->local.ss_family, kind, previous_c, &ca, &cs, NULL);
@@ -360,6 +378,7 @@ static int select_pair(struct nat_socket *state) {
                 }
             }
         }
+        u_free(ready);
     }
     if (!best.group && single.group && !state->cycle_mapping_seen) {
         best = single; observer_address = single_address; memcpy(observer_key, single_key, 32);
@@ -398,14 +417,19 @@ static struct nat_socket *socket_state(struct NAT_DETECTION *detector, struct ET
     if (!create) return NULL;
     struct nat_socket *state = u_calloc(1, sizeof(*state));
     if (!state) { DEBUG_ERROR(DEBUG_CATEGORY_NAT, "NAT endpoint state allocation failed socket=%s", socket->name); return NULL; }
+    uint64_t now = get_time_tb();
     state->detector = detector; state->socket = socket; state->local = socket->local_addr;
     if (socket->is_tcp) state->local = socket->interface_addr;
-    state->due = get_time_tb() + 2500;
+    state->due = now + 2500;
     state->cold_until = state->due + NAT_ROUND_TB;
     state->next = detector->sockets; detector->sockets = state;
-    DEBUG_DEBUG(DEBUG_CATEGORY_NAT, "NAT endpoint created socket=%s id=%u generation=%016llx protocol=%s local=%s",
+    /* Новый слушающий сокет должен попасть в NODEINFO даже до первого наблюдения NAT. */
+    if (socket->type != CFG_SERVER_TYPE_PRIVATE && !detector->publish_pending) {
+        detector->publish_pending = 1; detector->publish_after = now;
+    }
+    DEBUG_DEBUG(DEBUG_CATEGORY_NAT, "NAT endpoint created socket=%s id=%u generation=%016llx protocol=%s local=%s publish_pending=%u",
                 socket->name, socket->sock_id, (unsigned long long)socket->generation,
-                socket->is_tcp ? "TCP" : "UDP", sockaddr_storage_to_str(&state->local).str);
+                socket->is_tcp ? "TCP" : "UDP", sockaddr_storage_to_str(&state->local).str, detector->publish_pending);
     return state;
 }
 
@@ -1610,9 +1634,12 @@ static void owner_start(struct nat_socket *state) {
     if (owner_observe(state)) owner_finish(state, NAT_REASON_SEND_ERROR);
 }
 
+static void refresh_ready(struct NAT_DETECTION *detector);
+
 static void detector_tick(void *arg) {
     struct NAT_DETECTION *detector = arg; detector->timer = NULL;
     if (detector->publish_pending && get_time_tb() >= detector->publish_after) publish(detector);
+    if (detector->topology_due) refresh_ready(detector);
     uint64_t now = get_time_tb();
     for (struct ETCP_SOCKET *socket = detector->instance->etcp_sockets; socket; socket = socket->next)
         if (!socket->probe_only) socket_state(detector, socket, 1);
@@ -1676,9 +1703,9 @@ static uint64_t candidate_fingerprint(struct nat_socket *state, int ready) {
         uint64_t group_total = 0; unsigned candidates = 0, observers = 0, peers_with_pairs = 0;
         for (struct ll_entry *n = group->nodes->head; n; n = n->next) {
             const uint8_t *ed = ((struct TOPO_GROUP_NODE *)n)->ed25519;
-            if (!memcmp(ed, detector->instance->my_ed25519_pubkey, 32) ||
-                (ready ? !control_route(detector, group->group_id, ed) : !topo_node_best_path((struct TOPO_GROUP_NODE *)n))) continue;
-            const struct TOPO_NODE *node = group_node(detector, group->group_id, ed);
+            if (!memcmp(ed, detector->instance->my_ed25519_pubkey, 32)) continue;
+            if (!ready && !topo_node_best_path((struct TOPO_GROUP_NODE *)n)) continue;
+            const struct TOPO_NODE *node = ready ? control_route(detector, group->group_id, ed) : group_node(detector, group->group_id, ed);
             if (!node) continue;
             struct sockaddr_storage endpoint = {0}; uint8_t socket_id = 0;
             uint8_t bytes[40 + ROUTE_ADDR_WIRE_SIZE + 2] = {0};
@@ -1824,10 +1851,13 @@ int nat_detection_ping_allowed(struct NAT_DETECTION *detector, struct ETCP_SOCKE
     if (socket->probe_only || (flags & (ETCP_PING_FLAG_ADDRESS_CHECK | ETCP_PING_FLAG_NO_REPLY))) return 1;
     nat_detection_probe_delay(detector);
     struct nat_socket *state = socket_state(detector, socket, 0);
-    if (!state || (!state->reservation_fingerprint && !state->available_fingerprint) || state->cold_until <= get_time_tb() ||
+    if (!state || state->cold_until <= get_time_tb() ||
         (!detector->automatic && !state->phase && !state->forced) ||
         (!state->phase && !state->cycling && !state->forced && state->measured_profile.source == ADDRESS_SOURCE_ETCP &&
          state->measured_profile.mapping && state->measured_profile.inbound)) return 1;
+    /* Только при пустом резерве решение о PING зависит от списка готовых узлов до следующего тика. */
+    if (!state->reservation_fingerprint && detector->topology_due) refresh_ready(detector);
+    if (!state->reservation_fingerprint && !state->available_fingerprint) return 1;
     if (!(flags & ETCP_PING_FLAG_OBSERVE)) {
         history_load(state);
         if (contacted(state, source)) return 1;
@@ -1855,24 +1885,31 @@ int nat_detection_ping_allowed(struct NAT_DETECTION *detector, struct ETCP_SOCKE
     return 0;
 }
 
-/* Изменения нескольких групп объединяются; известный полный ETCP-профиль не перепроверяется из-за нового соседа. */
+/* Обрыв управления активной парой обрабатывается в ближайшем проходе. */
 static void topology_wake(void *arg) {
     struct NAT_DETECTION *detector = arg; detector->topology_wake = NULL;
+    for (struct nat_socket *state = detector->sockets; state; state = state->next) {
+        if (state->socket->is_tcp || !state->phase) continue;
+        if (!control_route(detector, state->group_id, state->current_pair.observer) ||
+            (!key_empty(state->current_pair.helper) && !control_route(detector, state->group_id, state->current_pair.helper)))
+            owner_finish(state, NAT_REASON_CONTROL_LOST);
+    }
+}
+
+/* Полный обход нужен только для выбора кандидатов к следующему измерению. */
+static void refresh_ready(struct NAT_DETECTION *detector) {
+    uint64_t due = detector->topology_due;
+    detector->topology_due = 0;
+    DEBUG_TRACE(DEBUG_CATEGORY_NAT, "NAT refresh ready candidates due_tb=%llu", (unsigned long long)due);
     for (struct nat_socket *state = detector->sockets; state; state = state->next) {
         if (state->socket->is_tcp) continue;
         uint64_t fingerprint = candidate_fingerprint(state, 1);
         int changed = fingerprint != state->available_fingerprint; state->available_fingerprint = fingerprint;
-        if (state->phase) {
-            if (!control_route(detector, state->group_id, state->current_pair.observer) ||
-                (!key_empty(state->current_pair.helper) && !control_route(detector, state->group_id, state->current_pair.helper)))
-                owner_finish(state, NAT_REASON_CONTROL_LOST);
-            continue;
-        }
-        if (!changed || !fingerprint || !detector->automatic || state->cycling) continue;
+        if (state->phase || !changed || !fingerprint || !detector->automatic || state->cycling || state->forced) continue;
         if (state->measured_profile.source == ADDRESS_SOURCE_ETCP && state->measured_profile.mapping && state->measured_profile.inbound)
             continue;
         state->cursor = (struct nat_pair){0};
-        state->due = get_time_tb() + 2500;
+        state->due = due;
         DEBUG_DEBUG(DEBUG_CATEGORY_NAT, "NAT available candidates changed socket=%s; early measurement scheduled", state->socket->name);
     }
 }
@@ -1880,6 +1917,7 @@ static void topology_wake(void *arg) {
 void nat_detection_topology_changed(struct NAT_DETECTION *detector) {
     if (!detector || detector->stopping) return;
     detector->reservation_dirty = 1;
+    detector->topology_due = get_time_tb() + 2500;
     if (detector->topology_wake) return;
     detector->topology_wake = uasync_call_soon(detector->instance->ua, detector, topology_wake);
     if (!detector->topology_wake) DEBUG_ERROR(DEBUG_CATEGORY_NAT, "NAT topology wake scheduling failed");

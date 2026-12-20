@@ -36,7 +36,9 @@ static unsigned allocations, fail_allocation, events[512];
 static int results[512], fail_send, reenter, reenter_result;
 static uint8_t crossed_groups[2][32];
 static const char* fail_timer;
-static int fail_runtime, fail_ncd, nested_up, expire_members, relay_members;
+enum runtime_failure { RUNTIME_OK, RUNTIME_HISTORY, RUNTIME_GROUP, RUNTIME_MEMBER_SUBSCRIBE };
+static enum runtime_failure fail_runtime;
+static int fail_ncd, nested_up, expire_members, relay_members;
 static int fail_ready;
 static unsigned info_sends, ready_sends, carrier_releases;
 static pthread_mutex_t race_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -47,7 +49,7 @@ static uint64_t peer;
 void* __real_u_calloc_impl(uint32_t, uint32_t, const char*);
 void* __real_u_malloc_impl(uint32_t, const char*);
 static int allocation_failed(const char* site) {
-    if (fail_runtime == 1 && strstr(site, "db_sync.c")) { fail_runtime = 0; return 1; }
+    if (fail_runtime == RUNTIME_HISTORY && strstr(site, "db_sync.c")) { fail_runtime = RUNTIME_OK; return 1; }
     if (!strstr(site, "chat_sync.c") && !strstr(site, "chat_join_port.c")) return 0;
     allocations++;
     return fail_allocation && allocations == fail_allocation;
@@ -74,12 +76,13 @@ void* __wrap_uasync_set_timeout(struct UASYNC* loop, int delay, void* arg, timeo
 }
 struct TOPO_GROUP* __real_topo_groups_create_channel(struct TOPO_GROUPS*, const char*);
 struct TOPO_GROUP* __wrap_topo_groups_create_channel(struct TOPO_GROUPS* groups, const char* name) {
-    if (fail_runtime == 2) { fail_runtime = 0; return NULL; }
+    if (fail_runtime == RUNTIME_GROUP) { fail_runtime = RUNTIME_OK; return NULL; }
     return __real_topo_groups_create_channel(groups, name);
 }
 void __real_topo_group_add_node_cbk(struct TOPO_GROUP*, topo_node_event_fn, void*);
 void __wrap_topo_group_add_node_cbk(struct TOPO_GROUP* group, topo_node_event_fn fn, void* arg) {
-    if (fail_runtime == 3) { fail_runtime = 0; return; }
+    /* media_delivery подписывается раньше с arg=NULL. Подписка member_sync принадлежит гостю. */
+    if (fail_runtime == RUNTIME_MEMBER_SUBSCRIBE && arg == inst) { fail_runtime = RUNTIME_OK; return; }
     __real_topo_group_add_node_cbk(group, fn, arg);
 }
 int __real_node_conn_direct_open_node(struct UTUN_INSTANCE*, uint64_t, ncd_callback, void*, struct NODE_CONN_DIRECT**, struct TOPO_NODE*, struct ETCP_SOCKET*);
@@ -299,6 +302,27 @@ static void* stopped_producer(void* arg) {
     race_result = chat_join_port_submit(arg, 71, invitation, strlen(invitation)); return NULL;
 }
 static void stop_in_batch(void* arg) { group_service_stop(arg); }
+
+/* ETCP пересчитывает links_up при снятии любой пробы NCD. У фиктивного транспорта
+ * должен остаться свой работающий входящий линк, даже если исходящий TCP не открылся. */
+static uint64_t ready_transport(struct ETCP_CONN* transport) {
+    struct CFG_SERVER local = {.name = "join fixture", .type = CFG_SERVER_TYPE_LOCAL, .mtu = 1280};
+    struct sockaddr_in* addr = (struct sockaddr_in*)&local.ip;
+    addr->sin_family = AF_INET;
+    addr->sin_addr.s_addr = htonl(0x7f000001);
+    struct ETCP_SOCKET* socket = etcp_socket_add(transport->instance, &local);
+    CHECK(socket);
+    struct sockaddr_storage remote = socket->local_addr;
+    ((struct sockaddr_in*)&remote)->sin_port = htons(8);
+    struct ETCP_LINK* link = etcp_link_new(transport, socket, &remote, 1);
+    CHECK(link);
+    queue_set_callback(transport->send_input_q, NULL, NULL);
+    link->initialized = link->link_status = 1;
+    etcp_conn_ready(transport);
+    CHECK(transport->initialized && transport->links_up);
+    return link->diagnostic_id;
+}
+
 int main(void) {
     size_t before = u_get_allocated_count();
     debug_config_init(); debug_set_level(DEBUG_LEVEL_ERROR); debug_set_category_level(DEBUG_CATEGORY_DEBUG, DEBUG_LEVEL_INFO);
@@ -329,7 +353,7 @@ int main(void) {
     CHECK(sc_init_ctx(&conn->crypto_ctx, &inst->my_keys) == SC_OK);
     CHECK(sc_set_peer_public_key(&conn->crypto_ctx, invite.pubkey, SC_PEER_PUBKEY_BIN) == SC_OK);
     CHECK(!etcp_conn_index_peer(conn));
-    conn->links_up = 1; etcp_conn_ready(conn); conn->initialized = 1;
+    ready_transport(conn);
     struct NODE_CONN_DIRECT* other_owner = NULL;
     CHECK(node_conn_direct_open(inst, peer, NULL, NULL, &other_owner, NULL) != NCD_ERR);
     uasync_drain_immediate(ua);
@@ -338,7 +362,7 @@ int main(void) {
     CHECK(sc_init_ctx(&server_conn->crypto_ctx, &server->my_keys) == SC_OK);
     CHECK(sc_set_peer_public_key(&server_conn->crypto_ctx, inst->my_keys.public_key, SC_PEER_PUBKEY_BIN) == SC_OK);
     CHECK(!etcp_conn_index_peer(server_conn));
-    server_conn->links_up = 1; etcp_conn_ready(server_conn); server_conn->initialized = 1;
+    uint64_t incoming_id = ready_transport(server_conn);
     CHECK(!channels());
     CHECK(chat_sync_join_link(inst, 1, "utun://", 7) < 0 && !channels() && !events[1]);
 
@@ -446,11 +470,15 @@ int main(void) {
     member_size = 0; deliver(inst, conn, response_wire, response_size);
     CHECK(events[78] == 1 && results[78] == CHAT_CONNECT_ERROR && !member_size && !recovery_count() && !channels());
     CHECK(!sqlite3_exec(inst->topo_sqlite_db, "DROP TRIGGER reject_pending", NULL, NULL, NULL));
-    for (unsigned failure = 1; failure <= 3; failure++) {
+    const char* runtime_stages[] = {[RUNTIME_HISTORY]="history", [RUNTIME_GROUP]="group", [RUNTIME_MEMBER_SUBSCRIBE]="member subscription"};
+    for (enum runtime_failure failure = RUNTIME_HISTORY; failure <= RUNTIME_MEMBER_SUBSCRIBE; failure++) {
         uint64_t request = 85 + failure;
         CHECK(!chat_sync_join_link(inst, request, invitation, strlen(invitation))); description();
-        fail_runtime = (int)failure; deliver(inst, conn, response_wire, response_size); CHECK(!fail_runtime);
-        CHECK(events[request] == 1 && results[request] == CHAT_CONNECT_ERROR && channels() == 1);
+        fail_runtime = failure; member_size = 0; deliver(inst, conn, response_wire, response_size);
+        int saved = channels(), recoveries = recovery_count();
+        DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "JOIN activation fault stage=%s request=%llu injected=%d events=%u result=%d channels=%d recovery=%d member_bytes=%zu",
+            runtime_stages[failure], (unsigned long long)request, !fail_runtime, events[request], results[request], saved, recoveries, member_size);
+        CHECK(!fail_runtime && events[request] == 1 && results[request] == CHAT_CONNECT_ERROR && saved == 1 && !recoveries && !member_size);
         CHECK(!topo_groups_find(inst->topo_groups, channel) && !db_sync_instance_find(inst, channel));
     }
     CHECK(!chat_sync_join_link(inst, 82, invitation, strlen(invitation))); description();
@@ -499,6 +527,9 @@ int main(void) {
         }
     }
     chat_sync_cancel_join(server, 90);
+    struct ETCP_LINK* incoming = server_conn->links;
+    while (incoming && incoming->diagnostic_id != incoming_id) incoming = incoming->next;
+    CHECK(server_conn->links_up && incoming && incoming->is_server && incoming->link_status);
     crossed_join(reverse);
 
     struct chat_join_port* port = chat_sync_join_port(inst); CHECK(port);

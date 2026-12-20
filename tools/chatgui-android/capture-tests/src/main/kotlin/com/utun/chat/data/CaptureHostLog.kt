@@ -11,3 +11,12 @@ object LogManager {
         System.err.println("[$level] [$category] $message")
     }
 }
+
+
+internal object AndroidMicDsp {
+    fun verifiedSource(source: Int, config: android.media.AudioRecordingConfiguration?) = false
+    class Input(channels: Int, lowLatency: Boolean = false) : AutoCloseable {
+        fun process(frame: MicrophoneCapture.Frame, route: Int): MicrophoneCapture.Frame? = frame
+        override fun close() {}
+    }
+}

@@ -1,11 +1,15 @@
 # Tests Makefile.am for utun - all tests with new ll_queue library
 
-EXTRA_DIST = bench_etcp_packet_cpu.py fixtures/reality_openssl_hello.hex data/silero_speech.pcm data/silero_speech.txt test_net.h test_membership.h test_join_id.h test_member_staging.h nat_fixture.h db_sync_fixture.h \
+EXTRA_DIST = bench_etcp_packet_cpu.py bench_etcp_rtt.py plot_etcp_rs_feedback.py \
+    fixtures/reality_openssl_hello.hex data/silero_speech.pcm data/silero_speech.txt test_net.h test_membership.h test_join_id.h test_member_staging.h nat_fixture.h db_sync_fixture.h \
     media_members_fixture.h nat_test_key.h stream_address_fixture.h run_tests.py test_run_tests.py test_service_ids.py fixtures/group_isolation_matrix.txt test_build_script.py proxy_rolling_load.py \
     test_prepare_dependencies.py test_proxy_env.py test_build_linux_full.py test_prepare_android.py \
     local_transport_ipv6.sh stream_netns/topology.py stream_netns/network.py \
+    stream_netns/media.py stream_netns/media_inflight.py stream_netns/media_inflight.html stream_netns/media_qdisc.py stream_netns/join_report.py \
+    stream_netns/media_report.py stream_netns/test_media_report.py stream_netns/media_timeline.html stream_netns/ack_budget.html \
     stream_netns/probe.py stream_netns/run.py stream_netns/scenario.py stream_netns/README.md stream_netns/TESTED.md \
     stream_netns/test_isolation.py stream_netns/test_report.py stream_netns/report.py \
+    stream_netns/route_stress.py stream_netns/route_transit.py stream_netns/test_route_stress.py \
     stream_netns/nat_scenario.py stream_netns/stun_server.py stream_netns/stun_scenario.py
 
 # Порядок по замерам Linux: быстрые проверки раньше длительных; состав зависит от прежних configure-условий.
@@ -42,6 +46,7 @@ check_PROGRAMS = \
     test_etcp_driver \
     test_etcp_tx_rto \
     test_etcp_bbr \
+    test_etcp_measurements \
     test_packet_dump \
     test_radio_vad \
     test_media_delivery_sql \
@@ -64,6 +69,7 @@ check_PROGRAMS = \
     test_opus_codec \
     test_member_files \
     test_attachment \
+    test_file_io \
     test_media_index \
     test_etcp_lifecycle \
     test_etcp_server_lifecycle \
@@ -75,6 +81,7 @@ check_PROGRAMS = \
     test_media_delivery_download \
     test_transport \
     test_etcp_router_unit \
+    test_router_parallel \
     test_multicast \
     test_group_ownership \
     test_merkle_protocol \
@@ -124,6 +131,7 @@ check_PROGRAMS = \
     test_services \
     test_etcp_ping \
     test_etcp_router_faults \
+    test_etcp_router_pressure \
     test_etcp_seq_collision \
     test_conn_mgr \
     test_ntp \
@@ -181,6 +189,7 @@ check_PROGRAMS += \
     test_stream_tx_stats \
     test_android_stream \
     test_stream_service \
+    test_stream_recovery \
     test_stream_failover \
     test_stream_overload \
     test_stream_offline \
@@ -262,6 +271,8 @@ check_PROGRAMS += \
 
 # Длительные проверки и нагрузка.
 check_PROGRAMS += \
+    test_chat_history_network \
+    test_chat_rejoin \
     test_bbr_integration \
     test_dm_media \
     test_merkle_sync
@@ -281,8 +292,8 @@ endif
 EXTRA_PROGRAMS = test_merkle_sync_stress
 CLEANFILES = test_merkle_sync_stress$(EXEEXT)
 if OS_LINUX
-EXTRA_PROGRAMS += test_etcp_multipath
-CLEANFILES += test_etcp_multipath$(EXEEXT)
+EXTRA_PROGRAMS += test_etcp_multipath bench_etcp_four_state bench_etcp_adaptive bench_etcp_legacy
+CLEANFILES += test_etcp_multipath$(EXEEXT) bench_etcp_four_state$(EXEEXT) bench_etcp_adaptive$(EXEEXT) bench_etcp_legacy$(EXEEXT)
 endif
 
 if OS_LINUX
@@ -290,6 +301,9 @@ if OS_LINUX
 EXTRA_PROGRAMS += bench_etcp_throughput
 bench_etcp_throughput_SOURCES = bench_etcp_throughput.c
 bench_etcp_throughput_LDADD = $(LIBUTUN) $(COMMON_LIBS)
+bench_etcp_throughput_LDFLAGS = -Wl,--wrap=etcp_tx_queue_data_ack -Wl,--wrap=etcp_tx_queue_rs_ack -Wl,--wrap=etcp_encrypt_send \
+    -Wl,--wrap=bbr_main -Wl,--wrap=etcp_forward_data -Wl,--wrap=etcp_wire_record \
+    -Wl,--wrap=adaptive_init -Wl,--wrap=etcp_loadbalancer_set_pacing_rate
 CLEANFILES += bench_etcp_throughput$(EXEEXT)
 
 # Профилируемые объекты отдельны от libutun: обычная сборка не читает CPU-часы на пути пакета.
@@ -311,6 +325,28 @@ if OS_LINUX
 EXTRA_PROGRAMS += stream_netns/stream_lab_node
 stream_netns_stream_lab_node_SOURCES = stream_netns/node.c
 stream_netns_stream_lab_node_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
+
+# Штатная точка входа uTun и наблюдатели только в отдельном тестовом бинарнике.
+EXTRA_PROGRAMS += stream_netns/media_uplink_node
+stream_netns_media_uplink_node_SOURCES = stream_netns/media_uplink.c stream_netns/media_inflight.c
+stream_netns_media_uplink_node_LDADD = $(top_builddir)/src/utun-utun.o $(LIBUTUN) $(COMMON_LIBS) $(UASYNC_RT_LIBS) $(TUN_LIBS)
+stream_netns_media_uplink_node_LDFLAGS = -Wl,--wrap=packet_transport_send -Wl,--wrap=etcp_send \
+    -Wl,--wrap=etcp_router_init -Wl,--wrap=etcp_router_destroy -Wl,--wrap=queue_data_put_with_index \
+    -Wl,--wrap=etcp_tx_prepare -Wl,--wrap=etcp_link_update_inflight_lim -Wl,--wrap=adaptive_ack \
+    -Wl,--wrap=etcp_route_send_datagram_key
+CLEANFILES += stream_netns/media_uplink_node$(EXEEXT)
+
+.PHONY: check-media-netns
+check-media-netns: stream_netns/stream_lab_node$(EXEEXT)
+	python3 $(srcdir)/stream_netns/test_media_report.py
+	$(MAKE) -C ../src utun
+	case " $(MEDIA_NETNS_ARGS) " in *" --profile-uplink "*|*" --profile-inflight "*) $(MAKE) stream_netns/media_uplink_node$(EXEEXT) ;; esac
+	python3 $(srcdir)/stream_netns/media.py $(MEDIA_NETNS_ARGS)
+
+.PHONY: check-route-stress
+check-route-stress: stream_netns/stream_lab_node$(EXEEXT)
+	python3 "$(srcdir)/stream_netns/test_route_stress.py"
+	python3 "$(srcdir)/stream_netns/route_stress.py" --binary "$(abs_builddir)/stream_netns/stream_lab_node$(EXEEXT)" $(ROUTE_STRESS_ARGS)
 
 check-stream-netns: stream_netns/stream_lab_node$(EXEEXT)
 	python3 "$(srcdir)/stream_netns/test_isolation.py"
@@ -346,7 +382,7 @@ COMMON_LIBS = $(top_builddir)/lib/libuasync.a $(CRYPTO_LIBS) -lpthread $(WIN_LIB
 
 test_clock_sources = test_clock.c test_clock.h
 if OS_LINUX
-test_clock_ldflags = -Wl,--wrap=clock_gettime -Wl,--wrap=gettimeofday -Wl,--wrap=epoll_wait -Wl,--wrap=poll
+test_clock_ldflags = -Wl,--wrap=clock_gettime -Wl,--wrap=gettimeofday -Wl,--wrap=epoll_wait -Wl,--wrap=epoll_pwait2 -Wl,--wrap=poll
 else
 test_clock_ldflags =
 endif
@@ -453,7 +489,8 @@ test_invite_async_LDFLAGS = -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_exe
 
 test_invite_build_SOURCES = test_invite_build.c
 test_invite_build_LDADD = $(LIBUTUN) $(COMMON_LIBS)
-test_invite_build_LDFLAGS = -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_bind_blob -Wl,--wrap=sqlite3_step -Wl,--wrap=sqlite3_finalize
+test_invite_build_LDFLAGS = -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_bind_blob -Wl,--wrap=sqlite3_step -Wl,--wrap=sqlite3_finalize \
+    -Wl,--wrap=local_transport_peers -Wl,--wrap=local_transport_peer_interfaces -Wl,--wrap=etcp_send_ping_to_socket -Wl,--wrap=etcp_cancel_pings
 
 test_chat_headless_control_SOURCES = test_chat_headless_control.c
 test_chat_headless_control_LDADD = $(LIBUTUN) $(COMMON_LIBS)
@@ -481,7 +518,7 @@ test_chat_setting_LDADD = $(LIBUTUN) $(COMMON_LIBS)
 test_chat_setting_LDFLAGS = -Wl,--wrap=chat_local_apply_settings
 test_chat_channel_SOURCES = test_chat_channel.c
 test_chat_channel_LDADD = $(LIBUTUN) $(COMMON_LIBS)
-test_chat_channel_LDFLAGS = -Wl,--wrap=EVP_DigestSign -Wl,--wrap=sqlite3_exec -Wl,--wrap=sqlite3_prepare_v2 \
+test_chat_channel_LDFLAGS = -Wl,--wrap=sc_ed25519_sign -Wl,--wrap=sqlite3_exec -Wl,--wrap=sqlite3_prepare_v2 \
     -Wl,--wrap=sqlite3_bind_blob -Wl,--wrap=sqlite3_bind_text -Wl,--wrap=sqlite3_bind_int64 -Wl,--wrap=sqlite3_bind_null \
     -Wl,--wrap=sqlite3_step -Wl,--wrap=sqlite3_changes -Wl,--wrap=sqlite3_finalize -Wl,--wrap=sqlite3_mprintf \
     -Wl,--wrap=EVP_PKEY_CTX_new_id -Wl,--wrap=EVP_PKEY_keygen_init -Wl,--wrap=EVP_PKEY_keygen \
@@ -632,8 +669,10 @@ test_uasync_regressions_SOURCES = test_uasync_regressions.c $(async_regression_s
 test_uasync_regressions_LDADD = $(COMMON_LIBS)
 test_uasync_regressions_LDFLAGS = $(async_regression_ldflags)
 test_uasync_load_SOURCES = test_uasync_load.c
-test_uasync_load_LDADD = $(COMMON_LIBS)
-test_uasync_load_LDFLAGS = -Wl,--wrap=clock_gettime -Wl,--wrap=epoll_wait -Wl,--wrap=poll -Wl,--wrap=epoll_create1
+test_uasync_load_LDADD = $(COMMON_LIBS) $(UASYNC_RT_LIBS)
+test_uasync_load_LDFLAGS = -Wl,--wrap=clock_gettime -Wl,--wrap=epoll_wait -Wl,--wrap=epoll_pwait2 -Wl,--wrap=poll -Wl,--wrap=epoll_create1 \
+    -Wl,--wrap=getrlimit -Wl,--wrap=getrusage -Wl,--wrap=sched_setscheduler -Wl,--wrap=sched_getscheduler \
+    -Wl,--wrap=sched_getparam -Wl,--wrap=nanosleep
 test_ll_queue_regressions_SOURCES = test_ll_queue_regressions.c $(async_regression_sources)
 test_ll_queue_regressions_LDADD = $(COMMON_LIBS)
 test_ll_queue_regressions_LDFLAGS = $(async_regression_ldflags)
@@ -643,6 +682,9 @@ endif
 test_etcp_bbr_SOURCES = test_etcp_bbr.c
 test_etcp_bbr_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
 test_etcp_bbr_LDADD = $(LIBUTUN) $(COMMON_LIBS)
+
+test_etcp_measurements_SOURCES = test_etcp_measurements.c
+test_etcp_measurements_LDADD = $(LIBUTUN) $(COMMON_LIBS)
 
 test_etcp_crypto_SOURCES = test_etcp_crypto.c
 test_crypto_pool_SOURCES = test_crypto_pool.c
@@ -737,7 +779,7 @@ test_chat_attachment_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 test_chat_attachment_LDFLAGS = -Wl,--wrap=sqlite3_exec -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_bind_blob \
     -Wl,--wrap=sqlite3_bind_text -Wl,--wrap=sqlite3_bind_int64 -Wl,--wrap=sqlite3_step -Wl,--wrap=sqlite3_finalize \
     -Wl,--wrap=media_async_submit -Wl,--wrap=sqlite3_changes -Wl,--wrap=uasync_set_timeout -Wl,--wrap=sqlite3_bind_int \
-    -Wl,--wrap=media_download_start
+    -Wl,--wrap=media_download_start -Wl,--wrap=get_time_tb
 endif
 test_attachment_send_SOURCES = test_attachment_send.c
 check_PROGRAMS += test_attachment_store
@@ -807,6 +849,19 @@ test_etcp_router_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 test_etcp_router_faults_SOURCES = test_etcp_router_faults.c $(test_clock_sources)
 test_etcp_router_faults_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 test_etcp_router_faults_LDFLAGS = $(test_clock_ldflags)
+
+test_etcp_router_pressure_SOURCES = test_etcp_router_pressure.c
+test_etcp_router_pressure_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
+if OS_LINUX
+test_etcp_router_pressure_LDFLAGS = -Wl,--wrap=clock_gettime
+else
+test_etcp_router_pressure_SOURCES += $(test_clock_sources)
+endif
+
+test_router_parallel_SOURCES = test_router_parallel.c media_members_fixture.h
+test_router_parallel_CFLAGS = $(AM_CFLAGS) -DROUTE_TEST_GATE
+test_router_parallel_LDFLAGS = -Wl,--wrap=route_crypto_process
+test_router_parallel_LDADD = $(LIBUTUN) $(COMMON_LIBS)
 
 test_etcp_router_unit_SOURCES = test_etcp_router_unit.c
 test_etcp_router_unit_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
@@ -882,12 +937,14 @@ test_nat_detection_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
 test_nat_detection_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 
 if OS_LINUX
-test_nat_detection_LDFLAGS = $(test_clock_ldflags) -Wl,--wrap=etcp_add_conn_status_cbk -Wl,--wrap=etcp_add_socket_cbk -Wl,--wrap=uasync_set_timeout
+test_nat_detection_SOURCES += nat_fixture_probes.c
+test_nat_detection_LDFLAGS = $(test_clock_ldflags) -Wl,--wrap=route_connectivity_probe_node \
+    -Wl,--wrap=etcp_add_conn_status_cbk -Wl,--wrap=etcp_add_socket_cbk -Wl,--wrap=uasync_set_timeout
 check_PROGRAMS += test_nat_detection_faults
-test_nat_detection_faults_SOURCES = test_nat_detection_faults.c $(test_clock_sources)
+test_nat_detection_faults_SOURCES = test_nat_detection_faults.c nat_fixture_probes.c $(test_clock_sources)
 test_nat_detection_faults_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/lib
 test_nat_detection_faults_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
-test_nat_detection_faults_LDFLAGS = $(test_clock_ldflags) -Wl,--wrap=socket_sendto \
+test_nat_detection_faults_LDFLAGS = $(test_clock_ldflags) -Wl,--wrap=route_connectivity_probe_node -Wl,--wrap=socket_sendto \
     -Wl,--wrap=nat_detection_record_observation -Wl,--wrap=nat_detection_receive_ingress -Wl,--wrap=etcp_route_send_key
 endif
 
@@ -956,6 +1013,11 @@ test_stream_service_SOURCES = test_stream_service.c test_stream_failover.h test_
 test_stream_service_LDADD = $(LIBUTUN) $(COMMON_LIBS)
 test_stream_service_LDFLAGS = $(test_clock_ldflags) -Wl,--wrap=uasync_get_load \
     -Wl,--wrap=u_malloc_impl -Wl,--wrap=u_calloc_impl -Wl,--wrap=u_realloc_impl -Wl,--wrap=u_strdup_impl
+
+test_stream_recovery_SOURCES = $(test_stream_service_SOURCES)
+test_stream_recovery_CFLAGS = $(AM_CFLAGS) -DSTREAM_RECOVERY_TEST_ONLY
+test_stream_recovery_LDADD = $(test_stream_service_LDADD)
+test_stream_recovery_LDFLAGS = $(test_stream_service_LDFLAGS)
 
 test_stream_paths_SOURCES = $(test_stream_service_SOURCES)
 test_stream_paths_CFLAGS = $(AM_CFLAGS) -DSTREAM_PATHS_TEST_ONLY
@@ -1269,14 +1331,14 @@ test_member_files_db_async_LDADD = $(test_core_db_async_LDADD)
 test_member_files_db_async_LDFLAGS = -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_exec \
     -Wl,--wrap=topo_group_chat_key_allowed -Wl,--wrap=group_policy_member_role_key
 check_PROGRAMS += test_media_download_db_async
-test_media_download_db_async_SOURCES = test_media_download_db_async.c
+test_media_download_db_async_SOURCES = media_cm_fixture.h test_media_download_db_async.c
 test_media_download_db_async_CFLAGS = $(test_core_db_async_CFLAGS)
 test_media_download_db_async_LDADD = $(test_core_db_async_LDADD)
-test_media_download_db_async_LDFLAGS = -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_exec -Wl,--wrap=u_calloc_impl \
+test_media_download_db_async_LDFLAGS = -Wl,--wrap=conn_mgr_open -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_exec -Wl,--wrap=u_calloc_impl \
     -Wl,--wrap=topo_group_chat_allowed -Wl,--wrap=topo_group_chat_key_allowed -Wl,--wrap=group_policy_member_keys -Wl,--wrap=group_policy_member_verified -Wl,--wrap=md_send_key \
     -Wl,--wrap=media_delivery_send_have_block -Wl,--wrap=media_delivery_send_processing -Wl,--wrap=media_delivery_discover
 check_PROGRAMS += test_file_transfer_lookup_async
-test_file_transfer_lookup_async_SOURCES = test_file_transfer_lookup_async.c
+test_file_transfer_lookup_async_SOURCES = media_cm_fixture.h test_file_transfer_lookup_async.c
 test_file_transfer_lookup_async_CFLAGS = $(test_core_db_async_CFLAGS)
 test_file_transfer_lookup_async_LDADD = $(test_core_db_async_LDADD)
 test_file_transfer_lookup_async_LDFLAGS = -Wl,--wrap=etcp_router_conn_get_key -Wl,--wrap=etcp_router_conn_send_q_has_room -Wl,--wrap=group_policy_member_keys \
@@ -1405,8 +1467,7 @@ test_group_policy_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 test_group_policy_LDFLAGS = -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_exec -Wl,--wrap=sqlite3_finalize -Wl,--wrap=json_flat_parse
 test_member_adapter_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/src/chat -I$(top_srcdir)/lib
 test_member_adapter_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
-test_member_adapter_LDFLAGS = -Wl,--wrap=EVP_PKEY_new_raw_public_key -Wl,--wrap=EVP_MD_CTX_new \
-    -Wl,--wrap=EVP_DigestVerifyInit -Wl,--wrap=EVP_DigestVerify -Wl,--wrap=SHA256 -Wl,--wrap=u_realloc_impl \
+test_member_adapter_LDFLAGS = -Wl,--wrap=sc_ed25519_verify -Wl,--wrap=SHA256 -Wl,--wrap=u_realloc_impl \
     -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_bind_blob -Wl,--wrap=sqlite3_bind_int64 -Wl,--wrap=sqlite3_step \
     -Wl,--wrap=sqlite3_finalize -Wl,--wrap=sqlite3_exec
 test_merkle_sync_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/src/chat -I$(top_srcdir)/lib
@@ -1615,44 +1676,47 @@ if OS_LINUX
 test_media_index_regressions_LDFLAGS = -Wl,--wrap=ma_sha256_file
 endif
 
-test_media_delivery_sql_SOURCES = test_media_delivery_sql.c media_delivery_fixture.h
+test_file_io_SOURCES = test_file_io.c
+test_file_io_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
+
+test_media_delivery_sql_SOURCES = media_cm_fixture.h test_media_delivery_sql.c media_delivery_fixture.h
 test_media_delivery_sql_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/src/media_delivery -I$(top_srcdir)/lib
 test_media_delivery_sql_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
-test_media_delivery_sql_LDFLAGS = -Wl,--wrap=etcp_route_send -Wl,--wrap=etcp_route_send_key -Wl,--wrap=etcp_router_conn_send -Wl,--wrap=RAND_bytes
+test_media_delivery_sql_LDFLAGS = -Wl,--wrap=conn_mgr_open -Wl,--wrap=etcp_route_send -Wl,--wrap=etcp_route_send_key -Wl,--wrap=etcp_route_send_datagram_key -Wl,--wrap=etcp_router_conn_send -Wl,--wrap=RAND_bytes
 if OS_LINUX
 test_media_delivery_sql_LDFLAGS += -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_bind_blob \
     -Wl,--wrap=sqlite3_step -Wl,--wrap=sqlite3_finalize
 endif
 
-test_media_delivery_download_SOURCES = test_media_delivery_download.c
+test_media_delivery_download_SOURCES = media_cm_fixture.h test_media_delivery_download.c
 test_media_delivery_download_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/src/media_delivery -I$(top_srcdir)/src/media_async -I$(top_srcdir)/lib -I$(top_srcdir)/src/transport_layer -I$(top_srcdir)/src/routing_layer -I$(top_srcdir)/src/chat
 test_media_delivery_download_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
-test_media_delivery_download_LDFLAGS = -Wl,--wrap=etcp_route_send_key
+test_media_delivery_download_LDFLAGS = -Wl,--wrap=conn_mgr_open -Wl,--wrap=etcp_route_send_key -Wl,--wrap=etcp_route_send_datagram_key
 
-test_media_download_timeout_SOURCES = test_media_download_timeout.c
+test_media_download_timeout_SOURCES = media_cm_fixture.h test_media_download_timeout.c
 test_media_download_timeout_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/src/media_delivery -I$(top_srcdir)/src/media_async -I$(top_srcdir)/lib -I$(top_srcdir)/src/transport_layer -I$(top_srcdir)/src/routing_layer -I$(top_srcdir)/src/chat
 test_media_download_timeout_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
-test_media_download_timeout_LDFLAGS = -Wl,--wrap=etcp_route_send_key
+test_media_download_timeout_LDFLAGS = -Wl,--wrap=conn_mgr_open -Wl,--wrap=etcp_route_send_key -Wl,--wrap=etcp_route_send_datagram_key
 
 check_PROGRAMS += test_media_query
-test_media_query_SOURCES = test_media_query.c media_delivery_fixture.h
+test_media_query_SOURCES = media_cm_fixture.h test_media_query.c media_delivery_fixture.h
 test_media_query_CFLAGS = $(test_media_delivery_download_CFLAGS)
 test_media_query_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
-test_media_query_LDFLAGS = -Wl,--wrap=etcp_route_send -Wl,--wrap=etcp_route_send_key -Wl,--wrap=RAND_bytes
+test_media_query_LDFLAGS = -Wl,--wrap=conn_mgr_open -Wl,--wrap=broadcast_send_uuid -Wl,--wrap=etcp_route_send -Wl,--wrap=etcp_route_send_key -Wl,--wrap=etcp_route_send_datagram_key -Wl,--wrap=RAND_bytes
 
 check_PROGRAMS += test_media_replication
 test_media_replication_SOURCES = test_media_replication.c media_delivery_fixture.h
 test_media_replication_CFLAGS = $(test_media_delivery_download_CFLAGS)
 test_media_replication_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
-test_media_replication_LDFLAGS = -Wl,--wrap=etcp_route_send -Wl,--wrap=etcp_route_send_key -Wl,--wrap=RAND_bytes \
+test_media_replication_LDFLAGS = -Wl,--wrap=etcp_route_send -Wl,--wrap=etcp_route_send_key -Wl,--wrap=etcp_route_send_datagram_key -Wl,--wrap=RAND_bytes \
     -Wl,--wrap=conn_mgr_open -Wl,--wrap=conn_mgr_close
 
 if OS_LINUX
 check_PROGRAMS += test_media_blocks
-test_media_blocks_SOURCES = test_media_blocks.c media_delivery_fixture.h
+test_media_blocks_SOURCES = media_cm_fixture.h test_media_blocks.c media_delivery_fixture.h
 test_media_blocks_CFLAGS = $(test_media_delivery_download_CFLAGS)
 test_media_blocks_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
-test_media_blocks_LDFLAGS = -Wl,--wrap=etcp_route_send -Wl,--wrap=etcp_route_send_key -Wl,--wrap=etcp_router_conn_send -Wl,--wrap=RAND_bytes \
+test_media_blocks_LDFLAGS = -Wl,--wrap=conn_mgr_open -Wl,--wrap=etcp_route_send -Wl,--wrap=etcp_route_send_key -Wl,--wrap=etcp_route_send_datagram_key -Wl,--wrap=etcp_router_conn_send -Wl,--wrap=RAND_bytes \
     -Wl,--wrap=fwrite -Wl,--wrap=fread -Wl,--wrap=__fread_chk \
     -Wl,--wrap=fseeko -Wl,--wrap=fclose -Wl,--wrap=fflush -Wl,--wrap=rename -Wl,--wrap=ma_sha256_file
 endif
@@ -1774,19 +1838,41 @@ test_etcp_init_liveness_LDFLAGS = $(test_clock_ldflags)
 test_etcp_windows_SOURCES = test_etcp_windows.c $(test_clock_sources)
 test_dummynet_channels_SOURCES = test_dummynet_channels.c $(test_clock_sources)
 test_dummynet_channels_LDADD = $(LIBUTUN) $(COMMON_LIBS)
-test_dummynet_channels_LDFLAGS = $(test_clock_ldflags) -Wl,--wrap=uasync_set_timeout -Wl,--wrap=queue_entry_new_from_pool \
+test_dummynet_channels_LDFLAGS = $(test_clock_ldflags) -Wl,--wrap=uasync_set_timeout -Wl,--wrap=uasync_set_timeout_at_us \
+    -Wl,--wrap=queue_entry_new_from_pool \
     -Wl,--wrap=u_malloc_impl -Wl,--wrap=socket_sendto -Wl,--wrap=u_calloc_impl -Wl,--wrap=memory_pool_init \
     -Wl,--wrap=queue_new -Wl,--wrap=uasync_add_socket_t
-test_etcp_multipath_SOURCES = test_etcp_multipath.c $(test_clock_sources)
+multipath_flags = $(AM_CPPFLAGS) -DETCP_MULTIPATH_TEST
+test_etcp_multipath_CPPFLAGS = $(multipath_flags) -DETCP_ADAPTIVE_TEST
+test_etcp_multipath_SOURCES = test_etcp_multipath.c $(test_clock_sources) ../src/transport_layer/etcp_rs.c
 test_etcp_multipath_LDADD = $(LIBUTUN) $(COMMON_LIBS)
-test_etcp_multipath_LDFLAGS = $(test_clock_ldflags) -Wl,--wrap=etcp_conn_input -Wl,--wrap=bbr_main \
-    -Wl,--wrap=etcp_tx_complete -Wl,--wrap=queue_data_put_with_index -Wl,--wrap=etcp_loadbalancer_select_link
+multipath_ldflags = $(test_clock_ldflags) -Wl,--wrap=uasync_set_timeout -Wl,--wrap=queue_data_put -Wl,--wrap=etcp_conn_input -Wl,--wrap=bbr_main \
+    -Wl,--wrap=etcp_tx_complete -Wl,--wrap=queue_data_put_with_index -Wl,--wrap=etcp_loadbalancer_select_link \
+    -Wl,--wrap=etcp_rx_note_data_at -Wl,--wrap=etcp_rx_gap_repeat_snapshot -Wl,--wrap=etcp_rs_history_changed \
+    -Wl,--wrap=etcp_forward_data -Wl,--wrap=etcp_link_io_receive
+test_etcp_multipath_LDFLAGS = $(multipath_ldflags) -Wl,--wrap=etcp_ack_recv -Wl,--wrap=adaptive_collect \
+    -Wl,--wrap=adaptive_ack -Wl,--wrap=adaptive_answer -Wl,--wrap=adaptive_stall
+if OS_LINUX
+# Только контрольные сборки отключают штатный регулятор. Обычный стенд собирает диагностику решений ядра.
+bench_etcp_legacy_CPPFLAGS = $(multipath_flags) -DETCP_LEGACY_TEST
+bench_etcp_legacy_SOURCES = $(test_etcp_multipath_SOURCES)
+bench_etcp_legacy_LDADD = $(test_etcp_multipath_LDADD)
+bench_etcp_legacy_LDFLAGS = $(multipath_ldflags) -Wl,--wrap=adaptive_init
+bench_etcp_four_state_CPPFLAGS = $(multipath_flags) -DETCP_FOUR_STATE_TEST
+bench_etcp_four_state_SOURCES = $(test_etcp_multipath_SOURCES) etcp_four_state.c etcp_four_state.h
+bench_etcp_four_state_LDADD = $(test_etcp_multipath_LDADD)
+bench_etcp_four_state_LDFLAGS = $(bench_etcp_legacy_LDFLAGS) -Wl,--wrap=bbr_udp_tx_limits
+bench_etcp_adaptive_CPPFLAGS = $(test_etcp_multipath_CPPFLAGS)
+bench_etcp_adaptive_SOURCES = $(test_etcp_multipath_SOURCES)
+bench_etcp_adaptive_LDADD = $(test_etcp_multipath_LDADD)
+bench_etcp_adaptive_LDFLAGS = $(test_etcp_multipath_LDFLAGS)
+endif
 test_stcp_sigpipe_SOURCES = test_stcp_sigpipe.c
 test_stcp_sigpipe_LDADD = $(LIBUTUN) $(COMMON_LIBS)
 test_etcp_windows_LDADD = $(LIBUTUN) $(COMMON_LIBS)
 test_etcp_windows_LDFLAGS = $(test_clock_ldflags) -Wl,--wrap=get_time_tb -Wl,--wrap=get_time_us \
     -Wl,--wrap=etcp_encrypt_send -Wl,--wrap=memory_pool_alloc_impl \
-    -Wl,--wrap=bbr_main -Wl,--wrap=uasync_set_timeout -Wl,--wrap=uasync_call_soon -Wl,--wrap=ll_alloc_lldgram \
+    -Wl,--wrap=bbr_main -Wl,--wrap=uasync_set_timeout -Wl,--wrap=uasync_set_timeout_at_us -Wl,--wrap=uasync_call_soon -Wl,--wrap=ll_alloc_lldgram \
     -Wl,--wrap=u_malloc_impl -Wl,--wrap=u_calloc_impl -Wl,--wrap=u_realloc_impl -Wl,--wrap=random_bytes \
     -Wl,--wrap=topo_node_ping_update_rtt
 
@@ -1846,9 +1932,17 @@ test_chat_poll_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
 test_chat_poll_LDFLAGS = -Wl,--wrap=sqlite3_prepare_v2 -Wl,--wrap=sqlite3_bind_blob -Wl,--wrap=sqlite3_bind_text \
     -Wl,--wrap=sqlite3_step -Wl,--wrap=sqlite3_finalize -Wl,--wrap=u_malloc_impl
 
-test_chat_poll_network_SOURCES = test_chat_poll_network.c
+test_chat_poll_network_SOURCES = test_chat_poll_network.c chat_network_fixture.h
 test_chat_poll_network_CFLAGS = -I$(top_srcdir)/src -I$(top_srcdir)/src/chat -I$(top_srcdir)/lib
 test_chat_poll_network_LDADD = $(LIBUTUN) $(CRYPTO_LIBS) $(COMMON_LIBS)
+
+test_chat_history_network_SOURCES = test_chat_history_network.c chat_history_fixture.h chat_network_fixture.h
+test_chat_history_network_CFLAGS = $(test_chat_poll_network_CFLAGS)
+test_chat_history_network_LDADD = $(test_chat_poll_network_LDADD)
+
+test_chat_rejoin_SOURCES = test_chat_rejoin.c chat_history_fixture.h chat_network_fixture.h
+test_chat_rejoin_CFLAGS = $(test_chat_poll_network_CFLAGS)
+test_chat_rejoin_LDADD = $(test_chat_poll_network_LDADD)
 
 test_reality_record_SOURCES = test_reality_record.c
 test_reality_record_LDADD = $(LIBUTUN) $(COMMON_LIBS)

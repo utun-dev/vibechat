@@ -38,15 +38,19 @@ struct memory_pool {
 // Создаёт пустой пул: object_size >= sizeof(void*), name живёт до destroy; NULL при OOM.
 // Для ll_queue размер включает sizeof(struct ll_entry) и пользовательский data[].
 struct memory_pool* memory_pool_init(size_t object_size, const char* name);
+
 // Освобождает кеш и пул, но не выданные объекты; NULL допустим. Все владельцы должны предварительно вернуть блоки.
 void memory_pool_destroy(struct memory_pool* pool);
 
 // Выдаёт обнулённый payload из кеша или нового блока; NULL при NULL pool/OOM. location — место вызова в хвосте.
 void* memory_pool_alloc_impl(struct memory_pool* pool, const char* location);
+
 // Возвращает свой живой obj в кеш или u_free, если кеш заполнен; NULL pool/obj ничего не делает.
 void memory_pool_free_impl(struct memory_pool* pool, void* obj, const char* location);
+
 // Копирует счётчики попыток новых аллокаций и выдач из кеша; любой выход может быть NULL, NULL pool ничего не меняет.
 void memory_pool_get_stats(struct memory_pool* pool, size_t* allocations, size_t* reuse_count);
+
 // Общее число кешированных блоков всех пулов; глобальный счётчик атомарный, сами пулы однопоточные.
 size_t memory_pool_get_total_free_blocks(void);
 

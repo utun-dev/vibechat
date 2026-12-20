@@ -50,6 +50,7 @@ void dm_build_nonce(uint64_t conv_id, const uint8_t author[32], uint64_t seq, ui
  * 0/-1, выход не меняется при ошибке. Открытый секрет caller обязан очистить. */
 int dm_key_seal(const uint8_t public_key[32], const uint8_t* info, size_t info_size,
     const uint8_t secret[32], uint8_t out[DM_KEY_WRAP_SIZE]);
+
 int dm_key_open(const uint8_t private_key[32], const uint8_t* info, size_t info_size,
     const uint8_t wrapped[DM_KEY_WRAP_SIZE], uint8_t out[32]);
 
@@ -59,6 +60,7 @@ int dm_key_open(const uint8_t private_key[32], const uint8_t* info, size_t info_
  * 0/-1, выходы меняются только при успехе. Файловый ключ caller очищает после работы. */
 int dm_file_keys_create(uint64_t conv, const uint8_t author[32], const uint8_t id[16], const struct dm_party parties[2],
     uint8_t out[DM_FILE_KEYS_SIZE], uint8_t file_key[32]);
+
 /* Раскрыть свою упаковку (side=0/1), проверить F_public и вывести тот же файловый
  * ключ. Собственный private_key соответствует parties[side]; 0/-1, out неизменен при ошибке. */
 int dm_file_keys_open(uint64_t conv, const uint8_t author[32], const uint8_t id[16], const struct dm_party parties[2],

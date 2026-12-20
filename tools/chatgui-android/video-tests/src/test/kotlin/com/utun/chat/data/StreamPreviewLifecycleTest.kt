@@ -33,6 +33,22 @@ class StreamPreviewLifecycleTest {
         text in it.message && it.level in listOf("WARN", "ERROR")
     })
 
+    @Test fun destroyedRawWindowRejectsLateDrawAndLeavesSurfaceToHolder() {
+        val surface = android.view.Surface()
+        val format = StreamPreviewFormat(1280, 720, StreamPreviewCamera(270, true), gpu = true, sensorBuffer = true, rolling = true)
+        val window = RawPreviewWindow(surface, format, 0)
+        val target = preview.attach(window)
+        val worker = target.retain()
+        assertTrue(window.gate.submit { assertSame(surface, worker.surface) })
+        window.gate.revoke()
+        preview.detach(target)
+        target.release()
+        assertFalse(worker.window!!.gate.submit { fail("Draw on destroyed holder") })
+        worker.release()
+        assertEquals(0, surface.releaseCalls)
+        surface.release()
+    }
+
     @Test fun viewDisposeReleasesUiLeaseWithoutWaitingForTextureDestroyed() {
         val owner = StreamPreviewViewResources(preview)
         val texture = SurfaceTexture(100).also { textures.add(it) }

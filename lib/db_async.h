@@ -80,6 +80,7 @@ struct db_async_open_options {
  * Владение owner/data, ready, NULL и destroy — как у create ниже. */
 struct db_async* db_async_open(struct UASYNC* ua, const char* filename, const struct db_async_open_options* options,
     db_async_done_fn ready, void* data);
+
 /* ua/filename/ready обязательны; filename копируется, limit=1..65535 включает active.
  * Создаёт поток без дискового I/O в uasync; open/configure выполняются worker.
  * NULL — ресурсы не созданы, ready не вызывается. Иначе ready(data,result) приходит
@@ -88,12 +89,14 @@ struct db_async* db_async_open(struct UASYNC* ua, const char* filename, const st
  * Краткая форма open с create=1 и без check; для проверки схемы перед WAL используйте open. */
 struct db_async* db_async_create(struct UASYNC* ua, const char* filename, unsigned limit,
     db_async_done_fn ready, void* data);
+
 /* Uasync: передать work/data. Строка name копируется для логов (1..47 байт).
  * Работа и completion резервируются до очереди. data не копируется: после submit
  * не менять до done; worker пишет выходные поля, done читает их после завершения.
  * done обязателен; при корректном done любая ошибка тоже завершает запрос через него. */
 void db_async_submit(struct db_async* owner, const char* name, enum db_async_mode mode,
     db_async_work_fn work, void* data, db_async_done_fn done);
+
 /* Тот же submit с необязательной проверкой актуальности перед фактическим запуском.
  * Guard выполняется один раз в uasync после предшествующих done, не в worker.
  * Отмена даёт отложенный done(CANCELLED,SQLITE_ABORT), work не вызывается; очередь продолжает работу.
@@ -102,11 +105,13 @@ void db_async_submit(struct db_async* owner, const char* name, enum db_async_mod
  * обычным образом. NULL guard равен обычному submit. */
 void db_async_submit_guarded(struct db_async* owner, const char* name, enum db_async_mode mode,
     db_async_guard_fn guard, db_async_work_fn work, void* data, db_async_done_fn done);
+
 /* Uasync: задача с автоматическим cleanup после done на любом исходе, включая OOM/FULL/CLOSED.
  * Дескриптор копируется до возврата; data не копируется. При отказе done/cleanup синхронны,
  * после принятия отложены. NULL task логируется без callbacks. Не освобождать data в done.
  * Один WRITE = BEGIN IMMEDIATE/work/COMMIT/сброс на диск; при ошибке rollback до done. */
 void db_async_run(struct db_async* owner, const struct db_async_task* task);
+
 /* Uasync: занять одно место FIFO для READ/WRITE-транзакции с handle. DIRECT запрещён.
  * name/mode/ready/done обязательны. NULL — отказ до принятия, callbacks не вызываются.
  * При успехе ready(data,OK) приходит после BEGIN; при ошибке BEGIN ready не вызывается.
@@ -117,30 +122,37 @@ void db_async_run(struct db_async* owner, const struct db_async_task* task);
  * Успех done означает durable commit; явный abort даёт CANCELLED. SQLite остаётся только у worker. */
 struct db_async_tx* db_tx_begin(struct db_async* owner, const char* name, enum db_async_mode mode,
     db_async_done_fn ready, db_async_done_fn done, void* data);
+
 /* Uasync: один SQL-шаг открытого handle; владение data/done/cleanup/guard как у db_async_run.
  * Режим задаёт begin, task.mode не используется. Допускается один незавершённый шаг.
  * Успех шага промежуточный: транзакция ещё НЕ committed, сеть/события ждут итоговый done.
  * Любая ошибка/отмена шага откатывает всю транзакцию; отказ до принятия также запрашивает abort.
  * Шаг проходит независимо от заполнения обычной очереди. Собственные BEGIN/COMMIT и оставленные statements запрещены. */
 void db_tx_run(struct db_async_tx* tx, const struct db_async_task* task);
+
 /* Uasync: завершить после уже принятого шага. Не выделяет память; итоговый результат приходит в done из begin.
  * IOERR во время COMMIT не подтверждает результат: после переоткрытия возможны все изменения либо ни одного.
  * Такое соединение останавливается; повтор операции требует проверки её сохранённого ID/состояния. */
 void db_tx_commit(struct db_async_tx* tx);
+
 /* Uasync: откатить, в том числе ожидающий BEGIN/шаг. reason=NULL -> CANCELLED, иначе первая ненулевая причина копируется.
  * Активный SQL-шаг заканчивается, затем выполняется rollback; обычная очередь продолжает работу.
  * Начатый COMMIT уже не отменяется: done сообщает его фактический результат, поздний abort только логируется.
  * При остановке сервиса вызвать до освобождения его контекста; data всё равно живёт до done. Не выделяет память. */
 void db_tx_abort(struct db_async_tx* tx, const struct db_async_result* reason);
+
 /* Uasync: число принятых работ, включая active/open; handle занимает одно место до итогового done, шаги не добавляют мест.
  * NULL -> 0. Не обращаться из worker. */
 unsigned db_async_pending(const struct db_async* owner);
+
 /* Uasync: owner настроен на запись; NULL/read-only ->0. Это возможность backend, а не проверка ready/closed.
  * Не выполняет SQL и не ждёт открытия; закрытый RW owner всё ещё возвращает1, submit выдаст CLOSED.
  * Это запрещает переход на legacy writer при закрытии/ошибке рабочего писателя. */
 int db_async_can_write(const struct db_async* owner);
+
 /* Uasync: ненулевой результат внутри собственного callback/pump; destroy в этом состоянии запрещён. NULL -> 0. */
 int db_async_in_callback(const struct db_async* owner);
+
 /* Uasync, допустим из своего done: асинхронно закрыть БД и освободить owner.
  * Ожидающие работы получают CLOSED; active завершается, worker закрывает SQLite.
  * close_done(data,result) приходит один раз после закрытия и освобождения owner;
@@ -149,6 +161,7 @@ int db_async_in_callback(const struct db_async* owner);
  * При NULL owner/done или повторном close — отказ, корректный done вызывается синхронно.
  * ua/data должны жить до callback; из него нельзя уничтожать обслуживающий uasync. */
 void db_async_close(struct db_async* owner, db_async_done_fn close_done, void* data);
+
 /* Uasync, вне собственного done: прекратить приём, ожидающие done(CLOSED), начатая
  * работа завершается с реальным результатом, затем worker закрывает БД и join.
  * Доставляет собственные done без рекурсивного poll; callbacks могут пытаться submit,

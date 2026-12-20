@@ -183,6 +183,7 @@ struct gp_access_member {
     uint8_t can_invite; /* Подтверждённая capability из того же SQL-снимка owner/policy/owner tags. */
     uint8_t recovery; /* Полный проверенный JOIN допускает только локальный receive-only MEMBERS. */
     uint8_t journal_closed; /* Подтверждённая цепочка закрыла допуск независимо от профиля. */
+    uint8_t pair_checked; /* Uasync уже сверил неизменяемые Ed25519 и X25519 этой строки. */
     uint64_t profile_version;
     char* userinfo; /* Собственная копия подписанного профиля; NULL — профиль ещё не готов. */
 };
@@ -195,15 +196,55 @@ struct group_policy_cache {
     uint8_t group_ed[32]; /* Ed25519 из подтверждённого описания; нули до получения. */
     uint8_t admin_root[MT_HASH_SIZE]; /* Корень административных записей из той же транзакции. */
     uint8_t chat_head[64]; /* Подпись головы административного журнала CHAT. */
+    struct gp_access_member** by_ed; /* Вторичный индекс по полному Ed25519, без копирования прав. */
     struct gp_access_member members[]; /* Упорядочены по X25519. */
 };
 
-static int gp_invite_capabilities(sqlite3* db, struct group_policy_cache* cache, const uint8_t owner[32], int all);
+struct group_policy_update {
+    char channel[65];
+    struct group_policy policy;
+    struct gp_member* members;
+    struct group_policy_cache* cache;
+    size_t count;
+    int changes;
+};
+
+static int gp_invite_capabilities(sqlite3* db, struct group_policy_cache* cache, const uint8_t owner[32], int all,
+                                 const struct group_policy_update* projection);
 
 static int gp_member_key_order(const void* left, const void* right) {
     const struct gp_access_member *a = left, *b = right;
     int order = memcmp(a->x, b->x, 32);
     return order ? order : memcmp(a->ed, b->ed, 32);
+}
+
+static int gp_member_ed_order(const void* left, const void* right) {
+    struct gp_access_member* const* a = left;
+    struct gp_access_member* const* b = right;
+    return memcmp((*a)->ed, (*b)->ed, 32);
+}
+
+/* Вызывается в uasync. Даже для строки из БД проверяем каноничность и привязку ключей при первом обращении.
+ * Замена снимка сбрасывает проверку. Допуск и режим восстановления определяет вызывающий код при каждом запросе. */
+static const struct gp_access_member* gp_access_lookup_ed(struct group_policy_cache* c, const uint8_t ed[32]) {
+    size_t lo = 0, hi = c->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (memcmp(c->by_ed[mid]->ed, ed, 32) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == c->count || memcmp(c->by_ed[lo]->ed, ed, 32)) return NULL;
+    if (lo + 1 < c->count && !memcmp(c->by_ed[lo + 1]->ed, ed, 32)) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEMBER_SYNC, "ambiguous member Ed25519 ch=%s key=%s", c->channel, sc_public_key_hex(ed, (char[65]){0}));
+        return NULL;
+    }
+    struct gp_access_member* member = c->by_ed[lo];
+    if (!member->pair_checked) {
+        if (sc_identity_check(c->channel, member->x, ed) != SC_OK) return NULL;
+        member->pair_checked = 1;
+        DEBUG_TRACE(DEBUG_CATEGORY_MEMBER_SYNC, "member snapshot key pair checked ch=%s index=%zu", c->channel, lo);
+    }
+    return member;
 }
 
 static struct group_policy_cache* gp_cache(struct UTUN_INSTANCE* inst, const char* channel) {
@@ -301,6 +342,23 @@ int group_policy_member_key_allowed(struct UTUN_INSTANCE* inst, const char* chan
     return member && (transport ? member->transport : member->verified && member->admitted);
 }
 
+int group_policy_member_ed_allowed(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t ed[32], uint8_t x[32]) {
+    if (!inst || !ed || !gp_access_channel(channel) || chat_sync_join_admin_pending(inst, channel)) return 0;
+    struct group_policy_cache* cache = gp_cache(inst, channel);
+    if (!cache) {
+        sqlite3* db = gp_ram_database(inst);
+        uint8_t derived[32];
+        if (!db || sc_identity_public_x("CHAT member", ed, derived) != SC_OK ||
+            !topo_node_sqlite_member_key_allowed(db, channel, derived, ed, 0)) return 0;
+        if (x) memcpy(x, derived, 32);
+        return 1;
+    }
+    const struct gp_access_member* member = gp_access_lookup_ed(cache, ed);
+    if (!member || !member->verified || !member->admitted) return 0;
+    if (x) memcpy(x, member->x, 32);
+    return 1;
+}
+
 int group_policy_journal_closed(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t x[32], const uint8_t ed[32]) {
     const struct gp_access_member* member = gp_access_lookup_key(gp_cache(inst, channel), x, ed);
     return member && member->journal_closed;
@@ -325,14 +383,12 @@ int group_policy_member_verified(struct UTUN_INSTANCE* inst, const char* channel
     if (!inst || !gp_access_channel(channel) || !ed) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "member verification snapshot: invalid channel/key"); return 0;
     }
-    const struct group_policy_cache* cache = gp_cache(inst, channel);
+    struct group_policy_cache* cache = gp_cache(inst, channel);
     if (!cache) {
         sqlite3* ram = gp_ram_database(inst); uint64_t id;
         return ram && !topo_node_sqlite_member_local_id(ram, channel, ed, 0, &id, NULL);
     }
-    uint8_t x[32];
-    if (sc_identity_public_x("member verification snapshot", ed, x) != SC_OK) return 0;
-    const struct gp_access_member* member = gp_access_lookup_key(cache, x, ed);
+    const struct gp_access_member* member = gp_access_lookup_ed(cache, ed);
     return member && member->verified;
 }
 
@@ -611,7 +667,8 @@ static int gp_chat_journal(sqlite3* db, const char* channel, uint8_t key[32], st
     return rc;
 }
 
-int group_policy_snapshot_read(sqlite3* db, const char* channel, struct group_policy_cache** out) {
+static int gp_snapshot_read(sqlite3* db, const char* channel, struct group_policy_cache** out,
+                            const struct group_policy_update* projection) {
     if (out) *out = NULL;
     if (!db || !gp_access_channel(channel) || !out) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "member snapshot read: invalid database/channel/output"); return SQLITE_MISUSE;
@@ -677,6 +734,17 @@ done:
     }
     c->count = count;
     if (count > 1) qsort(c->members, count, sizeof(c->members[0]), gp_member_key_order);
+    /* Только после последнего realloc и сортировки массива участников. */
+    if (count) {
+        c->by_ed = u_calloc(count, sizeof(*c->by_ed));
+        if (!c->by_ed) {
+            DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "member Ed25519 index allocation failed ch=%s rows=%zu", channel, count);
+            group_policy_snapshot_free(c); return SQLITE_NOMEM;
+        }
+        for (size_t i = 0; i < count; i++) c->by_ed[i] = &c->members[i];
+        qsort(c->by_ed, count, sizeof(*c->by_ed), gp_member_ed_order);
+        DEBUG_TRACE(DEBUG_CATEGORY_MEMBER_SYNC, "member Ed25519 index built ch=%s rows=%zu", channel, count);
+    }
     if (member_sync_signer(invite_owner)) {
         rc = group_info_access_read(db, channel, &c->clipboard_members, c->group_ed);
         if (!rc) {
@@ -697,7 +765,7 @@ done:
         struct admin_log_head head = chat_head;
         if (!rc) memcpy(c->chat_head, chat_head.signature, sizeof(c->chat_head));
         if (!rc && !head.seq) rc = admin_log_head(db, c->group_ed, &head);
-        if (!rc && !chat_head.seq) rc = gp_invite_capabilities(db, c, invite_owner, invite_all);
+        if (!rc && !chat_head.seq) rc = gp_invite_capabilities(db, c, invite_owner, invite_all, projection);
         for (size_t i = 0; !rc && head.seq && i < count; i++) {
             struct gp_access_member* row = &c->members[i];
             struct admin_member_state member;
@@ -719,6 +787,10 @@ done:
     *out = c; return SQLITE_OK;
 }
 
+int group_policy_snapshot_read(sqlite3* db, const char* channel, struct group_policy_cache** out) {
+    return gp_snapshot_read(db, channel, out, NULL);
+}
+
 void group_policy_snapshot_publish(struct UTUN_INSTANCE* inst, struct group_policy_cache* cache) {
     if (!inst || !cache) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "member snapshot publish: missing instance/snapshot"); group_policy_snapshot_free(cache); return;
@@ -738,6 +810,7 @@ void group_policy_snapshot_publish(struct UTUN_INSTANCE* inst, struct group_poli
 void group_policy_snapshot_free(struct group_policy_cache* cache) {
     if (!cache) return;
     for (size_t i = 0; i < cache->count; i++) u_free(cache->members[i].userinfo);
+    u_free(cache->by_ed);
     u_free(cache);
 }
 
@@ -1036,18 +1109,26 @@ int group_policy_choose_invitations(sqlite3* db, const char* ch, struct group_in
     gp_members_free(m, count); return rc;
 }
 
-/* Profile-only refresh не наследует доверие: подписи owner/JOIN и цепочки проверяются по текущему ключу группы. */
-static int gp_invite_capabilities(sqlite3* db, struct group_policy_cache* cache, const uint8_t owner[32], int all) {
-    struct gp_member* members = NULL; size_t count = 0;
-    int rc = gp_load(db, cache->channel, &members, &count, 0);
-    if (rc < 0) return -rc;
-    if (gp_evaluate(members, count, all, owner)) { gp_members_free(members, count); return SQLITE_NOMEM; }
+/* Во время project граф уже проверен и рассчитан по этой политике в той же транзакции. */
+static int gp_invite_capabilities(sqlite3* db, struct group_policy_cache* cache, const uint8_t owner[32], int all,
+                                 const struct group_policy_update* projection) {
+    struct gp_member* loaded = NULL; size_t count = 0;
+    if (!projection) {
+        int rc = gp_load(db, cache->channel, &loaded, &count, 0);
+        if (rc < 0) return -rc;
+        if (gp_evaluate(loaded, count, all, owner)) { gp_members_free(loaded, count); return SQLITE_NOMEM; }
+    } else {
+        count = projection->count;
+        DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC, "member snapshot reuses evaluated invitation graph ch=%s members=%zu", cache->channel, count);
+    }
+    const struct gp_member* members = projection ? projection->members : loaded;
     for (size_t i = 0; i < cache->count; i++) {
         struct gp_access_member* row = &cache->members[i]; size_t j = gp_find_ed(members, count, row->ed);
         row->can_invite = row->admitted && row->verified && j < count && members[j].allowed &&
             (all || !memcmp(row->ed, owner, 32) || members[j].admin);
     }
-    gp_members_free(members, count); return SQLITE_OK;
+    if (loaded) gp_members_free(loaded, count);
+    return SQLITE_OK;
 }
 
 /* Поколение не зависит от профиля/сетевых адресов. Метка владельца переживает восстановление допуска. */
@@ -1162,15 +1243,6 @@ int group_policy_seal_revocations(struct UTUN_INSTANCE* inst, const char* channe
     OPENSSL_cleanse(&context, sizeof(context)); return rc;
 }
 
-struct group_policy_update {
-    char channel[65];
-    struct group_policy policy;
-    struct gp_member* members;
-    struct group_policy_cache* cache;
-    size_t count;
-    int changes;
-};
-
 void group_policy_discard(struct group_policy_update* update) {
     if (update) { gp_members_free(update->members, update->count); group_policy_snapshot_free(update->cache); u_free(update); }
 }
@@ -1251,7 +1323,7 @@ int group_policy_project(sqlite3* db, uint64_t self, const char* channel, struct
     }
     stage = "finalize trust update"; code = sqlite3_finalize(st); st = NULL; if (code != SQLITE_OK) goto error;
     /* Один конструктор для READ и WRITE: снимок отражает эту транзакцию и готов до commit. */
-    stage = "prepare access snapshot"; code = group_policy_snapshot_read(db, channel, &update->cache);
+    stage = "prepare access snapshot"; code = gp_snapshot_read(db, channel, &update->cache, head.seq ? NULL : update);
     if (code != SQLITE_OK) goto error;
     DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC, "group admission staged ch=%s members=%zu changes=%d; commit pending",
         channel, update->count, update->changes);

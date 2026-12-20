@@ -3,6 +3,9 @@
 #include "../../lib/mem.h"
 #include "../../lib/debug_config.h"
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -107,14 +110,36 @@ struct crypto_pool *crypto_pool_create(struct UASYNC *owner, unsigned threads, u
         DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "pool condition failed: %d", err);
         pthread_mutex_destroy(&pool->mutex); u_free(pool); return NULL;
     }
-    for (unsigned i = 0; i < threads; ++i) {
-        err = pthread_create(&pool->threads[i], NULL, worker, pool);
+    pthread_attr_t *worker_attr = NULL;
+#if defined(__linux__) && !defined(__ANDROID__)
+    pthread_attr_t attr;
+    if (threads) {
+        err = pthread_attr_init(&attr);
+        if (!err) {
+            worker_attr = &attr;
+            /* При ленивом запуске пула владелец уже может работать под SCHED_RR с ненулевым приоритетом. */
+            const struct sched_param worker_sched = {.sched_priority = 0};
+            err = pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+            if (!err) err = pthread_attr_setschedparam(&attr, &worker_sched);
+            if (!err) err = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+        }
         if (err) {
-            DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "pool %s worker=%u creation failed: %d", pool->name, i, err);
+            DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "pool %s SCHED_OTHER/0 worker attributes failed: %d (%s)", name, err, strerror(err));
+            if (worker_attr) pthread_attr_destroy(worker_attr);
+            crypto_pool_destroy(pool); return NULL;
+        }
+    }
+#endif
+    for (unsigned i = 0; i < threads; ++i) {
+        err = pthread_create(&pool->threads[i], worker_attr, worker, pool);
+        if (err) {
+            DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "pool %s worker=%u creation failed: %d (%s)", pool->name, i, err, strerror(err));
+            if (worker_attr) pthread_attr_destroy(worker_attr);
             crypto_pool_destroy(pool); return NULL;
         }
         pool->thread_count++;
     }
+    if (worker_attr) pthread_attr_destroy(worker_attr);
     DEBUG_INFO(DEBUG_CATEGORY_CRYPTO, "pool %s started: workers=%u pending_limit=%u bytes_limit=%zu", name, threads, pending, bytes);
     return pool;
 }

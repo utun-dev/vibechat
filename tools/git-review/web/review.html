@@ -1,0 +1,619 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Git Review</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="monaco.css">
+<script defer src="monaco.js"></script>
+<script defer src="app.js"></script>
+<style>
+:root {
+    color-scheme: light;
+    --sans: "IBM Plex Sans", "Segoe UI", "Noto Sans", sans-serif;
+    --mono: "IBM Plex Mono", "Cascadia Mono", Consolas, monospace;
+    --sidebar: clamp(346px, 25vw, 430px);
+    --paper: #ffffff;
+    --side: #f7f9fc;
+    --head: #f5f7fb;
+    --ink: #17243b;
+    --muted: #607087;
+    --dim: #8492a8;
+    --edge: #dce2eb;
+    --edge2: #cbd4e2;
+    --hover: #eaf0f8;
+    --accent: #205dd9;
+    --accent-bg: #e4eeff;
+    --accent-text: #134baa;
+    --plus: #097447;
+    --plus-bg: #def7e9;
+    --plus-num: #c8efd9;
+    --plus-mark: #9de8bf;
+    --minus: #bc3247;
+    --minus-bg: #ffe8eb;
+    --minus-num: #ffd7dd;
+    --minus-mark: #ffb6c1;
+    --stripe: #e3e8ef;
+    --rail: #f1f4f9;
+    --thumb: #59749a29;
+    --type: #075eac;
+    --keyword: #9040a0;
+    --fn: #4b49b8;
+    --constant: #a74b13;
+    --comment: #667b85;
+    --string: #087564;
+    --c: #3775ce;
+    --cpp: #0965be;
+    --header: #8660c9;
+    --text: #77869a;
+    --row: 24px;
+    --size: 14px;
+    --bar: 32px;
+}
+:root.dark {
+    color-scheme: dark;
+    --paper: #171e2b;
+    --side: #1c2534;
+    --head: #202b3d;
+    --ink: #e1e9fa;
+    --muted: #acbbd0;
+    --dim: #8d9db4;
+    --edge: #314057;
+    --edge2: #475b78;
+    --hover: #28374e;
+    --accent: #81b3ff;
+    --accent-bg: #243f68;
+    --accent-text: #bbd7ff;
+    --plus: #66e4ab;
+    --plus-bg: #16392f;
+    --plus-num: #164937;
+    --plus-mark: #206847;
+    --minus: #ff9aa8;
+    --minus-bg: #402531;
+    --minus-num: #542635;
+    --minus-mark: #773347;
+    --stripe: #2d384b;
+    --rail: #111926;
+    --thumb: #9eb4dd36;
+    --type: #7bc9fc;
+    --keyword: #e59ef7;
+    --fn: #b4adff;
+    --constant: #ffb276;
+    --comment: #8fa9ac;
+    --string: #77dfb6;
+    --c: #78b3ff;
+    --cpp: #67bfff;
+    --header: #be9dfc;
+    --text: #a3b6cd;
+}
+* { box-sizing: border-box }
+body {
+    height: 100dvh;
+    margin: 0;
+    display: grid;
+    grid-template-rows: 54px minmax(0, 1fr) 32px;
+    background: var(--paper);
+    color: var(--ink);
+    font: 14px/1.35 var(--sans);
+    overflow: hidden;
+}
+body, button, .track { user-select: none }
+button, input { font: inherit; color: inherit }
+button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    background: none;
+    border-radius: 6px;
+    padding: 0;
+    cursor: pointer;
+}
+button:hover { background: var(--hover) }
+button:focus-visible, .track:focus-visible, [role=separator]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
+button:disabled { opacity: .46; cursor: default; background: none }
+svg { flex: none; display: block }
+.ico { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+.tool { width: 32px; height: 32px; color: var(--muted); flex: none }
+.tool:hover { color: var(--ink) }
+.spacer { flex: 1 }
+.flex { display: flex; align-items: center }
+.divider { width: 1px; height: 20px; background: var(--edge); flex: none }
+.top { background: #182438; color: #f8fbff; gap: 18px; padding: 0 18px; font-size: 15px }
+.brand { font-size: 19px; font-weight: 600; letter-spacing: -.5px; gap: 10px }
+.top .divider { background: #3b485f; margin: 0 3px }
+.repo, .branch { gap: 8px; font-weight: 500 }
+.top .ico { color: #b7c8e3 }
+.branch { gap: 9px; font: 14px var(--mono) }
+.branch .remote { color: #adbcd2 }
+#refresh { font-size: 13px; gap: 8px; color: #bcc9df }
+.actions { gap: 6px }
+.top .tool:hover { background: #2a3952 }
+.top .tool:hover .ico { color: white }
+.top .tool:focus-visible { outline-color: #9ac0ff }
+.top .tool .ico { width: 20px; height: 20px; color: #d1ddee }
+main { display: grid; grid-template-columns: var(--sidebar) minmax(0, 1fr) }
+aside { position: relative; min-height: 0; display: grid; grid-template-rows: var(--history, auto) minmax(0, 1fr); background: var(--side) }
+aside, #left, .version:first-child { border-right: 1px solid var(--edge2) }
+#resize, #split { position: absolute; z-index: 3; touch-action: none }
+#resize { width: 7px; top: 0; bottom: 0; right: -4px; cursor: col-resize }
+#split { height: 7px; left: 0; right: 0; bottom: -4px; cursor: row-resize }
+#split::before { content: ""; height: 3px; width: 32px; border-radius: 2px; position: absolute; top: 2px; left: calc(50% - 16px); background: var(--edge2) }
+#resize:hover, #split:hover { background: var(--accent); opacity: .5 }
+main.wide { grid-template-columns: 0 minmax(0, 1fr) }
+.wide aside { visibility: hidden }
+.history { position: relative; min-height: 0; border-bottom: 1px solid var(--edge2); padding: 14px 0 10px; display: flex; flex-direction: column }
+.local { flex: none; padding: 0 13px; margin: 0 12px; height: 44px; gap: 10px; font-size: 15px; font-weight: 600 }
+.count { font: 600 12px/21px var(--sans); background: var(--hover); border-radius: 6px; min-width: 23px; text-align: center; padding: 0 6px; color: var(--muted) }
+.chosen, .chosen:hover { background: var(--accent-bg); color: var(--accent-text) }
+.chosen .ico { color: var(--accent) }
+.chosen .count { background: #2867e2; color: white }
+h2 { font-size: 16px; font-weight: 600; margin: 0; gap: 9px }
+.history h2 { font-size: 14px; margin: 19px 18px 6px 21px; color: var(--muted) }
+.scrollable { overflow: auto; scrollbar-color: var(--edge2) transparent; scrollbar-width: thin }
+#commits { padding: 0 12px; max-height: 34vh }
+.commit {
+    display: block;
+    text-align: left;
+    width: 100%;
+    padding: 10px 12px 10px 40px;
+    position: relative;
+    font-weight: 500;
+    line-height: 1.35;
+}
+.commit::before { content: ""; position: absolute; left: 21px; width: 2px; background: var(--edge2); top: 0; bottom: 0 }
+.commit:first-child::before { top: 19px }
+.commit:last-child::before { bottom: calc(100% - 19px) }
+.commit::after {
+    content: "";
+    position: absolute;
+    left: 17px;
+    top: 15px;
+    width: 6px;
+    height: 6px;
+    border: 2px solid var(--dim);
+    border-radius: 50%;
+    background: var(--side);
+}
+.commit.chosen::after { border-color: var(--accent); background: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg) }
+.details { margin-top: 5px; color: var(--muted); font-weight: 400; gap: 9px; font-size: 12.5px }
+.hash { font: 500 12.5px var(--mono); color: var(--accent) }
+.dot { height: 3px; width: 3px; border-radius: 50%; background: var(--dim) }
+.files { min-height: 0; display: flex; flex-direction: column }
+.files h2 { padding: 17px 20px 13px; flex: none }
+.stats { gap: 10px; font: 500 13px var(--mono); letter-spacing: -.3px }
+.plus { color: var(--plus) }
+.minus { color: var(--minus) }
+.filter { gap: 8px; background: var(--paper); border: 1px solid var(--edge2); border-radius: 6px; margin: 0 16px 10px; padding: 0 10px; color: var(--muted) }
+.filter:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg) }
+.filter input { background: none; border: 0; padding: 0; height: 34px; min-width: 0; flex: 1; outline: 0; color: var(--ink) }
+.filter input::placeholder { color: var(--muted) }
+.filter .ico { width: 16px }
+kbd { font: 12px/18px var(--mono); padding: 0 5px; text-align: center; color: var(--muted); border-radius: 4px; border: 1px solid var(--edge2); background: var(--side) }
+#files { padding: 0 8px 12px }
+.file-row { border-radius: 6px; padding-left: 22px; position: relative; margin-bottom: 1px }
+.file-row:hover { background: var(--hover) }
+.file-row.chosen:hover { background: var(--accent-bg) }
+.file { padding: 6px 9px 6px 3px; gap: 7px; min-height: 36px; width: 100%; text-align: left; font-size: 13.5px }
+.file:hover { background: transparent }
+.expand { color: var(--muted); width: 22px; height: 26px; position: absolute; left: 1px; top: calc(50% - 13px) }
+.expand:hover { background: var(--edge) }
+.expand .ico { width: 15px; height: 15px; stroke-width: 2.2 }
+.expand[aria-expanded="true"] svg { transform: rotate(90deg) }
+.children { margin: 2px 0 5px 34px }
+.method { min-height: 30px; gap: 7px; font: 12.5px/1.35 var(--mono); padding: 4px 10px 4px 8px;
+    position: relative; margin-left: 17px; width: calc(100% - 17px); text-align: left; color: var(--muted) }
+.method::before, .method::after { content: ""; position: absolute; left: -17px; width: 15px; border-left: 1px solid var(--edge2) }
+.method::before { top: -1px; bottom: 50%; border-bottom: 1px solid var(--edge2) }
+.method:not(:last-child)::after { top: 50%; bottom: 0 }
+.method .symbol { font: italic 600 16px/1 Georgia, serif; color: var(--header) }
+.method .name { flex: 1; overflow-wrap: anywhere }
+.method .stats { font-size: 11.5px; gap: 7px }
+.method[aria-current="true"] { color: var(--accent-text); background: var(--accent-bg); font-weight: 600 }
+.method[aria-current="true"] .symbol { color: var(--accent) }
+.path { flex: 1; overflow-wrap: anywhere; font-weight: 500 }
+.dir { color: var(--muted); font-weight: 400 }
+.chosen .dir { color: var(--accent-text) }
+.chosen .path { font-weight: 600 }
+.file .stats { gap: 0; font-size: 12.5px; color: var(--dim); margin-left: auto }
+.file .minus { margin-left: 5px }
+.change-kind { display: inline-flex; border-radius: 4px; flex: none; width: 16px; height: 16px;
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 35%, transparent) }
+.change-kind svg { stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; fill: none; width: 100% }
+.change-kind.added { background: var(--plus-bg); color: var(--plus) }
+.change-kind.deleted { background: var(--minus-bg); color: var(--minus) }
+.type { width: 18px; height: 20px }
+.empty { color: var(--muted); padding: 16px 10px; text-align: center }
+.viewer { min-width: 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 60px 40px minmax(0, 1fr);
+    container-type: inline-size }
+.toolbar { padding: 0 18px 0 13px; gap: 12px; border-bottom: 1px solid var(--edge) }
+h1 { margin: 0; gap: 9px; min-width: 0; font-size: 16px; font-weight: 600 }
+h1 .type { width: 21px; height: 23px }
+#filename { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left }
+#filename bdi { direction: ltr }
+#filename .dir { font-size: 15px }
+#copy { margin-left: -6px }
+#copy .ico { width: 16px }
+.toggles { display: grid; gap: 4px; flex: none }
+.toggle { gap: 9px; font-weight: 500; cursor: pointer; white-space: nowrap; font-size: 13px }
+.toggle input { appearance: none; position: relative; width: 30px; height: 17px; border-radius: 12px; background: var(--dim); margin: 0; cursor: pointer }
+.toggle input:checked { background: #2566dd }
+.toggle input:after { content: ""; position: absolute; left: 3px; width: 11px; height: 11px; border-radius: 50%; background: white; top: 3px }
+.toggle input:checked:after { left: 16px }
+.toggle:has(:disabled) { opacity: .45; cursor: default }
+.toolbar .divider { margin: 0 4px }
+.mode { padding: 3px; border-radius: 7px; background: var(--head); border: 1px solid var(--edge); gap: 2px; margin-right: 6px }
+.mode button { padding: 5px 10px; font-size: 13px; font-weight: 500; white-space: nowrap; color: var(--muted); border-radius: 4px }
+.mode [aria-pressed="true"] { color: var(--accent-text); background: var(--paper); box-shadow: 0 1px 4px #17243b29 }
+.navigation { gap: 3px; white-space: nowrap; font-size: 13px }
+#position { min-width: 50px; text-align: center; margin-right: 5px; font-weight: 500; font-variant-numeric: tabular-nums }
+.navigation .tool { border: 1px solid var(--edge2); height: 30px; width: 31px; color: var(--ink) }
+.versions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+.versions { padding-right: var(--bar); background: var(--head); border-bottom: 1px solid var(--edge2) }
+.version { gap: 9px; padding: 0 18px; font-size: 13.5px; font-weight: 500 }
+.version .ico { color: var(--muted); width: 17px }
+.version .hash { color: var(--muted); font-weight: 400 }
+.version .plus, .version .minus { font: 500 13px var(--mono) }
+.compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) var(--bar); min-height: 0; position: relative }
+.compare.reading .pane { visibility: hidden }
+#mdPreview { position: absolute; inset: 0 var(--bar) 0 0; overflow-y: auto; overflow-x: hidden; scrollbar-width: none;
+    user-select: text; padding-bottom: 30px; background: linear-gradient(90deg, transparent calc(50% - 1px), var(--edge2) calc(50% - 1px) 50%, transparent 50%) }
+#mdPreview::-webkit-scrollbar { display: none }
+.md-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+.md-body { --on: var(--minus); --change: var(--minus-bg); padding: 6px clamp(15px, 2vw, 36px);
+    min-width: 0; font-size: 15px; line-height: 1.58; overflow-wrap: anywhere }
+.md-body + .md-body { --on: var(--plus); --change: var(--plus-bg) }
+.md-body:empty { background: repeating-linear-gradient(-45deg, var(--head) 0px 4px, var(--stripe) 4px 5px); margin-right: 1px }
+.md-body :is(h1,h2,h3,h4,h5,h6) { margin: 8px 0 4px; font-size: 16px; font-weight: 650; line-height: 1.32 }
+.md-body h1 { font-size: 26px; letter-spacing: -.5px; padding-block: 4px 10px; border-bottom: 1px solid var(--edge) }
+.md-body h2 { font-size: 21px }
+.md-body h3 { font-size: 18px }
+.md-body h6 { color: var(--muted) }
+.md-body :is(p,ol,ul,blockquote,pre) { margin: 0 }
+.md-body :is(ul,ol) { padding-left: 24px }
+.md-body li::marker { color: var(--muted) }
+.md-body li + li { margin-top: 3px }
+.md-body :is(p,blockquote) + * { margin-top: .5em }
+.md-body hr { margin: 6px 0; border: 0; border-top: 2px solid var(--edge2) }
+.md-body blockquote { border-left: 3px solid var(--accent); color: var(--muted); padding: 4px 0 4px 15px }
+.md-body table { width: 100%; border-collapse: collapse; line-height: 1.45; font-size: 14px; text-align: left }
+.md-body th, .md-body td { padding: 7px 10px; border: 1px solid var(--edge2) }
+.md-body thead { background: var(--head) }
+.md-link { color: var(--accent-text); text-decoration: underline; text-underline-offset: 3px }
+.md-link[data-anchor] { cursor: pointer }
+.md-image { color: var(--muted); font-style: italic }
+.md-body code { font: .9em var(--mono); background: var(--head); border-radius: 4px; padding: 1px 5px; color: var(--fn) }
+.md-code { border: 1px solid var(--edge); background: var(--head); overflow: hidden; border-radius: 7px; margin: 3px 0 }
+.md-label { color: var(--muted); font: 500 12px var(--mono); border-bottom: 1px solid var(--edge); padding: 5px 14px }
+.md-code pre { overflow-x: auto; padding: 9px 0; tab-size: 4; font-size: 0; scrollbar-width: thin }
+.md-code pre code { display: block; min-width: max-content; color: var(--ink); padding: 0; font-size: 0 }
+.md-code-line { display: block; padding: 0 14px; font: var(--size)/var(--row) var(--mono); min-height: var(--row) }
+.md-keyword { color: var(--keyword) }
+.md-comment { color: var(--comment); font-style: italic }
+.md-type, .md-tag { color: var(--type) }
+.md-string, .md-regexp { color: var(--string) }
+.md-number, .md-attribute { color: var(--constant) }
+.md-variable { color: var(--fn) }
+.md-body .md-change { background: var(--change); box-shadow: inset 3px 0 var(--on) }
+.md-body .md-change:not(tr,.md-code-line,.md-label) { padding-inline: 10px; margin-inline: -10px; border-radius: 3px }
+.md-body .md-blank { min-height: 9px }
+.md-fold { width: 100%; background: var(--head); padding: 6px 0; color: var(--accent-text);
+    font: 500 13px var(--sans); border-block: 1px solid var(--edge); border-radius: 0; margin: 5px 0 }
+.md-fold:hover { background: var(--accent-bg) }
+.standalone main { grid-template-columns: minmax(0, 1fr) }
+.standalone :is(aside, .branch, #sidebar, .versions, .navigation, .toolbar .divider, .toolbar .toggles,
+    .toolbar .mode:not(#mdModes), .md-body:first-child, footer .extra:nth-of-type(2), footer .divider.extra, #left) { display: none }
+.standalone .viewer { grid-template-rows: 56px minmax(0, 1fr) }
+.standalone .compare { grid-template-columns: minmax(0, 1fr) var(--bar) }
+.standalone #mdPreview { background: var(--paper); padding: 18px 0 56px }
+.standalone .md-pair { display: block; max-width: 930px; margin: auto }
+.standalone .md-body { font-size: 16px; line-height: 1.65 }
+.standalone .md-body h1 { font-size: 30px }
+.standalone .md-body h2 { font-size: 23px }
+.pane { position: relative; overflow: hidden; min-height: 0; min-width: 0; user-select: text }
+#left { --num-bg: var(--minus-num); --on: var(--minus); --mark: var(--minus-mark); --change: var(--minus-bg) }
+#right { --num-bg: var(--plus-num); --on: var(--plus); --mark: var(--plus-mark); --change: var(--plus-bg) }
+.pane .change { background: var(--change) }
+.pane .word { background: var(--mark); border-radius: 2px }
+.pane .fn { color: var(--fn) !important }
+.pane .constant { color: var(--constant) !important }
+.pane .type-name { color: var(--type) !important }
+.pane .margin-change { background: var(--num-bg) }
+.pane .margin-change::after { content: "+"; position: absolute; right: 16px; color: var(--on); font: 600 15px/var(--row) var(--mono) }
+#left .margin-change::after { content: "−" }
+.pane .current-hunk { box-shadow: inset 3px 0 var(--on); z-index: 1 }
+.pane .line-numbers.changed { color: var(--on) !important; font-weight: 500 }
+.pane .gap { background: repeating-linear-gradient(-45deg, var(--head) 0px 4px, var(--stripe) 4px 5px) }
+.pane .continuation { position: absolute; height: 100%; font: var(--size) var(--mono); border-left: 1px solid var(--dim); opacity: .5 }
+.pane .monaco-editor .margin:after { content: ""; position: absolute; top: 0; bottom: 0; right: 10px; border-right: 1px solid var(--edge) }
+.pane .monaco-editor .core-guide { z-index: 1 }
+.pane .monaco-editor .line-numbers { font-size: calc(var(--size) - 1px) }
+.pane .spot { outline: 1px solid var(--accent); background: var(--accent-bg); border-radius: 2px }
+.fold-line, .fold-gutter { background: var(--head); border-block: 1px solid var(--edge); z-index: 2 }
+.fold-gutter { cursor: pointer }
+.fold-line button { gap: 10px; height: 100%; justify-content: flex-start; width: 100%; border-radius: 0; padding: 0 12px;
+    color: var(--accent-text); font: 500 12px var(--sans) }
+.fold-line button:hover { background: var(--accent-bg) }
+.fold-gutter { color: var(--muted); font: 600 14px/var(--row) var(--mono); text-align: center }
+.pinned { position: absolute; inset: 0 var(--bar) auto 0; z-index: 3; background: var(--paper); display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr)); box-shadow: 0 3px 6px #17243b18; border-bottom: 1px dashed var(--edge2) }
+.pinned button { display: block; overflow: hidden; white-space: pre; font: var(--size)/var(--row) var(--mono); text-align: left; border-radius: 0 }
+.pinned .signature { display: flex; height: var(--row); align-items: center }
+.pinned button:first-child { border-right: 1px solid var(--edge2) }
+.pinned .number { flex: none; color: var(--dim); text-align: right; font-size: calc(var(--size) - 1px) }
+.ruler { display: grid; grid-template-columns: 11px 1fr; min-height: 0; border-left: 1px solid var(--edge); background: var(--rail) }
+#functions, .track { position: relative; touch-action: none }
+#functions { border-right: 1px solid var(--edge) }
+.scope { width: 100%; position: absolute }
+.scope:before { content: ""; height: 100%; width: 4px; background: var(--dim); border-radius: 2px }
+.scope.visible:before, .scope:hover:before { background: var(--accent) }
+.scope:hover:before { width: 7px }
+.scope:hover { background: var(--accent-bg) }
+.track { cursor: pointer }
+#thumb, .tick { position: absolute; pointer-events: none }
+#thumb { left: 1px; right: 1px; border-radius: 3px; background: var(--thumb); border: 1px solid #778bad7a }
+.track:hover #thumb { border-color: var(--dim) }
+.tick { left: 2px; width: calc(50% - 3px); background: #f06170; min-height: 4px; border-radius: 1px }
+.tick.new { left: calc(50% + 1px); background: #21b67c }
+#tip { position: absolute; right: calc(var(--bar) + 7px); z-index: 4; pointer-events: none; color: white; background: #202f48;
+    font: 12px/1.5 var(--mono); white-space: pre; padding: 6px 10px; border-radius: 5px; box-shadow: 0 2px 6px #0001 }
+footer { border-top: 1px solid var(--edge2); background: var(--head); color: var(--muted); gap: 16px; padding: 0 18px; font-size: 12.5px }
+footer .flex { gap: 7px }
+footer .ico { width: 15px; height: 15px }
+footer .divider { height: 14px; background: var(--edge2) }
+dialog { background: var(--paper); color: var(--ink); width: min(94vw, 440px); border: 1px solid var(--edge2); border-radius: 12px; padding: 18px 24px 24px }
+dialog::backdrop { background: #0c193865 }
+#licenses { color: var(--accent-text) }
+#notices { width: min(94vw, 840px) }
+#notices pre { overflow: auto; max-height: 65vh; white-space: pre-wrap; user-select: text; font: 13px/1.5 var(--mono) }
+dialog h2 { margin-bottom: 12px; font-size: 18px }
+dialog div { padding: 8px 0; display: flex; justify-content: space-between; gap: 6px }
+[hidden] { display: none !important }
+@media (max-width: 1410px) {
+    :root { --size: 13px; --row: 22px }
+    .file { font-size: 13px; gap: 6px; padding-right: 7px }
+    .toolbar { gap: 9px; padding: 0 12px 0 8px }
+}
+@media (max-width: 1200px) {
+    :root { --sidebar: 310px; --size: 12px; --row: 21px; --bar: 29px }
+    .toolbar { gap: 6px }
+    h1 { font-size: 14px }
+    h1 .dir { display: none }
+    .file .stats { font-size: 11.5px }
+    .toggle { font-size: 12.5px }
+    .mode button { font-size: 12px; padding: 4px 6px }
+    .method { font-size: 11.5px }
+    .toolbar .divider { display: none }
+    #copy { display: none }
+}
+@media (max-height: 810px) {
+    body { grid-template-rows: 48px minmax(0, 1fr) 29px }
+    .viewer { grid-template-rows: 50px 35px minmax(0, 1fr) }
+    .history { padding: 10px 0 6px }
+    .local { height: 36px }
+    .history h2 { margin-top: 12px }
+    .commit { padding-top: 7px; padding-bottom: 7px }
+    .files h2 { padding-top: 11px; padding-bottom: 9px }
+    .file { min-height: 35px; padding-top: 6px; padding-bottom: 6px }
+    .method { min-height: 26px }
+    .filter { margin-bottom: 6px }
+    .filter input { height: 30px }
+}
+@container (max-width: 965px) {
+    h1 .dir { display: none }
+    .mode button { padding: 5px 7px }
+    .toolbar .divider { display: none }
+}
+@container (max-width: 805px) {
+    .md-body { font-size: 14px; padding-inline: 15px }
+    .toggle .prefix, #copy { display: none }
+    .toggle { font-size: 12px; gap: 5px }
+    .toolbar { gap: 7px }
+}
+@container (max-width: 650px) {
+    .mode button[aria-pressed="true"], h1 .type { display: none }
+    .mode { margin: 0; padding: 1px }
+}
+@media (max-width: 980px) {
+    .branch .remote, .branch .ico:nth-of-type(2) { display: none }
+    .toolbar { gap: 10px }
+    .top { gap: 10px }
+    footer { gap: 9px }
+}
+@media (max-width: 740px) {
+    :root { --size: 11px; --row: 18px }
+    main:not(.wide) aside { position: absolute; width: min(92vw, var(--sidebar)); inset: 0 auto 0 0; z-index: 5; box-shadow: 0 0 0 100vw #101c3344 }
+    main { grid-template-columns: 1fr; position: relative }
+    .top, footer { padding: 0 8px; gap: 6px }
+    .repo, .top .divider, .branch, footer .extra, .version .hash, .toggle span { display: none }
+    .brand { font-size: 15px; gap: 6px }
+    .version { padding: 0 6px; font-size: 11px; gap: 4px }
+    .version .ico { width: 13px }
+    .pane .margin-change::after { right: 3px; font-size: 11px }
+    .pane .monaco-editor .margin:after { display: none }
+    #resize { display: none }
+    .mode button { padding: 5px 3px; font-size: 11px }
+    .navigation .tool { width: 24px }
+    #position { min-width: 0; margin-right: 0 }
+    .toolbar { padding: 0 6px; gap: 5px }
+    footer { font-size: 11px }
+    footer #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+}
+#message { position: absolute; inset: 0; background: var(--paper); color: var(--muted); display: grid; place-content: center;
+    font-size: 15px; padding: 2rem; white-space: pre-wrap; overflow-wrap: anywhere; text-align: center; user-select: text }
+#refresh { padding: 5px 8px; flex: none }
+#refresh:hover { background: #2a3952 }
+#monitor.error { color: #ff9aa8 }
+#repoName, #branchName, .remote { text-overflow: ellipsis; white-space: nowrap; overflow: hidden }
+.branch, .repo { min-width: 0 }
+.commit { overflow-wrap: anywhere }
+.commit .body { display: block; font-size: 12.5px; font-weight: 400; white-space: pre-wrap; margin-top: 6px; color: var(--muted) }
+.file .badge { font: 500 11px var(--mono); color: var(--muted) }
+#status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.pane.no-lines .line-numbers { visibility: hidden }
+.pane .change,.pane .margin-change { background-repeat: repeat-y }
+@media (max-width: 900px) { #monitor { display: none } }
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
+<defs>
+    <symbol id="repo" viewBox="0 0 24 24"><path d="M5 19V5a2 2 0 0 1 2-2h12v14H7a2 2 0 0 0 0 4h12v-4M9 7h6"/></symbol>
+    <symbol id="branch" viewBox="0 0 24 24">
+        <circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 3v12M18 9c0 7-8 3-10 7"/>
+    </symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-6-6 6 6-6 6"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="unfold" viewBox="0 0 24 24"><path d="M6 8l6-5 6 5M6 16l6 5 6-5"/></symbol>
+    <symbol id="moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 1 1 11 3a7.8 7.8 0 0 0 10 10Z"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></symbol>
+    <symbol id="keyboard" viewBox="0 0 24 24">
+        <rect x="1.5" y="5" width="21" height="14" rx="2.5"/><path d="M5 9h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1M5 12h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1M8 15.3h8"/>
+    </symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5L2 7Zm0 5 10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="magnify" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="panel" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+    <symbol id="duplicate" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></symbol>
+    <symbol id="ok" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="up" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 4v16m-7-7 7 7 7-7"/></symbol>
+    <symbol id="revision" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><path d="M2 12h5m10 0h5"/></symbol>
+    <symbol id="edit" viewBox="0 0 24 24"><path d="M14 5.5 18 2l4 4-4 4Zm0 0-10 10L3 21l5.5-1L19 9"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></symbol>
+    <symbol id="link" viewBox="0 0 24 24"><path d="m9 15 6-6M6 12 4 14a4.25 4.25 0 0 0 6 6l3-3M11 7l3-3a4.25 4.25 0 0 1 6 6l-2 2"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+</defs>
+</svg>
+<header class="top flex">
+    <div class="brand flex">
+        <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
+            <rect width="30" height="30" rx="7" fill="#326ef4"/>
+            <path d="M5.5 15h6m7 0h6m-3-3v6" stroke="white" stroke-width="2.3" stroke-linecap="round"/>
+            <path d="M15 6v18" stroke="#a9cbff" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        Git Review
+    </div>
+    <div class="divider"></div>
+    <span class="repo flex"><svg class="ico"><use href="#repo"/></svg><span id="repoName"></span></span>
+    <span class="branch flex">
+        <svg class="ico"><use href="#branch"/></svg><span id="branchName"></span>
+        <svg class="ico"><use href="#arrow"/></svg><span class="remote"></span>
+    </span>
+    <div class="spacer"></div>
+    <button id="refresh" class="flex" title="Обновить список из Git">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>
+        <span id="monitor">Чтение Git…</span>
+    </button>
+    <div class="divider"></div>
+    <div class="actions flex">
+        <button id="shortcuts" class="tool" title="Сочетания клавиш (?)"><svg class="ico"><use href="#keyboard"/></svg></button>
+        <button id="theme" class="tool" title="Тёмная тема"><svg class="ico"><use href="#moon"/></svg></button>
+    </div>
+</header>
+<main>
+    <aside aria-label="Выбор изменений и файла">
+        <section class="history">
+            <button id="local" class="local">
+                <svg class="ico"><use href="#layers"/></svg>Локальные изменения<span class="spacer"></span><span class="count"></span>
+            </button>
+            <h2 class="flex">Неотправленные коммиты <span class="count" id="ahead"></span></h2>
+            <div class="scrollable" id="commits"></div>
+            <div id="split" role="separator" aria-label="Высота списка коммитов" tabindex="0"></div>
+        </section>
+        <section class="files">
+            <h2 class="flex">Файлы <span class="count" id="total"></span><span class="spacer"></span><span class="stats flex" id="totals"></span></h2>
+            <label class="filter flex">
+                <svg class="ico"><use href="#magnify"/></svg>
+                <input type="search" aria-label="Фильтр по пути или функции" placeholder="Фильтр по пути или функции" id="filter" autocomplete="off" spellcheck="false">
+                <kbd>/</kbd>
+            </label>
+            <div class="scrollable" id="files"></div>
+        </section>
+        <div id="resize" role="separator" aria-orientation="vertical" aria-label="Ширина списка файлов" tabindex="0"></div>
+    </aside>
+    <section class="viewer" aria-label="Сравнение версий">
+        <div class="toolbar flex">
+            <button id="sidebar" class="tool" title="Показать или скрыть боковую панель (B)"><svg class="ico"><use href="#panel"/></svg></button>
+            <h1 class="flex"></h1>
+            <button id="copy" class="tool" title="Скопировать путь от корня репозитория"><svg class="ico"><use href="#duplicate"/></svg></button>
+            <div class="spacer"></div>
+            <div class="mode flex" role="group" aria-label="Объём кода">
+                <button id="full" aria-pressed="true" title="Показать весь файл">Весь код</button>
+                <button id="compact" aria-pressed="false" title="До 20 строк вокруг правки в пределах функции">Только правки</button>
+            </div>
+            <div class="mode flex" id="mdModes" role="group" aria-label="Режим Markdown" hidden>
+                <button id="mdRead" aria-pressed="true" title="Показать оформленный документ (M)">Просмотр</button>
+                <button id="mdSource" aria-pressed="false" title="Показать исходный Markdown (M)">Исходник</button>
+            </div>
+            <div class="toggles">
+                <label class="toggle flex" title="В C и C++ не учитывать изменения пробелов и переносы фигурных скобок (F)">
+                    <input id="ignore" type="checkbox" checked role="switch" aria-label="Игнорировать форматирование">
+                    <span><span class="prefix">Игнорировать </span>форматирование</span>
+                </label>
+                <label class="toggle flex" title="В C и C++ не учитывать изменения комментариев (C)">
+                    <input id="ignoreComments" type="checkbox" role="switch" aria-label="Игнорировать комментарии">
+                    <span><span class="prefix">Игнорировать </span>комментарии</span>
+                </label>
+            </div>
+            <div class="divider"></div>
+            <div class="navigation flex">
+                <span id="position" aria-live="polite"></span>
+                <button class="tool" id="prev" title="Предыдущее изменение (Alt + ↑)"><svg class="ico"><use href="#up"/></svg></button>
+                <button class="tool" id="next" title="Следующее изменение (Alt + ↓)"><svg class="ico"><use href="#down"/></svg></button>
+            </div>
+        </div>
+        <div class="versions">
+            <div class="version flex" id="before"></div>
+            <div class="version flex" id="after"></div>
+        </div>
+        <div class="compare">
+            <div class="pane" id="left"></div>
+            <div class="pane" id="right"></div>
+            <div id="mdPreview" aria-label="Сравнение документов Markdown" tabindex="0" hidden></div>
+            <div class="pinned" hidden></div>
+            <div class="ruler">
+                <div id="functions" aria-label="Функции"></div>
+                <div id="rail" class="track" aria-label="Прокрутка по изменениям" role="scrollbar" aria-controls="left right" tabindex="0">
+                    <div id="thumb"></div>
+                    <div id="markers"></div>
+                </div>
+            </div>
+            <div id="tip" hidden></div>
+            <div id="message" role="status">Чтение репозитория…</div>
+        </div>
+    </section>
+</main>
+<footer class="flex">
+    <span class="flex extra"><svg class="ico"><use href="#lock"/></svg>Только чтение</span>
+    <div class="divider extra"></div>
+    <span class="flex extra"><svg class="ico"><use href="#link"/></svg>Синхронная прокрутка</span>
+    <div class="spacer"></div>
+    <span id="status"></span>
+    <div class="divider"></div>
+    <span id="lang"></span><span id="eol"></span>
+</footer>
+<dialog aria-labelledby="help">
+    <h2 class="flex" id="help">Сочетания клавиш <span class="spacer"></span>
+        <button id="dismiss" class="tool" title="Закрыть"><svg class="ico"><use href="#close"/></svg></button>
+    </h2>
+    <div>Предыдущее изменение <kbd>Alt + ↑</kbd></div>
+    <div>Следующее изменение <kbd>Alt + ↓</kbd></div>
+    <div>Поиск в исходнике <kbd>Ctrl + F</kbd></div>
+    <div>Фильтр по пути или функции <kbd>/</kbd></div>
+    <div>Сбросить фильтр <kbd>Esc</kbd></div>
+    <div>Игнорировать форматирование <kbd>F</kbd></div>
+    <div>Игнорировать комментарии <kbd>C</kbd></div>
+    <div>Просмотр или исходник Markdown <kbd>M</kbd></div>
+    <div>Боковая панель <kbd>B</kbd></div>
+    <div>Эта справка <kbd>?</kbd></div>
+    <div><button id="licenses">Лицензии компонентов</button></div>
+</dialog>
+<dialog id="notices" aria-labelledby="licensesTitle">
+    <h2 class="flex" id="licensesTitle">Лицензии компонентов <span class="spacer"></span>
+        <button id="closeNotices" class="tool" title="Закрыть"><svg class="ico"><use href="#close"/></svg></button>
+    </h2>
+    <pre></pre>
+</dialog>
+</body>
+</html>

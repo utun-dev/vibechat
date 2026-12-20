@@ -10,10 +10,14 @@
  *   Event:    {"event":"<type>",...}
  *
  * Commands: ping, status, channels, members, messages, send, invite,
- *           invite_nodes, connect, create_channel, subscribe, quit
+ *           invite_nodes, connect, create_channel, subscribe, quit,
+ *           media_get, media_adjacent, media_download, media_watch, media_unwatch, media_opened
  */
 #include "chat_headless_control.h"
 #include "chat_core.h"
+#include "chat_media.h"
+#include "../attachments/download.h"
+#include "../media_delivery/media_download.h"
 #include "../config_updater.h"
 #include "chat_channel.h"
 #include "group_policy.h"
@@ -90,7 +94,9 @@ struct hc_request {
 #define DEBUG_CATEGORY_HEADLESS DEBUG_CATEGORY_CONTROL
 #endif
 
+#define HC_MEDIA_LIMIT 32
 struct headless_client {
+    int media[HC_MEDIA_LIMIT]; /* ID подписок, отрицательный ID для одноразового ответа. */
     unsigned refs;                  /* Список listener и собственные DB callbacks; только uasync. */
     socket_t fd;
     void*    socket_id;
@@ -172,6 +178,7 @@ static void hc_client_release(struct headless_client* cli) {
 
 static void hc_handle_command(struct headless_client* cli, const char* json);
 static void hc_close_client(struct headless_client* cli);
+static void hc_media_result(void* arg, uint64_t id, const struct chat_media_snapshot* value);
 static void client_write_callback(socket_t fd, void* arg);
 static void hc_process_input(void* arg);
 
@@ -229,7 +236,8 @@ static int hc_parse_request(sqlite3* db, const char* json, struct hc_request* re
             field->kind = 2; field->integer = (int)value;
         }
         int integer = !strcmp(key, "id") || !strcmp(key, "count") || !strcmp(key, "offset") ||
-            !strcmp(key, "as_video") || !strcmp(key, "proto") || !strcmp(key, "enable");
+            !strcmp(key, "as_video") || !strcmp(key, "proto") || !strcmp(key, "enable") ||
+            !strcmp(key, "direction") || !strcmp(key, "watch") || !strcmp(key, "fetch");
         if (integer && (field->kind != 2 || (!strcmp(type, "true") || !strcmp(type, "false")) &&
             strcmp(key, "enable") && strcmp(key, "as_video"))) { rc = SQLITE_MISMATCH; break; }
         if ((!strcmp(key, "enable") || !strcmp(key, "as_video")) && field->integer != 0 && field->integer != 1) {
@@ -430,6 +438,11 @@ static void hc_on_chat_event(struct UTUN_INSTANCE* inst, int type, const uint8_t
     if (previous) previous(inst, type, data, len);
 }
 
+int chat_headless_control_is_sole_handler(struct UTUN_INSTANCE* inst) {
+    struct headless_control* hc = hc_of(inst);
+    return hc && hc->running && inst->chat_event_handler == hc_on_chat_event && !hc->previous_handler;
+}
+
 /* ── Write callback ── */
 
 static void client_write_callback(socket_t fd, void* arg) {
@@ -458,6 +471,8 @@ static void hc_close_client(struct headless_client* cli) {
     struct headless_control* hc = cli ? cli->hc : NULL;
     if (!cli || cli->closing) return;
     cli->closing = 1;
+    for (unsigned i = 0; i < HC_MEDIA_LIMIT; i++) if (cli->media[i])
+        chat_media_unsubscribe(hc->inst, (struct chat_media_listener){abs(cli->media[i]), hc_media_result, cli});
     if (cli->input_work) { uasync_call_soon_cancel(hc->ua, cli->input_work); cli->input_work = NULL; }
     while (cli->invites) chat_invite_build_cancel(cli->invites->pending);
     while (cli->submissions) {
@@ -498,7 +513,7 @@ static void hc_parse_done(void* arg, const struct db_async_result* result) {
         if (result->status) {
             DEBUG_WARN(DEBUG_CATEGORY_HEADLESS, "headless: parser READ failed fd=%d status=%d rc=%d: %s",
                 (int)cli->fd, result->status, result->sqlite_code, result->message);
-            send_response(cli, 0, NULL, "invalid request");
+            send_response(cli, 0, NULL, result->status == DB_ASYNC_FULL ? "database busy" : "invalid request");
         }
         else { cli->request = &job->sql.request; hc_handle_command(cli, job->sql.json); }
     }
@@ -538,6 +553,8 @@ static void hc_process_input(void* arg) {
     }
     struct UTUN_INSTANCE* inst = cli->hc->inst;
     if (inst->db_worker) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_HEADLESS, "headless: parse queued fd=%d bytes=%zu pending_sql=%u",
+                    (int)cli->fd, bytes, db_async_pending(inst->db_worker));
         db_async_run(inst->db_worker, &(struct db_async_task){.name="headless-parse", .mode=DB_ASYNC_READ, .work=hc_parse_work,
             .data=&job->sql, .done=hc_parse_done, .cleanup=hc_parse_cleanup, .guard=hc_parse_guard}); return;
     }
@@ -607,13 +624,16 @@ static void hc_handle_status(struct headless_client* cli, int id, const char* js
 }
 
 enum hc_query_kind { HC_CHANNELS, HC_MEMBERS, HC_MESSAGES, HC_CONVERSATIONS, HC_DM_MESSAGES, HC_DM_START, HC_DM_SEND,
-    HC_DEVGROUP, HC_GROUP_INFO, HC_GROUP_POLICY, HC_FEEDBACK, HC_KANBAN, HC_SEND, HC_CREATE_CHANNEL };
+    HC_DEVGROUP, HC_GROUP_INFO, HC_GROUP_POLICY, HC_FEEDBACK, HC_KANBAN, HC_SEND, HC_CREATE_CHANNEL, HC_DOWNLOAD, HC_CANCEL, HC_PROGRESS, HC_ROLE };
 struct hc_query_sql {
     enum hc_query_kind kind;          /* Тип зафиксирован до READ. */
     char channel[65];                 /* Собственный канонический ID, пуст для channels. */
     int count, offset;
     uint8_t before[32];
     int has_before;
+    int64_t local_id, file_size;
+    uint8_t object[16], self[32];
+    int indexed;
     struct chat_json_rows rows;       /* SQL-свойства; живые статусы добавляет done. */
     char json[RECV_BUF_SIZE];
     size_t length;
@@ -643,6 +663,8 @@ static void hc_query_publish(struct hc_query_job* job, int failed, const char* j
     if (cli->query != job) { DEBUG_ERROR(DEBUG_CATEGORY_HEADLESS, "headless: query ownership lost client=%p", (void*)cli); return; }
     if (!cli->closing && cli->hc->running) {
         const char* error = sql->kind == HC_SEND ? "message save failed" : sql->kind == HC_KANBAN ? "kanban operation failed" :
+            sql->kind == HC_ROLE ? "member role update failed" :
+            (sql->kind == HC_DOWNLOAD || sql->kind == HC_PROGRESS || sql->kind == HC_CANCEL) ? "attachment unavailable" :
             sql->kind == HC_FEEDBACK ? "interaction failed" :
             sql->kind == HC_CREATE_CHANNEL ? "channel creation failed" :
             sql->kind == HC_DEVGROUP ? "devgroup operation failed" :
@@ -668,6 +690,7 @@ static void hc_query_done(void* arg, const struct db_async_result* result) {
             &sql->rows, sql->json, sizeof(sql->json), &sql->length);
     if (rc) DEBUG_WARN(DEBUG_CATEGORY_HEADLESS, "headless: query failed id=%d kind=%d ch=%s status=%d rc=%d: %s",
         job->id, sql->kind, sql->channel, result->status, result->sqlite_code, result->message);
+    if (result->status == DB_ASYNC_FULL) snprintf(sql->json, sizeof(sql->json), "{\"error\":\"database busy\"}");
     hc_query_publish(job, rc, sql->json, sql->length);
 }
 static void hc_dm_query_done(void* arg, const struct dm_json_result* result) {
@@ -803,6 +826,8 @@ static void hc_handle_query(struct headless_client* cli, int id, enum hc_query_k
             .valid=hc_query_guard}, hc_dm_query_done, job); return;
     }
     if (inst->db_worker) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_HEADLESS, "headless: query queued fd=%d id=%d kind=%d pending_sql=%u",
+                    (int)cli->fd, id, kind, db_async_pending(inst->db_worker));
         db_async_run(inst->db_worker, &(struct db_async_task){.name="headless-query", .mode=DB_ASYNC_READ, .work=hc_query_work,
             .data=&job->sql, .done=hc_query_done, .cleanup=hc_query_cleanup, .guard=hc_query_guard}); return;
     }
@@ -819,11 +844,12 @@ static void hc_handle_query(struct headless_client* cli, int id, enum hc_query_k
 static void hc_handle_send(struct headless_client* cli, int id, const char* json) {
     char ch[65], ct[32], data[4096];
     if (json_get_str(cli, "ch", ch, sizeof(ch)) < 0) { send_response(cli, id, NULL, "missing 'ch' param"); return; }
-    if (json_get_str(cli, "content_type", ct, sizeof(ct)) < 0) { ct[0] = 't'; ct[1] = 'e'; ct[2] = 'x'; ct[3] = 't'; ct[4] = '\0'; }
+    if (json_get_str(cli, "content_type", ct, sizeof(ct)) < 0) snprintf(ct, sizeof(ct), "text/plain");
     if (json_get_str(cli, "data", data, sizeof(data)) < 0) { send_response(cli, id, NULL, "missing 'data' param"); return; }
     struct hc_query_job* job = hc_command_begin(cli, id, HC_SEND); if (!job) return;
     struct chat_msg_submit req = {.inst=cli->hc->inst,.data=(uint8_t*)data,.data_len=strlen(data)};
     snprintf(req.channel_id, sizeof(req.channel_id), "%s", ch); snprintf(req.content_type, sizeof(req.content_type), "%s", ct);
+    DEBUG_DEBUG(DEBUG_CATEGORY_HEADLESS, "headless: send id=%d content_type=%s bytes=%zu", id, ct, strlen(data));
     chat_core_submit_message_async(cli->hc->inst, &req, hc_message_done, job);
 }
 
@@ -1212,14 +1238,7 @@ static void hc_handle_dm_file(struct headless_client* cli, int id, const char* j
         DEBUG_WARN(DEBUG_CATEGORY_HEADLESS, "headless DM file: rejected request=%d conv=%s action=%s", id, conv, action);
         send_response(cli, id, NULL, "invalid attachment action identity"); return;
     }
-    if (db_async_can_write(cli->hc->inst->db_worker)) {
-        struct dm_media_action_req* req = u_calloc(1, sizeof(*req));
-        if (!req) { DEBUG_ERROR(DEBUG_CATEGORY_HEADLESS, "headless DM action allocation failed"); send_response(cli, id, NULL, "out of memory"); return; }
-        req->inst = cli->hc->inst; snprintf(req->conv, sizeof(req->conv), "%s", conv);
-        memcpy(req->author, a, 32); req->seq = s; req->generation = g; req->opened = !strcmp(action, "opened");
-        dm_media_action_trampoline(req); send_response(cli, id, "{\"accepted\":true}", NULL); return;
-    }
-    int rejected = !dm_history_current(cli->hc->inst, conv, g) || dm_media_user_action(cli->hc->inst, conv, a, s, !strcmp(action, "opened"));
+    int rejected = dm_media_action(cli->hc->inst, conv, a, s, !strcmp(action, "opened"), g);
     send_response(cli, id, rejected ? NULL : "{\"accepted\":true}", rejected ? "attachment action rejected (check identity, generation and local file)" : NULL);
 }
 
@@ -1373,12 +1392,237 @@ invalid:
 static const char* cmd_names[] = { "ping", "status", "send", "attach", "invite", "invite_nodes", "connect", "create_channel", "invite_to", "subscribe", "dm_start", "dm_send", "radio_call", "call_start", "call_accept", "call_decline", "call_hangup", "radio_on", "radio_off", "radio_subscribers", "server_link", "server_add", "quit", NULL };
 static hc_cmd_fn cmd_handlers[] = { hc_handle_ping, hc_handle_status, hc_handle_send, hc_handle_attach, hc_handle_invite, hc_handle_invite_nodes, hc_handle_connect, hc_handle_create_channel, hc_handle_invite_to, hc_handle_subscribe, hc_handle_dm_start, hc_handle_dm_send, hc_handle_radio_call, hc_handle_call_start, hc_handle_call_accept, hc_handle_call_decline, hc_handle_call_hangup, hc_handle_radio_on, hc_handle_radio_off, hc_handle_radio_subscribers, hc_handle_server_link, hc_handle_server_add, hc_handle_quit };
 
+/* Номер chat_history локальный. Во внешнем протоколе используем постоянный message_id. */
+static int hc_attachment_work(sqlite3* db, void* data) {
+    struct hc_query_sql* q = data;
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT h.id,r.object,o.size,EXISTS(SELECT 1 FROM media_public_files f"
+        " WHERE f.chat_id=h.channel_id AND f.media_id=r.object AND f.chunk=0 AND f.holder=?3)"
+        " FROM chat_history h JOIN attachment_refs r ON r.namespace=h.channel_id AND r.message=h.message_id"
+        " JOIN attachment_public_objects o ON o.namespace=r.namespace AND o.id=r.object"
+        " WHERE h.channel_id=?1 AND h.message_id=?2 AND h.hidden=0 AND r.owner=1 AND r.released=0", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_text(st, 1, q->channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 2, q->before, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 3, q->self, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW && sqlite3_column_bytes(st, 1) == 16) {
+        q->local_id = sqlite3_column_int64(st, 0);
+        memcpy(q->object, sqlite3_column_blob(st, 1), 16);
+        q->file_size = sqlite3_column_int64(st, 2);
+        q->indexed = sqlite3_column_int(st, 3);
+        rc = SQLITE_OK;
+    } else if (rc == SQLITE_DONE) rc = SQLITE_NOTFOUND;
+    int final = sqlite3_finalize(st);
+    if (!rc) rc = final;
+    if (!rc && q->kind == HC_CANCEL && !q->indexed) {
+        rc = sqlite3_prepare_v2(db, "UPDATE chat_message_local SET local_attrs="
+            "json_set(coalesce(nullif(local_attrs,''),'{}'),'$.md_want',-1) WHERE id=?1", -1, &st, NULL);
+        if (!rc) rc = sqlite3_bind_int64(st, 1, q->local_id);
+        if (!rc) rc = sqlite3_step(st);
+        final = sqlite3_finalize(st);
+        if (rc == SQLITE_DONE) rc = final;
+    }
+    if (rc) DEBUG_WARN(DEBUG_CATEGORY_HEADLESS, "attachment lookup ch=%s rc=%d", q->channel, rc);
+    return rc;
+}
+
+/* Команда не хранит ссылки на меняющийся в uasync план загрузки. */
+static int hc_range(struct strbuf* out, const struct media_download_block* b, const struct md_pull* w, int bi) {
+    if (!w->started || w->checking) return 0;
+    const uint32_t* n = b->received.bytes;
+    return strbuf_addf(out, "%s{\"peer\":\"%s\",\"block\":%d,\"mask\":%u,\"received\":%u,\"bytes_per_sec\":%u,"
+        "\"lane_bytes\":[%u,%u,%u,%u,%u,%u,%u,%u]}",
+        out->len ? "," : "", sc_public_key_hex(b->holders[w->holder], (char[65]){0}), bi, w->lanes, w->pos, b->rates[w->holder],
+        n[0],n[1],n[2],n[3],n[4],n[5],n[6],n[7]);
+}
+
+static void hc_attachment_done(void* data, const struct db_async_result* result) {
+    struct hc_query_job* job = data;
+    struct hc_query_sql* q = &job->sql;
+    int failed = result->status || !hc_query_guard(job);
+    if (!failed) {
+        struct UTUN_INSTANCE* inst = job->client->hc->inst;
+        uint64_t group = topo_groups_channel_slot(inst->topo_groups, q->channel);
+        if (q->kind == HC_DOWNLOAD) chat_core_attachment_download(inst, q->channel, q->local_id);
+        if (q->kind == HC_CANCEL) attachment_chat_download_cancel(inst, q->channel, q->before);
+        struct strbuf ranges = strbuf_new();
+        int active = 0, peers = 0, blocks = 0, waiting = 0;
+        uint64_t bytes = q->indexed ? (uint64_t)q->file_size : 0;
+        for (struct ll_entry* e = inst->md.downloads ? inst->md.downloads->head : NULL; e; e = e->next) {
+            struct media_download* dl = (void*)e->data;
+            if (dl->group_id != group || memcmp(dl->media_id, q->object, 16)) continue;
+            active = 1; bytes = 0; peers = dl->inflight; blocks = dl->blocks_validated;
+            for (int i = 0; i < dl->num_blocks; i++) {
+                bytes += dl->blocks[i].bytes_received;
+                if (dl->blocks[i].waiting_until) waiting++;
+                if (hc_range(&ranges, dl->blocks+i, &dl->blocks[i].primary, i) < 0) failed = 1;
+            }
+            for (int i = 0; i < MD_MAX_PEERS; i++) {
+                const struct md_pull* w = dl->extra+i;
+                if (w->started && hc_range(&ranges, dl->blocks+w->block, w, w->block) < 0) failed = 1;
+            }
+            break;
+        }
+        // До массового старта автор сообщает, кого оставит только для управления.
+        char candidate[65] = "";
+        uint8_t peer[32];
+        if (q->kind == HC_PROGRESS && q->indexed && q->file_size > MEDIA_PIECE_BYTES &&
+            md_plan_candidate(&inst->md,group,q->object,peer)) sc_public_key_hex(peer,candidate);
+        q->length = snprintf(q->json, sizeof(q->json), "{\"indexed\":%d,\"active\":%d,\"peers\":%d,\"verified\":%d,"
+            "\"waiting\":%d,\"bytes\":%llu,\"size\":%lld,\"planner_candidate\":\"%s\",\"ranges\":[%s]}",
+            q->indexed, active, peers, blocks, waiting, (unsigned long long)bytes, (long long)q->file_size,
+            candidate, strbuf_str(&ranges));
+        strbuf_free(&ranges);
+        if (failed || q->length >= sizeof(q->json)) {
+            DEBUG_ERROR(DEBUG_CATEGORY_HEADLESS, "attachment snapshot failed ch=%s size=%zu", q->channel, q->length);
+            failed = 1;
+        }
+    }
+    if (result->status == DB_ASYNC_FULL) snprintf(q->json, sizeof(q->json), "{\"error\":\"database busy\"}");
+    hc_query_publish(job, failed, q->json, q->length);
+}
+
+static void hc_role_done(void* data, const struct db_async_result* result) {
+    hc_query_publish(data, result->status, "{}", 2);
+    hc_query_cleanup(data);
+}
+
+static void hc_handle_attachment(struct headless_client* cli, int id, const char* cmd) {
+    char channel[65], key[65];
+    uint8_t bytes[32];
+    int role = !strcmp(cmd, "member_role");
+    int super = json_get_int(cli, "supernode", -1);
+    if (json_get_str(cli, "ch", channel, sizeof(channel)) || !chat_channel_valid(channel) ||
+        json_get_str(cli, role ? "ed25519" : "message_id", key, sizeof(key)) || strlen(key) != 64 ||
+        sc_hex_to_binary(key, bytes, 32) || (role && super != 0 && super != 1)) {
+        DEBUG_WARN(DEBUG_CATEGORY_HEADLESS, "invalid %s arguments", cmd);
+        send_response(cli, id, NULL, "invalid channel, identity or role"); return;
+    }
+    struct UTUN_INSTANCE* inst = cli->hc->inst;
+    if (!db_async_can_write(inst->db_worker)) { send_response(cli, id, NULL, "database unavailable"); return; }
+    enum hc_query_kind kind = role ? HC_ROLE : !strcmp(cmd, "attachment_download") ? HC_DOWNLOAD :
+        !strcmp(cmd, "attachment_cancel") ? HC_CANCEL : HC_PROGRESS;
+    struct hc_query_job* job = hc_command_begin(cli, id, kind);
+    if (!job) return;
+    strcpy(job->sql.channel, channel);
+    memcpy(job->sql.before, bytes, 32); memcpy(job->sql.self, inst->my_ed25519_pubkey, 32);
+    if (role) {
+        chat_core_save_member_async(inst, channel, bytes, NULL, super ? "{\"supernode\":\"yes\"}" : "{\"supernode\":\"no\"}", hc_role_done, job);
+        return;
+    }
+    db_async_run(inst->db_worker, &(struct db_async_task){.name="headless-attachment",.mode=kind==HC_CANCEL ? DB_ASYNC_WRITE : DB_ASYNC_READ,
+        .work=hc_attachment_work,.data=&job->sql,.done=hc_attachment_done,.cleanup=hc_query_cleanup,.guard=hc_query_guard});
+}
+
+/* Отдельная подписка принадлежит TCP-клиенту. События не требуют общей команды subscribe. */
+static void hc_media_result(void* arg, uint64_t request, const struct chat_media_snapshot* s) {
+    struct headless_client* cli = arg;
+    int id = (int)request, watch = 0;
+    for (unsigned i = 0; i < HC_MEDIA_LIMIT; i++) if (abs(cli->media[i]) == id) {
+        watch = cli->media[i] > 0;
+        if (!watch || s->error == CHAT_MEDIA_STOPPED) cli->media[i] = 0;
+        break;
+    }
+    if (cli->closing || cli->draining) return;
+    struct strbuf out = strbuf_new();
+    char key[65], author[65];
+    const struct chat_media_ref* ref = &s->ref;
+    int rc = watch ? strbuf_addf(&out, "{\"event\":\"media\",\"watch\":%d,\"data\":", id) : 0;
+    if (rc >= 0) rc = strbuf_addf(&out, "{\"state\":\"%s\",\"reason\":\"%s\",\"code\":%d,\"received\":%llu,\"total\":%llu,"
+        "\"size\":%llu,\"timestamp\":%llu,\"kind\":%d,\"duration_ms\":%u,\"width\":%u,\"height\":%u,",
+        chat_media_state_name(s->state), chat_media_error_name(s->error), s->error,
+        (unsigned long long)s->received, (unsigned long long)s->total, (unsigned long long)s->size, (unsigned long long)s->timestamp,
+        s->info.kind, s->info.duration_ms, s->info.width, s->info.height);
+    if (rc >= 0 && ref->generation)
+        rc = strbuf_addf(&out, "\"conv_id\":\"%s\",\"author\":\"%s\",\"seq\":\"%llu\",\"generation\":\"%llu\",",
+            ref->space, sc_public_key_hex(ref->message, key), (unsigned long long)ref->seq, (unsigned long long)ref->generation);
+    else if (rc >= 0)
+        rc = strbuf_addf(&out, "\"ch\":\"%s\",\"message_id\":\"%s\",\"author\":\"%s\",",
+            ref->space, sc_public_key_hex(ref->message, key), sc_public_key_hex(s->author, author));
+    if (rc >= 0) rc = strbuf_addf(&out, "\"mime\":");
+    if (rc >= 0) rc = strbuf_add_json_string(&out, s->mime);
+    if (rc >= 0) rc = strbuf_addf(&out, ",\"name\":");
+    if (rc >= 0) rc = strbuf_add_json_string(&out, s->info.name);
+    if (rc >= 0 && s->state == CHAT_MEDIA_READY) {
+        rc = strbuf_addf(&out, ",\"path\":");
+        if (rc >= 0) rc = strbuf_add_json_string(&out, s->path);
+    }
+    if (rc >= 0) rc = strbuf_addf(&out, watch ? "}}\n" : "}");
+    if (rc < 0) send_response(cli, id, NULL, "media snapshot encoding failed");
+    else if (watch) cli_send(cli, strbuf_str(&out), out.len);
+    else send_response(cli, id, strbuf_str(&out), NULL);
+    strbuf_free(&out);
+}
+
+static void hc_handle_media(struct headless_client* cli, int id, const char* cmd) {
+    struct UTUN_INSTANCE* inst = cli->hc->inst;
+    int* slot = NULL;
+    int remove = json_get_int(cli, "watch", 0);
+    for (unsigned i = 0; i < HC_MEDIA_LIMIT; i++) {
+        if (!strcmp(cmd, "media_unwatch") && remove > 0 && cli->media[i] == remove) {
+            chat_media_unsubscribe(inst, (struct chat_media_listener){remove, hc_media_result, cli});
+            cli->media[i] = 0; send_response(cli, id, "{}", NULL); return;
+        }
+        if (!cli->media[i]) slot = &cli->media[i];
+        else if (abs(cli->media[i]) == id) { send_response(cli, id, NULL, "media request id already in use"); return; }
+    }
+    if (!strcmp(cmd, "media_unwatch")) { send_response(cli, id, NULL, "unknown watch"); return; }
+    if (!slot || id <= 0) { send_response(cli, id, NULL, "media request limit or nonpositive id"); return; }
+    struct chat_media_ref ref = {0};
+    char key[65], seq[32], generation[32];
+    int group = !json_get_str(cli, "ch", ref.space, sizeof(ref.space));
+    for (unsigned i = 0; i < cli->request->count; i++) {
+        const struct hc_field* field = &cli->request->fields[i];
+        if ((group && !strcmp(field->key, "conv_id")) || (!strcmp(field->key, "kind") && field->kind != 2)) goto invalid;
+    }
+    if (group) {
+        if (!chat_channel_valid(ref.space) || json_get_str(cli, "message_id", key, sizeof(key))) goto invalid;
+    } else {
+        if (json_get_str(cli, "conv_id", ref.space, sizeof(ref.space)) || !chat_numeric_id(ref.space) ||
+            json_get_str(cli, "author", key, sizeof(key)) || json_get_str(cli, "seq", seq, sizeof(seq)) ||
+            json_get_str(cli, "generation", generation, sizeof(generation))) goto invalid;
+        ref.seq = chat_numeric_id(seq); ref.generation = chat_numeric_id(generation);
+        if (!ref.seq || !ref.generation) goto invalid;
+    }
+    if (strlen(key) != 64 || sc_hex_to_binary(key, ref.message, 32) || mf_zero(ref.message, 32)) goto invalid;
+    struct chat_media_listener listener = {id, hc_media_result, cli};
+    int watch = !strcmp(cmd, "media_watch"), rc;
+    if (watch) {
+        int fetch = json_get_int(cli, "fetch", 0);
+        if (fetch != 0 && fetch != 1) goto invalid;
+        rc = chat_media_subscribe(inst, &ref, fetch ? CHAT_MEDIA_FETCH : 0, listener);
+    } else if (!strcmp(cmd, "media_adjacent")) {
+        int direction = json_get_int(cli, "direction", 0);
+        int kind = json_get_int(cli, "kind", ATTACHMENT_VIDEO);
+        rc = chat_media_find_adjacent(inst, &ref, kind, direction, listener);
+    } else if (!strcmp(cmd, "media_get")) rc = chat_media_get(inst, &ref, listener);
+    else if (!strcmp(cmd, "media_download")) rc = chat_media_download(inst, &ref, listener);
+    else if (!strcmp(cmd, "media_opened")) {
+        if (chat_media_opened(inst, &ref)) goto invalid;
+        send_response(cli, id, "{\"accepted\":true}", NULL); return;
+    } else goto invalid;
+    if (rc) goto invalid;
+    *slot = watch ? id : -id;
+    if (watch) {
+        char accepted[64]; snprintf(accepted, sizeof(accepted), "{\"watch\":%d}", id);
+        send_response(cli, id, accepted, NULL);
+    }
+    return;
+invalid:
+    send_response(cli, id, NULL, "invalid media request or unavailable chat");
+}
+
 static void hc_handle_command(struct headless_client* cli, const char* json) {
     if (!cli || cli->closing || !json || !cli->request) return;
     const struct hc_request* request = cli->request;
     int id = json_get_int(cli, "id", 0);
     char cmd[32];
     if (json_get_str(cli, "cmd", cmd, sizeof(cmd)) || !*cmd) { send_response(cli, id, NULL, "missing/invalid cmd"); goto done; }
+    if (!strncmp(cmd, "media_", 6)) { hc_handle_media(cli, id, cmd); goto done; }
+    if (!strcmp(cmd, "attachment_download") || !strcmp(cmd, "attachment_cancel") ||
+        !strcmp(cmd, "attachment_status") || !strcmp(cmd, "member_role")) {
+        hc_handle_attachment(cli, id, cmd); goto done;
+    }
     if (!strcmp(cmd, "channels") || !strcmp(cmd, "members") || !strcmp(cmd, "messages") ||
         !strcmp(cmd, "dm_list") || !strcmp(cmd, "dm_messages")) {
         hc_handle_query(cli, id, !strcmp(cmd, "channels") ? HC_CHANNELS : !strcmp(cmd, "members") ? HC_MEMBERS :
@@ -1558,6 +1802,7 @@ int chat_headless_control_init(struct UASYNC* ua, struct UTUN_INSTANCE* inst,
 
     hc->previous_handler = inst->chat_event_handler;
     chat_event_set_handler(inst, hc_on_chat_event);
+    DEBUG_DEBUG(DEBUG_CATEGORY_HEADLESS, "headless event handler installed forward_member_updates=%d", hc->previous_handler != NULL);
     hc->cleanup_timer = uasync_set_timeout(ua, 5000, hc, hc_cleanup, "hc_cleanup");
     if (!hc->cleanup_timer) {
         DEBUG_ERROR(DEBUG_CATEGORY_HEADLESS, "headless: cleanup timer allocation failed");

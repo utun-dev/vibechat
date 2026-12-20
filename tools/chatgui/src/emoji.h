@@ -18,6 +18,7 @@ struct EmojiData {
 
     /* Создать Unicode-запись с текстом u и подсказкой s; глобальная карта не меняется. */
     static EmojiData unicodeEmoji(const QString &u, const QString &s);
+
     /* Создать Animation-запись и записать/заменить g_animatedEmojiMap[u]=animPath.
      * Строки не проверяются; ресурс не загружается и значок в AnimTimer не регистрируется. */
     static EmojiData animatedEmoji(const QString &u, const QString &s, const QString &animPath);

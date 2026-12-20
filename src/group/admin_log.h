@@ -81,37 +81,48 @@ struct admin_log_projection {
 
 /* Подписать и закодировать запись. size задаёт ёмкость, при успехе содержит длину. Код SQLite. */
 int admin_log_sign(const struct admin_log_record* record, const uint8_t seed[32], uint8_t* wire, size_t* size);
+
 /* Проверить wire, привязку к ожидаемой группе и подпись. Поле body заимствует wire. Код SQLite. */
 int admin_log_decode(const struct admin_log_frame* frame, const uint8_t group[32], struct admin_log_record* out);
+
 /* Проверить JSON подписанной записи перед применением, включая уникальность ключей. */
 int admin_log_validate_body(sqlite3* db, const struct admin_log_record* record);
+
 /* Сравнить первые расходящиеся записи. Положительный результат означает победу first. */
 int admin_log_preference(const struct admin_log_record* first, const struct admin_log_record* second);
+
 /* Прочитать голову победившей ветки. Код SQLite. */
 int admin_log_head(sqlite3* db, const uint8_t group[32], struct admin_log_head* out);
+
 /* Прочитать точную запись победившей ветки. SQLITE_NOTFOUND при пропуске, size — ёмкость и длина. */
 int admin_log_get(sqlite3* db, const uint8_t group[32], uint64_t seq, uint8_t* wire, size_t* size);
+
 /* Получить подпись позиции для двоичного поиска и последнюю завершённую границу не позже seq.
  * seq=0 означает пустой префикс. SQLITE_NOTFOUND при отсутствующей позиции. */
 int admin_log_position(sqlite3* db, const uint8_t group[32], uint64_t seq, struct admin_log_head* out, uint64_t* boundary);
+
 /* Прочитать страницу от cursor до закреплённой головы в открытом снимке SQLite.
  * Фрагменты идут по порядку: seq:8BE, offset:4BE, full_size:4BE, size:2BE, payload.
  * На входе *size — ёмкость. На успехе — размер страницы, next — курсор продолжения.
  * SQLITE_BUSY при смене закреплённой ветки. */
 int admin_log_page(sqlite3* db, const uint8_t group[32], const struct admin_log_head* pinned, struct admin_log_cursor cursor,
     uint8_t* wire, size_t* size, struct admin_log_cursor* next);
+
 /* Начать сверку с объявленной удалённой головой. Результат запроса передаётся в probe_reply.
  * При совпадении голов или пустом журнале общий префикс известен сразу. */
 int admin_log_probe_begin(sqlite3* db, const uint8_t group[32], const struct admin_log_head* remote, struct admin_log_probe* probe);
+
 /* В открытом снимке SQLite. Ответ относится к тому же пиру и закреплённой удалённой голове.
  * Смена локальной ветки даёт SQLITE_BUSY.
  * Совпадение служит только для выбора начала загрузки. Хвост отдельно проверяется admin_log_update. */
 int admin_log_probe_reply(sqlite3* db, const uint8_t group[32], struct admin_log_probe* probe, const struct admin_log_head* reply);
+
 /* Проверить и применить полный хвост после common_seq, включая границы транзакций.
  * Требует WRITE caller. Модель получает apply/undo в savepoint. При ошибке caller откатывает WRITE.
  * SQLITE_OK с changed=0 означает совпавший или проигравший хвост. */
 int admin_log_update(sqlite3* db, const uint8_t group[32], uint64_t common_seq,
     const struct admin_log_frame* frames, size_t count, const struct admin_log_projection* projection, int* changed);
+
 /* Проверить доказательство личного журнала. FORK использует parent и двух потомков,
  * parent=NULL допустим для seq=1. TIME использует first/second как родителя и потомка.
  * SQLITE_OK возвращает первый недопустимый seq. */

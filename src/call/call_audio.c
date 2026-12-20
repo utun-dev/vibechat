@@ -11,6 +11,7 @@
 #include "call.h"
 #include "call_jitter.h"
 #include "call_tones.h"
+#include "voice_gap.h"
 #include "../chat/chat_setting.h"
 #include "../utun_instance.h"
 #include "../../lib/opus_codec.h"
@@ -25,7 +26,7 @@
 #include <string.h>
 
 #define CALL_AUDIO_ID    "call_audio"
-#define CALL_STALL_SAMPLES (CALL_AUDIO_SAMPLE_RATE / 2) /* 500мс без PCM из jitter → глитч-тон */
+#define CALL_STALL_SAMPLES VOICE_GAP_TAIL /* 1200мс без PCM из jitter → глитч-тон */
 #define CALL_AEC_FILTER_SAMPLES 14400  /* хвост эха 300мс @48кГц */
 #define CALL_AEC_DELAY_FRAMES   2       /* desktop: минимальная задержка duplex */
 
@@ -41,6 +42,10 @@ static int                     g_gap_samples = 0; /* только аудиопо
 static opus_codec_encoder_t*   g_encoder = NULL;
 static int                     g_codec_preset = 1; /* Снимок настройки из uasync; защищён g_mtx. */
 static opus_codec_decoder_t*   g_decoder = NULL;
+static struct voice_gap        g_voice_gap; // Только playback worker, как g_gap_samples.
+static int16_t                 g_resume_carry[VOICE_GAP_LEAD]; // Настоящий PCM, отложенный префиксом.
+static unsigned                g_resume_count;
+static uint64_t                g_tail_frames, g_lead_frames, g_quiet_frames; // Интервальная сводка под g_mtx.
 static struct call_jitter*              g_vj = NULL;
 static struct call_tones*      g_tones = NULL;
 static speex_aec_t*            g_aec = NULL;
@@ -132,7 +137,7 @@ static void call_audio_record_tx(uint64_t call_id, const struct call_history_tx*
     struct call_history_interval interval = {0};
     struct call_history_tx tx = {0};
     struct call_jitter_diagnostics d = {0};
-    uint64_t elapsed = 0;
+    uint64_t elapsed = 0, tail = 0, lead = 0, quiet = 0;
     unsigned pending = 0, dropped = 0;
     uint32_t aec_over = 0, aec_under = 0;
     int report = 0;
@@ -142,6 +147,8 @@ static void call_audio_record_tx(uint64_t call_id, const struct call_history_tx*
         if (snapshot->at_ms - g_buffer_log_ms >= CALL_BUFFER_LOG_MS) {
             elapsed = snapshot->at_ms - g_buffer_log_ms; g_buffer_log_ms = snapshot->at_ms;
             call_jitter_take_log(g_vj, &interval, &tx); /* Сбрасывать и при выключенном debug, чтобы не копить старый интервал. */
+            tail = g_tail_frames; lead = g_lead_frames; quiet = g_quiet_frames;
+            g_tail_frames = g_lead_frames = g_quiet_frames = 0;
             report = debug_should_output(DEBUG_LEVEL_DEBUG, DEBUG_CATEGORY_CALL);
             if (report) {
                 call_jitter_get_diagnostics(g_vj, &d, 0);
@@ -155,7 +162,7 @@ static void call_audio_record_tx(uint64_t call_id, const struct call_history_tx*
     if (report) DEBUG_DEBUG(DEBUG_CATEGORY_CALL,
         "audio buffers call=%016llx mono_ms=%llu dt_ms=%llu rx_ms=%d opus_ms=%d dsp_ms=%d target_ms=%d "
         "required_ms=%d headroom_ms=%d headroom_min_max_ms=%d/%d rx_min_max_ms=%d/%d "
-        "pulls=%llu requested_ms=%.1f missing_ms=%.1f pull_age_ms=%lld "
+        "pulls=%llu requested_ms=%.1f missing_ms=%.1f tail_ms=%.1f lead_ms=%.1f silence_ms=%.1f pull_age_ms=%lld "
         "tempo_ppm=%d waiting=%d catchup=%d underruns_total=%u spread_ms=%lld decode_errors=%u budget_hits=%u "
         "router_all_queued_B=%llu router_all_inflight_B=%llu transport_all_B=%llu route_peer=%016llx "
         "route_epoch=%llu wire_Bps=%.0f capture_pending=%u capture_dropped_total=%u aec_over_under_total=%u/%u",
@@ -163,6 +170,7 @@ static void call_audio_record_tx(uint64_t call_id, const struct call_history_tx*
         d.encoded_ms + d.processing_ms, d.encoded_ms, d.processing_ms, d.reserve_ms,
         d.required_ms, d.headroom_ms, interval.headroom_low_ms, interval.headroom_high_ms,
         interval.low_ms, interval.high_ms, (unsigned long long)interval.pulls, interval.samples / 48.0, interval.missing_samples / 48.0,
+        tail / 48.0, lead / 48.0, quiet / 48.0,
         interval.last_pull_ms ? (long long)(tx.at_ms > interval.last_pull_ms ? tx.at_ms - interval.last_pull_ms : 0) : -1ll,
         d.tempo_ppm, d.waiting, d.catching_up, d.underruns, (long long)d.arrival_spread_ms, d.decode_errors, d.budget_hits,
         (unsigned long long)tx.queued_bytes, (unsigned long long)tx.inflight_bytes, (unsigned long long)tx.transport_bytes,
@@ -328,8 +336,12 @@ static int call_audio_start_impl(uint64_t call_id, int prepared) {
         accfg.rise_rate_per_sec = (float)chat_setting_get_int(g_inst, "compressor_rise_rate", 2);
         accfg.target_level      = audio_compressor_shared_target_level();
         accfg.use_shared_settings = 1;
+        accfg.use_live_dynamics = 1;
         if (audio_compressor_configure(ac, &accfg) != 0) { audio_compressor_destroy(ac); ac = NULL; }
-        if (ac) audio_compressor_set_enabled(ac, chat_setting_get_int(g_inst, "call_compressor_enabled", 1));
+        if (ac) {
+            audio_compressor_set_enabled(ac, chat_setting_get_int(g_inst, "call_compressor_enabled", 1));
+            audio_compressor_use_live_mic_settings(ac, 1);
+        }
     } else {
         DEBUG_WARN(DEBUG_CATEGORY_CALL, "%s: compressor create failed — call without AGC", CALL_AUDIO_ID);
     }
@@ -356,6 +368,8 @@ static int call_audio_start_impl(uint64_t call_id, int prepared) {
     g_glitch_started = 0;
     g_playback_started = 0;
     g_gap_samples = 0;
+    voice_gap_init(&g_voice_gap, 1); g_resume_count = 0;
+    g_tail_frames = g_lead_frames = g_quiet_frames = 0;
     g_aec_reported_over = g_aec_reported_under = g_pcm_events = 0;
     pthread_mutex_unlock(&g_mtx);
 
@@ -401,6 +415,7 @@ void call_audio_release(uint64_t call_id) {
         g_gap_samples = 0;
         enc = g_encoder; g_encoder = NULL;
         dec = g_decoder; g_decoder = NULL;
+        voice_gap_destroy(&g_voice_gap);
         j = g_vj;       g_vj = NULL;
         tones = g_tones; g_tones = NULL;
         aec = g_aec;    g_aec = NULL;
@@ -442,6 +457,7 @@ void call_audio_reset_io(uint64_t call_id, int playback) {
         if (!playback) { ++g_capture_epoch; g_capture_end = INT64_MIN; }
         if (playback) {
             call_jitter_reset(g_vj);
+            voice_gap_reset(&g_voice_gap, 1); g_resume_count = 0;
             g_gap_samples = 0;
             g_glitch_started = 0;
             g_playback_started = 0;
@@ -512,11 +528,13 @@ int call_audio_set_noise_suppression(int suppress_db) {
 
 /* ── аудио-поток: TX / RX ── */
 
+enum call_capture_path { CALL_CAPTURE_RAW, CALL_CAPTURE_PREPARED, CALL_CAPTURE_CONDITIONED };
+
 static int call_audio_feed_impl(uint64_t call_id, const int16_t* pcm, int count, int muted, const uint8_t* mute_mask,
-                                int prepared, int64_t capture_pts_us) {
-    if (!pcm || count != CALL_AUDIO_FRAME_SAMPLES || (prepared && !mute_mask)
+                                enum call_capture_path path, int64_t capture_pts_us, float* levels) {
+    if (!pcm || count != CALL_AUDIO_FRAME_SAMPLES || (path == CALL_CAPTURE_PREPARED && !mute_mask)
         || (capture_pts_us != INT64_MIN && (capture_pts_us < 0 || capture_pts_us > INT64_MAX / 2))) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CALL, "%s: invalid capture frame count=%d prepared=%d", CALL_AUDIO_ID, count, prepared);
+        DEBUG_ERROR(DEBUG_CATEGORY_CALL, "%s: invalid capture frame count=%d prepared=%d", CALL_AUDIO_ID, count, path);
         return -1;
     }
 
@@ -533,9 +551,9 @@ static int call_audio_feed_impl(uint64_t call_id, const int16_t* pcm, int count,
         pthread_mutex_unlock(&g_mtx);
         return -1;
     }
-    if (g_prepared_capture != prepared) {
+    if (g_prepared_capture != (path == CALL_CAPTURE_PREPARED)) {
         pthread_mutex_unlock(&g_mtx);
-        DEBUG_ERROR(DEBUG_CATEGORY_CALL, "%s: capture policy mismatch prepared=%d", CALL_AUDIO_ID, prepared);
+        DEBUG_ERROR(DEBUG_CATEGORY_CALL, "%s: capture policy mismatch path=%d", CALL_AUDIO_ID, path);
         return -1;
     }
     if (capture_pts_us != INT64_MIN) {
@@ -551,12 +569,12 @@ static int call_audio_feed_impl(uint64_t call_id, const int16_t* pcm, int count,
         g_capture_end = capture_pts_us + 20000;
     } else g_capture_end = INT64_MIN;
     const int16_t* tx = pcm;
-    if (g_aec) {
+    if (path == CALL_CAPTURE_RAW && g_aec) {
         if (speex_aec_process_capture(g_aec, pcm, count, cleaned) == count)
             tx = cleaned;
     }
     int16_t amplified[CALL_AUDIO_FRAME_SAMPLES];
-    if (g_ns) {
+    if (path == CALL_CAPTURE_RAW && g_ns) {
         if (tx != cleaned) memcpy(cleaned, tx, (size_t)count * sizeof(int16_t));
         if (speex_ns_process_frame(g_ns, cleaned, count)) {
             pthread_mutex_unlock(&g_mtx);
@@ -572,6 +590,7 @@ static int call_audio_feed_impl(uint64_t call_id, const int16_t* pcm, int count,
         }
         tx = amplified;
     }
+    if (levels) audio_compressor_measure(g_compressor, pcm, tx, count, levels);
     if (mute_mask) {
         if (tx != amplified) memcpy(amplified, tx, sizeof(amplified));
         for (int i = 0; i < count; ++i) if (mute_mask[i]) amplified[i] = 0;
@@ -613,19 +632,55 @@ static int call_audio_feed_impl(uint64_t call_id, const int16_t* pcm, int count,
 
 /* Маска соответствует границам mute в том же упорядоченном потоке, что и PCM. */
 int call_audio_feed_prepared_pcm(uint64_t call_id, const int16_t* pcm, const uint8_t* mute_mask, int64_t capture_pts_us) {
-    return call_audio_feed_impl(call_id, pcm, CALL_AUDIO_FRAME_SAMPLES, 0, mute_mask, 1, capture_pts_us);
+    return call_audio_feed_monitored_pcm(call_id, pcm, mute_mask, capture_pts_us, NULL);
+}
+int call_audio_feed_monitored_pcm(uint64_t call_id, const int16_t* pcm, const uint8_t* mute_mask, int64_t capture_pts_us, float levels[4]) {
+    return call_audio_feed_impl(call_id, pcm, CALL_AUDIO_FRAME_SAMPLES, 0, mute_mask, CALL_CAPTURE_PREPARED, capture_pts_us, levels);
 }
 int call_audio_feed_pcm_muted(uint64_t call_id, const int16_t* pcm, int count, int muted, int64_t capture_pts_us) {
-    return call_audio_feed_impl(call_id, pcm, count, muted, NULL, 0, capture_pts_us);
+    return call_audio_feed_impl(call_id, pcm, count, muted, NULL, CALL_CAPTURE_RAW, capture_pts_us, NULL);
+}
+
+int call_audio_feed_conditioned_pcm(uint64_t call_id, const int16_t* pcm, int count, int muted, int64_t capture_pts_us) {
+    return call_audio_feed_impl(call_id, pcm, count, muted, NULL, CALL_CAPTURE_CONDITIONED, capture_pts_us, NULL);
 }
 
 /* Незамьюченный захват для платформ без программного mute. */
 int call_audio_feed_pcm(uint64_t call_id, const int16_t* pcm, int count, int64_t capture_pts_us) {
-    return call_audio_feed_impl(call_id, pcm, count, 0, NULL, 0, capture_pts_us);
+    return call_audio_feed_impl(call_id, pcm, count, 0, NULL, CALL_CAPTURE_RAW, capture_pts_us, NULL);
+}
+
+/* Не записывать PCM в карту до расстановки префикса. В carry остаётся не больше длины префикса. */
+static int call_prepare_output(struct call_jitter* j, int16_t* out, int limit, unsigned* prefix) {
+    if (g_voice_gap.returning && g_resume_count) {
+        *prefix = voice_gap_peek(&g_voice_gap, out, (unsigned)limit);
+        voice_gap_commit(&g_voice_gap, *prefix);
+    }
+    unsigned room = (unsigned)limit - *prefix;
+    unsigned pending = g_resume_count < room ? g_resume_count : room;
+    if (pending) {
+        memcpy(out + *prefix, g_resume_carry, pending * sizeof(*out));
+        g_resume_count -= pending;
+        memmove(g_resume_carry, g_resume_carry + pending, g_resume_count * sizeof(*out));
+    }
+    int n = (int)pending + call_jitter_prepare(j, out + *prefix + pending, (int)(room - pending));
+    if (n && g_voice_gap.active && !g_voice_gap.returning) {
+        voice_gap_resume(&g_voice_gap, out);
+        unsigned lead = g_voice_gap.length < (unsigned)limit ? g_voice_gap.length : (unsigned)limit;
+        if (n > limit - (int)lead) {
+            g_resume_count = (unsigned)(n - (limit - (int)lead));
+            n -= (int)g_resume_count;
+            memcpy(g_resume_carry, out + n, g_resume_count * sizeof(*out));
+        }
+        memmove(out + lead, out, (size_t)n * sizeof(*out));
+        *prefix = voice_gap_peek(&g_voice_gap, out, lead);
+        voice_gap_commit(&g_voice_gap, *prefix);
+    }
+    return n;
 }
 
 static int call_audio_render_impl(uint64_t call_id, int16_t* out, int max_samples, struct call_audio_render* state) {
-    if (state) *state = (struct call_audio_render){CALL_AUDIO_WAITING, 0};
+    if (state) *state = (struct call_audio_render){.phase = CALL_AUDIO_WAITING};
     if (!out || max_samples <= 0) return 0;
 
     int active = 0, ending = 0;
@@ -645,6 +700,7 @@ static int call_audio_render_impl(uint64_t call_id, int16_t* out, int max_sample
 
     int n = 0;
     uint32_t events = 0;
+    unsigned prefix = 0, tail = 0, silence = 0;
 
     /* завершение: доигрываем тон (450мс), затем тишина. Тон стартует лениво
      * здесь (аудио-поток) — begin_end лишь выставляет флаг, чтобы не гонять
@@ -661,42 +717,56 @@ static int call_audio_render_impl(uint64_t call_id, int16_t* out, int max_sample
         call_jitter_silence(j, (unsigned)max_samples);
         n = max_samples;
     } else {
-        n = call_jitter_pull(j, out, max_samples);
+        n = call_prepare_output(j, out, max_samples, &prefix);
         if (state) {
             state->speech_samples = n;
+            state->lead_samples = (int)prefix;
             state->phase = n ? CALL_AUDIO_SPEECH : g_playback_started ? CALL_AUDIO_RECOVERING : CALL_AUDIO_WAITING;
             if (state->phase == CALL_AUDIO_WAITING) return 0;
         }
         int previous_gap = g_gap_samples;
-        if (n > 0) {
+        if (n > 0 || prefix) {
             if (!g_playback_started) events |= 1;
             g_playback_started = 1;
             g_gap_samples = 0;
         }
-        int missing = max_samples - n;
-        call_jitter_silence(j, (unsigned)missing);
+        if (n > 0) voice_gap_history(&g_voice_gap, out + prefix, (unsigned)n);
+        int missing = max_samples - n - (int)prefix;
         /* Подготовка устройств и начальное накопление PCM не являются потерей звука. */
         int quiet = g_playback_started ? CALL_STALL_SAMPLES - g_gap_samples : missing;
         if (quiet > missing) quiet = missing;
         int tone_samples = missing - quiet;
-        if (n > 0 && previous_gap > 0) events |= 2;
+        if ((n > 0 || prefix) && previous_gap > 0) events |= 2;
         if (missing > 0 && g_playback_started && g_gap_samples == 0) events |= 4;
         if (g_playback_started) g_gap_samples += quiet;
         /* Новый PCM прерывает предыдущий цикл тона, даже если хвост блока снова пуст. */
-        if (g_glitch_started && (n > 0 || tone_samples == 0)) {
+        if (g_glitch_started && (n > 0 || prefix || tone_samples == 0)) {
             g_glitch_started = 0;
             call_tones_glitch_stop(tones);
             events |= 8;
         }
-        memset(out + n, 0, (size_t)quiet * sizeof(*out));
+        int16_t* gap_pcm = out + prefix + n;
+        if (missing && g_playback_started) {
+            voice_gap_begin(&g_voice_gap);
+            while (tail < (unsigned)quiet) {
+                unsigned count = voice_gap_peek(&g_voice_gap, gap_pcm + tail, (unsigned)quiet - tail);
+                if (!count) break;
+                voice_gap_commit(&g_voice_gap, count);
+                tail += count;
+            }
+            silence = (unsigned)quiet - tail;
+        }
+        memset(gap_pcm + tail, 0, ((unsigned)quiet - tail) * sizeof(*out));
         if (tone_samples > 0) {
             if (!g_glitch_started) {
                 g_glitch_started = 1;
                 events |= 16;
             }
             call_tones_glitch_start(tones);
-            call_tones_render(tones, out + n + quiet, tone_samples);
+            call_tones_render(tones, gap_pcm + quiet, tone_samples);
         }
+        if (missing) voice_gap_local_edge(&g_voice_gap, out + max_samples - 1);
+        call_jitter_output(j, prefix, (unsigned)n, (unsigned)missing);
         n = max_samples;
     }
 
@@ -705,6 +775,7 @@ static int call_audio_render_impl(uint64_t call_id, int16_t* out, int max_sample
         pthread_mutex_lock(&g_mtx);
         if (g_aec) speex_aec_feed_playback(g_aec, out, n);
         g_pcm_events |= events;
+        g_tail_frames += tail; g_lead_frames += prefix; g_quiet_frames += silence;
         pthread_mutex_unlock(&g_mtx);
     }
     return n;

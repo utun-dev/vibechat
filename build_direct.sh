@@ -53,7 +53,7 @@ echo "Building libuasync.a..."
 cd lib
 LIB_NEEDS_REBUILD=0
 
-for src in u_async.c ll_queue.c memory_pool.c debug_config.c timeout_heap.c sha256.c platform_compat.c socket_compat.c; do
+for src in u_async.c u_async_realtime.c ll_queue.c memory_pool.c debug_config.c timeout_heap.c sha256.c platform_compat.c socket_compat.c; do
     if [ -f "$src" ]; then
         obj="${src%.c}.o"
         if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ]; then

@@ -8,6 +8,7 @@
 #include "routing_layer/topo_node_sqlite.h"
 #include "routing_layer/nat_detection.h"
 #include "transport_layer/etcp.h"
+#include "transport_layer/etcp_api.h"
 #include "transport_layer/etcp_connections.h"
 #include "transport_layer/node_conn_direct.h"
 #include "transport_layer/stcp_link.h"
@@ -174,6 +175,12 @@ static unsigned policy_links(struct ETCP_CONN* conn) {
     return mask;
 }
 
+static struct ETCP_LINK *ready_link(struct ETCP_CONN *conn, int tcp) {
+    for (struct ETCP_LINK *link = conn->links; link; link = link->next)
+        if (link->is_tcp == tcp && link->initialized && link->link_status && !link->closing) return link;
+    return NULL;
+}
+
 static void policy_event(struct NODE_CONN_DIRECT* h, enum ncd_event event, void* arg) {
     (void)h;
     if (event == NCD_EVENT_TIMEOUT) (*(unsigned*)arg)++;
@@ -236,7 +243,7 @@ static void check_connection_policy(struct UASYNC* ua) {
     assert(node_conn_direct_open(inst, ni.node_id, policy_event, &timeouts, &second, NULL) == NCD_REUSED);
     policy_wait(ua, 1500);
     struct ETCP_CONN* conn = node_conn_direct_get_conn(first);
-    assert(conn && conn->links_up && conn->state == 1 && policy_links(conn) == 2 && !timeouts);
+    assert(conn && conn->links_up && conn->state == 1 && ready_link(conn, 0) && !ready_link(conn, 1) && !timeouts);
     node_conn_direct_close(first);
     policy_wait(ua, 1200);
     assert(node_conn_direct_get_conn(second) == conn && conn->links_up && policy_links(conn) == 2 && !timeouts);
@@ -257,11 +264,215 @@ static void check_connection_policy(struct UASYNC* ua) {
     DEBUG_INFO(DEBUG_CATEGORY_CONNECTION, "[PASS] connection order parsing, modes 1/2/3, bootstrap RUT2-1 and full-pass retry");
 }
 
+struct promotion_test {
+    struct ETCP_CONN *conn;
+    unsigned up, down, peer_down, timeout, lost;
+    uint64_t drop_until;
+};
+
+static void promotion_peer_event(struct ETCP_CONN *conn, int event, void *arg) {
+    (void)conn;
+    struct promotion_test *test = arg;
+    test->peer_down += event == ETCP_CBK_EVENT_DOWN;
+}
+
+static unsigned close_acks, priority_checks, received;
+
+static void promotion_log(int level, const char *category, const char *message) {
+    (void)level; (void)category;
+    close_acks += strstr(message, "LINK_CLOSE_ACK RX") != NULL;
+    priority_checks += strstr(message, "priority check begin") != NULL;
+}
+
+static void promotion_event(struct NODE_CONN_DIRECT *h, enum ncd_event event, void *arg) {
+    struct promotion_test *test = arg;
+    assert(node_conn_direct_get_conn(h) == test->conn || event == NCD_EVENT_CLOSED);
+    test->up += event == NCD_EVENT_UP; test->down += event == NCD_EVENT_DOWN; test->timeout += event == NCD_EVENT_TIMEOUT;
+}
+
+static ssize_t promotion_loss(socket_t fd, const void *bytes, size_t len, const struct sockaddr *addr, socklen_t addr_len,
+                              struct ETCP_LINK *link, void *arg) {
+    (void)link;
+    struct promotion_test *test = arg;
+    if (get_time_tb() < test->drop_until) { test->lost++; return len; }
+    return socket_sendto(fd, bytes, len, addr, addr_len);
+}
+
+static void promotion_link(struct ETCP_CONN *conn, struct ETCP_LINK *link, int old_state, int old_status, void *arg) {
+    (void)old_state;
+    struct promotion_test *test = arg;
+    if (conn != test->conn || link->is_tcp || old_status || !link->link_status || test->drop_until) return;
+    test->drop_until = get_time_tb() + 1800;
+    link->send_hook = promotion_loss; link->send_hook_ctx = test;
+}
+
+static void promotion_receive(struct ETCP_CONN *conn, struct ll_entry *e) {
+    (void)conn;
+    assert((e->len == 3 || (!received && e->len == 1300)) &&
+           e->dgram[0] == 253 && e->dgram[1] == received && e->dgram[2] == (uint8_t)(255 - received));
+    for (unsigned i = 3; i < e->len; i++) assert(e->dgram[i] == (uint8_t)i);
+    received++; queue_dgram_free(e); queue_entry_free(e);
+}
+
+static void promotion_send(struct ETCP_CONN *conn, unsigned i) {
+    struct ll_entry *e = ll_alloc_lldgram(3); assert(e);
+    e->dgram[0] = 253; e->dgram[1] = i; e->dgram[2] = 255 - i; e->len = 3;
+    assert(!etcp_send(conn, e));
+}
+
+static void promotion_duplicate_close(struct ETCP_CONN *conn, uint64_t old_tag) {
+    struct ll_entry *e = ll_alloc_lldgram(sizeof(struct ncd_path_control_msg)); assert(e);
+    struct ncd_path_control_msg *msg = (void *)e->dgram;
+    msg->header.cmd = ETCP_ID_NCD_CONTROL; msg->header.subcmd = NCD_SUBCMD_LINK_CLOSE;
+    memcpy(msg->header.ed25519, conn->instance->my_ed25519_pubkey, sizeof(msg->header.ed25519));
+    uint64_t wire = htobe64(conn->reset_id); memcpy(msg->epoch, &wire, sizeof(wire));
+    wire = htobe64(old_tag); memcpy(msg->tag, &wire, sizeof(wire)); e->len = sizeof(*msg);
+    assert(!etcp_send(conn, e));
+}
+
+static ssize_t promotion_hold_tcp(socket_t fd, const void *bytes, size_t len, const struct sockaddr *addr, socklen_t addr_len,
+                                 struct ETCP_LINK *link, void *arg) {
+    (void)fd; (void)addr; (void)addr_len;
+    struct promotion_test *test = arg;
+    if (get_time_tb() < test->drop_until) { test->lost++; return len; }
+    return stcp_link_send(link->tcp_link, bytes, len) ? -1 : (ssize_t)len;
+}
+
+enum promotion_case { PROMOTE_RETRY, PROMOTE_INCOMING_CONFLICT, PROMOTE_INCOMING, PROMOTE_NEW_ADDRESS, PROMOTE_SMALL_MTU };
+
+/* Реальные TCP/UDP loopback. Сначала отказ UDP, затем ответ на повтор INIT, встречный UDP или новый адрес. */
+static void check_priority_promotion(struct UASYNC *ua, enum promotion_case mode) {
+    const char *cfg = "[global]\nauto_sockets=no\nconnection_order=RUT2-1\n"
+            "[server:udp]\naddr=127.0.0.1:0\ntype=public\n[server:stcp]\naddr=127.0.0.1:0\ntype=public\ntransport=tcp\n"
+            "[allowed_keys]\nallow_all=yes\n[ntp]\nenabled=no\n";
+    struct UTUN_INSTANCE *a = utun_instance_create_from_str(ua, cfg), *b = utun_instance_create_from_str(ua, cfg);
+    assert(a && b && !utun_instance_init(a) && !utun_instance_init(b));
+    if (mode == PROMOTE_INCOMING_CONFLICT) strcpy(a->config->global.connection_order, "TU2-1");
+    struct ETCP_SOCKET *a_udp = a->etcp_sockets, *b_udp = b->etcp_sockets, *b_tcp = b->etcp_sockets;
+    while (a_udp && a_udp->is_tcp) a_udp = a_udp->next;
+    while (b_udp && b_udp->is_tcp) b_udp = b_udp->next;
+    while (b_tcp && !b_tcp->is_tcp) b_tcp = b_tcp->next;
+    assert(a_udp && b_udp && b_tcp);
+    b_udp->type = CFG_SERVER_TYPE_PRIVATE;
+    struct TOPO_ADDR4 tcp = {.addr={127,0,0,1}, .port=ss_get_port(&b_tcp->local_addr), .protocol=TOPO_PROTO_TCP};
+    struct TOPO_ADDR4 udp = {.addr={127,0,0,1}, .port=ss_get_port(&b_udp->local_addr), .protocol=TOPO_PROTO_UDP, .next=&tcp};
+    if (mode == PROMOTE_NEW_ADDRESS) udp.port = udp.port == 9 ? 10 : 9;
+    struct TOPO_NODE snapshot = {.node_id=b->node_id, .v4_addrs=&udp};
+    memcpy(snapshot.public_key, b->my_keys.public_key, 32);
+    memcpy(snapshot.ed25519_public_key, b->my_ed25519_pubkey, 32);
+    assert(!topo_node_sign_self(b, &snapshot));
+    assert(!etcp_bind(b, 253, promotion_receive));
+    struct promotion_test test = {0};
+    struct NODE_CONN_DIRECT *owner = NULL;
+    close_acks = priority_checks = received = 0;
+    debug_set_log_hook(promotion_log);
+    assert(node_conn_direct_open_node(a, b->node_id, promotion_event, &test, &owner, &snapshot, NULL) != NCD_ERR);
+    struct ETCP_CONN *conn = test.conn = node_conn_direct_get_conn(owner);
+    uint64_t until = get_time_tb() + 50000;
+    while ((!ready_link(conn, 1) || !priority_checks) && get_time_tb() < until) uasync_poll(ua, 10);
+    struct ETCP_LINK *tcp_path = ready_link(conn, 1);
+    struct ETCP_CONN *other = instance_find_conn(b, a->node_id);
+    assert(tcp_path && other && ready_link(other, 1) && test.up == 1 && priority_checks == 1);
+    uint64_t old_tag = tcp_path->path_tag, old_epoch = conn->reset_id;
+    unsigned resets = conn->reset_count, peer_resets = other->reset_count;
+    etcp_conn_add_cbk(other, promotion_peer_event, &test, ETCP_CBK_EVENT_DOWN);
+    assert(old_tag && ready_link(other, 1)->peer_path_tag == old_tag);
+    if (mode == PROMOTE_SMALL_MTU) {
+        test.drop_until = get_time_tb() + 4000;
+        tcp_path->send_hook = promotion_hold_tcp; tcp_path->send_hook_ctx = &test;
+        uint8_t fragment[1302] = {(uint8_t)1300, 1300 >> 8, 253, 0, 255};
+        for (unsigned i = 3; i < 1300; i++) fragment[i + 2] = i;
+        assert(!etcp_int_send(conn, fragment, sizeof(fragment)));
+    }
+    for (unsigned i = mode == PROMOTE_SMALL_MTU; i < 10; i++) promotion_send(conn, i);
+    if (mode == PROMOTE_RETRY) {
+        uint64_t retries = conn->diagnostic_retries;
+        etcp_add_link_status_cbk(a, promotion_link, &test);
+        policy_wait(ua, 180);
+        assert(!ready_link(conn, 0));
+        b_udp->type = CFG_SERVER_TYPE_PUBLIC;
+        for (unsigned i = 10; i < 30; i++) promotion_send(conn, i);
+        until = get_time_tb() + 50000;
+        while ((!ready_link(conn, 0) || ready_link(conn, 1) || ready_link(other, 1) || !close_acks || received != 30) &&
+               get_time_tb() < until) uasync_poll(ua, 10);
+        assert(ready_link(conn, 0) && ready_link(other, 0) && policy_links(conn) == 2 && policy_links(other) == 2);
+        assert(close_acks && test.lost && received == 30 && etcp_peer_path_retired(other, old_epoch, old_tag));
+        assert(conn->diagnostic_retries > retries);
+        etcp_remove_link_status_cbk(a, promotion_link, &test);
+        /* Повтор команды со старым поколением не может закрыть новый линк с тем же коротким ID. */
+        conn->last_assigned_link_id = (uint8_t)old_tag - 1;
+        struct sockaddr_storage remote = b_tcp->local_addr;
+        struct ETCP_LINK *replacement = etcp_link_new(conn, NULL, &remote, 0);
+        assert(replacement && replacement->local_link_id == (uint8_t)old_tag);
+        etcp_tcp_link_start_connect(replacement, &remote, 0);
+        until = get_time_tb() + 30000;
+        while ((!ready_link(other, 1) || !ready_link(conn, 1)) && get_time_tb() < until) uasync_poll(ua, 10);
+        assert(ready_link(other, 1) && ready_link(conn, 1) == replacement);
+        uint64_t tag = replacement->path_tag;
+        assert(tag > old_tag && ready_link(other, 1)->peer_path_tag == tag && !etcp_peer_path_retired(other, old_epoch, tag));
+        unsigned previous = close_acks;
+        promotion_duplicate_close(conn, old_tag);
+        until = get_time_tb() + 20000;
+        while (close_acks == previous && get_time_tb() < until) uasync_poll(ua, 10);
+        assert(close_acks > previous && ready_link(other, 1) && ready_link(other, 1)->peer_path_tag == tag);
+    } else if (mode == PROMOTE_SMALL_MTU) {
+        policy_wait(ua, 150);
+        b_udp->type = CFG_SERVER_TYPE_PUBLIC;
+        until = get_time_tb() + 30000;
+        while (!ready_link(conn, 0) && get_time_tb() < until) uasync_poll(ua, 10);
+        assert(ready_link(conn, 0) && ready_link(conn, 1) == tcp_path && !received && test.lost);
+        until = get_time_tb() + 50000;
+        while ((policy_links(conn) != 2 || policy_links(other) != 2 || received != 10) && get_time_tb() < until) uasync_poll(ua, 10);
+        assert(received == 10 && policy_links(conn) == 2 && policy_links(other) == 2);
+    } else {
+        policy_wait(ua, 2400);
+        assert(priority_checks == 1 && policy_links(conn) == 1 && received == 10);
+        if (mode == PROMOTE_NEW_ADDRESS) {
+            b_udp->type = CFG_SERVER_TYPE_PUBLIC;
+            udp.port = ss_get_port(&b_udp->local_addr);
+            assert(!topo_node_sign_self(b, &snapshot));
+            struct NODE_CONN_DIRECT *additional = NULL;
+            assert(node_conn_direct_open_node(a, b->node_id, NULL, NULL, &additional, &snapshot, NULL) == NCD_REUSED);
+            node_conn_direct_close(additional);
+        } else assert(etcp_link_new(other, b_udp, &a_udp->local_addr, 0));
+        until = get_time_tb() + 40000;
+        while (!ready_link(conn, 0) && get_time_tb() < until) uasync_poll(ua, 10);
+        assert(ready_link(conn, 0) && ready_link(conn, 0)->is_server == (mode != PROMOTE_NEW_ADDRESS));
+        if (mode == PROMOTE_INCOMING_CONFLICT) {
+            policy_wait(ua, 220);
+            assert(ready_link(conn, 1) == tcp_path && ready_link(other, 1));
+        } else {
+            until = get_time_tb() + 40000;
+            while ((policy_links(conn) != 2 || policy_links(other) != 2) && get_time_tb() < until) uasync_poll(ua, 10);
+            assert(policy_links(conn) == 2 && policy_links(other) == 2);
+            assert(priority_checks == (mode == PROMOTE_NEW_ADDRESS ? 2 : 1));
+        }
+    }
+    assert(conn->reset_id == old_epoch && conn->reset_count == resets && other->reset_count == peer_resets);
+    assert(test.up == 1 && !test.down && !test.peer_down && !test.timeout);
+    etcp_conn_remove_cbk(other, promotion_peer_event, &test);
+    debug_set_log_hook(NULL);
+    node_conn_direct_force_close(owner); utun_instance_destroy(a); utun_instance_destroy(b); uasync_poll(ua, 0);
+    static const char *checks[] = {
+        "TCP to UDP, lost control recovered, bilateral close and duplicate with reused ID",
+        "failed probe only once; conflicting incoming UDP preserves TCP",
+        "incoming UDP with agreeing policies retires outgoing TCP on both peers",
+        "new advertised address restarts the higher-priority probe",
+        "smaller MTU: TCP stays until its oversized ordered DATA is acknowledged"
+    };
+    printf("[PASS] %s\n", checks[mode]);
+}
+
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_INFO);
     utun_instance_set_tun_init_enabled(0);
     struct UASYNC* ua = uasync_create(); assert(ua);
     check_connection_policy(ua);
+    check_priority_promotion(ua, PROMOTE_RETRY);
+    check_priority_promotion(ua, PROMOTE_INCOMING_CONFLICT);
+    check_priority_promotion(ua, PROMOTE_INCOMING);
+    check_priority_promotion(ua, PROMOTE_NEW_ADDRESS);
+    check_priority_promotion(ua, PROMOTE_SMALL_MTU);
     check_chat_bootstrap(ua);
     check_chat_reload(ua);
     check_configured_addresses(ua);

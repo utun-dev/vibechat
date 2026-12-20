@@ -35,6 +35,7 @@ public:
      * Панели emoji/форматирования взаимно скрываются. Для PTT recorder должен быть init; его циклом владеет вызывающий. */
     explicit InputBar(EmojiPanel *emojiPanel, FormattingPanel *formattingPanel, AudioRecorder *recorder,
                       QWidget *parent = nullptr);
+
     ~InputBar() override; // Ждёт image-worker, удаляет свой временный файл, снимает drop-фильтры; заимствованные объекты не уничтожает.
 
     /* mediaDirBase — каталог media; channelId — канал либо dm:<conv_id>, dmGeneration — поколение PM (для канала 0).
@@ -42,9 +43,11 @@ public:
      * Изменение контекста отменяет edit/reply/preview, image-worker и отложенный drop; обычный текст сохраняется.
      * Запись уже фиксирует прежний target/generation; удаление текущего поколения PM отдельно очищает его черновик. */
     void setRecordingContext(const QString& mediaDirBase, const QString& channelId, quint64 dmGeneration = 0, const QString& card = {});
+
     /* Очистить текст/reply/preview и остановить запись только при совпадении target/generation.
      * Известные задачи target исключаются из индикатора; их поздние завершения игнорируются. Другой выбранный адресат не меняется. */
     void forgetDmHistory(const QString& target, quint64 generation);
+
     /* Заимствовать target, включить acceptDrops и установить общий фильтр URL-drop; повтор/null — no-op.
      * Уничтожение target снимает регистрацию, destructor composer — фильтр. acceptDrops обратно не переключается.
      * Drop только готовит preview; отправку инициируют кнопка/Enter. */
@@ -55,44 +58,58 @@ public:
     void setDmMode(bool enabled);
     void setMediaEnabled(bool enabled); // Разрешить media-кнопки с учётом edit; false не останавливает уже идущую запись.
     void setPostBlockReason(const QString& reason, bool allowEdit = false); // Пустая причина разрешает запись; черновик сохраняется.
-    /* Состояние подготовки job в target: 0=start, 1=готово, 2=ошибка; job — непрозрачный UUID задачи.
+
+    // Проверить и применить CHAT_EVT_ATTACHMENT_PREPARATION. Данные заимствованы только до возврата.
+    void preparationEvent(const uint8_t* data, int length);
+
+    /* Состояние job: 0=start, 1=готово, 2=ошибка, 3=прогресс. stage — ma_stage, percent=-1 при неизвестном объёме.
      * Кеширует и для невыбранных целей; индикатор показывает только текущую, активные задачи имеют приоритет над ошибкой. */
-    void updatePreparation(const QString& target, const QByteArray& job, int state);
+    void updatePreparation(const QString& target, const QByteArray& job, int state, int stage = 0, int percent = -1);
+
     /* Выбрать ответ в канале: messageId ровно 32 байта, author/preview — plain text, пробелы в подписи упрощаются.
      * PM/пустая цель/неверный ключ отклоняются; edit сначала отменяется. Новый ответ имеет собственное поколение. */
     void setReply(const QByteArray& messageId, const QString& author, const QString& preview, const QString& quote = {});
     void clearReply(); // Снять ответ и сменить поколение; текст/preview вложения не очищаются, старые результаты не применяются.
+
     /* Подтвердить канальный текст/файл, изображение из буфера в PM, правку либо одну часть ответа по request.
      * Ошибка сохраняет черновик и показывает отказ. Успех очищает лишь неизменённую ревизию текста/вложения;
      * ответ снимается после успеха всех частей и очистки черновика. Старое поколение/другая цель не затрагиваются. */
     void submissionResult(quint64 request, bool success, bool tooLarge = false);
+
     /* Открыть edit канального сообщения: id=32 байта, version>0, text — исходный текст.
      * Сохраняет обычный черновик/reply, скрывает вложение; PM, pending edit/reply или PTT дают отказ с логом. */
     void editMessage(const QByteArray& id, quint64 version, const QString& text, const QByteArray& author = {}, const QByteArray& revision = {});
     void cancelEdit(); // Восстановить обычный черновик/reply/preview; late result edit игнорируется, запрос ядра не отменяется.
 
     static quint64 nextSubmissionId() { return ++s_submissionSequence; } // Общий GUI-only ID отправки, включая отдельную видеозапись.
+
     void setVideoRecordingEnabled(bool enabled); // Включает действие только при поддержке захвата/кодирования в приложении.
 signals:
     void videoRecordingRequested(const QString& target, quint64 generation, const QByteArray& reply, const QByteArray& quote);
     void messageAccepted(); // Новая отправка текущего composer подтверждена ядром; правки/отказы/старый target не уведомляют.
+
     /* Текст текущего контекста; справа удалены только пробелы/табуляции. replyTo пуст либо ключ 32 байта.
      * request ненулевой для канала (включая обычный текст), 0 для PM; обработчик фиксирует текущую цель синхронно. */
     void sendMessage(const QString &text, const QByteArray& replyTo, quint64 request, const QByteArray& quote);
+
     /* Снимок правки: channel/id/version/text и ненулевой request; ввод read-only до результата/отмены. */
     void saveEdit(const QString& channel, const QByteArray& id, quint64 version, const QString& text, quint64 request,
                   const QByteArray& author, const QByteArray& revision);
+
     /* Передать единственному GUI-обработчику собственный u_calloc-request голоса/видео/JPEG/PNG/зашифрованного файла.
      * target зафиксирован (для PTT при старте); обработчик заполняет inst/target/is_dm и передаёт владение ядру
      * либо освобождает request/PCM/compressor. После сигнала InputBar не использует request. */
     void submitAttachment(const QString& target, struct attachment_send_req* request);
+
     /* Файл без подготовки видео: source не копируется здесь; dest — запланированный путь, в PM совпадает с source.
      * target/name/reply/request относятся к выбранному preview. Для канала нужен submissionResult; для PM request=0. */
     void sendFileAttachment(const QString& target, const QString& mediaSrc, const QString& mediaDest,
                             const QString& displayName, const QByteArray& replyTo, quint64 request, const QByteArray& quote);
+
     /* Дополнительные форматы изображения канала; JPEG/PNG идут через submitAttachment также в PM. */
     void sendImageAttachment(const QString& target, const QString& mediaSrc, const QString& mediaDest,
                              const QString& displayName, const QByteArray& replyTo, quint64 request, const QByteArray& quote);
+
     void attachmentRejected(const QString& reason); // Причина отказа для пользователя; подключён внутренний показ QToolTip.
 
 protected:
@@ -123,6 +140,7 @@ private:
      * Вложение без source/reply и обычный файл PM не требуют подтверждения: вернуть 0 и ничего не запоминать. */
     quint64 beginSubmission(const QByteArray& reply, quint64 generation, const QString& target,
                            const QString& text = {}, const QString& source = {});
+
     bool submissionPending() const; // Есть ожидающая часть текущего контекста/выбора ответа.
     QByteArray m_editId, m_savedReply; // Ключ редактируемого сообщения и ответ обычного черновика, сохранённый на время edit.
     QByteArray m_editAuthor, m_editRevision; // Для модерации: автор и хеш видимой редакции.
@@ -185,7 +203,9 @@ private:
     quint64 m_clipboardGeneration = 0; // Номер вставки/отмены; устаревший результат не меняет preview.
     bool m_clipboardPreparing = false; // Пока последнее изображение кодируется, отправка заблокирована, старый preview сохраняется.
     QLabel* m_preparationLabel = nullptr; // Статус подготовки текущего target.
-    QHash<QString, QSet<QByteArray>> m_preparations; // Target → UUID активных задач ядра.
+    QProgressBar* m_preparationBar = nullptr; // Неопределённый прогресс до первого измерения.
+    struct Preparation { QByteArray id; int stage, percent; }; // UUID, этап и процент этой задачи.
+    QHash<QString, QList<Preparation>> m_preparations; // Порядок запуска внутри чата, чтобы подпись не прыгала между задачами.
     QSet<QString> m_preparationErrors; // Target с последней ошибкой, снимается при новом start или forget.
     QSet<QByteArray> m_discardedPreparations; /* Завершения задач удалённой истории, ещё ожидаемые из ядра. */
     void showPreparation(); // Обновить индикатор для текущей цели по кешу задач/ошибок.
@@ -193,6 +213,7 @@ private:
     void cancelClipboardPreparation(); // Сменить поколение, снять очередь и индикатор; активный worker закончит без применения.
     void selectClipboardFormat(bool jpeg); // Выбрать готовый вариант, обновить preview/ревизию; сохранить текст и выбор шифрования.
     bool canAttachFile() const; // Enabled, выбран target, скрепка разрешена, нет edit/PTT/записи recorder.
+
     /* Проверить source/context, выбрать режим видео и подготовить preview; true — выбор принят, false — отмена/отказ.
      * Старый preview заменяется лишь после успеха; source остаётся неизменным, для групп/видео создаётся каталог назначения. */
     bool prepareAttachment(const QString& source, quint64 context);

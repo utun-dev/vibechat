@@ -1,6 +1,7 @@
 #include "etcp_link_io.h"
 #include "etcp_connections.h"
 #include "etcp.h"
+#include "etcp_packet_stats.h"
 #include "stcp_link.h"
 #include "socks_client.h"
 #include "packet_transport.h"
@@ -21,6 +22,8 @@ struct native_adapter {
     struct packet_link_state state;
     struct ETCP_LINK* owner;
     struct ll_queue *tx, *rx;
+    uint64_t sending_ordinal, queued_ordinal; // Ordinal текущего send и единственной датаграммы, ожидающей writable.
+    struct etcp_rs_wire_tag sending_rs, queued_rs;
     int rx_enabled;
 };
 
@@ -60,15 +63,20 @@ static void rx_drain(struct ll_queue* q, void* arg) {
     io->events.received(io->event_arg, p);
 }
 
-static int udp_send(struct native_adapter* io, struct ll_entry* p) {
+static int udp_send(struct native_adapter* io, struct ll_entry* p, uint64_t ordinal, struct etcp_rs_wire_tag rs) {
     struct ETCP_LINK* link = io->owner;
     if (link->conn->socks_udp && !socks_udp_is_ready(link->conn->socks_udp)) return PACKET_LINK_WOULD_BLOCK;
     struct sockaddr_storage* addr = &link->remote_addr;
     socklen_t size = addr->ss_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
     ssize_t n = etcp_udp_send(link, link->conn->fd, p->dgram, p->len, (struct sockaddr*)addr, size);
-    if (n == p->len) { free_packet(p); return PACKET_LINK_OK; }
+    if (n == p->len) {
+        etcp_ack_repeat_sent(link, ordinal);
+        if (rs.base) etcp_rs_wire_result(link, rs, 0);
+        free_packet(p); return PACKET_LINK_OK;
+    }
     int err = socket_get_error();
     if (n < 0 && (err == ERR_AGAIN || err == ERR_WOULDBLOCK)) return PACKET_LINK_WOULD_BLOCK;
+    if (rs.base) etcp_rs_wire_result(link, rs, 1);
     DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "[%s] UDP packet send failed path=%u size=%u result=%zd error=%d",
         link->etcp->log_name, link->local_link_id, p->len, n, err);
     return PACKET_LINK_ERROR;
@@ -97,10 +105,12 @@ static int adapter_send(void* arg, struct ll_entry* p) {
         } else result = stcp_link_send_entry(link->tcp_link, p);
     } else {
         if (io->tx->count) return PACKET_LINK_WOULD_BLOCK;
-        result = udp_send(io, p);
+        result = udp_send(io, p, io->sending_ordinal, io->sending_rs);
         if (result == PACKET_LINK_WOULD_BLOCK) {
             /* Сохраняем целую датаграмму, а не считаем EAGAIN успешной передачей в сокет. */
             if (queue_data_put(io->tx, p)) { DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "UDP TX queue invariant failed"); abort(); }
+            io->queued_ordinal = io->sending_ordinal;
+            io->queued_rs = io->sending_rs;
             DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] UDP TX waits path=%u bytes=%u", link->etcp->log_name, link->local_link_id, p->len);
             if (!link->conn->socks_udp || socks_udp_is_ready(link->conn->socks_udp))
                 uasync_set_socket_write(link->etcp->instance->ua, link->conn->socket_id, 1);
@@ -178,8 +188,7 @@ done:
 static void received(struct packet_link* channel, struct ll_entry* p, void* arg) {
     (void)channel;
     struct etcp_link_io* io = arg;
-    io->owner->diagnostic_wire_rx_bytes += p->len;
-    io->owner->etcp->diagnostic_wire_rx_bytes += p->len;
+    etcp_wire_record(io->owner, ETCP_PACKET_RX, p->len);
     io->owner->codec->receive(io->owner, p);
 }
 
@@ -229,7 +238,15 @@ void etcp_link_io_destroy(struct ETCP_LINK* link) {
 }
 
 struct packet_link* etcp_link_io_get(struct ETCP_LINK* link) { return link && link->io ? link->io->channel : NULL; }
+int etcp_link_data_fits(const struct ETCP_LINK* link, unsigned len) {
+    if (!len) return 1;
+    int capacity = link->mtu - etcp_link_network_overhead(link) - SC_ENCRYPT_OVERHEAD;
+    if (capacity > PACKET_DATA_SIZE) capacity = PACKET_DATA_SIZE;
+    return capacity >= (int)(len + ETCP_PAYLOAD_HEADER_SIZE + ETCP_ACK_BASE_SIZE + 1);
+}
+
 int etcp_link_io_ready(struct ETCP_LINK* link) {
+    if (link && link->policy_retiring) return 0;
     if (link && !link->is_tcp && link->conn && link->conn->transport && !link->send_hook) {
         if (link->conn->socks_udp && !socks_udp_is_ready(link->conn->socks_udp)) return 0;
         return packet_transport_ready(link->conn->transport, &link->remote_addr);
@@ -278,7 +295,7 @@ int etcp_link_get_snapshot(const struct ETCP_LINK* link, struct etcp_link_snapsh
     return 0;
 }
 
-int etcp_link_io_send(struct ETCP_LINK* link, const void* bytes, size_t size) {
+int etcp_link_io_send_feedback(struct ETCP_LINK* link, const void* bytes, size_t size, uint64_t ordinal, struct etcp_rs_wire_tag rs) {
     if (!link || !bytes || !size || size > PACKET_DATA_SIZE) {
         DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "packet adapter invalid TX size=%zu", size); return -1;
     }
@@ -287,14 +304,20 @@ int etcp_link_io_send(struct ETCP_LINK* link, const void* bytes, size_t size) {
     struct ll_entry* p = ll_alloc_lldgram(size);
     if (!p) { DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "packet adapter TX allocation failed size=%zu", size); return -1; }
     memcpy(p->dgram, bytes, size); p->len = size;
+    struct native_adapter* native = link->io->native;
+    if (native) { native->sending_ordinal = ordinal; native->sending_rs = rs; }
     int result = packet_link_send(link->io->channel, p);
+    if (native) { native->sending_ordinal = 0; native->sending_rs = (struct etcp_rs_wire_tag){0}; }
     if (result == PACKET_LINK_OK) {
-        link->diagnostic_wire_tx_bytes += size;
-        link->etcp->diagnostic_wire_tx_bytes += size;
+        etcp_wire_record(link, ETCP_PACKET_TX, size);
         return (int)size;
     }
     free_packet(p);
     return result == PACKET_LINK_WOULD_BLOCK ? -2 : -1;
+}
+
+int etcp_link_io_send(struct ETCP_LINK* link, const void* bytes, size_t size) {
+    return etcp_link_io_send_feedback(link, bytes, size, 0, (struct etcp_rs_wire_tag){0});
 }
 
 void etcp_link_io_receive(struct ETCP_LINK* link, struct ll_entry* p) {
@@ -315,13 +338,15 @@ void etcp_link_io_socket_writable(socket_t socket, void* arg) {
         if (link->conn != sock || !link->io || !link->io->native || !link->io->native->tx || !link->io->native->tx->head) continue;
         struct native_adapter* io = link->io->native;
         struct ll_entry* p = queue_data_get(io->tx);
-        int result = udp_send(io, p);
+        int result = udp_send(io, p, io->queued_ordinal, io->queued_rs);
         if (result == PACKET_LINK_WOULD_BLOCK) {
             queue_data_put(io->tx, p);
             if (!sock->socks_udp || socks_udp_is_ready(sock->socks_udp))
                 uasync_set_socket_write(sock->instance->ua, sock->socket_id, 1);
             return;
         }
+        io->queued_ordinal = 0;
+        io->queued_rs = (struct etcp_rs_wire_tag){0};
         if (result != PACKET_LINK_OK) {
             free_packet(p);
             struct packet_link_state state = {PACKET_LINK_TERMINATED, PACKET_DATA_SIZE, 0, result};

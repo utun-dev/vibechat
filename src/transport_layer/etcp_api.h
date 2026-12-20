@@ -47,6 +47,7 @@ extern "C" {
 #define ETCP_ID_STREAM          0x07  // прямой stream INFO/выдачи/DATA
 #define ETCP_ID_MULTICAST       0x08  // адресный мультикаст с разделением по маршрутам группы
 #define ETCP_ID_GROUP_SLEEP    0x09  // политика доставки групповых рассылок спящему пиру
+#define ETCP_ID_ROUTE_PRESSURE  0x0A  // подсказки соседу о задержке в транзитных FIFO роутера
 #define ETCP_ID_NCD_CONTROL     0x12  // node_conn_direct CLOSE/KEEP_ALIVE
 #define ETCP_ID_GROUP_INVITE    0x13  // зарезервирован: старый INVITE_INFO удалён; вступление только через CHAT_SYNC JOIN
 #define ETCP_ID_DB_SYNC         0x20  // db_sync
@@ -83,6 +84,10 @@ extern "C" {
 #define ETCP_RT_ID_CLIPBOARD        0x44 // буфер обмена своих устройств через общую CHAT-группу
 #define ETCP_RT_ID_CLIPBOARD_FILES  0x45 // файлы буфера по запросу, только свои устройства, E2E router
 #define ETCP_RT_ID_ADMIN_LOG        0x46 // сверка подписанного административного журнала группы
+#define ETCP_RT_ID_MP3_CONTROL      0x47 // синхронизация группового музыкального плеера
+#define ETCP_RT_ID_MP3_AUDIO        0x48 // буфер музыки, отдельная очередь от управления
+#define ETCP_RT_ID_VIDEO_REMOTE     0x4A // пульт видео внутри CHAT, только свои устройства
+#define ETCP_RT_ID_MP3_REMOTE       0x49 // пульт плеера, только свои устройства
 #define ETCP_RT_ID_ATTACHMENT_KEYS 0x42 // запросы и ручная E2E-выдача ключей групповых вложений
 
 // Connection status events (instance-level callback).

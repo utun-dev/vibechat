@@ -1,7 +1,15 @@
 #include <QCoreApplication>
 // settingsdialog.cpp — Settings dialog with category list
 #include "settingsdialog.h"
+#include <QButtonGroup>
 #include "gui_theme.h"
+#include "chat_style.h"
+#include <QScreen>
+#include <QDialogButtonBox>
+#include <QPointer>
+#include <QToolButton>
+#include <QButtonGroup>
+#include <QScrollBar>
 #include "settings_layout.h"
 #include "desktop_integration.h"
 #include <QFrame>
@@ -64,34 +72,53 @@ SettingsDialog::SettingsDialog(const QString& configPath, DbManager* db, UtunNod
 {
     setWindowTitle(QCoreApplication::translate("ChatGui", "Settings"));
     setObjectName(QStringLiteral("settingsDialog"));
-    resize(960, 680); setMinimumSize(760, 460);
-    setStyleSheet(
-        "QDialog#settingsDialog QLineEdit, QDialog#settingsDialog QComboBox, QDialog#settingsDialog QSpinBox,"
-        " QDialog#settingsDialog QDoubleSpinBox { min-height: 24px; padding: 4px 8px; border: 1px solid palette(mid);"
-        " border-radius: 4px; background: palette(base); color: palette(text); }"
-        "QDialog#settingsDialog QAbstractSpinBox QLineEdit, QDialog#settingsDialog QComboBox QLineEdit {"
-        " min-height: 0; padding: 0; border: none; }"
-        "QDialog#settingsDialog QCheckBox { min-height: 24px; spacing: 8px; }"
-        "QDialog#settingsDialog QLabel[settingsRole=\"hint\"] { color: palette(placeholder-text); }"
-        "QDialog#settingsDialog QLabel[settingsRole=\"heading\"] { padding-top: 8px; }"
-        "QDialog#settingsDialog QToolButton[settingsRole=\"details\"] { border: none; padding: 6px 0; color: palette(link); }"
-        "QDialog#settingsDialog QPushButton { min-height: 24px; padding: 4px 12px; }");
+    setMinimumSize(450, 410);
+    setStyleSheet(ChatStyle::settingsStyle());
     setWindowModality(Qt::WindowModal);
 
-    auto* mainLayout = new QHBoxLayout(this);
+    auto* outer = new QVBoxLayout(this);
+    outer->setSpacing(0); outer->setContentsMargins(0, 0, 0, 0);
+    auto* advancedTitle = new QWidget(this);
+    advancedTitle->setObjectName("advancedTitle"); advancedTitle->hide();
+    auto* title = new QHBoxLayout(advancedTitle);
+    title->setContentsMargins(14, 12, 24, 12);
+    m_back = new QPushButton(ChatStyle::icon(ChatStyle::Back, palette().windowText().color()), QString(), advancedTitle);
+    m_back->setObjectName("settingsBack"); m_back->setAutoDefault(false);
+    m_back->setAccessibleName(QCoreApplication::translate("ChatGui", "Back"));
+    m_back->setFlat(true); title->addWidget(m_back);
+    auto* label = new QLabel(QCoreApplication::translate("ChatGui", "Advanced settings"), advancedTitle);
+    label->setStyleSheet("font-size: 19px; font-weight: 600;");
+    title->addWidget(label, 1); outer->addWidget(advancedTitle);
+    auto* mainLayout = new QHBoxLayout;
+    outer->addLayout(mainLayout, 1);
     mainLayout->setSpacing(0);
     mainLayout->setContentsMargins(0, 0, 0, 0);
 
-    // --- Left sidebar: category list ---
-    m_categoryList = new QListWidget(this);
-    m_categoryList->setFixedWidth(202);
+    m_sidebar = new QWidget(this);
+    m_sidebar->setObjectName("settingsSidebar"); m_sidebar->setFixedWidth(242);
+    auto* navigation = new QVBoxLayout(m_sidebar);
+    navigation->setContentsMargins(12, 18, 12, 8);
+    m_search = new QLineEdit(m_sidebar);
+    m_search->setObjectName("settingsSearch");
+    m_search->setPlaceholderText(QCoreApplication::translate("ChatGui", "Search settings"));
+    m_search->setClearButtonEnabled(true);
+    m_search->addAction(ChatStyle::icon(ChatStyle::Search, palette().color(QPalette::PlaceholderText)), QLineEdit::LeadingPosition);
+    navigation->addWidget(m_search);
+    m_categoryList = new QListWidget(m_sidebar);
     m_categoryList->setObjectName("settingsNavigation");
+    m_categoryList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_categoryList->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     m_categoryList->setStyleSheet(
-        "QListWidget { border: none; border-right: 1px solid palette(mid);"
-        " background: palette(window); font-size: 13px; }"
-        "QListWidget::item { padding: 7px 16px; }"
-        "QListWidget::item:selected { background: palette(highlight); color: palette(highlighted-text); }");
-    mainLayout->addWidget(m_categoryList);
+        "QListWidget { border: none; background: palette(button); font-size: 13px; }"
+        "QListWidget::item { padding: 8px; border-radius: 7px; }"
+        "QListWidget::item:hover:enabled { background: palette(light); }"
+        "QListWidget::item:selected { background: palette(midlight); color: palette(link); }");
+    navigation->addWidget(m_categoryList);
+    mainLayout->addWidget(m_sidebar);
+    m_sidebar->hide();
+    auto* divider = new QFrame(this); divider->setFrameShape(QFrame::VLine);
+    mainLayout->addWidget(divider);
+    divider->hide();
 
     // --- Right panel: stacked pages ---
     auto* rightPanel = new QWidget(this);
@@ -100,8 +127,11 @@ SettingsDialog::SettingsDialog(const QString& configPath, DbManager* db, UtunNod
     rightLayout->setSpacing(16);
 
     m_pageTitle = new QLabel(rightPanel);
-    QFont titleFont = m_pageTitle->font(); titleFont.setPointSize(titleFont.pointSize() + 3); titleFont.setBold(true);
-    m_pageTitle->setFont(titleFont); rightLayout->addWidget(m_pageTitle);
+    m_pageTitle->setStyleSheet("font-size: 20px; font-weight: 600;");
+    rightLayout->addWidget(m_pageTitle);
+    m_tabs = new QWidget(rightPanel); m_tabs->setObjectName("settingsTabs");
+    auto* tabs = new QHBoxLayout(m_tabs); tabs->setContentsMargins(4, 4, 4, 4); tabs->setSpacing(3);
+    rightLayout->addWidget(m_tabs);
     m_pages = new QStackedWidget(rightPanel);
 
     // Profile page
@@ -112,15 +142,20 @@ SettingsDialog::SettingsDialog(const QString& configPath, DbManager* db, UtunNod
     m_nicknameEdit = new QLineEdit(profilePage);
     m_nicknameEdit->setPlaceholderText(QCoreApplication::translate("ChatGui", "Your name (shown to others)"));
     m_nicknameEdit->setMaxLength(32);
-    m_nicknameEdit->setStyleSheet(
-        "QLineEdit { border: 1px solid palette(mid); border-radius: 4px;"
-        " padding: 6px 10px; font-size: 13px; background: palette(base); }");
-    profLayout->addRow(nameLabel, m_nicknameEdit);
+    m_nicknameEdit->setObjectName("profileName");
+    auto* nameRow = new QHBoxLayout;
+    auto* count = new QLabel(QStringLiteral("0 / 32"), profilePage);
+    count->setProperty("settingsRole", "hint");
+    nameRow->addWidget(nameLabel); nameRow->addStretch(); nameRow->addWidget(count);
+    connect(m_nicknameEdit, &QLineEdit::textChanged, count, [count](const QString& name) {
+        count->setText(QStringLiteral("%1 / 32").arg(name.size()));
+    });
 
     if (auto* avatars = AvatarManager::instance()) {
         auto* controls = new QWidget(profilePage); auto* box = new QHBoxLayout(controls); box->setContentsMargins(0, 0, 0, 0);
         auto* preview = new QLabel(controls); preview->setFixedSize(64, 64); preview->setAlignment(Qt::AlignCenter); preview->setWordWrap(true);
-        preview->setStyleSheet("border: 1px solid palette(mid); border-radius: 32px;");
+        preview->setTextFormat(Qt::PlainText);
+        preview->setStyleSheet("background: palette(midlight); color: palette(link); border-radius: 32px; font-size: 24px;");
         auto* server = new QComboBox(controls); server->setObjectName(QStringLiteral("avatarServer"));
         auto* buttons = new QHBoxLayout;
         auto* upload = new QPushButton(QCoreApplication::translate("ChatGui", "Upload avatar"), controls);
@@ -132,11 +167,29 @@ SettingsDialog::SettingsDialog(const QString& configPath, DbManager* db, UtunNod
         auto* note = new QLabel(QCoreApplication::translate("ChatGui", "Avatars are stored on your device and copied to an available supernode with storage permission."), controls);
         note->setWordWrap(true); note->setProperty("settingsRole", "hint");
         box->addWidget(preview, 0, Qt::AlignTop);
-        auto* avatarFields = new QVBoxLayout; avatarFields->setSpacing(8); avatarFields->addWidget(server);
+        auto* avatarFields = new QVBoxLayout; avatarFields->setSpacing(8);
+        auto* display = new QLabel(controls); display->setTextFormat(Qt::PlainText);
+        display->setStyleSheet("font-size: 17px; font-weight: 600;");
+        display->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        connect(m_nicknameEdit, &QLineEdit::textChanged, display, &QLabel::setText);
+        avatarFields->addWidget(display);
+        server->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        server->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        server->setToolTip(note->text()); note->hide();
+        location->setProperty("settingsRole", "hint");
+        ChatStyle::photoActions(upload, clear); box->setSpacing(16);
         buttons->addWidget(upload); buttons->addWidget(clear); buttons->addStretch();
-        avatarFields->addLayout(buttons); avatarFields->addWidget(status); avatarFields->addWidget(location); avatarFields->addWidget(note); box->addLayout(avatarFields, 1);
-        profLayout->addRow(QCoreApplication::translate("ChatGui", "Avatar:"), controls);
-        auto update = [avatars, server, preview, upload, clear, location] {
+        avatarFields->addLayout(buttons);
+        avatarFields->addWidget(server); avatarFields->addWidget(status); avatarFields->addWidget(location);
+        box->addLayout(avatarFields, 1);
+        profLayout->addRow(controls);
+        auto photo = [avatars, display, preview] {
+            const QImage image = avatars->defaultImage();
+            if (image.isNull()) preview->setText(display->text().trimmed().left(1).toUpper());
+            else preview->setPixmap(ChatStyle::avatarPhoto(image, 64, ChatStyle::AvatarShape::Person));
+        };
+        connect(m_nicknameEdit, &QLineEdit::textChanged, controls, photo);
+        auto update = [avatars, server, photo, upload, clear, location] {
             const QByteArray selected = server->count() ? server->currentData().toByteArray() : avatars->defaultServer(); server->clear();
             location->setText(avatars->profileStorageLocations());
             const auto servers = avatars->servers();
@@ -147,9 +200,7 @@ SettingsDialog::SettingsDialog(const QString& configPath, DbManager* db, UtunNod
             server->setEnabled(!servers.isEmpty());
             upload->setEnabled(avatars->ready() && !servers.isEmpty() && gui_bridge_is_uasync_ready());
             clear->setEnabled(avatars->ready() && gui_bridge_is_uasync_ready());
-            const QImage image = avatars->defaultImage();
-            preview->setPixmap(image.isNull() ? QPixmap() : QPixmap::fromImage(image).scaled(64, 64, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-            if (image.isNull()) preview->setText(QCoreApplication::translate("ChatGui", "No avatar"));
+            photo();
         };
         connect(avatars, &AvatarManager::serversChanged, controls, update);
         connect(avatars, &AvatarManager::changed, controls, [update](const QString&, const QByteArray&) { update(); });
@@ -173,6 +224,9 @@ SettingsDialog::SettingsDialog(const QString& configPath, DbManager* db, UtunNod
         connect(clear, &QPushButton::clicked, avatars, &AvatarManager::clearDefault); update();
     }
 
+    profLayout->addRow(nameRow); profLayout->addRow(m_nicknameEdit);
+    auto* nameHint = new QLabel(QCoreApplication::translate("ChatGui", "Other chat members see this name."), profilePage);
+    nameHint->setProperty("settingsRole", "hint"); profLayout->addRow(nameHint);
     auto* interfacePage = new QWidget(m_pages);
     auto* interfaceForm = new QFormLayout(interfacePage);
     m_languageCombo = new QComboBox(interfacePage);
@@ -190,23 +244,48 @@ SettingsDialog::SettingsDialog(const QString& configPath, DbManager* db, UtunNod
     languageNote->setWordWrap(true); languageNote->setProperty("settingsRole", "hint");
     interfaceForm->addRow(languageNote);
 
-    m_themeCombo = new QComboBox(interfacePage);
-    m_themeCombo->setObjectName(QStringLiteral("themeCombo"));
-    m_themeCombo->addItem(QCoreApplication::translate("ChatGui", "Dark"), QStringLiteral("dark"));
-    m_themeCombo->addItem(QCoreApplication::translate("ChatGui", "Light"), QStringLiteral("light"));
-    m_themeCombo->setCurrentIndex(m_themeCombo->findData(languageConfig.theme()));
-    interfaceForm->addRow(QCoreApplication::translate("ChatGui", "Interface theme:"), m_themeCombo);
+    m_themeCards = new QButtonGroup(interfacePage);
+    auto* previews = new QHBoxLayout; previews->setSpacing(8);
+    const QPair<QString, QString> themes[] = {
+        {QStringLiteral("dark"), QCoreApplication::translate("ChatGui", "North")},
+        {QStringLiteral("graphite"), QCoreApplication::translate("ChatGui", "Graphite")},
+        {QStringLiteral("light"), QCoreApplication::translate("ChatGui", "Clouds")}
+    };
+    for (const auto& [key, title] : themes) {
+        const QPalette colors = guiThemePalette(key);
+        QPixmap pix(216, 112); pix.fill(Qt::transparent); pix.setDevicePixelRatio(2);
+        QPainter paint(&pix); paint.setRenderHint(QPainter::Antialiasing); paint.setPen(Qt::NoPen);
+        paint.setBrush(colors.base()); paint.drawRoundedRect(QRectF(0, 0, 108, 56), 6, 6);
+        paint.setBrush(colors.mid()); paint.drawRoundedRect(QRectF(0, 0, 32, 56), 6, 6);
+        for (int y : {11, 23, 35}) {
+            paint.setBrush(y == 11 ? colors.highlight() : colors.window()); paint.drawRoundedRect(QRectF(5, y, 22, 6), 3, 3);
+            paint.setBrush(y == 23 ? colors.highlight() : colors.midlight());
+            paint.drawRoundedRect(QRectF(y == 23 ? 57 : 38, y, y == 35 ? 38 : 45, 9), 4, 4);
+        }
+        paint.end();
+        auto* card = new QToolButton(interfacePage); card->setObjectName("theme-" + key);
+        card->setText(title); card->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+        card->setIcon(QIcon(pix)); card->setIconSize(QSize(108, 56)); card->setCheckable(true);
+        m_themeCards->addButton(card); card->setProperty("theme", key); card->setChecked(key == languageConfig.theme());
+        card->setStyleSheet("QToolButton { border: 2px solid palette(mid); border-radius: 10px; padding: 5px; }"
+                            "QToolButton:checked { border-color: palette(highlight); color: palette(link); }"
+                            "QToolButton:hover { background: palette(button); }");
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred); previews->addWidget(card);
+    }
+    interfaceForm->insertRow(0, previews);
 
     auto* sortLabel = new QLabel(QCoreApplication::translate("ChatGui", "Group sorting:"), interfacePage);
     m_sortCombo = new QComboBox(interfacePage);
     m_sortCombo->addItem(QCoreApplication::translate("ChatGui", "Alphabetical (A-Z)"));
     m_sortCombo->addItem(QCoreApplication::translate("ChatGui", "Recent Activity"));
-    m_sortCombo->setStyleSheet(
-        "QComboBox { border: 1px solid palette(mid); border-radius: 4px;"
-        " padding: 6px 10px; font-size: 13px; background: palette(base); }");
     interfaceForm->addRow(sortLabel, m_sortCombo);
+    m_deviceActions = new QComboBox(interfacePage); m_deviceActions->setObjectName("deviceActions");
+    m_deviceActions->addItem(QCoreApplication::translate("ChatGui", "In the group header"));
+    m_deviceActions->addItem(QCoreApplication::translate("ChatGui", "On each device"));
+    m_deviceActions->setCurrentIndex(db && db->getUiStateInt("device_call_buttons", 0) == 1 ? 1 : 0);
+    interfaceForm->addRow(QCoreApplication::translate("ChatGui", "Device call buttons"), m_deviceActions);
 #ifdef Q_OS_LINUX
-    m_startAtLoginCheck = new QCheckBox(QCoreApplication::translate("ChatGui", "Start at login"), interfacePage);
+    m_startAtLoginCheck = new ChatStyle::Switch(QCoreApplication::translate("ChatGui", "Start at login"), interfacePage);
     m_startAtLoginCheck->setObjectName(QStringLiteral("linuxStartAtLogin"));
     m_startAtLoginInitiallyEnabled = desktopAutostartEnabled();
     m_startAtLoginCheck->setChecked(m_startAtLoginInitiallyEnabled);
@@ -217,27 +296,21 @@ SettingsDialog::SettingsDialog(const QString& configPath, DbManager* db, UtunNod
     interfaceForm->addRow(autostartNote);
 #endif
     
-    auto* invitations = new QLabel(QCoreApplication::translate("ChatGui", "Invitations"), profilePage);
-    QFont sectionFont = invitations->font(); sectionFont.setBold(true); invitations->setFont(sectionFont);
-    profLayout->addRow(invitations);
     auto* joinLabel = new QLabel(QCoreApplication::translate("ChatGui", "Join requests:"), profilePage);
     m_joinPolicyCombo = new QComboBox(profilePage);
     m_joinPolicyCombo->addItem(QCoreApplication::translate("ChatGui", "Auto-join"));
     m_joinPolicyCombo->addItem(QCoreApplication::translate("ChatGui", "Ask before joining"));
     m_joinPolicyCombo->addItem(QCoreApplication::translate("ChatGui", "Deny all"));
-    m_joinPolicyCombo->setStyleSheet(
-        "QComboBox { border: 1px solid palette(mid); border-radius: 4px;"
-        " padding: 6px 10px; font-size: 13px; background: palette(base); }");
     profLayout->addRow(joinLabel, m_joinPolicyCombo);
 
-    m_autoConnectCheck = new QCheckBox(QCoreApplication::translate("ChatGui", "Auto-connect to group nodes"), profilePage);
+    m_autoConnectCheck = new ChatStyle::Switch(QCoreApplication::translate("ChatGui", "Auto-connect to group nodes"), profilePage);
     m_autoConnectCheck->setStyleSheet("font-size: 13px;");
 
     auto* callsPage = new QWidget(m_pages);
     auto* callsLayout = new QVBoxLayout(callsPage);
     callsLayout->setSpacing(12);
     settingsHeading(callsLayout, QCoreApplication::translate("ChatGui", "Privacy"));
-    m_publishCallStatus = new QCheckBox(QCoreApplication::translate("ChatGui", "Share my call status"), callsPage);
+    m_publishCallStatus = new ChatStyle::Switch(QCoreApplication::translate("ChatGui", "Share my call status"), callsPage);
     m_publishCallStatus->setObjectName(QStringLiteral("publishCallStatus"));
     QSettings callConfig(m_configPath, QSettings::IniFormat);
     const int callPolicy = callConfig.value("chatserver/incoming_call_policy", CALL_POLICY_PUBLISH_PHONE).toInt();
@@ -334,37 +407,64 @@ SettingsDialog::SettingsDialog(const QString& configPath, DbManager* db, UtunNod
     addGroup(QCoreApplication::translate("ChatGui", "Diagnostics"));
     addPage(QCoreApplication::translate("ChatGui", "Status"), "status", m_statusPage);
     addPage(QCoreApplication::translate("ChatGui", "Database"), "database", m_databasePage);
+    for (int row : {1, 2}) {
+        auto* item = m_categoryList->item(row); item->setHidden(true);
+        auto* tab = new QPushButton(item->icon(), item->text(), m_tabs);
+        tab->setObjectName("tab-" + item->data(Qt::UserRole + 1).toString());
+        tab->setAutoDefault(false); tab->setCheckable(true); tab->setAutoExclusive(true);
+        tabs->addWidget(tab);
+        connect(tab, &QPushButton::clicked, this, [this, row] { m_categoryList->setCurrentRow(row); });
+        connect(m_categoryList, &QListWidget::currentRowChanged, tab, [tab, row](int next) {
+            if (row == next) tab->setChecked(true);
+        });
+    }
     rightLayout->addWidget(m_pages, 1);
+    m_advanced = new QPushButton(rightPanel);
+    m_advanced->setObjectName("advancedSettings");
+    m_advanced->setAccessibleName(label->text());
+    auto* details = new QHBoxLayout(m_advanced); details->setContentsMargins(14, 10, 14, 10); details->setSpacing(12);
+    auto* mark = new QLabel(m_advanced);
+    mark->setPixmap(ChatStyle::icon(ChatStyle::Adjust, palette().link().color(), 19).pixmap(19, 19));
+    details->addWidget(mark);
+    auto* text = new QVBoxLayout; text->setSpacing(3);
+    auto* caption = new QLabel(label->text(), m_advanced); caption->setStyleSheet("font-weight: 600;");
+    auto* hint = new QLabel(QCoreApplication::translate("ChatGui", "Sound, calls, radio, network and storage"), m_advanced);
+    hint->setProperty("settingsRole", "hint"); hint->setStyleSheet("font-size: 12px;");
+    m_advanced->setAccessibleDescription(hint->text());
+    for (auto* child : {mark, caption, hint}) child->setAttribute(Qt::WA_TransparentForMouseEvents);
+    text->addWidget(caption); text->addWidget(hint); details->addLayout(text);
+    ChatStyle::addChevron(m_advanced, details);
+    m_advanced->setMinimumHeight(details->minimumSize().height() + 4);
+    rightLayout->addWidget(m_advanced);
+    connect(m_advanced, &QPushButton::clicked, this, [this] {
+        m_search->clear();
+        for (int i = 0; i < m_categoryList->count(); ++i) {
+            if (m_categoryList->item(i)->data(Qt::UserRole + 1).toString() == "audio") {
+                m_categoryList->setCurrentRow(i); break;
+            }
+        }
+    });
+    connect(m_back, &QPushButton::clicked, this, [this] { m_categoryList->setCurrentRow(m_compactRow); });
+    connect(m_search, &QLineEdit::textChanged, this, &SettingsDialog::filterPages);
+    connect(m_categoryList, &QListWidget::currentRowChanged, divider, [divider, advancedTitle](int row) {
+        divider->setVisible(row > 2); advancedTitle->setVisible(row > 2);
+    });
 
-    // --- Bottom buttons ---
+    auto* separator = new QFrame(rightPanel); separator->setFixedHeight(1);
+    separator->setStyleSheet("background: palette(mid);"); rightLayout->addWidget(separator);
     auto* btnLayout = new QHBoxLayout();
     btnLayout->setSpacing(8);
     auto* editConfigBtn = new QPushButton(QCoreApplication::translate("ChatGui", "Edit config"), rightPanel);
+    editConfigBtn->setFlat(true);
+    editConfigBtn->setIcon(ChatStyle::icon(ChatStyle::Settings, palette().color(QPalette::PlaceholderText)));
+    m_editConfig = editConfigBtn;
     editConfigBtn->setObjectName(QStringLiteral("editConfig"));
     connect(editConfigBtn, &QPushButton::clicked, this, &SettingsDialog::onEditConfig);
     btnLayout->addWidget(editConfigBtn);
     btnLayout->addStretch();
 
-    auto* cancelBtn = new QPushButton(QCoreApplication::translate("ChatGui", "Cancel"), rightPanel);
-    cancelBtn->setMinimumWidth(90);
-    cancelBtn->setStyleSheet(
-        "QPushButton { border: 1px solid palette(mid); border-radius: 4px;"
-        " padding: 6px 16px; font-size: 13px; background: palette(button); }"
-        "QPushButton:hover { background: palette(light); }");
-    connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
-    btnLayout->addWidget(cancelBtn);
-
-    m_saveBtn = new QPushButton(QCoreApplication::translate("ChatGui", "Save"), rightPanel);
-    m_saveBtn->setMinimumWidth(90);
-    m_saveBtn->setDefault(true);
-    m_saveBtn->setStyleSheet(
-        "QPushButton { border: none; border-radius: 4px;"
-        " padding: 6px 16px; font-size: 13px; font-weight: bold;"
-        " background: palette(highlight); color: palette(highlighted-text); }"
-        "QPushButton:hover { background: #194e83; }");
-    connect(m_saveBtn, &QPushButton::clicked, this, &SettingsDialog::onSave);
-    btnLayout->addWidget(m_saveBtn);
-
+    connect(settingsActions(this,btnLayout),&QPushButton::clicked,this,&SettingsDialog::onSave);
+    connect(this,&QDialog::rejected,m_audioDevicePage,&AudioDeviceSettingsPage::discardChanges);
     rightLayout->addLayout(btnLayout);
     mainLayout->addWidget(rightPanel, 1);
 
@@ -383,7 +483,7 @@ SettingsDialog::SettingsDialog(const QString& configPath, DbManager* db, UtunNod
     m_networkPage->loadFromConfig(m_configPath);
     m_storagePage->loadFromDb();
     m_soundPage->loadFromDb();
-    DEBUG_DEBUG(DEBUG_CATEGORY_CONFIG, "Settings: draft initialized; editable pages retain values until Save or Cancel");
+    DEBUG_DEBUG(DEBUG_CATEGORY_CONFIG, "Settings: draft initialized; audio changes apply immediately");
     m_categoryList->setCurrentRow(1);
 }
 
@@ -403,7 +503,7 @@ void SettingsDialog::loadProfileFromConfig(const QString& path) {
 }
 
 void SettingsDialog::addGroup(const QString& title) {
-    auto* item = new QListWidgetItem(title, m_categoryList);
+    auto* item = new QListWidgetItem(title.toUpper(), m_categoryList);
     item->setFlags(Qt::NoItemFlags);
     QFont font = item->font(); font.setBold(true); if (font.pointSize() > 1) font.setPointSize(font.pointSize() - 1);
     item->setFont(font); item->setSizeHint(QSize(0, 28));
@@ -429,7 +529,44 @@ void SettingsDialog::addPage(const QString& title, const QString& key, QWidget* 
     scroll->setWidgetResizable(true); scroll->setFrameShape(QFrame::NoFrame); scroll->setWidget(page);
     const int index = m_pages->addWidget(scroll);
     auto* item = new QListWidgetItem(title, m_categoryList);
+    static const QHash<QString, ChatStyle::Icon> icons{
+        {"profile", ChatStyle::Profile}, {"interface", ChatStyle::Colors}, {"sounds", ChatStyle::Sound},
+        {"audio", ChatStyle::Headset}, {"calls", ChatStyle::Call}, {"radio", ChatStyle::Radio}, {"broadcast", ChatStyle::Video},
+        {"network", ChatStyle::Network}, {"bluetooth", ChatStyle::Bluetooth}, {"storage", ChatStyle::Storage},
+        {"status", ChatStyle::Pulse}, {"database", ChatStyle::Database}
+    };
+    item->setIcon(ChatStyle::icon(icons.value(key), palette().color(QPalette::PlaceholderText)));
     item->setData(Qt::UserRole, index); item->setData(Qt::UserRole + 1, key);
+}
+
+void SettingsDialog::showInterface() { m_categoryList->setCurrentRow(2); }
+
+bool SettingsDialog::deviceButtons() const { return m_deviceActions->currentIndex() == 1; }
+
+void SettingsDialog::filterPages(const QString& query) {
+    const QString text = query.trimmed();
+    int first = -1, exact = -1;
+    QListWidgetItem* section = nullptr;
+    for (int i = 0; i < m_categoryList->count(); ++i) {
+        auto* item = m_categoryList->item(i);
+        if (!item->data(Qt::UserRole).isValid()) { section = item; item->setHidden(true); continue; }
+        if (i <= 2) continue;
+        auto* page = m_pages->widget(item->data(Qt::UserRole).toInt());
+        if (!item->text().compare(text, Qt::CaseInsensitive)) exact = i;
+        bool match = item->text().contains(text, Qt::CaseInsensitive);
+        if (!match) for (auto* label : page->findChildren<QLabel*>())
+            if (label->text().contains(text, Qt::CaseInsensitive)) { match = true; break; }
+        if (!match) for (auto* button : page->findChildren<QAbstractButton*>())
+            if (button->text().contains(text, Qt::CaseInsensitive)) { match = true; break; }
+        item->setHidden(!match);
+        if (match && section) section->setHidden(false);
+        if (match && first < 0) first = i;
+    }
+    if (exact >= 0) m_categoryList->setCurrentRow(exact);
+    else if (first >= 0 && (!m_categoryList->currentItem() || m_categoryList->currentItem()->isHidden())) m_categoryList->setCurrentRow(first);
+    m_pages->setVisible(first >= 0);
+    m_pageTitle->setText(first < 0 ? QCoreApplication::translate("ChatGui", "No matches") : m_categoryList->currentItem()->text());
+    DEBUG_TRACE(DEBUG_CATEGORY_CONFIG, "Settings filter: length=%d first_match=%d", int(text.size()), first);
 }
 
 void SettingsDialog::onCategoryChanged(int row) {
@@ -437,9 +574,73 @@ void SettingsDialog::onCategoryChanged(int row) {
     if (!item || !item->data(Qt::UserRole).isValid()) return;
     m_pages->setCurrentIndex(item->data(Qt::UserRole).toInt()); m_pageTitle->setText(item->text());
     const QString key = item->data(Qt::UserRole + 1).toString();
+    m_pageTitle->setVisible(key != "audio");
+    const bool compact = key == "profile" || key == "interface";
+    const bool switching = m_sidebar->isHidden() != compact;
+    if (compact) {
+        m_compactRow = row;
+        m_pageTitle->setText(QCoreApplication::translate("ChatGui", "Settings"));
+    }
+    setWindowTitle(QCoreApplication::translate("ChatGui", compact ? "Settings" : "Advanced settings"));
+    m_sidebar->setVisible(!compact); m_back->setVisible(!compact); m_editConfig->setVisible(!compact);
+    m_tabs->setVisible(compact); m_advanced->setVisible(compact); m_pages->show();
+    if (switching || !isVisible()) {
+        const QPoint center = geometry().center();
+        setMinimumWidth(compact ? 450 : 740);
+        const QRect bounds = screen()->availableGeometry().adjusted(8, 24, -8, -8);
+        resize((compact ? QSize(500, 628) : QSize(960, 748)).boundedTo(bounds.size()));
+        if (isVisible()) move(qBound(bounds.left(), center.x() - width()/2, qMax(bounds.left(), bounds.right()-width())),
+                              qBound(bounds.top(), center.y() - height()/2, qMax(bounds.top(), bounds.bottom()-height())));
+    }
     DEBUG_DEBUG(DEBUG_CATEGORY_CONFIG, "Settings: selected page=%s; draft retained", qPrintable(key));
     if (key == "database") m_databasePage->refreshStatus();
     if (key == "status") m_statusPage->refreshStatus();
+}
+
+// Оба редактора пишут одинаковые ключи. Назначение Wayland хранит системный портал.
+static bool saveShortcut(const RadioSettingsPage* page) {
+    return gui_bridge_post_setting(GUI_SETTING_UI_STATE, "radio_ptt_double_press", page->doublePressEnabled() ? "1" : "0") == 0 &&
+        (PttHotkeyManager::usesPortal() || gui_bridge_post_setting(GUI_SETTING_UI_STATE, "radio_ptt_hotkey", page->hotkey().toUtf8().constData()) == 0);
+}
+
+void SettingsDialog::editShortcut(DbManager* db, QWidget* anchor) {
+    auto* popup = new QDialog(anchor, Qt::Dialog);
+    popup->setObjectName("radioShortcutPopup"); popup->setWindowTitle(QCoreApplication::translate("ChatGui", "PTT shortcut"));
+    popup->setAttribute(Qt::WA_DeleteOnClose);
+    auto* layout = new QVBoxLayout(popup); layout->setContentsMargins(18, 16, 18, 16); layout->setSpacing(12);
+    auto* title = new QHBoxLayout;
+    auto* icon = new QLabel(popup); icon->setPixmap(ChatStyle::icon(ChatStyle::Keyboard, popup->palette().link().color(), 22).pixmap(22, 22));
+    auto* label = new QLabel(popup->windowTitle(), popup); label->setStyleSheet("font-size: 17px; font-weight: 600;");
+    title->addWidget(icon); title->addWidget(label, 1); layout->addLayout(title);
+    auto* editor = new RadioSettingsPage(db, popup, true); layout->addWidget(editor);
+    auto* separator = new QFrame(popup); separator->setFixedHeight(1);
+    separator->setStyleSheet("background: palette(mid);"); layout->addWidget(separator);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, popup);
+    buttons->button(QDialogButtonBox::Cancel)->setText(QCoreApplication::translate("ChatGui", "Cancel"));
+    buttons->button(QDialogButtonBox::Save)->setText(QCoreApplication::translate("ChatGui", "Save"));
+    auto* cancel = buttons->button(QDialogButtonBox::Cancel);
+    auto* save = buttons->button(QDialogButtonBox::Save);
+    cancel->setIcon(QIcon()); cancel->setFlat(true); save->setIcon(QIcon());
+    save->setProperty("primary", true); save->setDefault(true); layout->addWidget(buttons);
+    popup->setStyleSheet(ChatStyle::settingsStyle());
+    connect(buttons, &QDialogButtonBox::rejected, popup, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, popup, [popup, editor] {
+        if (!saveShortcut(editor)) {
+            DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "PTT shortcut: could not queue settings");
+            QMessageBox::warning(popup, popup->windowTitle(), QCoreApplication::translate("ChatGui", "Could not save the PTT shortcut."));
+            return;
+        }
+        editor->applyShortcut();
+        DEBUG_INFO(DEBUG_CATEGORY_RADIO, "PTT shortcut saved: double press=%d", editor->doublePressEnabled());
+        popup->accept();
+    });
+    popup->setFixedWidth(390); popup->adjustSize();
+    const QRect screen = anchor->screen()->availableGeometry();
+    const QPoint point = anchor->mapToGlobal(QPoint(-popup->width() - 10, 4));
+    popup->move(qBound(screen.left(), point.x(), qMax(screen.left(), screen.right() - popup->width())),
+                qBound(screen.top(), point.y(), qMax(screen.top(), screen.bottom() - popup->height())));
+    DEBUG_INFO(DEBUG_CATEGORY_RADIO, "PTT shortcut editor opened from radio panel");
+    popup->open();
 }
 
 void SettingsDialog::onSave() {
@@ -544,8 +745,12 @@ void SettingsDialog::onSave() {
     /* save channel sort preference to ui_state */
     gui_bridge_post_setting(GUI_SETTING_UI_STATE, "channel_sort", QByteArray::number(m_sortCombo->currentIndex()).constData());
 
+    if (gui_bridge_post_setting(GUI_SETTING_UI_STATE, "device_call_buttons", deviceButtons() ? "1" : "0") < 0) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CONFIG, "Settings: cannot queue device call button preference");
+        QMessageBox::warning(this, windowTitle(), QCoreApplication::translate("ChatGui", "Failed to save device call buttons."));
+        return;
+    }
     m_soundPage->applyAndSave();
-    m_audioDevicePage->applyAndSave();
     m_storagePage->applyAndSave();
     if (!m_radioPage->apply()) {
         QMessageBox::warning(this, QCoreApplication::translate("ChatGui",
@@ -555,10 +760,10 @@ void SettingsDialog::onSave() {
         return;
     }
 
-    /* Фиксация относится только к хоткею; физическое назначение сохраняем сами, Wayland-назначением владеет портал. */
-    gui_bridge_post_setting(GUI_SETTING_UI_STATE, "radio_ptt_double_press", m_radioPage->doublePressEnabled() ? "1" : "0");
-    if (!PttHotkeyManager::usesPortal()) {
-        gui_bridge_post_setting(GUI_SETTING_UI_STATE, "radio_ptt_hotkey", m_radioPage->hotkey().toUtf8().constData());
+    if (!saveShortcut(m_radioPage)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "Settings: failed to queue PTT preferences");
+        QMessageBox::warning(this, windowTitle(), QCoreApplication::translate("ChatGui", "Could not save the PTT shortcut."));
+        return;
     }
 
     const QPair<const char*, int> policies[] = {{"join_policy", m_joinPolicyCombo->currentIndex()},
@@ -581,7 +786,7 @@ void SettingsDialog::onSave() {
         return;
     }
     DEBUG_INFO(DEBUG_CATEGORY_CONFIG, "GUI language: saved preference=%s; applies after restart", qPrintable(language));
-    const QString theme = m_themeCombo->currentData().toString();
+    const QString theme = m_themeCards->checkedButton()->property("theme").toString();
     if (!config_update_option(m_configPath, "gui", "theme", theme)) {
         DEBUG_ERROR(DEBUG_CATEGORY_CONFIG, "GUI theme: failed to save preference=%s path=%s", qPrintable(theme), qPrintable(m_configPath));
         QMessageBox::warning(this, QCoreApplication::translate("ChatGui", "Settings"),
@@ -598,6 +803,10 @@ void SettingsDialog::onSave() {
         m_startAtLoginInitiallyEnabled = m_startAtLoginCheck->isChecked();
     }
 #endif
+    if (!m_audioDevicePage->applyAndSave()) {
+        QMessageBox::warning(this,windowTitle(),QCoreApplication::translate("ChatGui","Could not save audio settings."));
+        return;
+    }
     applyGuiTheme(theme);
     accept();
 }

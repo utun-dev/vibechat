@@ -113,6 +113,11 @@ class RadioAudioEngine {
     fun restoreAfterCall(group: String) { restored.add(group); activeGroup.value = group }
 }
 object StreamPlayerEngine { val viewing = MutableStateFlow(false); fun stopForCall() { viewing.value = false } }
+object Mp3ListenerService {
+    data class View(val active: Boolean)
+    val view = MutableStateFlow<View?>(null)
+    suspend fun stopForCall() { view.value = null }
+}
 object MediaAudioController { var beforeIdle: () -> Unit = {}; fun awaitIdle() { beforeIdle() } }
 object AudioRecorderManager {
     var stopped: CompletableFuture<Unit> = CompletableFuture.completedFuture(Unit)

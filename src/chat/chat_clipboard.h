@@ -28,11 +28,14 @@ enum chat_clipboard_result { CHAT_CLIPBOARD_STARTED, CHAT_CLIPBOARD_FINISHED, CH
 /* init0/-1 после chat_core, destroy до уничтожения router/групп; повтор destroy допустим. */
 int chat_clipboard_init(struct UTUN_INSTANCE* inst);
 void chat_clipboard_destroy(struct UTUN_INSTANCE* inst);
+
 /* 0=рассылка принята,-1=отказ; в обоих случаях RESULT с request. data копируется до возврата.
  * request ненулевой, type TEXT/PNG/FILES, size1..лимит; frontend проверяет содержимое до отправки/применения. */
 int chat_clipboard_send(struct UTUN_INSTANCE* inst, uint64_t request, uint64_t group, const uint8_t peer[32],
     int type, const uint8_t* data, size_t size); /* group=0 и peer=NULL — своим устройствам; иначе адресно участнику разрешённой группы. */
+
 void chat_clipboard_revalidate(struct UTUN_INSTANCE* inst, uint64_t group); /* После commit: отозвать файловые offers с утраченными правами;0 все. */
+
 /* Подтверждение применения только текущего полного снимка; id16/group/peer из RECEIVED.
  * success0/1; повтор/устаревший результат игнорируется с WARN. После возврата аргументы не нужны. */
 void chat_clipboard_applied(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t peer[32], const uint8_t id[16], int success);

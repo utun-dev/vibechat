@@ -160,8 +160,10 @@ static int base_read_checks(sqlite3* db, void* arg) {
 }
 static void registration(struct db_async* worker, struct media_async* ma, struct UASYNC* ua, struct state* value) {
     value->calls = 0; value->live = 1;
+    struct ma_progress progress = {0};
     media_index_register_db_async(ma, ua, worker, NULL, (const uint8_t[32]){42}, (const uint8_t[32]){1}, GROUP_KEY, source, destination,
-        1, root, live, registered, value); wait_result(ua, value);
+        1, root, &progress, live, registered, value); wait_result(ua, value);
+    if (!value->status) assert(progress.snapshot == ((MA_SIGN << 8) | 99));
 }
 static int observe(sqlite3* db, void* arg) {
     struct state* value = arg; uint8_t id[32] = {1}; if (value->phase) id[0]++;
@@ -358,9 +360,9 @@ int main(void) {
         .work=never, .data=&barrier, .done=cancelled});
     char copied_chat[] = GROUP_KEY, copied_source[1024]; strcpy(copied_source, source);
     media_index_register_db_async(ma, ua, worker, NULL, (const uint8_t[32]){42}, (const uint8_t[32]){1}, copied_chat, copied_source, destination,
-        1, root, live, registered, &queued);
+        1, root, NULL, live, registered, &queued);
     media_index_register_db_async(ma, ua, worker, NULL, (const uint8_t[32]){42}, (const uint8_t[32]){1}, GROUP_KEY, source, destination,
-        1, root, live, registered, &full); assert(full.calls == 1 && full.status);
+        1, root, NULL, live, registered, &full); assert(full.calls == 1 && full.status);
     queued.live = 0; memset(copied_source, 'x', strlen(copied_source)); memset(copied_chat, 'x', sizeof(copied_chat) - 1);
     wait_result(ua, &barrier); wait_result(ua, &queued); assert(queued.status);
     acl_test(worker, ua);

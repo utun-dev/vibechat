@@ -1,5 +1,6 @@
 /* Автор выдаёт случайный ключ отдельному проверенному участнику после решения UI.
  * Сеть хранит только контейнеры; decoded-копии не попадают в media_files. */
+#include "chat_media_priv.h"
 #include "chat_attachment.h"
 #include "../attachments/observe.h"
 #include "../attachments/service_priv.h"
@@ -49,6 +50,7 @@ static const uint8_t* ak_column_key(sqlite3_stmt* st, int column) {
 }
 
 struct ak_file {
+    struct chat_preparation preparation; // Отправка зашифрованного файла, только на время I/O.
     struct UTUN_INSTANCE* inst;
     struct ak_file* next; // Владение uasync до успешного commit результата либо остановки.
     int completed, completion_error;
@@ -236,6 +238,7 @@ static int ak_channel(const char* channel) {
 
 /* Изменения UI сигнализируются только после commit; секреты в события не входят. */
 static void ak_changed(struct UTUN_INSTANCE* inst, const char* channel) {
+    chat_media_changed(inst, channel, NULL, 0, CHAT_MEDIA_OK);
     uint8_t event[65]; size_t n = strlen(channel);
     event[0] = (uint8_t)n; memcpy(event + 1, channel, n);
     chat_event_post(inst, CHAT_EVT_ATTACHMENT_KEYS_CHANGED, event, (int)n + 1);
@@ -308,10 +311,11 @@ static void ak_file_work(void* arg) {
     struct ak_file* job = arg; job->error = -1;
     if (ak_parent(job->plain) || ak_parent(job->cipher)) return;
     if (job->encrypt) {
-        if (ma_copy_file(job->source, job->plain)) return;
+        if (ma_copy_file_progress(job->source, job->plain, &job->preparation.progress)) return;
         job->plain_prepared = 1;
         if (file_io_sync_file(job->plain) || file_io_sync_directory(job->plain) ||
-            encrypted_file_write(job->plain, job->cipher, &job->output, job->key, job->author_ed, job->id, &job->info, job->type)) return;
+            encrypted_file_write_progress(job->plain, job->cipher, &job->output, job->key, job->author_ed,
+                                          job->id, &job->info, job->type, &job->preparation.progress)) return;
     } else if (encrypted_file_read(job->cipher, job->plain, &job->output, job->key, job->author_ed, job->id,
                                     job->hash, &job->info, job->type)) return;
     int error = file_io_temp_publish(&job->output, job->encrypt ? job->plain : job->cipher, job->encrypt ? job->cipher : job->plain);
@@ -628,9 +632,21 @@ static void ak_finish_file(struct ak_file* job) {
 /* Доставленный done больше не принадлежит media_async; модуль удерживает его до записи результата. */
 static void ak_file_done(void* arg, int error) {
     struct ak_file* job = arg;
+    chat_preparation_stop(&job->preparation, error || job->error ? 2 : 1);
     job->completed = 1; job->completion_error = error;
     if (job->database) { ak_file_sql_done(job); return; }
     ak_finish_file(job);
+}
+
+static int ak_progress_current(void* arg) {
+    struct ak_file* job = arg;
+    return job->publisher_epoch && job->publisher_epoch == attachment_service_owner_epoch(job->inst, ATTACHMENT_OWNER_CHAT);
+}
+
+static void ak_file_start(struct ak_file* job) {
+    if (job->encrypt)
+        chat_preparation_watch(&job->preparation, job->inst, 0, job->channel, job->id, ak_progress_current, job, 1);
+    media_async_submit(attachment_service_workers(job->inst), job->inst->ua, ak_file_work, job, ak_file_done, job);
 }
 
 /* Вызывается только для собственной транзакции; открытая после отказа БД требует остановки владельцем. */
@@ -730,7 +746,7 @@ int chat_attachment_send(struct UTUN_INSTANCE* inst, const char* channel, const 
     if (RAND_bytes(job->id, 16) != 1 || RAND_bytes(job->key, 32) != 1 || ak_paths(job) || n < 0) goto fail;
     if (ak_store_preparation(job, encoded, n)) goto fail;
     job->next = ATTACHMENTS(inst)->attachment_files; ATTACHMENTS(inst)->attachment_files = job; ATTACHMENTS(inst)->attachment_file_count++;
-    media_async_submit(attachment_service_workers(inst), inst->ua, ak_file_work, job, ak_file_done, job);
+    ak_file_start(job);
     return 0;
 fail:
     DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment keys: cannot prepare send channel=%s", channel);
@@ -1919,7 +1935,7 @@ static int ak_file_database_done(struct ak_db_job* job, const struct db_async_re
         }
         job->phase = AK_DB_IO;
         DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "attachment file preparation committed channel=%s encrypt=%d active=%u", file->channel, file->encrypt, file->owner->attachment_file_count);
-        media_async_submit(attachment_service_workers(job->inst), job->inst->ua, ak_file_work, file, ak_file_done, file); return 1;
+        ak_file_start(file); return 1;
     }
     int success = file->present && !file->completion_error && !file->error;
     DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "attachment file result committed channel=%s encrypt=%d present=%d success=%d", file->channel, file->encrypt, file->present, success);
@@ -2141,7 +2157,11 @@ static void ak_remove_temp(void* arg, const char* path, int64_t size) {
 static void ak_recover_temps_base(const char* base) {
     const char* trees[] = {"media", "decrypted"};
     for (unsigned i = 0; i < 2; i++) {
-        char root[MEDIA_BASE_MAX + 16]; snprintf(root, sizeof(root), "%s/%s", base, trees[i]);
+        char root[MEDIA_PATH_MAX];
+        if (media_index_path(base, trees[i], root)) {
+            DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment keys: invalid recovery directory base=%s tree=%s", base, trees[i]);
+            continue;
+        }
         struct file_io_info info;
         int status = file_io_inspect(root, 0, &info);
         if (status == 1) continue;
@@ -2151,9 +2171,6 @@ static void ak_recover_temps_base(const char* base) {
             DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "attachment keys: temporary recovery incomplete path=%s removed=%u", root, cleanup.removed);
         else DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "attachment keys: temporary recovery path=%s removed=%u", root, cleanup.removed);
     }
-}
-static void ak_recover_temps(struct UTUN_INSTANCE* inst) {
-    char base[MEDIA_BASE_MAX]; if (!media_index_get_base(CC(inst)->db, base)) ak_recover_temps_base(base);
 }
 
 struct ak_recovery_path {
@@ -2277,9 +2294,12 @@ void chat_attachment_recover_legacy(struct UTUN_INSTANCE* inst) {
     if (!sqlite3_get_autocommit(CC(inst)->db)) {
         DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "attachment keys: preparation recovery deferred while transaction is open; files preserved"); return;
     }
-    ak_recover_temps(inst);
     char base[MEDIA_BASE_MAX];
     if (media_index_get_base(CC(inst)->db, base)) return;
+    /* Временная БД без собственного каталога не владеет файлами в рабочем каталоге процесса. */
+    if (!strcmp(CC(inst)->db_path, ":memory:") && !strcmp(base, ".")) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "attachment keys: skip temporary tree scan for in-memory database without media directory");
+    } else ak_recover_temps_base(base);
     char** channels = NULL; int count = 0, columns = 0;
     if (sqlite3_get_table(CC(inst)->db, "SELECT channel_id FROM channels WHERE group_type='chat'", &channels, &count, &columns, NULL) != SQLITE_OK) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment keys: recovery channel scan failed: %s", sqlite3_errmsg(CC(inst)->db)); return;

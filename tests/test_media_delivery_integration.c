@@ -270,12 +270,12 @@ static void phase3_query(void) {
         q->num_blocks = 1;
         memcpy(pkt + MEDIA_QUERY_HDR_SIZE, block_uuid, 16);
         media_delivery_send_have_block(g_a, CHAT_GROUP, g_a->my_ed25519_pubkey, block_uuid, block_uuid, 0);
-        saved_media_recv = g_b->router_bindings.callbacks[ETCP_RT_ID_MEDIA_DELIVERY];
-        g_b->router_bindings.callbacks[ETCP_RT_ID_MEDIA_DELIVERY] = query_recv;
+        saved_media_recv = g_b->router_bindings.datagrams[ETCP_RT_ID_MEDIA_DELIVERY];
+        g_b->router_bindings.datagrams[ETCP_RT_ID_MEDIA_DELIVERY] = query_recv;
         query_received = query_valid = 0;
-        int rc = msend(g_b, g_nid_a, pkt, sizeof(pkt)), poll_count = 0;
+        int rc = md_send_key(g_b, CHAT_GROUP, g_a->my_ed25519_pubkey, pkt, sizeof(pkt), 0), poll_count = 0;
         while (!query_received && poll_count++ < 2000) uasync_poll(g_ua, POLL_MS);
-        g_b->router_bindings.callbacks[ETCP_RT_ID_MEDIA_DELIVERY] = saved_media_recv;
+        g_b->router_bindings.datagrams[ETCP_RT_ID_MEDIA_DELIVERY] = saved_media_recv;
         if (!rc && query_received == 1 && query_valid) OK();
         else FAIL("send=%d received=%d valid=%d", rc, query_received, query_valid);
     }
@@ -368,14 +368,23 @@ static void phase_group_isolation(void) {
     if (!file || fputc(0x5a, file) != 0x5a || fclose(file)
         || media_index_register_downloaded(g_a->md.db, q->media_id, query + MEDIA_QUERY_HDR_SIZE,
             hash, PRIVATE_CHANNEL, "secret.bin", g_a->my_ed25519_pubkey, 1, 1, 0, 0)) { FAIL("private file setup"); return; }
-    saved_media_recv = g_b->router_bindings.callbacks[ETCP_RT_ID_MEDIA_DELIVERY];
-    g_b->router_bindings.callbacks[ETCP_RT_ID_MEDIA_DELIVERY] = query_recv;
+    saved_media_recv = g_b->router_bindings.datagrams[ETCP_RT_ID_MEDIA_DELIVERY];
+    g_b->router_bindings.datagrams[ETCP_RT_ID_MEDIA_DELIVERY] = query_recv;
     query_received = 0;
     int rc = md_send_key(g_b, 222, g_a->my_ed25519_pubkey, query, sizeof(query), 1);
     for (int i = 0; !query_received && i < 2000; i++) uasync_poll(g_ua, POLL_MS);
-    g_b->router_bindings.callbacks[ETCP_RT_ID_MEDIA_DELIVERY] = saved_media_recv;
+    g_b->router_bindings.datagrams[ETCP_RT_ID_MEDIA_DELIVERY] = saved_media_recv;
     if (rc || query_received != 1) { FAIL("send=%d responses=%d", rc, query_received); return; }
-    struct ETCP_ROUTER_CONN* c = etcp_router_conn_get(g_a, 222, g_nid_b, ETCP_RT_ID_MEDIA_DELIVERY);
+    if (etcp_router_conn_lookup(g_a,222,g_b->my_ed25519_pubkey,ETCP_RT_ID_MEDIA_DELIVERY)) {
+        FAIL("QUERY created a channel"); return;
+    }
+    struct media_pkt_cancel cancel = {.subcmd=MEDIA_SUBCMD_CANCEL};
+    if (md_send_key(g_b,222,g_a->my_ed25519_pubkey,(const void*)&cancel,sizeof(cancel),1)) { FAIL("CANCEL failed"); return; }
+    struct ETCP_ROUTER_CONN* c = NULL;
+    for (int i = 0; i < 2000 && (!c || !c->peer_reset_id); i++) {
+        uasync_poll(g_ua,POLL_MS);
+        c = etcp_router_conn_lookup(g_a,222,g_b->my_ed25519_pubkey,ETCP_RT_ID_MEDIA_DELIVERY);
+    }
     if (!c || !c->peer_reset_id) { FAIL("no established channel"); return; }
     OK();
     // Меняем только подтверждённый результат membership на получателе, не закрывая старую сессию:

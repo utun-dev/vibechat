@@ -205,7 +205,7 @@ int ntp_time_record_offset(struct UTUN_INSTANCE* inst, enum ntp_time_source sour
     }
     struct ntp_time_offset* sample = &inst->ntp.offsets[source];
     *sample = (struct ntp_time_offset){.valid = 1, .fresh = source != NTP_TIME_SAVED,
-        .offset_us = offset_us, .received_us = ntp_local_us()};
+        .offset_us = offset_us, .received_us = ntp_local_us(), .received_tb = get_time_tb()};
     sqlite3* db = inst->topo_sqlite_db;
     if (db_async_can_write(inst->db_worker)) {
         struct ntp_write* request = u_malloc(sizeof(*request));

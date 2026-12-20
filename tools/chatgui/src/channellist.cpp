@@ -1,5 +1,11 @@
 #include <QCoreApplication>
 #include "channellist.h"
+#include "chat_style.h"
+#include "group_menu.h"
+#include <QLineEdit>
+#include <QShortcut>
+#include <QKeyEvent>
+#include <memory>
 #include "channeldelegate.h"
 #include "clipboard_exchange.h"
 #include "outline_icon.h"
@@ -21,6 +27,7 @@
 #include <QUrl>
 #include <QSignalBlocker>
 #include <QToolTip>
+#include <QToolButton>
 #include <QScrollBar>
 
 extern "C" {
@@ -31,12 +38,25 @@ extern "C" {
 #include "dm/dm_core.h"
 }
 
+// Статус профиля обновляется вместе с палитрой и не запекается в фотографию.
+class ProfileImage final : public QLabel {
+public:
+    using QLabel::QLabel;
+protected:
+    void paintEvent(QPaintEvent* event) override {
+        QLabel::paintEvent(event);
+        if (!property("online").toBool()) return;
+        QPainter painter(this);
+        ChatStyle::drawPresence(painter, rect(), ChatStyle::live(palette()), parentWidget()->palette().window().color());
+    }
+};
+
 /* Секундное среднее CPU: фиксированный градиент, заполнение по проценту. */
 class CpuLoadIndicator : public QWidget {
 public:
     explicit CpuLoadIndicator(QWidget* parent) : QWidget(parent) {
         setObjectName(QStringLiteral("cpuLoadIndicator"));
-        setFixedSize(60, 24);
+        setFixedSize(80, 24);
         setToolTip(QCoreApplication::translate("ChatGui", "Network core CPU load (1-second average)"));
         setAccessibleName(toolTip()); setAccessibleDescription(QStringLiteral("0%"));
     }
@@ -48,17 +68,16 @@ public:
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this); painter.setRenderHint(QPainter::Antialiasing);
-        QPainterPath path; path.addRoundedRect(QRectF(rect()), 5, 5);
-        painter.setClipPath(path);
-        painter.fillRect(rect(), QColor("#E4E9E6"));
+        const auto color = palette().color(QPalette::PlaceholderText);
+        ChatStyle::drawIcon(painter, QRectF(0, 3, 17, 17), ChatStyle::Cpu, color);
         QLinearGradient gradient(0, 0, width(), 0);
         gradient.setColorAt(0, QColor("#66BB6A"));
         gradient.setColorAt(0.5, QColor("#FFCA28"));
         gradient.setColorAt(1, QColor("#EF5350"));
-        painter.fillRect(QRectF(0, 0, width() * m_percent / 100.0, height()), gradient);
-        painter.setPen(QColor("#172019"));
-        QFont f = font(); f.setBold(true); painter.setFont(f);
-        painter.drawText(rect(), Qt::AlignCenter, QString::number(m_percent) + '%');
+        painter.fillRect(QRectF(0, height() - 3, width() * m_percent / 100.0, 3), gradient);
+        painter.setPen(color);
+        QFont f = font(); f.setPixelSize(12); painter.setFont(f);
+        painter.drawText(rect().adjusted(24, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("CPU %1%").arg(m_percent));
     }
 private:
     int m_percent = 0;
@@ -92,79 +111,26 @@ protected:
 
 };
 
-static QIcon makeChannelIcon(const QColor &color, const QString &letter) {
-    QPixmap pix(32, 32);
+static QIcon makeChannelIcon(const QColor &color, const QString &letter, bool round = false) {
+    QPixmap pix(82, 82);
     pix.fill(Qt::transparent);
     QPainter p(&pix);
     p.setRenderHint(QPainter::Antialiasing);
-    p.setBrush(color);
+    p.setWindow(0, 0, 41, 41);
+    QLinearGradient gradient(0, 0, 36, 41);
+    gradient.setColorAt(0, color.lighter(115)); gradient.setColorAt(1, color.darker(118));
+    p.setBrush(gradient);
     p.setPen(Qt::NoPen);
-    p.drawRoundedRect(0, 0, 32, 32, 8, 8);
+    if (round) p.drawEllipse(0, 0, 41, 41);
+    else p.drawRoundedRect(0, 0, 41, 41, 11, 11);
     p.setPen(Qt::white);
     QFont f = p.font();
     f.setBold(true);
-    f.setPointSize(14);
+    f.setPixelSize(19);
     p.setFont(f);
-    p.drawText(QRect(0, 0, 32, 32), Qt::AlignCenter, letter);
+    p.drawText(QRect(0, 0, 41, 41), Qt::AlignCenter, letter);
     p.end();
     return QIcon(pix);
-}
-
-/* Создание группы: два человека и плюс; присоединение: стрелка входа в открытую дверь. */
-static QIcon channelActionIcon(bool create, const QColor& color) {
-    QPainterPath path;
-    if (create) {
-        path.addEllipse(QRectF(4.5, 3.5, 6, 6)); path.addEllipse(QRectF(14, 4.5, 5, 5));
-        path.moveTo(2, 20); path.lineTo(2, 17); path.cubicTo(2, 14, 4.5, 12, 7.5, 12);
-        path.cubicTo(10.5, 12, 13, 14, 13, 17); path.lineTo(13, 20); path.closeSubpath();
-        path.moveTo(14.5, 12); path.cubicTo(18, 11.5, 21, 13, 21, 16);
-        path.moveTo(19, 17); path.lineTo(19, 22); path.moveTo(16.5, 19.5); path.lineTo(21.5, 19.5);
-    } else {
-        path.moveTo(12.5, 3); path.lineTo(21, 3); path.lineTo(21, 21); path.lineTo(12.5, 21);
-        path.moveTo(3, 12); path.lineTo(16, 12); path.moveTo(11, 7); path.lineTo(16, 12); path.lineTo(11, 17);
-    }
-    return outlineIcon(path, color, 28);
-}
-
-/* Два звена цепочки обозначают открытие ссылки в общем контурном стиле. */
-static QIcon openLinkIcon(const QColor& color) {
-    QPainterPath path;
-    path.moveTo(10, 7); path.lineTo(13, 4); path.cubicTo(18, -1, 25, 6, 20, 11); path.lineTo(17, 14);
-    path.moveTo(7, 10); path.lineTo(4, 13); path.cubicTo(-1, 18, 6, 25, 11, 20); path.lineTo(14, 17);
-    path.moveTo(8, 16); path.lineTo(16, 8);
-    return outlineIcon(path, color, 28);
-}
-
-/* Шестерёнка с восемью зубцами и центральным отверстием в общем контурном стиле. */
-static QIcon settingsIcon(const QColor& color) {
-    QPainterPath path;
-    path.moveTo(10.1, 4.2);
-    for (int tooth = 0; tooth < 8; tooth++) {
-        QTransform rotation; rotation.translate(12, 12); rotation.rotate(tooth * 45); rotation.translate(-12, -12);
-        for (const QPointF& point : {QPointF(10.1, 4.2), QPointF(10.5, 2), QPointF(13.5, 2), QPointF(13.9, 4.2)}) {
-            path.lineTo(rotation.map(point));
-        }
-    }
-    path.closeSubpath(); path.addEllipse(QRectF(9, 9, 6, 6));
-    return outlineIcon(path, color, 24);
-}
-
-/* График с осями повторяет смысл кнопки Diagnostics в окне звонка. */
-static QIcon connectionMonitorIcon(const QColor& color) {
-    QPainterPath path;
-    path.moveTo(3, 3); path.lineTo(3, 21); path.lineTo(21, 21);
-    path.moveTo(5, 12); path.lineTo(9, 12); path.lineTo(12, 6); path.lineTo(15, 18); path.lineTo(20, 8);
-    return outlineIcon(path, color, 24);
-}
-
-/* Три ряда обозначают inflight/TX/RX в отдельном окне трафика. */
-static QIcon networkTrafficIcon(const QColor& color) {
-    QPainterPath path;
-    path.moveTo(3, 2); path.lineTo(3, 22);
-    for (int y : {6, 13, 20}) {
-        path.moveTo(5, y); path.lineTo(9, y); path.lineTo(12, y - 3); path.lineTo(16, y + 1); path.lineTo(21, y - 2);
-    }
-    return outlineIcon(path, color, 24);
 }
 
 void ChannelList::setActiveRadioChannel(const QString& channel) {
@@ -207,7 +173,7 @@ void ChannelList::updateRadioPttGeometry() {
     QRect target;
     for (int row = 0; row < m_model->rowCount(); ++row) {
         const auto index = m_model->index(row, 0);
-        if (!index.data(ChannelRadioActiveRole).toBool()) continue;
+        if (m_listView->isRowHidden(row) || !index.data(ChannelRadioActiveRole).toBool()) continue;
         QStyleOptionViewItem option; option.rect = m_listView->visualRect(index);
         const QRect image = ChannelDelegate::radioRect(option, index);
         if (!image.isEmpty()) target = QRect(image.left() - 3, option.rect.top(), 30, option.rect.height());
@@ -228,9 +194,7 @@ ChannelList::ChannelList(DbManager* db, QWidget *parent)
     if (auto* avatars = GroupAvatarManager::instance()) connect(avatars, &GroupAvatarManager::changed, this,
         [this, avatars](const QString& channel) {
             const QImage image = avatars->currentImage(channel); if (image.isNull()) return;
-            QPixmap pixmap(64, 64); pixmap.fill(Qt::transparent); QPainter painter(&pixmap);
-            painter.setRenderHint(QPainter::Antialiasing); QPainterPath path; path.addEllipse(QRectF(0, 0, 64, 64));
-            painter.setClipPath(path); painter.drawImage(QRect(0, 0, 64, 64), image); painter.end();
+            const auto pixmap = ChatStyle::avatarPhoto(image, 41, ChatStyle::AvatarShape::Group);
             for (int row = 0; row < m_model->rowCount(); row++) if (m_model->item(row)->data(ChannelChannelIdRole).toString() == channel)
                 m_model->item(row)->setData(QIcon(pixmap), ChannelIconRole);
         });
@@ -262,13 +226,20 @@ ChannelList::ChannelList(DbManager* db, QWidget *parent)
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
 
-    auto *header = new QLabel(QCoreApplication::translate("ChatGui", "Groups"), this);
+    auto *header = new QLabel(QStringLiteral("VibeChat"), this);
+    header->setAccessibleName(header->text());
     m_header = header;
     header->setObjectName("channelTitle"); header->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    header->setAlignment(Qt::AlignCenter); header->setMargin(8);
-    header->setStyleSheet("QLabel#channelTitle { font-weight: bold; background: palette(window); }"); header->installEventFilter(this);
+    header->setAlignment(Qt::AlignLeft | Qt::AlignVCenter); header->setMargin(10);
+    header->setMinimumHeight(72);
+    header->setStyleSheet("QLabel#channelTitle { font-size: 21px; font-weight: 600; }"); header->installEventFilter(this);
     auto* headerRow = new QHBoxLayout;
     headerRow->setContentsMargins(0, 0, 8, 0);
+    const QPixmap logo = QIcon(":/icons/app_icon.webp").pixmap(36, 36);
+    if (!logo.isNull()) {
+        auto* mark = new QLabel(this); mark->setPixmap(logo);
+        headerRow->setContentsMargins(19, 0, 14, 0); headerRow->setSpacing(2); headerRow->addWidget(mark);
+    }
     headerRow->addWidget(header, 1);
     m_clipboard = new ClipboardExchange(this); headerRow->addWidget(m_clipboard);
     m_clipboard->setNameResolver([this](const QString& group, const QByteArray& peer) {
@@ -281,15 +252,61 @@ ChannelList::ChannelList(DbManager* db, QWidget *parent)
             item->setData(type ? ClipboardExchange::contentIcon(type, QColor("#FFC107")) : QIcon(), ChannelClipboardIconRole);
         }
     });
+#if defined(__linux__) || defined(_WIN32)
+    m_audioWarning = new QToolButton(this);
+    m_audioWarning->setObjectName(QStringLiteral("mainAudioWarning"));
+    m_audioWarning->setAccessibleName(QCoreApplication::translate("ChatGui", "Retry opening audio devices"));
+    m_audioWarning->setAutoRaise(true);
+    m_audioWarning->setFocusPolicy(Qt::StrongFocus);
+    m_audioWarning->setCursor(Qt::PointingHandCursor);
+    QPainterPath warning;
+    warning.moveTo(12, 2); warning.lineTo(22, 21); warning.lineTo(2, 21); warning.closeSubpath();
+    warning.moveTo(12, 8); warning.lineTo(12, 14); warning.moveTo(12, 17); warning.lineTo(12, 17.25);
+    m_audioWarning->setIcon(outlineIcon(warning, QColor("#d89b00"), 18));
+    m_audioWarning->setIconSize(QSize(18, 18));
+    connect(m_audioWarning, &QToolButton::clicked, this, &ChannelList::audioRetryRequested);
+    m_audioWarning->setProperty("instantTooltip", true); m_audioWarning->installEventFilter(this);
+    m_audioWarning->hide(); headerRow->addWidget(m_audioWarning);
+#endif
     m_cpuLoad = new CpuLoadIndicator(this);
     m_cpuLoad->setProperty("instantTooltip", true); m_cpuLoad->installEventFilter(this);
-    headerRow->addWidget(m_cpuLoad);
+
     DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "CPU indicator initialized: tooltip=network-core-load average=1s tooltip_delay_ms=0");
     layout->addLayout(headerRow);
+    auto* filterRow = new QHBoxLayout; filterRow->setContentsMargins(17, 2, 17, 6);
+    m_filter = new QLineEdit(this); m_filter->setObjectName("channelFilter");
+    m_filter->setPlaceholderText(QCoreApplication::translate("ChatGui", "Quick filter"));
+    m_filter->setClearButtonEnabled(true); m_filter->setToolTip(QStringLiteral("Ctrl+K"));
+    m_filter->setStyleSheet("QLineEdit { padding: 7px; border-radius: 10px; background: palette(button); border: 1px solid transparent; }"
+                           "QLineEdit:focus { border-color: palette(link); }");
+    m_searchIcon = m_filter->addAction(ChatStyle::icon(ChatStyle::Search, palette().color(QPalette::PlaceholderText)), QLineEdit::LeadingPosition);
+    auto* hint = new QLabel(QStringLiteral("Ctrl K"), m_filter);
+    hint->setObjectName("filterShortcut"); hint->setAttribute(Qt::WA_TransparentForMouseEvents);
+    hint->setStyleSheet("color: palette(placeholder-text); font-size: 11px;");
+    hint->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    auto* hintRow = new QHBoxLayout(m_filter); hintRow->setContentsMargins(0, 0, 12, 0); hintRow->addWidget(hint);
+    filterRow->addWidget(m_filter); layout->addLayout(filterRow);
+    connect(m_filter, &QLineEdit::textChanged, this, [this] { updateFilterHint(); });
+    auto* shortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_K), this);
+    connect(shortcut, &QShortcut::activated, this, [this] { m_filter->setFocus(); m_filter->selectAll(); });
+    m_filter->installEventFilter(this);
+    connect(m_filter, &QLineEdit::textChanged, this, &ChannelList::filterChannels);
+    connect(m_filter, &QLineEdit::returnPressed, this, [this] {
+        for (int i = 0; i < m_model->rowCount(); ++i) {
+            if (m_listView->isRowHidden(i) || m_model->item(i)->data(ChannelIsSectionRole).toBool()) continue;
+            const auto idx = m_model->index(i, 0); m_listView->setCurrentIndex(idx); m_listView->setFocus(); return;
+        }
+    });
+    m_groups = new QLabel(QCoreApplication::translate("ChatGui", "Groups and boards").toUpper(), this);
+    m_groups->setStyleSheet("font-weight: 600; font-size: 11px; color: palette(placeholder-text); padding: 6px 21px; letter-spacing: 0.6px;");
+    m_groups->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_empty = new QLabel(QCoreApplication::translate("ChatGui", "No matches"), this);
+    m_empty->setAlignment(Qt::AlignCenter); m_empty->setMargin(12); m_empty->hide();
+    layout->addWidget(m_groups); layout->addWidget(m_empty);
 
     m_listView->setModel(m_model);
     m_listView->setObjectName(QStringLiteral("channelItems"));
-    m_listView->setStyleSheet("QListView#channelItems { border: none; border-top: 1px solid palette(mid);"
+    m_listView->setStyleSheet("QListView#channelItems { border: none; background: palette(window);"
                              " border-bottom: 1px solid palette(mid); }");
     auto* delegate = new ChannelDelegate(this); m_listView->setItemDelegate(delegate);
     m_radioPtt = new QPushButton(m_listView->viewport());
@@ -319,27 +336,61 @@ ChannelList::ChannelList(DbManager* db, QWidget *parent)
     footer->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     auto *fl = new QHBoxLayout(footer);
     fl->setSizeConstraint(QLayout::SetNoConstraint);
-    fl->setContentsMargins(6, 4, 6, 4);
-    fl->setSpacing(6);
+    fl->setContentsMargins(20, 6, 14, 6);
+    fl->setSpacing(0);
+    footer->setStyleSheet("QWidget#channelFooter { border-bottom: 1px solid palette(mid); }");
 
     const QString actionStyle = QStringLiteral(
         "QPushButton { border: none; border-radius: 8px; background: transparent; }"
         "QPushButton:hover { background: palette(light); }");
     auto *gearBtn = new QPushButton(footer);
     gearBtn->setObjectName(QStringLiteral("settingsButton"));
-    gearBtn->setIcon(settingsIcon(palette().color(QPalette::ButtonText))); gearBtn->setIconSize(QSize(24, 24));
+    gearBtn->setIcon(ChatStyle::icon(ChatStyle::Settings, palette().color(QPalette::PlaceholderText), 21)); gearBtn->setIconSize(QSize(21, 21));
     gearBtn->setFixedSize(34, 34); gearBtn->setCursor(Qt::PointingHandCursor); gearBtn->setProperty("instantTooltip", true);
     gearBtn->setToolTip(QCoreApplication::translate("ChatGui", "Settings"));
     gearBtn->setAccessibleName(gearBtn->toolTip());
     gearBtn->setStyleSheet(actionStyle);
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "settings button initialized icon=gear teeth=8 icon_px=24 button=34x34 tooltip_delay_ms=0");
-    fl->addWidget(gearBtn);
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "settings button initialized icon=gear icon_px=21 button=34x34 tooltip_delay_ms=0");
+    fl->addWidget(m_cpuLoad); fl->addStretch();
 
     connect(gearBtn, &QPushButton::clicked, this, [this] { emit settingsRequested(); });
 
+#ifdef CHATGUI_POSE
+    auto* pose = new QPushButton(footer);
+    pose->setObjectName("motionEstimationButton");
+    pose->setToolTip(QStringLiteral("Motion Estimation"));
+    pose->setAccessibleName(pose->toolTip());
+    pose->setProperty("instantTooltip", true);
+    pose->setCursor(Qt::PointingHandCursor);
+    pose->setStyleSheet(actionStyle);
+    pose->setFixedSize(34, 34);
+    QPixmap figure(44, 44);
+    figure.fill(Qt::transparent);
+    QPainter painter(&figure);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(palette().color(QPalette::PlaceholderText), 3, Qt::SolidLine, Qt::RoundCap));
+    painter.drawEllipse(QPoint(23, 7), 4, 4);
+    painter.drawPolyline(QPolygon{QPoint(5, 23), QPoint(14, 14), QPoint(28, 17), QPoint(38, 9)});
+    painter.drawLine(21, 16, 20, 26);
+    painter.drawPolyline(QPolygon{QPoint(7, 37), QPoint(20, 26), QPoint(29, 29), QPoint(34, 40)});
+    painter.end();
+    pose->setIcon(QIcon(figure)); pose->setIconSize(QSize(22,22));
+    fl->addWidget(pose);
+    connect(pose, &QPushButton::clicked, this, &ChannelList::motionRequested);
+#endif
+    auto* music = new QPushButton(footer);
+    music->setObjectName(QStringLiteral("musicAnalyzerButton"));
+    music->setIcon(ChatStyle::icon(ChatStyle::Music, palette().color(QPalette::PlaceholderText), 18));
+    music->setIconSize(QSize(18, 18)); music->setFixedSize(34, 34);
+    music->setToolTip(QCoreApplication::translate("ChatGui", "Music analyzer"));
+    music->setAccessibleName(music->toolTip()); music->setProperty("instantTooltip", true);
+    music->setStyleSheet(actionStyle); music->setCursor(Qt::PointingHandCursor);
+    fl->addWidget(music);
+    connect(music, &QPushButton::clicked, this, &ChannelList::musicAnalyzerRequested);
+
     auto *monitorBtn = new QPushButton(footer);
     monitorBtn->setObjectName(QStringLiteral("connectionMonitorButton"));
-    monitorBtn->setIcon(connectionMonitorIcon(palette().color(QPalette::ButtonText))); monitorBtn->setIconSize(QSize(24, 24));
+    monitorBtn->setIcon(ChatStyle::icon(ChatStyle::Pulse, palette().color(QPalette::PlaceholderText), 18)); monitorBtn->setIconSize(QSize(18, 18));
     monitorBtn->setFixedSize(34, 34); monitorBtn->setCursor(Qt::PointingHandCursor); monitorBtn->setProperty("instantTooltip", true);
     monitorBtn->setToolTip(QCoreApplication::translate("ChatGui", "Connection Monitor"));
     monitorBtn->setAccessibleName(monitorBtn->toolTip());
@@ -349,34 +400,34 @@ ChannelList::ChannelList(DbManager* db, QWidget *parent)
 
     auto* trafficBtn = new QPushButton(footer);
     trafficBtn->setObjectName(QStringLiteral("networkTrafficButton"));
-    trafficBtn->setIcon(networkTrafficIcon(palette().color(QPalette::ButtonText))); trafficBtn->setIconSize(QSize(24, 24));
+    trafficBtn->setIcon(ChatStyle::icon(ChatStyle::Chart, palette().color(QPalette::PlaceholderText), 18)); trafficBtn->setIconSize(QSize(18, 18));
     trafficBtn->setFixedSize(34, 34); trafficBtn->setCursor(Qt::PointingHandCursor); trafficBtn->setProperty("instantTooltip", true);
     trafficBtn->setToolTip(QCoreApplication::translate("ChatGui", "Network Traffic"));
     trafficBtn->setAccessibleName(trafficBtn->toolTip()); trafficBtn->setStyleSheet(actionStyle); fl->addWidget(trafficBtn);
     connect(trafficBtn, &QPushButton::clicked, this, &ChannelList::networkTrafficRequested);
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "network traffic button initialized icon=three-graphs icon_px=24 button=34x34");
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "network traffic button initialized icon=chart icon_px=18 button=34x34");
 
-    fl->addStretch();
-
-    auto* versionLabel = new QLabel(QStringLiteral("v%1").arg(QCoreApplication::applicationVersion()), footer);
+    const QString version = QCoreApplication::applicationVersion();
+    auto* versionLabel = new QLabel(version.isEmpty() ? QString() : QStringLiteral("v%1").arg(version), footer);
     versionLabel->setObjectName("channelVersion");
     versionLabel->setStyleSheet("font-size: 10px; color: palette(placeholder-text);");
-    fl->addWidget(versionLabel);
+    fl->insertWidget(1, versionLabel);
 
-    auto *createBtn = new QPushButton(footer);
+    auto *createBtn = new QPushButton(this);
     createBtn->setObjectName(QStringLiteral("createGroupButton"));
-    createBtn->setIcon(channelActionIcon(true, palette().color(QPalette::ButtonText))); createBtn->setIconSize(QSize(28, 28));
-    createBtn->setFixedSize(40, 38); createBtn->setCursor(Qt::PointingHandCursor); createBtn->setProperty("instantTooltip", true);
+    createBtn->setIcon(ChatStyle::icon(ChatStyle::Plus, palette().link().color(), 23)); createBtn->setIconSize(QSize(23, 23));
+    createBtn->setFixedSize(34, 34); createBtn->setCursor(Qt::PointingHandCursor); createBtn->setProperty("instantTooltip", true);
     createBtn->setToolTip(QCoreApplication::translate("ChatGui", "Create group"));
     createBtn->setAccessibleName(createBtn->toolTip());
     createBtn->setStyleSheet(actionStyle);
     connect(createBtn, &QPushButton::clicked, this, [this] { emit createGroupRequested(); });
-    fl->addWidget(createBtn);
+    createBtn->installEventFilter(this); gearBtn->installEventFilter(this);
+    headerRow->addWidget(createBtn);
 
     auto *plusBtn = new QPushButton(footer);
     plusBtn->setObjectName(QStringLiteral("joinGroupButton"));
-    plusBtn->setIcon(channelActionIcon(false, palette().color(QPalette::ButtonText))); plusBtn->setIconSize(QSize(28, 28));
-    plusBtn->setFixedSize(40, 38); plusBtn->setCursor(Qt::PointingHandCursor); plusBtn->setProperty("instantTooltip", true);
+    plusBtn->setIcon(ChatStyle::icon(ChatStyle::Login, palette().color(QPalette::PlaceholderText), 18)); plusBtn->setIconSize(QSize(18, 18));
+    plusBtn->setFixedSize(34, 34); plusBtn->setCursor(Qt::PointingHandCursor); plusBtn->setProperty("instantTooltip", true);
     plusBtn->setToolTip(QCoreApplication::translate("ChatGui", "Join"));
     plusBtn->setAccessibleName(plusBtn->toolTip());
     plusBtn->setStyleSheet(actionStyle);
@@ -384,22 +435,42 @@ ChannelList::ChannelList(DbManager* db, QWidget *parent)
     fl->addWidget(plusBtn);
     auto* linkBtn = new QPushButton(footer);
     linkBtn->setObjectName(QStringLiteral("openLinkButton"));
-    linkBtn->setIcon(openLinkIcon(palette().color(QPalette::ButtonText))); linkBtn->setIconSize(QSize(28, 28));
-    linkBtn->setFixedSize(40, 38); linkBtn->setCursor(Qt::PointingHandCursor); linkBtn->setProperty("instantTooltip", true);
+    linkBtn->setIcon(ChatStyle::icon(ChatStyle::Link, palette().color(QPalette::PlaceholderText), 18)); linkBtn->setIconSize(QSize(18, 18));
+    linkBtn->setFixedSize(34, 34); linkBtn->setCursor(Qt::PointingHandCursor); linkBtn->setProperty("instantTooltip", true);
     linkBtn->setToolTip(QCoreApplication::translate("ChatGui", "Open link…"));
     linkBtn->setAccessibleName(linkBtn->toolTip()); linkBtn->setStyleSheet(actionStyle);
     connect(linkBtn, &QPushButton::clicked, this, &ChannelList::openLinkRequested);
     fl->addWidget(linkBtn);
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "open link button initialized location=channel-footer icon=chain icon_px=28 button=40x38");
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "open link button initialized location=channel-footer icon=link icon_px=18 button=34x34");
     DEBUG_DEBUG(DEBUG_CATEGORY_CHAT,
-        "channel actions initialized icons=group-plus/enter icon_px=28 button=40x38 background=transparent tooltip_delay_ms=0");
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "connection monitor button initialized icon=diagnostics icon_px=24 button=34x34 tooltip_delay_ms=0");
+        "channel actions initialized icons=circle-plus/login icon_px=23/18 button=34x34 background=transparent tooltip_delay_ms=0");
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "connection monitor button initialized icon=activity icon_px=18 button=34x34 tooltip_delay_ms=0");
 
-    m_footerOptional = {versionLabel, trafficBtn, monitorBtn};
+    m_footerOptional = {versionLabel, trafficBtn, monitorBtn, music};
     const auto margins = fl->contentsMargins();
-    footer->setMinimumWidth(margins.left() + margins.right() + gearBtn->width() + createBtn->width() +
-                            plusBtn->width() + linkBtn->width() + 3 * fl->spacing());
+    footer->setMinimumWidth(margins.left() + margins.right() + m_cpuLoad->width() +
+                            plusBtn->width() + linkBtn->width() + 2 * fl->spacing());
     layout->addWidget(footer);
+    auto* account = new QHBoxLayout; account->setContentsMargins(15, 10, 14, 10);
+    auto* profile = new QPushButton(this); profile->setObjectName("profileButton");
+    profile->setCursor(Qt::PointingHandCursor); profile->setStyleSheet(actionStyle);
+    profile->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    profile->setAccessibleName(QCoreApplication::translate("ChatGui", "Profile"));
+    auto* identity = new QHBoxLayout(profile); identity->setContentsMargins(5, 6, 5, 6); identity->setSpacing(12);
+    m_profileImage = new ProfileImage(profile); m_profileImage->setFixedSize(38, 38); m_profileImage->setAlignment(Qt::AlignCenter);
+    m_profileImage->setStyleSheet("background: palette(midlight); color: palette(link); font-size: 17px; border-radius: 19px;");
+    m_profileImage->setTextFormat(Qt::PlainText); identity->addWidget(m_profileImage);
+    auto* text = new QVBoxLayout; text->setSpacing(2);
+    m_profileName = new QLabel(profile); m_profileName->setTextFormat(Qt::PlainText);
+    m_profileName->setStyleSheet("font-weight: 600; font-size: 14px;");
+    m_presence = new QLabel(profile);
+    for (auto* label : {m_profileName, m_presence}) {
+        label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred); text->addWidget(label);
+    }
+    identity->addLayout(text, 1); profile->setMinimumHeight(50);
+    connect(profile, &QPushButton::clicked, this, &ChannelList::profileRequested);
+    account->addWidget(profile, 1); account->addWidget(gearBtn);
+    layout->addLayout(account); setProfile({}, {}, false);
     auto targets = footer->findChildren<QWidget*>(); targets.append(footer);
     for (auto* target : targets) { target->setAcceptDrops(true); target->installEventFilter(this); }
     m_dropHint = new QLabel(footer); m_dropHint->setObjectName("ownFilesDropHint");
@@ -425,32 +496,73 @@ ChannelList::ChannelList(DbManager* db, QWidget *parent)
         const QString conv = channel.mid(3), name = index.data(ChannelNameRole).toString();
         const quint64 generation = index.data(ChannelDmGenerationRole).toULongLong();
         QPointer<ChannelList> guard(this);
-        QMenu menu;
-        connect(this, &QObject::destroyed, &menu, &QMenu::close);
-        if (m_db) connect(m_db, &QObject::destroyed, &menu, &QMenu::close);
-        auto* action = menu.addAction(QCoreApplication::translate("ChatGui", dm ? "Delete conversation" : "Group files"));
-        auto* blockchain = dm ? nullptr : menu.addAction(QCoreApplication::translate("BlockchainWindow", "Group blockchain"));
-        if (blockchain) blockchain->setObjectName(QStringLiteral("groupBlockchainAction"));
-        QAction* leave = dm ? nullptr : menu.addAction(QCoreApplication::translate("ChatGui", "Leave group"));
+        QMenu conversation;
+        std::unique_ptr<GroupMenu> group;
+        if (!dm) group = std::make_unique<GroupMenu>(name, index.data(ChannelIconRole).value<QIcon>());
+        QMenu* menu = dm ? &conversation : group.get();
+        connect(this, &QObject::destroyed, menu, &QMenu::close);
+        if (m_db) connect(m_db, &QObject::destroyed, menu, &QMenu::close);
         if (dm) {
+            auto* action = menu->addAction(ChatStyle::icon(ChatStyle::Trash, palette().brightText().color()),
+                QCoreApplication::translate("ChatGui", "Delete conversation"));
             action->setObjectName(QStringLiteral("deleteDmAction"));
             action->setEnabled(generation && m_dmDeleting.value(conv) != generation);
         }
-        auto* selected = menu.exec(m_listView->viewport()->mapToGlobal(point));
-        if (!guard || !selected || (selected != action && selected != leave && selected != blockchain)) return;
+        auto* selected = menu->exec(m_listView->viewport()->mapToGlobal(point));
+        if (!guard || !selected) return;
         for (int row = 0; row < m_model->rowCount(); row++) {
             auto* item = m_model->item(row);
             if (item->data(ChannelChannelIdRole).toString() != channel) continue;
             if (dm && (item->data(ChannelDmGenerationRole).toULongLong() != generation || m_dmDeleting.value(conv) == generation)) break;
             if (dm) emit dmDeleteRequested(conv, generation, name);
-            else if (selected == blockchain) emit groupBlockchainRequested(channel);
-            else if (selected == leave) emit leaveGroupRequested(channel);
-            else emit filesRequested(channel);
+            else if (selected == group->settings) emit channelSettingsRequested(channel);
+            else if (selected == group->share) emit shareInviteRequested(channel);
+            else if (selected == group->blockchain) emit groupBlockchainRequested(channel);
+            else if (selected == group->leave) emit leaveGroupRequested(channel);
+            else if (selected == group->files) emit filesRequested(channel);
             return;
         }
         DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "ChannelList: stale menu action skipped channel=%s generation=%llu",
                     qPrintable(channel), (unsigned long long)generation);
     });
+}
+
+void ChannelList::setProfile(const QString& name, const QImage& image, bool online) {
+    const QString title = name.isEmpty() ? QCoreApplication::translate("ChatGui", "My profile") : name;
+    m_profileName->setText(title); m_profileName->setToolTip(title);
+    m_presence->setText(QCoreApplication::translate("ChatGui", online ? "online" : "offline"));
+    m_presence->setProperty("online", online);
+    m_presence->setStyleSheet(online ? QStringLiteral("font-size: 12px; color: %1;").arg(ChatStyle::live(palette()).name()) :
+                              QStringLiteral("font-size: 12px; color: palette(placeholder-text);"));
+    m_profileImage->setProperty("online", online); m_profileImage->update();
+    if (image.isNull()) m_profileImage->setText(title.left(1).toUpper());
+    else m_profileImage->setPixmap(ChatStyle::avatarPhoto(image, 38, ChatStyle::AvatarShape::Person));
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "Navigation profile: online=%d avatar=%d named=%d", online, !image.isNull(), !name.isEmpty());
+}
+
+QIcon ChannelList::channelIcon(const QString& channel) const {
+    for (int row = 0; row < m_model->rowCount(); ++row) {
+        const auto* item = m_model->item(row);
+        if (item->data(ChannelChannelIdRole).toString() == channel) return item->data(ChannelIconRole).value<QIcon>();
+    }
+    return {};
+}
+
+void ChannelList::filterChannels() {
+    const QString text = m_filter->text().trimmed();
+    int section = -1, groups = 0, conversations = 0;
+    for (int row = 0; row < m_model->rowCount(); ++row) {
+        const auto* item = m_model->item(row);
+        if (item->data(ChannelIsSectionRole).toBool()) { section = row; continue; }
+        const bool match = item->data(ChannelNameRole).toString().contains(text, Qt::CaseInsensitive);
+        if (match) ++(section < 0 ? groups : conversations);
+        if (m_listView->isRowHidden(row) == match) m_listView->setRowHidden(row, !match);
+    }
+    if (section >= 0) m_listView->setRowHidden(section, !conversations);
+    m_groups->setVisible(groups || (text.isEmpty() && !conversations));
+    m_empty->setVisible(!text.isEmpty() && !groups && !conversations);
+    updateRadioPttGeometry();
+    DEBUG_TRACE(DEBUG_CATEGORY_CHAT, "Quick filter: chars=%d groups=%d direct=%d", int(text.size()), groups, conversations);
 }
 
 void ChannelList::updateFooterVisibility() {
@@ -473,7 +585,16 @@ void ChannelList::updateFooterVisibility() {
     }
 }
 
+void ChannelList::updateFilterHint() {
+    const int needed = m_filter->fontMetrics().horizontalAdvance(m_filter->placeholderText()) + 106;
+    m_filter->findChild<QLabel*>("filterShortcut")->setVisible(m_filter->text().isEmpty() && m_filter->width() >= needed);
+}
+
 bool ChannelList::eventFilter(QObject* target, QEvent* event) {
+    if (target == m_filter && event->type() == QEvent::Resize) updateFilterHint();
+    if (target == m_filter && event->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape) {
+        m_filter->clear(); m_listView->setFocus(); return true;
+    }
     if (target == m_radioPtt) {
         if (event->type() == QEvent::MouseButtonDblClick && m_radioPtt->isEnabled() &&
             static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
@@ -488,7 +609,7 @@ bool ChannelList::eventFilter(QObject* target, QEvent* event) {
         return QWidget::eventFilter(target, event);
     }
     if (target == m_header && (event->type() == QEvent::Resize || event->type() == QEvent::FontChange)) {
-        const QString title = QCoreApplication::translate("ChatGui", "Groups");
+        const auto title = m_header->accessibleName();
         m_header->setText(m_header->fontMetrics().horizontalAdvance(title) <= m_header->width() - 2 * m_header->margin() ? title : QString());
     }
     if (target == m_footer && (event->type() == QEvent::Resize || event->type() == QEvent::LayoutRequest)) updateFooterVisibility();
@@ -580,6 +701,16 @@ void ChannelList::onDmCallRoute(const uint8_t* data, int len) {
 
 void ChannelList::setCpuLoad(int percent) { m_cpuLoad->setValue(percent); }
 
+#if defined(__linux__) || defined(_WIN32)
+void ChannelList::setAudioWarning(const QString& warning) {
+    const auto action = QCoreApplication::translate("ChatGui", "Click to retry opening the selected audio devices.");
+    m_audioWarning->setToolTip(warning.isEmpty() ? QString() :
+        QStringLiteral("<qt>%1<br><br>%2</qt>").arg(warning.toHtmlEscaped().replace('\n', "<br>"), action.toHtmlEscaped()));
+    m_audioWarning->setAccessibleDescription(warning);
+    m_audioWarning->setVisible(!warning.isEmpty());
+}
+#endif
+
 void ChannelList::loadChannels() {
     if (!m_db || !m_db->isOpen()) {
         m_loadGeneration++; m_loadPending = m_reloadPending = false; m_selectAfterLoad.clear();
@@ -668,12 +799,7 @@ void ChannelList::applyNavigation(const NavigationSnapshot& snapshot, bool settl
             if (auto* avatars = GroupAvatarManager::instance()) {
                 const QByteArray bytes = snapshot.avatars.value(ch.channelId);
                 const QImage image = avatars->image(ch.channelId, ch.avatarVersion, ch.avatarHash, &bytes);
-                if (!image.isNull()) {
-                    QPixmap pixmap(64, 64); pixmap.fill(Qt::transparent); QPainter painter(&pixmap);
-                    painter.setRenderHint(QPainter::Antialiasing); QPainterPath clip; clip.addEllipse(QRectF(0, 0, 64, 64));
-                    painter.setClipPath(clip); painter.drawImage(QRect(0, 0, 64, 64), image); painter.end();
-                    item->setData(QIcon(pixmap), ChannelIconRole);
-                }
+                if (!image.isNull()) item->setData(QIcon(ChatStyle::avatarPhoto(image, 41, ChatStyle::AvatarShape::Group)), ChannelIconRole);
             }
             m_model->appendRow(item);
             DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "ChannelList::loadChannels row=%d cid='%s' name='%s' unread=%d lastMsgAt=%lld",
@@ -705,7 +831,7 @@ void ChannelList::applyNavigation(const NavigationSnapshot& snapshot, bool settl
                 item->setData(QString(), ChannelLastMessageRole);
                 item->setData(0, ChannelUnreadCountRole);
                 item->setData(dm.lastTs, ChannelLastMsgAtRole);
-                item->setData(makeChannelIcon(dmColor, letter), ChannelIconRole);
+                item->setData(makeChannelIcon(dmColor, letter, true), ChannelIconRole);
                 m_model->appendRow(item);
                 DEBUG_DEBUG(DEBUG_CATEGORY_DM, "ChannelList::loadChannels dm row=%d conv='%s' peer='%s'",
                            m_model->rowCount()-1, qPrintable(dm.convId), qPrintable(name));
@@ -736,6 +862,7 @@ void ChannelList::applyNavigation(const NavigationSnapshot& snapshot, bool settl
             break;
         }
     }
+    filterChannels();
     const QString chosen = m_listView->currentIndex().data(ChannelChannelIdRole).toString();
     selectionSignals.unblock();
     if (!chosen.isEmpty()) emit channelSelected(chosen);
@@ -818,13 +945,17 @@ int ChannelList::getChannelUnreadCount(const QString& channelId) const {
 void ChannelList::changeEvent(QEvent* event) {
     QWidget::changeEvent(event);
     if (event->type() != QEvent::PaletteChange) return;
-    const QColor color = palette().color(QPalette::ButtonText);
-    const struct { const char* name; QIcon icon; } icons[] = {
-        {"settingsButton", settingsIcon(color)}, {"connectionMonitorButton", connectionMonitorIcon(color)},
-        {"networkTrafficButton", networkTrafficIcon(color)}, {"createGroupButton", channelActionIcon(true, color)},
-        {"joinGroupButton", channelActionIcon(false, color)}, {"openLinkButton", openLinkIcon(color)}
+    const QColor color = palette().color(QPalette::PlaceholderText);
+    if (m_presence && m_presence->property("online").toBool())
+        m_presence->setStyleSheet(QStringLiteral("font-size: 12px; color: %1;").arg(ChatStyle::live(palette()).name()));
+    if (m_searchIcon) m_searchIcon->setIcon(ChatStyle::icon(ChatStyle::Search, palette().color(QPalette::PlaceholderText)));
+    const struct { const char* name; ChatStyle::Icon icon; } icons[] = {
+        {"settingsButton", ChatStyle::Settings}, {"connectionMonitorButton", ChatStyle::Pulse}, {"musicAnalyzerButton", ChatStyle::Music},
+        {"networkTrafficButton", ChatStyle::Chart}, {"createGroupButton", ChatStyle::Plus},
+        {"joinGroupButton", ChatStyle::Login}, {"openLinkButton", ChatStyle::Link}
     };
     for (const auto& entry : icons)
-        if (auto* button = findChild<QPushButton*>(QLatin1String(entry.name))) button->setIcon(entry.icon);
+        if (auto* button = findChild<QPushButton*>(QLatin1String(entry.name)))
+            button->setIcon(ChatStyle::icon(entry.icon, entry.icon == ChatStyle::Plus ? palette().link().color() : color, button->iconSize().width()));
     DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "Channel actions: palette changed, icon color=%s", qPrintable(color.name()));
 }

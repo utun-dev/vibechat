@@ -17,6 +17,11 @@ extern "C" {
 #endif
 int voice_file_encode(const int16_t* pcm, size_t count, int rate, int channels, int preset,
                        const char* path, struct attachment_info* info);
+
+/* Как voice_file_encode, дополнительно сообщает долю закодированных отсчётов в progress либо NULL. */
+struct ma_progress;
+int voice_file_encode_progress(const int16_t* pcm, size_t count, int rate, int channels, int preset,
+                               const char* path, struct attachment_info* info, struct ma_progress* progress);
 #ifdef __cplusplus
 }
 #endif

@@ -183,7 +183,10 @@ int cl_refresh_fault(sqlite3* db, const char* channel, const uint8_t author[32],
         if (!code) code = chat_log_apply_admin(db, channel, NULL);
     }
     if (!code) code = cl_reindex_author(db, channel, author);
-    if (!code && changes) *changes = CL_CHANGE_PROOF | (before != fault ? CL_CHANGE_HISTORY : 0);
+    if (code) return code;
+    int review = fault ? chat_recovery_conflict(db, channel, author, fault) : 0;
+    if (review < 0) return review;
+    if (changes) *changes = CL_CHANGE_PROOF | (before != fault ? CL_CHANGE_HISTORY : 0) | (review ? CL_CHANGE_REVIEW : 0);
     return code;
 }
 
@@ -223,8 +226,12 @@ int cl_accept(sqlite3* db, const char* channel, const uint8_t* wire, size_t size
     int error = SQLITE_OK;
     int known = topo_node_sqlite_member_local_id(db, channel, member, 0, &local_id, &error);
     if (known == TOPO_SQLITE_LOOKUP_ERROR) return cl_error(db, "block author lookup", error);
-    if (known || member_log_decode_group(db, channel, wire, size, member, &b))
-        return cl_error(db, "block signature/namespace", SQLITE_AUTH);
+    if (known || member_log_decode_group(db, channel, wire, size, member, &b)) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "chat journal block rejected ch=%s author=%s reason=%s rc=%d",
+            channel, sc_public_key_hex(member, (char[65]){0}),
+            known ? "no unique verified member" : "member log decode or group mismatch", SQLITE_AUTH);
+        return -SQLITE_AUTH;
+    }
     struct member_log_head head;
     if (member_log_head(db, b.channel, b.member, &head)) return -SQLITE_ERROR;
     uint64_t prior_fault = 0;

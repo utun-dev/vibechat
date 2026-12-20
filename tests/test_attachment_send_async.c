@@ -12,6 +12,8 @@ static struct UTUN_INSTANCE* instance;
 static sqlite3* reader;
 static pthread_t owner;
 static char conv[64], directory[1024], handed[4][1024];
+static int progress_events;
+static uint8_t active_job[16];
 static int forbid_sql, fail_commit, fail_snapshot, fail_release_snapshot, handoffs, starts, failures, notices, source_number;
 static __thread int holds_transaction;
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
@@ -66,8 +68,14 @@ void __wrap_dm_send_file_trampoline(void* data) {
 }
 static void event(struct UTUN_INSTANCE* inst, int type, const uint8_t* data, int bytes) {
     (void)inst; if (type == CHAT_EVT_ATTACHMENT_PREPARATION) {
-        assert(pthread_equal(owner, pthread_self()) && bytes >= 18); notices++;
-        if (!data[bytes - 1]) starts++; else if (data[bytes - 1] == 2) failures++;
+        assert(pthread_equal(owner, pthread_self()) && bytes == CHAT_PREPARATION_OVERHEAD + data[0]); notices++;
+        if (!data[bytes - 1]) { starts++; memcpy(active_job, data + data[0] + 1, 16); }
+        else if (data[bytes - 1] == 2) failures++;
+        else if (data[bytes - 1] == 3) {
+            assert(!memcmp(active_job, data + data[0] + 1, 16));
+            assert(data[bytes - 3] == MA_COPY && data[bytes - 2] == 99);
+            progress_events++;
+        }
     } else if (type == CHAT_EVT_MSG_SUBMITTED) { assert(pthread_equal(owner, pthread_self())); notices++; }
 }
 static void ready(void* data, const struct db_async_result* result) { assert(!result->status); *(int*)data = 1; }
@@ -126,7 +134,14 @@ int main(void) {
     fail_commit = fail_release_snapshot = 1; attachment_send_trampoline(request(source)); wait_done(NULL);
     assert(!fail_commit && !fail_release_snapshot && !fail_snapshot && handoffs == 1 && starts == 1 && !failures && !busy() && ma_file_size(source) < 0);
     pthread_mutex_lock(&gate); pause_io = 1; entered = released = 0; pthread_mutex_unlock(&gate);
+    progress_events = 0;
     attachment_send_trampoline(request(source)); wait_entered(); assert(busy() == 2);
+    /* Файл уже скопирован, но worker ещё не вернул результат. Таймер не повторяет один снимок. */
+    uint64_t deadline = get_time_us() + 2000000;
+    while (!progress_events && get_time_us() < deadline) uasync_poll(ua, 10);
+    deadline = get_time_us() + 150000;
+    while (get_time_us() < deadline) uasync_poll(ua, 10);
+    assert(progress_events == 1);
     snprintf(config, sizeof(config), "INSERT INTO dm_history(conv_id,generation,hidden) VALUES('%s',2,1)"
         " ON CONFLICT(conv_id) DO UPDATE SET generation=2,hidden=1", conv); write_sql(config);
     release_gate(); wait_done(NULL); pause_io = 0;

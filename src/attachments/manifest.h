@@ -13,6 +13,7 @@ extern "C" {
 #define ATTACHMENT_MANIFEST_BODY_MAX 16384
 /* NUL-строка до BODY_MAX; 0=разобрано,-1=неверный формат,-2=OOM. output обнулён при отказе. */
 int attachment_manifest_parse(const char* body, struct media_index_result* output);
+
 /* description — непустые исходные байты имени/голосовых метаданных; result заимствован.
  * duration добавляется только при размерах w/h; 0 означает отсутствие длительности. NULL=ошибка с логом. */
 char* attachment_manifest_format(const void* description, size_t length, const struct media_index_result* result,

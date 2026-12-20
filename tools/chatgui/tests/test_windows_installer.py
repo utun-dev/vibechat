@@ -52,7 +52,7 @@ def package():
     result = run()
     assert 'verified installer runtime:' not in result.stdout, 'Per-DLL verification spam returned'
     assert result.stdout.count('INFO: installer runtime staged:') == 1
-    assert copy_log.read_text().splitlines() == ['runtime batch'], 'Expected one runtime copy process'
+    assert copy_log.read_text().splitlines() == ['runtime batch', 'motion data batch'], 'Expected one copy per file group'
     assert pacman_log.read_text().splitlines() == ['-Qqo', '-Qql'], 'Expected two batched package queries'
     artifact = build / 'installer/VibeChat-1.2.3-win64-setup.exe'
     return json.loads(artifact.read_text())
@@ -127,7 +127,9 @@ done
     write(commands / 'cp', '''#!/bin/bash
 set -eu
 /bin/cp "$@"
-if [[ "$1" = --parents ]]; then
+if [[ "$1" = --parents && "$3" = motion-data/* ]]; then
+    printf 'motion data batch\\n' >> "$RUNTIME_COPY_CALLS"
+elif [[ "$1" = --parents ]]; then
     printf 'runtime batch\\n' >> "$RUNTIME_COPY_CALLS"
     if [[ -n ${MUTATE_COPY_SOURCE:-} ]]; then printf '\\nchanged during copy\\n' >> "$MUTATE_COPY_SOURCE"; fi
 fi
@@ -149,12 +151,22 @@ files = sorted(str(p.relative_to(package)) for p in package.rglob('*') if p.is_f
     environment.update(ISCC=str(compiler), PATH=str(commands) + os.pathsep + os.environ['PATH'])
     write(build / 'chatgui_version.txt', '1.2.3\n')
     write(build / 'chatgui_qt_package.txt', 'Qt6\n')
-    write(build / 'vibechat.exe', 'DLL Name: Qt6Widgets.dll\nDLL Name: Qt6Network.dll\nDLL Name: librlottie.dll\nDLL Name: libKF6SyntaxHighlighting.dll\n')
+    write(build / 'vibechat.exe', 'DLL Name: Qt6Widgets.dll\nDLL Name: Qt6Network.dll\nDLL Name: librlottie.dll\n'
+          'DLL Name: libKF6SyntaxHighlighting.dll\nDLL Name: onnxruntime.dll\n')
+    write(build / 'vibechat-motion.exe', 'DLL Name: KERNEL32.dll\n')
+    motion = {f'motion-data/LICENSE-{name}.txt' for name in ('glslang', 'ncnn', 'rife')}
+    motion.update(f'motion-data/rife-{scale}/flownet.{ext}' for scale in (1, 2, 4) for ext in ('bin', 'param'))
+    for name in motion:
+        write(build / name, 'motion fixture\n')
     libraries = {
         'Qt6Widgets.dll': ['Qt6Core.dll', 'Qt6Gui.dll'],
         'Qt6Core.dll': ['KERNEL32.dll', 'api-ms-win-core-test.dll'],
         'Qt6Gui.dll': ['helper.dll'], 'Qt6Network.dll': ['Qt6Core.dll'],
         'helper.dll': ['Qt6Core.dll'], 'librlottie.dll': ['KERNEL32.dll'], 'wintun.dll': ['KERNEL32.dll'],
+        'libLC3plus.dll': ['KERNEL32.dll'],
+        'onnxruntime.dll': ['onnxruntime-helper.dll'],
+        'onnxruntime_providers_shared.dll': ['KERNEL32.dll'],
+        'onnxruntime-helper.dll': ['KERNEL32.dll'],
         'libKF6SyntaxHighlighting.dll': ['Qt6Gui.dll', 'Qt6Network.dll'],
         'platforms/qwindows.dll': ['platform-helper.dll'],
         'imageformats/qjpeg.dll': ['jpeg-helper.dll'], 'imageformats/qwebp.dll': ['webp-helper.dll'],
@@ -167,7 +179,7 @@ files = sorted(str(p.relative_to(package)) for p in package.rglob('*') if p.is_f
             runtime = prefix / 'share/qt6/plugins' / name
         else:
             runtime = prefix / 'bin' / name
-        if name != 'wintun.dll':
+        if name not in ('wintun.dll', 'libLC3plus.dll'):
             write(runtime, content)
     for name in ('vibechat.cfg', 'chatgui.cfg', 'chat_data/chats.db', 'chat_data/media/private.bin',
                  'chatgui.log', 'vibechat.lock', 'test_gui.exe', 'CMakeCache.txt', 'Qt5Core.dll', 'obsolete.dll'):
@@ -176,12 +188,12 @@ files = sorted(str(p.relative_to(package)) for p in package.rglob('*') if p.is_f
     run('--check')
     assert not (build / 'installer').exists(), 'Preflight created build artifacts'
     result = package()
-    expected = {'vibechat.exe', *libraries, 'licenses/LICENSE', 'licenses/LICENSING', 'licenses/THIRD_PARTY_NOTICES',
+    expected = {'vibechat.exe', 'vibechat-motion.exe', *motion, *libraries, 'licenses/LICENSE', 'licenses/LICENSING', 'licenses/THIRD_PARTY_NOTICES',
                 'licenses/wintun/wintun-LICENSE.txt', 'licenses/wintun/wintun-api-LICENSE.txt',
                 'licenses/rlottie/COPYING', 'licenses/rlottie/licenses/COPYING.MIT',
                 'licenses/runtime/fixture/COPYING', 'licenses/runtime/helper/COPYING'}
     assert set(result['files']) == expected, result['files']
-    assert len(scan_log.read_text().splitlines()) == len(libraries) + 1, 'Expected one PE inspection per packaged binary'
+    assert len(scan_log.read_text().splitlines()) == len(libraries) + 2, 'Expected one PE inspection per packaged binary'
     print('PASS: complete dependency graph, Qt plugin helpers and license notices; private files and stale DLLs excluded')
     assert 'libKF6SyntaxHighlighting.dll' in result['files']
     assert not any('Qml' in name or 'Quick' in name for name in result['files'])
@@ -192,6 +204,15 @@ files = sorted(str(p.relative_to(package)) for p in package.rglob('*') if p.is_f
     assert not scan_log.read_text(), 'Repeated packaging inspected unchanged PE files'
     print('PASS: repeated packaging reuses architecture and imports with no objdump calls; paths containing spaces')
     print('PASS: runtime copied in one batch, license owners/listing queried in two processes, one runtime summary')
+
+    codec = build / 'libLC3plus.dll'
+    codec_contents = codec.read_text()
+    codec.unlink()
+    missing_codec = run(ok=False)
+    assert 'missing runtime file:' in missing_codec.stderr and 'libLC3plus.dll' in missing_codec.stderr
+    write(codec, codec_contents)
+    assert package()['files'] == result['files']
+    print('PASS: LC3plus is packaged and an absent codec DLL rejects the installer')
 
     for operation in ('-Qqo', '-Qql'):
         failed = run(ok=False, extra={'PACMAN_FAIL': operation})
@@ -330,6 +351,7 @@ printf '%s\\n' "$*" >> "$CMAKE_CALLS"
 ''', executable=True)
     shutil.copy(commands / 'objdump', prefix / 'bin/objdump')
     write(gui / 'setup_firewall.bat', 'fixture\n')
+    write(gui / 'motion/prepare.py', 'import sys\nassert sys.argv[1] == "--build"\n')
     write(gui / 'rlottie_build/librlottie.dll', 'DLL Name: KERNEL32.dll\n')
     for name in ('libstdc++-6.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll', 'zlib1.dll', 'libcrypto-3.dll'):
         write(prefix / 'bin' / name, 'DLL Name: KERNEL32.dll\n')
@@ -343,6 +365,14 @@ set -eu
 printf 'profile update\\n' >> "$FFMPEG_CALLS"
 if [[ ${FFMPEG_FAIL:-0} = 1 ]]; then exit 1; fi
 ''')
+    write(build / 'ffmpeg-check/chatgui_check_video.exe', '''#!/bin/bash
+set -eu
+[[ "$PWD" = "${PATH%%:*}" && -f vibechat.exe ]]
+if [[ ${FAIL_DEPLOYED_VIDEO:-0} = 1 ]]; then
+    echo '[FFmpeg] ERROR: VibeChat requires MP4 muxer' >&2
+    exit 1
+fi
+''', executable=True)
     environment['FFMPEG_CALLS'] = str(ffmpeg_calls)
     # Ошибка установки останавливает сборку до CMake/создания артефактов.
     failed_deps = subprocess.run(['bash', str(gui / 'build.sh'), '--installer', '-j2'], cwd=gui,
@@ -361,7 +391,10 @@ if [[ ${FFMPEG_FAIL:-0} = 1 ]]; then exit 1; fi
                            env={**environment, 'CMAKE_CALLS': str(calls)}, text=True, capture_output=True)
     assert built.returncode == 0, built.stdout + built.stderr
     assert dependency_log.read_text().splitlines() == ['common', 'wintun', 'rlottie'], 'Windows build skipped preparation or requested Android'
-    assert '-DCMAKE_BUILD_TYPE=Release' in calls.read_text()
+    cmake_calls = calls.read_text().splitlines()
+    assert any('-DCMAKE_BUILD_TYPE=Release' in call for call in cmake_calls)
+    build_calls = [call for call in cmake_calls if call.startswith('--build ')]
+    assert build_calls == [f'--build {build} -j2 --target vibechat vibechat_licenses'], build_calls
     assert 'installer created:' in built.stdout and 'Build SUCCESS' in built.stdout
     assert 'installer runtime staged:' in built.stdout and 'scanned=0 cached=' in built.stdout, built.stdout
     assert 'verified installer runtime:' not in built.stdout
@@ -371,6 +404,7 @@ if [[ ${FFMPEG_FAIL:-0} = 1 ]]; then exit 1; fi
     assert ffmpeg_calls.read_text().splitlines() == ['profile update']
     installed = Path(environment['PACMAN_INSTALLED']).read_text().splitlines()
     assert 'mingw-w64-ucrt-x86_64-syntax-highlighting' in installed
+    assert 'mingw-w64-ucrt-x86_64-onnxruntime' in installed
     assert 'mingw-w64-ucrt-x86_64-gcc' in installed and 'mingw-w64-ucrt-x86_64-openssl' in installed
     assert 'python' in installed, 'Dependency preparation requires Python in MSYS2'
     assert {'autoconf-wrapper', 'automake-wrapper'} <= set(installed), 'Clean core builds require Autotools'
@@ -416,10 +450,14 @@ if [[ ${FFMPEG_FAIL:-0} = 1 ]]; then exit 1; fi
     cached_ffmpeg.mkdir()
     shutil.copyfile(source / 'ffmpeg/build_ffmpeg.sh', cached_ffmpeg / 'build_ffmpeg.sh')
     write(cached_ffmpeg / 'ffmpeg_build/install/lib/pkgconfig/libavcodec.pc', 'ready FFmpeg\n')
-    write(cached_ffmpeg / 'ffmpeg_build/install/share/utun-chatgui-ffmpeg-minimal-v8', 'ready\n')
-    codecs_ready = subprocess.run(['bash', str(cached_ffmpeg / 'build_ffmpeg.sh')],
-                                  env={**environment, 'PATH': str(cached_commands) + os.pathsep + environment['PATH']},
-                                  text=True, capture_output=True)
+    profiles = cached_ffmpeg / 'ffmpeg_build/install/share'
+    codec_env = {**environment, 'PATH': str(cached_commands) + os.pathsep + environment['PATH']}
+    codec_cmd = ['bash', str(cached_ffmpeg / 'build_ffmpeg.sh')]
+    write(profiles / 'utun-chatgui-ffmpeg-windows-8.1.4-v3', 'unconditional DXVA format enumeration\n')
+    outdated = subprocess.run(codec_cmd, env=codec_env, text=True, capture_output=True)
+    assert outdated.returncode != 0 and 'Installing mingw-w64' in outdated.stdout, outdated.stdout + outdated.stderr
+    write(profiles / 'utun-chatgui-ffmpeg-windows-8.1.4-v5', 'ready\n')
+    codecs_ready = subprocess.run(codec_cmd, env=codec_env, text=True, capture_output=True)
     assert codecs_ready.returncode == 0, codecs_ready.stdout + codecs_ready.stderr
     print('PASS: actual cached FFmpeg helper skips package checks, downloads and compiler tools offline')
     # Из готового набора пропала ровно одна библиотека: устанавливаем только её.
@@ -457,6 +495,11 @@ cp "$MSYSTEM_PREFIX/share/qt6/plugins/multimedia/ffmpegmediaplugin.dll" "$destin
     assert plugin.read_bytes() == (patched_qt / 'plugins/multimedia/ffmpegmediaplugin.dll').read_bytes()
     print('PASS: GUI deployment restores patched Qt DLLs after windeployqt; installer rejects the original camera plugin')
     write(build / 'chatgui_capture_enabled.txt', '0\n')
+    bad_video = subprocess.run(['bash', str(gui / 'build.sh'), '--installer', '-j2'], cwd=gui,
+                               env={**environment, 'CMAKE_CALLS': str(calls), 'FAIL_DEPLOYED_VIDEO': '1'}, text=True, capture_output=True)
+    assert bad_video.returncode != 0 and 'requires MP4 muxer' in bad_video.stdout, bad_video.stdout
+    assert 'Creating Windows installer' not in bad_video.stdout and 'Build SUCCESS' not in bad_video.stdout
+    print('PASS: missing video components in deployed DLLs stop packaging')
     cmake_before_failure = calls.read_text()
     codec_failed = subprocess.run(['bash', str(gui / 'build.sh'), '--installer', '-j2'], cwd=gui,
                                   env={**environment, 'CMAKE_CALLS': str(calls), 'FFMPEG_FAIL': '1'}, text=True, capture_output=True)
@@ -467,6 +510,27 @@ cp "$MSYSTEM_PREFIX/share/qt6/plugins/multimedia/ffmpegmediaplugin.dll" "$destin
                             env={**environment, 'CMAKE_CALLS': str(calls), 'COMPILER_FAIL': '1'}, text=True, capture_output=True)
     assert failed.returncode != 0 and 'Build SUCCESS' not in failed.stdout
     print('PASS: GUI installer flag selects Release and propagates packaging errors')
+
+    write(prefix / 'bin/Qt6Test.dll', 'DLL Name: KERNEL32.dll\n')
+    write(prefix / 'share/qt6/plugins/platforms/qoffscreen.dll', 'DLL Name: Qt6Gui.dll\n')
+    write(commands / 'ctest', '''#!/bin/bash
+set -eu
+[[ "$*" = '--output-on-failure' && "$PWD" = "$CHATGUI_BUILD_DIR" ]]
+[[ -f Qt6Test.dll && -f platforms/qoffscreen.dll ]]
+echo 'CTest fixture ran'
+if [[ ${FAIL_CHATGUI_TEST:-0} = 1 ]]; then exit 8; fi
+''', executable=True)
+    test_args = ['bash', str(gui / 'build.sh'), '--installer', '--tests', '-j2']
+    test_env = {**environment, 'CMAKE_CALLS': str(calls), 'CHATGUI_BUILD_DIR': str(build)}
+    tested = subprocess.run(test_args, cwd=gui, env=test_env, text=True, capture_output=True)
+    assert tested.returncode == 0, tested.stdout + tested.stderr
+    assert calls.read_text().splitlines()[-1] == f'--build {build} -j2 --target all'
+    assert tested.stdout.index('CTest fixture ran') < tested.stdout.index('installer created:')
+    assert 'Qt6Test.dll' not in json.loads((build / 'installer/VibeChat-1.2.3-win64-setup.exe').read_text())['files']
+    failed_test = subprocess.run(test_args, cwd=gui, env={**test_env, 'FAIL_CHATGUI_TEST': '1'}, text=True, capture_output=True)
+    assert failed_test.returncode == 8 and 'ChatGUI tests failed' in failed_test.stdout, failed_test.stdout
+    assert 'Creating Windows installer' not in failed_test.stdout and 'Build SUCCESS' not in failed_test.stdout
+    print('PASS: --tests builds tests, supplies the Qt test runtime, and propagates CTest failure before packaging')
 
     shutil.rmtree(root)
 except Exception:

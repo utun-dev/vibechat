@@ -2,13 +2,16 @@
 
 #define _GNU_SOURCE
 /* Настоящий FILE/RW, legacy=NULL: startup epoch, atomic purge/seed, retry и поздний stop/restart. */
+#define file_io_open_read test_file_io_open_read
 #include "../src/media_delivery/media_delivery.c"
+#undef file_io_open_read
 #include "../src/chat/chat_core_priv.h"
 #include "../src/chat/chat_attachment.h"
 #include "../src/attachments/service_priv.h"
 #include "../src/dm/dm_core.h"
 #include "../src/dm/dm_mailbox.h"
 #include "../src/member_files/member_files.h"
+#include "test_utils.h"
 #include <assert.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -20,6 +23,22 @@ static pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
 static int paused, entered, released, fault, job_oom;
 static int fault_code = SQLITE_BUSY;
 static const char* target;
+static int recheck_opens, recheck_holding;
+FILE* file_io_open_read(const char*);
+FILE* test_file_io_open_read(const char* path) {
+    if (strstr(path, "/recheck.bin") || strstr(path, "/.blocks-v1/")) {
+        assert(!pthread_equal(loop, pthread_self()));
+        pthread_mutex_lock(&lock); recheck_opens++;
+        if (paused && !target) {
+            recheck_holding = 1;
+            entered = 1; pthread_cond_broadcast(&condition);
+            while (!released) pthread_cond_wait(&condition, &lock);
+            paused = recheck_holding = 0; pthread_cond_broadcast(&condition);
+        }
+        pthread_mutex_unlock(&lock);
+    }
+    return file_io_open_read(path);
+}
 int __real_sqlite3_prepare_v2(sqlite3*, const char*, int, sqlite3_stmt**, const char**);
 int __wrap_sqlite3_prepare_v2(sqlite3* db, const char* sql, int size, sqlite3_stmt** st, const char** tail) {
     assert(!pthread_equal(loop, pthread_self()));
@@ -177,6 +196,73 @@ static int provider(sqlite3* db, void* arg) {
     target = NULL; __atomic_store_n(&fault_code, SQLITE_BUSY, 0);
     data.request.chunk = 1; rc = md_provider_read(db, &data); assert(!rc && !data.found); return rc;
 }
+static int integrity_fixture(sqlite3* db, void* arg) {
+    (void)arg;
+    struct media_index_result manifest = {.media_id={90}, .content_hash={91}, .file_size=2, .block_size=1, .num_blocks=2};
+    uint8_t seed[32] = {4}, author[32], x[32], key[32], ids[32] = {93, [16]=94}, sigs[128];
+    assert(!sc_identity_from_seed(seed, x, key, author) && !sc_ed25519_sign(seed, (const uint8_t*)"A", 1, sigs)
+        && !sc_ed25519_sign(seed, (const uint8_t*)"B", 1, sigs + 64));
+    manifest.block_ids = ids; manifest.block_sigs = sigs;
+    char* body = attachment_manifest_format("recheck.bin", 11, &manifest, 0, 0, 0); assert(body);
+    struct attachment_object object = {.scope=ATTACHMENT_SCOPE_GROUP, .space=GROUP_KEY, .size=2, .manifest=body, .manifest_size=strlen(body)};
+    struct attachment_ref ref = {.owner=ATTACHMENT_OWNER_CHAT, .space=GROUP_KEY, .message={95}};
+    memcpy(object.id, manifest.media_id, 16); memcpy(ref.object, object.id, 16);
+    memcpy(object.hash, manifest.content_hash, 32); memcpy(object.author, author, 32);
+    int rc = attachment_store_observe_write(db, &object, &ref, NULL); u_free(body);
+    for (int i = 0; !rc && i < 2; i++)
+        rc = media_index_register_downloaded(db, object.id, ids + i*16, object.hash, GROUP_KEY, "recheck.bin", (const uint8_t[32]){42}, 2, 1, i, i);
+    return rc;
+}
+static int integrity_rows(sqlite3* db, void* arg) {
+    struct result* state = arg;
+    assert(count(db, "SELECT count(*) FROM media_files WHERE location='recheck.bin'") == state->rows);
+    assert(count(db, "SELECT count(*) FROM media_files WHERE location='recheck.bin' AND chunk=0") == 1);
+    return SQLITE_OK;
+}
+static void integrity_complaint(struct UTUN_INSTANCE* inst, unsigned chunk, int cached) {
+    struct media_block_source source = {.size=1, .media_id={90}, .chunk=chunk, .persistent=cached, .owned=cached};
+    source.block_id[0] = 93 + chunk;
+    struct stream_ctx stream = {.md=&inst->md, .source=&source, .group_id=123, .dst_ed={43}, .transfer_id={96}};
+    stream.transfer_id[1] = chunk; stream.transfer_id[2] = cached;
+    md_record_sent(&stream);
+    struct media_pkt_cancel report = {.subcmd=MEDIA_SUBCMD_BLOCK_BAD, .media_id={90}, .chunk=chunk};
+    memcpy(report.block_id, source.block_id, 16); memcpy(report.transfer_id, stream.transfer_id, 16);
+    md_handle_block_bad(&inst->md, 123, (const uint8_t[32]){44}, (const uint8_t*)&report, sizeof(report));
+    assert(!inst->md.sql_jobs); // Не наш получатель.
+    md_handle_block_bad(&inst->md, 123, stream.dst_ed, (const uint8_t*)&report, sizeof(report));
+    assert(inst->md.sql_jobs);
+    md_handle_block_bad(&inst->md, 123, stream.dst_ed, (const uint8_t*)&report, sizeof(report));
+    assert(!inst->md.sql_jobs->next); // Повтор не запускает вторую проверку.
+}
+static void test_integrity(struct UTUN_INSTANCE* inst) {
+    char path[1200]; snprintf(path, sizeof(path), "%s/recheck.bin", media_root);
+    FILE* file = fopen(path, "wb"); assert(file && fwrite("AX", 1, 2, file) == 2 && !fclose(file));
+    struct result state = {.rows=2}; run(inst, DB_ASYNC_WRITE, integrity_fixture, &state); assert(!state.status);
+    pause_at(NULL); integrity_complaint(inst, 0, 0); wait_entered(inst->ua);
+    run(inst, DB_ASYNC_READ, integrity_rows, &state); assert(!state.status); // SQL/uasync идут, пока поток чтения заблокирован.
+    resume();
+    pthread_mutex_lock(&lock);
+    while (recheck_holding) pthread_cond_wait(&condition, &lock);
+    pthread_mutex_unlock(&lock);
+    wait_idle(inst);
+    pause_at("DELETE FROM media_files WHERE id="); integrity_complaint(inst, 1, 0); wait_entered(inst->ua);
+    resume(); wait_idle(inst); state.rows = 1;
+    run(inst, DB_ASYNC_READ, integrity_rows, &state); assert(!state.status && recheck_opens == 2);
+    assert(!access(path, F_OK) && !unlink(path)); target = NULL;
+    char cached[MEDIA_PATH_MAX];
+    assert(!media_index_block_path(media_root, GROUP_KEY, (const uint8_t[16]){90}, (const uint8_t[32]){91},
+        1, (const uint8_t[16]){94}, cached));
+    for (char* slash = strchr(cached + strlen(media_root) + 1, '/'); slash; slash = strchr(slash + 1, '/')) {
+        *slash = 0; assert(!utun_mkdir(cached, 0755)); *slash = '/';
+    }
+    file = fopen(cached, "wb"); assert(file && fwrite("X", 1, 1, file) == 1 && !fclose(file));
+    integrity_complaint(inst, 1, 1);
+    uint64_t end = get_time_tb() + 30000;
+    while (!access(cached, F_OK) && get_time_tb() < end) uasync_poll(inst->ua, 2);
+    assert(access(cached, F_OK) && errno == ENOENT && recheck_opens == 3);
+    snprintf(path, sizeof(path), "%s/media", media_root); assert(!test_remove_tree(path));
+    puts("BLOCK_BAD: recent receiver only, worker rechecks, good range stays, corrupt range unindexed and corrupt cache file removed: OK");
+}
 int main(void) {
     loop = pthread_self(); debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN);
     const char* temporary = getenv("TMPDIR"); assert(temporary && temporary[0]);
@@ -264,6 +350,7 @@ int main(void) {
     pause_at("SELECT location,chunk_size"); md_sql_dispatch(job); wait_entered(ua);
     struct media_pkt_cancel cancel = {0}; cancel.transfer_id[0] = 7;
     assert(md_provider_cancel(&inst.md, 123, (const uint8_t[32]){43}, &cancel) == 1); resume(); wait_idle(&inst); assert(!inst.md.sql_jobs);
+    test_integrity(&inst);
     struct media_destination* old = media_delivery_reserve_base(&inst, filename, directory); assert(old);
     media_delivery_destroy(&inst); assert(!media_delivery_activate(&inst, epoch));
     struct media_destination* current = media_delivery_reserve_base(&inst, filename, directory); assert(current && current != old);

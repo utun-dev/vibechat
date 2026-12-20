@@ -25,17 +25,23 @@ uint64_t etcp_tx_acked_window(const struct etcp_tx_history *h, uint64_t now) {
     return bytes;
 }
 
-/* input_send_q уже входит в unacked_bytes. В normalizer считаем только ещё не переданный остаток. */
+/* Считаем только ещё не отправленные байты, включая DATA, возвращённые в очередь на повтор. */
 uint64_t etcp_tx_queued(const struct ETCP_CONN *c) {
     if (!c) { DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "TX queue snapshot missing connection"); return 0; }
     uint64_t bytes = c->send_input_q ? c->send_input_q->total_bytes : 0;
     if (c->input_queue) bytes += c->input_queue->total_bytes;
+    if (c->input_send_q) bytes += c->input_send_q->total_bytes;
     if (c->normalizer) {
         const struct PKTNORM *p = c->normalizer;
         bytes += p->data_ptr;
         if (p->pending && p->pending->len >= p->pending_in_ptr) bytes += p->pending->len - p->pending_in_ptr;
     }
     return bytes;
+}
+
+uint64_t etcp_tx_inflight(const struct ETCP_CONN *c) {
+    if (!c) { DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "TX inflight snapshot missing connection"); return 0; }
+    return c->input_wait_ack ? c->input_wait_ack->total_bytes : 0;
 }
 
 int etcp_tx_get_snapshot(struct UTUN_INSTANCE *inst, uint64_t now, struct etcp_tx_snapshot *out) {
@@ -46,7 +52,7 @@ int etcp_tx_get_snapshot(struct UTUN_INSTANCE *inst, uint64_t now, struct etcp_t
     for (struct ll_entry *e = inst->connections ? inst->connections->head : NULL; e; e = e->next) {
         struct ETCP_CONN *c = ((struct conn_queue_entry *)e->data)->conn;
         if (!c || c->close_requested) continue;
-        s.connections++; s.queued_bytes += etcp_tx_queued(c); s.inflight_bytes += c->unacked_bytes;
+        s.connections++; s.queued_bytes += etcp_tx_queued(c); s.inflight_bytes += etcp_tx_inflight(c);
     }
     *out = s; return 0;
 }

@@ -135,6 +135,40 @@ static struct chat_member_display* find(struct query* q, const uint8_t ed[32]) {
     for (size_t i = 0; i < q->count; i++) if (!memcmp(q->rows[i].ed25519, ed, 32)) return &q->rows[i];
     return NULL;
 }
+/* Один участник, несколько адресов. Открытый вход на другом адресе не делает EIM открытым. */
+static void check_nat_summary(struct UTUN_INSTANCE* inst, struct query q) {
+    q.only_ed = q.self;
+    sqlite3* db = inst->topo_sqlite_db;
+    const struct { const char* ip; int family, kind, type, mapping, inbound, expected; } cases[] = {
+        {"c0a80001", 4, 0, 0, 0, 0, CHAT_NAT_INTERFACE},
+        {"64400001", 4, 0, 0, 0, 0, CHAT_NAT_INTERFACE},
+        {"fd000000000000000000000000000001", 6, 0, 0, 0, 0, CHAT_NAT_INTERFACE},
+        {"08080808", 4, 1, 4, 0, 0, CHAT_NAT_UNKNOWN},
+        {"01010101", 4, 0, 0, 0, 0, CHAT_NAT_UNKNOWN},
+        {"08080808", 4, 0, 0, 0, 0, CHAT_NAT_DIRECT_UNTESTED},
+        {"20014860486000000000000000008888", 6, 0, 0, 0, 0, CHAT_NAT_DIRECT_UNTESTED},
+        {"c0000201", 4, 1, 6, 2, 0, CHAT_NAT_EIM_UNTESTED},
+        {"c0000201", 4, 1, 3, 3, 1, CHAT_NAT_STRICT},
+        {"c0000201", 4, 1, 2, 2, 2, CHAT_NAT_EIM_PUNCH},
+        {"c0000201", 4, 1, 2, 2, 1, CHAT_NAT_EIM_OPEN},
+        {"c0000201", 4, 0, 1, 1, 1, CHAT_NAT_DIRECT}
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char sql[512];
+        int n = snprintf(sql, sizeof(sql),
+            "INSERT INTO node_addresses(node_x,family,address,port,address_kind,addr_type,nat_mapping,nat_inbound,nat_source)"
+            " SELECT x25519_pubkey,%d,x'%s',%u,%d,%d,%d,%d,1 FROM nodes WHERE node_id=%lld",
+            cases[i].family, cases[i].ip, 4000 + i, cases[i].kind, cases[i].type, cases[i].mapping, cases[i].inbound, (long long)inst->node_id);
+        assert(n > 0 && (size_t)n < sizeof(sql));
+        assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK && sqlite3_changes(db) == 1);
+        read_once(inst, &q);
+        assert(!q.code && q.count == 1 && q.rows[0].nat_type == cases[i].expected);
+        u_free(q.rows);
+        if (i == 5) assert(sqlite3_exec(db, "DELETE FROM node_addresses WHERE port=4005", NULL, NULL, NULL) == SQLITE_OK);
+    }
+    assert(sqlite3_exec(db, "DELETE FROM node_addresses WHERE port BETWEEN 4000 AND 4011", NULL, NULL, NULL) == SQLITE_OK);
+}
+
 static void change(sqlite3* db, const char* channel, const char* fields) {
     char sql[2048]; int bytes = snprintf(sql, sizeof(sql), "UPDATE peers_%s SET %s WHERE node_id=1", channel, fields);
     assert(bytes > 0 && (size_t)bytes < sizeof(sql)); assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
@@ -348,6 +382,7 @@ int main(void) {
     struct UTUN_INSTANCE* inst = utun_instance_create_from_str(ua, config); assert(inst && inst->db_worker);
     assert(!utun_core_start(inst) && !chat_service_start(inst)); uint64_t group = chat_core_create_channel_auto(inst, "Members"); assert(group);
     struct query q = {.self=inst->my_ed25519_pubkey}; strcpy(q.channel, topo_groups_channel(inst->topo_groups, group));
+    check_nat_summary(inst, q);
     assert(!chat_devgroup_rename(inst, "My devices"));
     for (uint64_t node = 1; node <= 33; node++) {
         uint8_t peer_ed[32] = {0}; peer_ed[0] = (uint8_t)node;

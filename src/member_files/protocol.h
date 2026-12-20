@@ -5,6 +5,8 @@
  * Нулевая version в BEGIN означает создание; замена требует version из STAT.
  * LIST: cursor — число уже выданных записей; version фиксирует снимок каталога.
  * READ/WRITE: offset и size задают диапазон; WRITE.data_len обязан равняться size.
+ * Сетевой WRITE после локального CM UP сначала посылает только заголовок (more=1, data_len=0).
+ * Сервер подтверждает заголовок после своего UP. Тело приходит с тем же request_id и more=0.
  * COMMIT/MKDIR/RENAME/REMOVE: RESPONSE BUSY.cursor — срок до освобождения квитанции в0.1мс;
  * 0 означает обычный повтор через5с. Общий клиентский срок120с не продлевается.
  * Данные LIST — последовательность entry: name_len:2,type:1,size:8,mtime:8,version:16,name.
@@ -81,18 +83,23 @@ struct mf_message {
 /* Прочитать/записать ровно8 байт LE; буферы обязательны и имеют достаточный размер. */
 uint64_t mf_get64(const uint8_t* p);
 void mf_put64(uint8_t* p, uint64_t value);
+
 /* 1 — все n байт нулевые, иначе0. */
 int mf_zero(const uint8_t* p, size_t n);
+
 /* 1/0: строгий UTF-8, путь<=1024 байт, до60 компонентов по1..255 байт; root_allowed разрешает пустую строку.
  * Отвергает leading '.', trailing '.'/' ', ASCII C0/DEL и Windows device names.
  * Запрещены обратная косая черта, двоеточие, '*', '?', '"', '<', '>', '|'. */
 int mf_path_valid(const char* path, int root_allowed);
+
 /* Записать wire: длина>0 либо-1 при переполнении; выход не меняется при отказе длины.
  * Проверяет размеры, но не семантику command/ID/path. message/wire обязательны и не перекрываются. */
 int mf_encode(const struct mf_message* message, uint8_t* wire, size_t capacity);
+
 /* 0/-1: проверить формат/точную длину/общие поля и декодировать. При ошибке message может быть изменён.
  * Невалидный UTF-8/путь и смысл полей отдельных команд проверяет вызывающий сервис/storage. */
 int mf_decode(const uint8_t* wire, size_t length, struct mf_message* message);
+
 /* Заимствованные статические строки; неизвестное значение возвращает Unknown error/UNKNOWN. */
 const char* mf_status_text(int status);
 const char* mf_command_text(int command);

@@ -72,40 +72,54 @@ struct ble_config {
 };
 /* Создать остановленный transport. ua/config заимствованы только ua; возвращает handle или NULL с логом. */
 struct ble_transport* ble_create(struct UASYNC* ua, const struct ble_config* config);
+
 /* Начать регистрацию сервиса/scan; 0 означает запуск, готовность сообщает status. Повторный start — ошибка. */
 int ble_start(struct ble_transport* transport);
+
 /* Остановить свои объявления/scan/сессии, завершить pending и освободить очереди. Идемпотентно, вне callbacks. */
 void ble_stop(struct ble_transport* transport);
+
 /* Разрешить/запретить наши новые входящие сессии; запрет закрывает текущие входящие. Общий ACL ОС этим не управляется. */
 void ble_set_incoming(struct ble_transport* transport, int allowed);
 void ble_destroy(struct ble_transport* transport); /* stop + free; NULL допустим. */
+
 /* Обновить полное UTF-8 имя характеристик без перезапуска сервиса/сессий; 0 либо отрицательная ошибка. */
 int ble_set_name(struct ble_transport* transport, const char* name);
+
 /* Включить публикацию node UUID сервиса; наличие data включает видимость, содержимое не передаётся. NULL,0 скрывает UUID.
  * Сервис остаётся зарегистрированным для известных адресов; допуск определяет ble_set_incoming, не видимость.
  * Регистрация не гарантирует выход в эфир/получение. Имя независимо задаётся через ble_set_name. */
 int ble_advertise(struct ble_transport* transport, const void* data, size_t len);
+
 /* Самостоятельно выполнить connect/discovery/subscribe/HELLO. expected_node задаёт UUID сервиса.
  * Handle либо 0 при отказе. Готовность/ошибка — connection; физическое ACL может обслуживать другие сервисы. */
 ble_link_id ble_connect(struct ble_transport* transport, const struct ble_endpoint* endpoint, uint64_t expected_node);
+
 /* Подключиться к выбранному X25519. Прочитанный GATT-профиль обязан совпасть с ним побайтно. */
 ble_link_id ble_connect_key(struct ble_transport* transport, const struct ble_endpoint* endpoint, const uint8_t key[BLE_PUBLIC_KEY_SIZE]);
+
 /* Кратко прочитать NODE_ID/NODE_NAME без CCC/HELLO/ETCP. Один запрос одновременно, profile callback при успехе.
  * 0=начато, WOULD_BLOCK=занято/уже есть outgoing link к узлу, прочие отрицательные значения — отказ. */
 int ble_read_profile(struct ble_transport* transport, const struct ble_endpoint* endpoint, uint64_t expected_node);
+
 /* Копировать направление существующего GATT в outgoing (0/1). 0 — успех, -1 — неверный handle/аргументы с логом. */
 int ble_get_outgoing(struct ble_transport* transport, ble_link_id link, int* outgoing);
+
 /* Копировать заявленный полный X25519 после HELLO/ACCEPT. 0 либо BLE_NOT_READY. */
 int ble_get_peer_key(struct ble_transport* transport, ble_link_id link, uint8_t key[BLE_PUBLIC_KEY_SIZE]);
 void ble_disconnect(struct ble_transport* transport, ble_link_id link);
+
 /* Принять целый ll_entry в TX. При 0 владение передано; при любом отказе entry остаётся вызывающему.
  * entry должен быть вне очереди, dgram!=NULL, len=1..1500. Заполнение: WOULD_BLOCK, затем writable. */
 int ble_tx_put(struct ble_transport* transport, ble_link_id link, struct ll_entry* entry);
+
 /* Снимок готовности принять пакет; учитывает очередь и кадры до ACK последнего фрагмента.
  * После заполнения writable вызывается при освобождении места, без обязательного отказа tx_put. */
 int ble_tx_ready(struct ble_transport* transport, ble_link_id link);
+
 /* Извлечь целый кадр из RX или NULL; вызывающий освобождает queue_dgram_free + queue_entry_free. */
 struct ll_entry* ble_rx_get(struct ble_transport* transport, ble_link_id link);
+
 /* Каналы имеют независимые очереди/сборку, но один общий GATT send. INVITE: до 16384 байт, TX ограничен одним пакетом.
  * Контракт владения и возвратов как у DATA API выше. Планировщик чередует фрагменты каналов. */
 int ble_channel_tx_ready(struct ble_transport* transport, ble_link_id link, enum ble_channel channel);

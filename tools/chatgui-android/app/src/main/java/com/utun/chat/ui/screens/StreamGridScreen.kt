@@ -38,6 +38,7 @@ import com.utun.chat.data.LogManager
 import com.utun.chat.data.StreamController
 import com.utun.chat.data.StreamPhase
 import com.utun.chat.data.StreamPlayerEngine
+import com.utun.chat.data.StreamStartupDecode
 import com.utun.chat.data.StreamPlaybackTelemetry
 import com.utun.chat.data.StreamSource
 import com.utun.chat.data.streamGridShape
@@ -108,13 +109,18 @@ internal fun StreamGridScreen(group: String, title: String, sources: List<Stream
             tiles.removeAll { tile ->
                 val terminal = when (tile.status) {
                     R.string.stream_ended, R.string.stream_source_offline, R.string.stream_source_changed, R.string.stream_capacity_exceeded,
+                    R.string.stream_ultra_low_unsupported,
                     R.string.stream_member_removed, R.string.stream_group_closed, R.string.chat_service_stopped,
-                    R.string.stream_failed -> true
+                    R.string.stream_failed, R.string.stream_decoder_slow -> true
                     else -> false
                 }
                 val remove = !tile.listed && (tile.source.self || terminal)
                 if (remove) LogManager.addLog("INFO", "stream", "multiview absent source finished source=${tile.source.id} status=${tile.status}")
                 remove
+            }
+            if (visible && !unavailable) {
+                val starting = tiles.mapNotNull { tile -> tile.engine?.startup?.takeIf { tile.listed && it.active && !it.stopped } }
+                StreamStartupDecode.checkGrid(starting, System.nanoTime() / 1000)
             }
             if (visible) for (tile in tiles) {
                 // Повтор после восстановления BGP допустим только для источника в актуальном каталоге.
@@ -221,7 +227,8 @@ private fun StreamGridTile(group: String, tile: GridStream, visible: Boolean, ex
                 "aspect=${tile.aspect} viewport=${maxWidth}x$maxHeight video=${fit.width}x${fit.height} " +
                 "rotation=${fit.rotation} zoomEnabled=$expanded")
         }
-        if (visible) {
+        val slow = displayStatus == R.string.stream_decoder_slow
+        if (visible && !slow) {
             val video = Modifier.requiredSize(fit.width.dp, fit.height.dp).align(Alignment.Center).graphicsLayer {
                 rotationZ = fit.rotation
                 scaleX = zoom.scale; scaleY = zoom.scale
@@ -233,6 +240,7 @@ private fun StreamGridTile(group: String, tile: GridStream, visible: Boolean, ex
                     onAspect = { if (it.isFinite() && it > 0) tile.aspect = it },
                     onStatus = {
                         tile.status = it
+                        if (it == R.string.stream_decoder_slow) tile.engine = null
                         if (it == R.string.stream_live) { tile.failures = 0; tile.retryAt = null }
                     }, modifier = video, onEngine = { tile.engine = it }, onTelemetry = { telemetry = it })
             }
@@ -257,7 +265,12 @@ private fun StreamGridTile(group: String, tile: GridStream, visible: Boolean, ex
                 }
             }
             .semantics { contentDescription = tile.source.displayName })
-        if (!tile.source.self) StreamPlaybackIndicator(telemetry, Modifier.align(Alignment.BottomStart).fillMaxWidth()
+        if (slow) Box(Modifier.align(Alignment.Center)) {
+            StreamDecoderRetry {
+                LogManager.addLog("INFO", "stream", "multiview manual retry source=${tile.source.id} epoch=${tile.source.epoch}")
+                tile.retryAt = null; tile.failures = 0; tile.status = R.string.stream_connecting; tile.attempt++
+            }
+        } else if (!tile.source.self) StreamPlaybackIndicator(telemetry, Modifier.align(Alignment.BottomStart).fillMaxWidth()
             .then(if (expanded) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier),
             showModeSwitch = showModeSwitch)
         if (expanded) Box(Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.safeDrawing)) {

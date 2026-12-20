@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ETCP · Бюджет подтверждений UDP</title>
+<style>
+body{max-width:980px;margin:4vh auto;padding:0 16px;font:16px/1.5 system-ui;color:#162e43;background:#f6fafc}
+form{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+input,select{display:block;width:100%;padding:7px;box-sizing:border-box;font:inherit;border:1px solid #89a6b9;border-radius:6px}
+table{width:100%;background:white;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th{padding:10px;text-align:right;border-bottom:1px solid #cedce4}th:first-child,td:first-child{text-align:left}
+small{display:block;color:#385970}.warn{color:#aa3300}strong{color:#007662}section{overflow:auto}h1{line-height:1.15}
+</style>
+<h1>Сколько ACK объединять в ETCP</h1>
+<p>Расчёт для одного UDP-пути с равномерным потоком DATA. Сравнение режимов показывает, сколько стоит обратная связь при заданном ограничении задержки.</p>
+<form id="inputs">
+<label>Входящие DATA, Мбит/с<input name="down" type="number" step="any" min="0.001" value="100" required></label>
+<label>Обратный канал, Мбит/с<input name="up" type="number" step="any" min="0.001" value="120" required></label>
+<label>DATA на линии, байт<input name="size" type="number" min="1" value="1200" required></label>
+<label>Базовый RTT, мс<input name="rtt" type="number" min="0.01" step="any" value="40" required></label>
+<label>Окно DATA, пакетов<input name="win" type="number" min="1" value="1024" required></label>
+<label>MTU, байт<input name="mtu" type="number" min="124" value="1500" required></label>
+<label>Адресация<select name="ip"><option value="28">IPv4</option><option value="48">IPv6</option></select></label>
+<label>Доп. байт в отдельном ACK<input name="extra" type="number" min="0" value="0" required></label>
+<label>Встречных DATA/с<input name="reverse" type="number" min="0" step="any" value="10000" required></label>
+<label>Встречный DATA до ACK, байт<input name="body" type="number" min="1" value="1409" required></label>
+</form>
+<h2>Дуплекс на том же пути</h2>
+<p id="duplex"></p>
+<section><table><thead><tr><th>Таймер</th><th>Попутно</th><th>Отдельных пакетов/с</th><th>Ожидание до, мс</th><th>Добавка ACK, Кбит/с</th><th>Всего обратно, Мбит/с</th></tr></thead>
+<tbody id="mixed"></tbody></table></section>
+<small>Модель 100 000 последовательных подтверждений при равномерных потоках без потерь и очередей на линии.
+Каждый уходящий DATA забирает из очереди столько старейших ACK, сколько помещается.
+У оставшихся записей сохраняются исходные сроки. По истечении срока старейшей записи уходит отдельная пачка.
+Встречный DATA уже включает IP, UDP, шифрование, базовый ACK и прочие секции.
+Первая запись добавляет 34 байта, каждая следующая — 10. Красным выделено превышение полосы или окна.</small>
+<h2>Отдельные пакеты ACK без встречных DATA</h2>
+<p id="info"></p>
+<section><table><thead><tr><th>Режим</th><th>ACK в пачке</th><th>Пачек/с</th><th>Сбор, мс</th><th>С передачей, мс</th><th>Кбит/с</th><th>Доля обратного канала</th></tr></thead>
+<tbody id="rows"></tbody></table></section>
+<p id="note"></p>
+<h3>Как читать результат</h3>
+<p>Для двух пробных режимов выбираем самую большую пачку, которая помещается в MTU и укладывается в бюджет времени.
+Срочные ответы и ACK внутри встречных DATA отправляем при первой возможности. При редких пакетах нужен таймер от первого ACK.</p>
+<ul>
+<li>Реальное время — до 1 мс или RTT/8, берём меньшее.</li>
+<li>Скорость — до 10 мс или RTT/4, берём меньшее.</li>
+<li>Оба режима дополнительно ограничены запасом окна. Если времени не хватает даже на одиночный ACK, показан одиночный и предупреждение.</li>
+</ul>
+<small>Оценка нижней границы трафика по формату ETCP. На каждую отдельную пачку приходятся IP и UDP, 53 байта обрамления ETCP и шифрования,
+9 байт базового ACK, 24 байта точки RX и 10 байт на запись. В дополнительные байты можно включить отчёт forward (6 байт), padding и повторы.
+Вторая таблица исключает очереди, потери, встречные DATA и прочие служебные пакеты. Базовый RTT исключает сбор и передачу ACK.
+Строка 2 мс моделирует текущий таймер ETCP без задержек планировщика. Пороги режимов экспериментальные.</small>
+<script>
+const form=document.querySelector('form'), rows=document.querySelector('#rows')
+// Время в мс. Пропускаем только DATA, ушедшие до появления первой записи.
+function simulateDuplex(step,interval,room,cap,fixed,body,up){
+    const records=100000
+    let head=0, next=1, shared=0, separate=0, bytes=0, wait=0, elapsed=0
+    while(head<records){
+        const first=head*step
+        next=Math.max(next,Math.ceil(first/interval))
+        const piggyback=room>0 && next*interval<=first+2
+        const now=piggyback ? next++*interval : first+2
+        const queued=Math.max(1,Math.floor(now/step+1e-9)+1-head)
+        const count=Math.min(queued,records-head,piggyback?room:cap)
+        const extra=(piggyback?24:fixed)+10*count
+        if(piggyback) shared+=count
+        else separate++
+        bytes+=extra
+        wait=Math.max(wait,now-first)
+        elapsed=Math.max(elapsed,now-first+((piggyback?body:0)+extra)*.008/up)
+        head+=count
+    }
+    return {records,shared,separate,bytes,wait,elapsed}
+}
+function calculate(){
+    const info=document.querySelector('#info'), note=document.querySelector('#note')
+    const mixed=document.querySelector('#mixed'), duplex=document.querySelector('#duplex')
+    mixed.replaceChildren()
+    duplex.textContent=''
+    rows.replaceChildren()
+    note.textContent=''
+    const v=Object.fromEntries([...new FormData(form)].map(([key,val])=>[key,Number(val)]))
+    const fixed=v.ip+53+9+24+v.extra, cap=Math.min(255,Math.floor((v.mtu-fixed)/10))
+    if(!form.checkValidity() || cap<1 || v.size>v.mtu || (v.reverse && (v.body>v.mtu || v.body<v.ip+53+9))){
+        info.textContent='Проверьте значения и вместимость MTU для DATA и одного ACK.'
+        return
+    }
+    const pps=v.down*125000/v.size, step=1000/pps, spare=v.win*step-v.rtt
+    const wire=n=>(fixed+10*n)*.008/v.up
+    info.textContent='Приходит '+Math.round(pps)+' DATA/с. В MTU помещается до '+cap+' записей. Запас окна '+spare.toFixed(2)+' мс.'
+    const room=Math.max(0,Math.min(255,Math.floor((v.mtu-v.body-24)/10)))
+    duplex.textContent=v.reverse ? 'Свободно '+(v.mtu-v.body)+' байт. Вмещается до '+room+' подтверждений на встречный DATA.' :
+        'Нет встречных DATA. Используйте расчёт отдельных ACK ниже.'
+    if(v.reverse){
+        const result=simulateDuplex(step,1000/v.reverse,room,cap,fixed,v.body,v.up)
+        const overhead=.008*pps*result.bytes/result.records
+        const total=v.reverse*v.body*.000008+overhead/1000
+        const tr=mixed.insertRow()
+        if(total>v.up || result.elapsed>spare) tr.className='warn'
+        for(const x of ['2 мс',(100*result.shared/result.records).toFixed(2)+'%',
+            (pps*result.separate/result.records).toFixed(1),result.wait.toFixed(3),overhead.toFixed(1),total.toFixed(3)])
+            tr.insertCell().textContent=x
+    }
+    let warnings=[]
+    function row(name,n,wait,budget){
+        const rate=pps/n*(fixed+10*n)*.008, load=rate/(10*v.up), total=wait+wire(n)
+        const tr=rows.insertRow()
+        for(const x of [name,n,Math.round(pps/n),wait.toFixed(3),total.toFixed(3),rate.toFixed(1),load.toFixed(1)+'%'])
+            tr.insertCell().textContent=x
+        if(load>=100 || total>budget){
+            tr.className='warn'
+            warnings.push(name+' — '+[load>=100?'перегрузка обратного канала':'',total>spare?'мало окна':'',
+                total>budget && total<=spare?'превышено время':''].filter(Boolean).join(', '))
+        }
+    }
+    row('По одному',1,0,spare)
+    row('Таймер 2 мс',Math.min(cap,Math.ceil(2/step)),2,spare)
+    for(const [name,time] of [['Реальное время',Math.min(1,v.rtt/8)],['Скорость',Math.min(10,v.rtt/4)]]){
+        const budget=Math.min(time,spare)
+        let n=1
+        while(n<cap && n*step+wire(n+1)<=budget) n++
+        row(name,n,(n-1)*step,budget)
+    }
+    note.className=warnings.length?'warn':''
+    note.textContent=warnings.join('. ')
+}
+form.addEventListener('input',calculate)
+form.addEventListener('submit',e=>e.preventDefault())
+calculate()
+</script></html>

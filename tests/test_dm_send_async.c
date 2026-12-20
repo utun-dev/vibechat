@@ -82,10 +82,10 @@ void* __wrap_u_calloc_impl(uint32_t count, uint32_t bytes, const char* where) {
     }
     return __real_u_calloc_impl(count, bytes, where);
 }
-int __real_media_encrypt_stream(const uint8_t*, const uint8_t*, const uint8_t*, FILE*, FILE*, uint64_t*, uint8_t*);
+int __real_media_encrypt_stream(const uint8_t*, const uint8_t*, const uint8_t*, FILE*, FILE*, uint64_t*, uint8_t*, struct ma_progress*, int64_t);
 int __wrap_media_encrypt_stream(const uint8_t* key, const uint8_t* author, const uint8_t* id,
-    FILE* in, FILE* out, uint64_t* size, uint8_t* hash) {
-    int rc = __real_media_encrypt_stream(key, author, id, in, out, size, hash);
+    FILE* in, FILE* out, uint64_t* size, uint8_t* hash, struct ma_progress* progress, int64_t expected) {
+    int rc = __real_media_encrypt_stream(key, author, id, in, out, size, hash, progress, expected);
     pthread_mutex_lock(&lock);
     if (pause_media) { entered = 1; pthread_cond_broadcast(&cond); while (!released) pthread_cond_wait(&cond, &lock); pause_media = 0; }
     pthread_mutex_unlock(&lock); return rc;
@@ -124,7 +124,10 @@ static void submit(struct UTUN_INSTANCE* inst, struct reply* reply, const char* 
 static int noop(sqlite3* db, void* arg) { (void)db; (void)arg; return SQLITE_OK; }
 static void event(struct UTUN_INSTANCE* inst, int kind, const uint8_t* data, int bytes) {
     if (kind == CHAT_EVT_ATTACHMENT_PREPARATION) {
-        assert(bytes >= 18 && data[bytes - 1] < 3); int state = data[bytes - 1]; prep_events[state]++;
+        assert(bytes == CHAT_PREPARATION_OVERHEAD + data[0]);
+        int state = data[bytes - 1];
+        if (state == 3) { assert(data[bytes - 3] == MA_ENCRYPT || data[bytes - 3] == MA_COPY); return; }
+        assert(state < 3); prep_events[state]++;
         if (!state && prep_ioerr) { prep_ioerr = 0; __atomic_store_n(&commit_late_error, 1, __ATOMIC_SEQ_CST); }
         if (state == 1 && release_full) {
             release_full = 0;

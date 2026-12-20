@@ -398,6 +398,7 @@ static int parse_global(const char *key, const char *value, struct global_config
     for (size_t i = 0; i < sizeof(strings) / sizeof(*strings); i++)
         if (!strcmp(key, strings[i].name)) return assign_string(strings[i].field, strings[i].size, value);
     struct { const char* name; int* field; int minimum, maximum; } numbers[] = {
+        {"router_crypto_threads", &global->router_crypto_threads, 1, 64},
         {"crypto_tx_threads", &global->crypto_tx_threads, 0, 64},
         {"crypto_rx_threads", &global->crypto_rx_threads, 0, 64},
         {"mtu", &global->mtu, 0, UINT16_MAX},
@@ -722,6 +723,9 @@ static int parse_server(const char *key, const char *value, struct CFG_SERVER *s
     if (strcmp(key, "fib") == 0) {
         return parse_integer(value, -1, INT_MAX, &srv->fib);
     }
+#ifdef __ANDROID__
+    if (strcmp(key, "android_network") == 0) return parse_unsigned(value, 10, UINT64_MAX, &srv->android_network);
+#endif
     if (strcmp(key, "netif") == 0) {
         srv->netif_index = get_netif_index(value);
         return 0;
@@ -1103,13 +1107,14 @@ struct utun_config* parse_config_from_buf(const char *buf, size_t len, const cha
     struct utun_config *cfg = u_calloc(1, sizeof(struct utun_config));
     if (!cfg) { CONFIG_ERROR("failed to allocate memory for config structure"); return NULL; }
     cfg->global.name[0] = '\0';
+    cfg->global.router_crypto_threads = 4;
     cfg->global.crypto_tx_threads = 4;
     cfg->global.crypto_rx_threads = 4;
     cfg->global.mtu = 1280;
     cfg->global.keepalive_timeout = 2000;
     cfg->global.keepalive_interval = 200;
     cfg->global.keepalive_adaptive = 1;
-    cfg->global.bbr_max_cwnd = 1048576;
+    cfg->global.bbr_max_cwnd = INFLIGHT_LIM_DEFAULT;
     cfg->global.auto_sockets = 0;
     strcpy(cfg->global.connection_order, CONNECTION_ORDER_DEFAULT);
     cfg->global.auto_socket_protocols = CFG_AUTO_SOCKET_BOTH;
@@ -1332,6 +1337,7 @@ struct utun_config* parse_config_from_buf(const char *buf, size_t len, const cha
     if (cfg->global.tcp_proxy_group_count == 1 && !memcmp(cfg->global.tcp_proxy_groups[0], (uint8_t[32]){0}, 32)) {
         u_free(cfg->global.tcp_proxy_groups); cfg->global.tcp_proxy_groups = NULL; cfg->global.tcp_proxy_group_count = 0;
     }
+    DEBUG_DEBUG(DEBUG_CATEGORY_CONFIG, "%s: effective bbr_max_cwnd=%d bytes", filename, cfg->global.bbr_max_cwnd);
     return cfg;
 error:
     config_error_set_location(line_num, key);
@@ -1539,6 +1545,11 @@ int update_config_keys(const char *filename, const char *priv_key, const char *p
     if (fclose(fp)) { CONFIG_ERROR("cannot close appended key file %s: %s", filename, strerror(errno)); failed = 1; }
     if (!failed) DEBUG_INFO(DEBUG_CATEGORY_CONFIG, "appended key configuration to %s", filename);
     return failed ? -1 : 0;
+}
+
+void config_db_filename(const struct utun_config* config, char path[512]) {
+    if (config && config->global.db_path[0]) snprintf(path, 512, "%s/chats.db", config->global.db_path);
+    else strcpy(path, ":memory:");
 }
 
 int config_peer_in_clients(const struct utun_config* config, const uint8_t* pubkey) {

@@ -23,9 +23,11 @@ public:
     /* Заменить черновик из server:*, global и chatserver INI; при невозможности открыть файл — пустой список/defaults.
      * Конструктор сам конфиг не загружает; интерфейсы/IPv4-подсказки перечисляются при создании страницы. */
     void loadFromConfig(const QString& configPath);
+
     /* Полностью переписать server-секции и сохранить auto/LAN-ключи через config_updater; ядро не меняет.
      * true после всех записей, false с логом при отказе; предыдущие успешные записи остаются, общей транзакции нет. */
     bool saveToConfig(const QString& configPath) const;
+
     /* Значения черновика для применения в ядре после успешного сохранения. */
     bool localInvitesEnabled() const;
     bool localBroadcastsEnabled() const;

@@ -32,13 +32,16 @@ struct sock_view {
  * public_address — классификация IP в соответствующем семействе, не доказательство входа. */
 uint8_t sock_target_class(uint8_t address_type, uint8_t config_type, const struct address_profile *profile,
                           int public_address);
+
 /* 1 — разрешена попытка по target_ip4 (network order), 0 — нет; проверяет has_priv/has_inet.
  * Семейство/протокол и выбор маршрута проверяет вызывающий; profile может быть NULL. */
 int sock_match(const struct sock_view *view, uint8_t address_type, uint8_t config_type,
                 const struct address_profile *profile, uint32_t target_ip4);
+
 /* В потоке ядра заполнить до max views обычных IPv4-сокетов, включая TCP; probe_only исключены.
  * Возвращает число заполненных (0 также при неверных аргументах); специальной сортировки нет. */
 int sock_collect_views(struct UTUN_INSTANCE *instance, struct sock_view *out, int max);
+
 /* 1, если обычный прямой сокет принимает IP local_address на локальном ifindex.
  * Проверяет family, bind IP/interface; wildcard без ifindex допускает только известный interface_addr.
  * Probe/SOCKS UDP исключены. Адреса заимствованы, порт local_address не используется. */

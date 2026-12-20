@@ -7,6 +7,8 @@ log() { echo "$1"; }
 
 SRC_DIR=$(cd "$(dirname "$0")" && pwd)
 BUILD_DIR="$SRC_DIR/build"
+POSE=${POSE:-off}
+if [[ "$POSE" != off ]]; then BUILD_DIR="$BUILD_DIR-pose-$POSE"; fi
 RUNTIME_PREFIX="${MSYSTEM_PREFIX:-/ucrt64}"
 STAGE=""
 trap 'rc=$?; if [[ $rc != 0 ]]; then echo "ERROR: installer packaging failed (exit=$rc)" >&2; fi
@@ -53,7 +55,8 @@ if [[ -f "$BUILD_DIR/chatgui_capture_enabled.txt" && "$(tr -d '\r\n' < "$BUILD_D
     CAPTURE_RUNTIME=(Qt6Multimedia.dll Qt6MultimediaWidgets.dll multimedia/ffmpegmediaplugin.dll)
 fi
 for file in "${QT_PACKAGE}Core.dll" "${QT_PACKAGE}Gui.dll" "${QT_PACKAGE}Network.dll" "${QT_PACKAGE}Widgets.dll" \
-    librlottie.dll wintun.dll platforms/qwindows.dll imageformats/qjpeg.dll imageformats/qwebp.dll "${CAPTURE_RUNTIME[@]}"; do
+    librlottie.dll wintun.dll libLC3plus.dll onnxruntime.dll onnxruntime_providers_shared.dll \
+    platforms/qwindows.dll imageformats/qjpeg.dll imageformats/qwebp.dll "${CAPTURE_RUNTIME[@]}"; do
     [[ -f "$BUILD_DIR/$file" ]] || { echo "ERROR: missing runtime file: $BUILD_DIR/$file" >&2; exit 1; }
 done
 QT_MULTIMEDIA_RUNTIME=""
@@ -94,8 +97,10 @@ VERIFY_STARTED=$SECONDS
 declare -A LICENSE_PACKAGES=()
 declare -A INCLUDED=()
 PACKAGE_FILES=() PACKAGE_SOURCES=() PACKAGE_STAMPS=() LICENSE_SOURCES=()
-FILES=(vibechat.exe wintun.dll platforms/qwindows.dll imageformats/qjpeg.dll imageformats/qwebp.dll)
+FILES=(vibechat.exe vibechat-motion.exe wintun.dll libLC3plus.dll onnxruntime.dll onnxruntime_providers_shared.dll
+    platforms/qwindows.dll imageformats/qjpeg.dll imageformats/qwebp.dll)
 FILES+=("${CAPTURE_RUNTIME[@]}")
+if [[ "$POSE" != off ]]; then FILES+=(vibechat-pose.exe); fi
 HAS_FFMPEG=0
 for ((i = 0; i < ${#FILES[@]}; i++)); do
     relative=${FILES[i]}
@@ -121,7 +126,7 @@ for ((i = 0; i < ${#FILES[@]}; i++)); do
         exit 1
     done <<< "$import_list"
     # Лицензии внешних библиотек берём из пакетов той же UCRT64-сборки.
-    [[ "$name" != vibechat.exe && "$name" != librlottie.dll && "$name" != wintun.dll ]] || continue
+    [[ "$name" != vibechat.exe && "$name" != vibechat-motion.exe && "$name" != vibechat-pose.exe && "$name" != librlottie.dll && "$name" != wintun.dll && "$name" != libLC3plus.dll ]] || continue
     if [[ -n "$QT_MULTIMEDIA_RUNTIME" && ( "$name" = Qt6Multimedia.dll || "$name" = Qt6MultimediaWidgets.dll ||
         "$relative" = multimedia/ffmpegmediaplugin.dll ) ]]; then continue; fi
     if [[ -f "$SRC_DIR/ffmpeg/ffmpeg_build/install/bin/$name" ]] && ! chatgui_is_compiler_runtime_dll "$name"; then
@@ -138,6 +143,9 @@ for ((i = 0; i < ${#FILES[@]}; i++)); do
 done
 # Один cp вместо отдельных mkdir/cp на каждую DLL; --parents сохраняет каталоги Qt-плагинов.
 (cd "$BUILD_DIR" && cp --parents -- "${PACKAGE_FILES[@]}" "$PACKAGE_DIR/")
+if [[ "$POSE" != off ]]; then cp -r "$BUILD_DIR/pose-data" "$PACKAGE_DIR/"; fi
+(cd "$BUILD_DIR" && cp --parents -- motion-data/LICENSE-{glslang,ncnn,rife}.txt motion-data/rife-{1,2,4}/flownet.{bin,param} "$PACKAGE_DIR/")
+echo "INFO: staged Vulkan RIFE helper, three flow scales and license notices"
 # Проверяем одним stat, что все источники остались теми же после анализа и копирования.
 copied_stamps=$(stat -Lc '%n|%s|%y|%z' -- "${PACKAGE_SOURCES[@]}") || {
     echo "ERROR: cannot stat installer sources after copying" >&2; exit 1;
@@ -190,5 +198,7 @@ MSYS2_ARG_CONV_EXCL='*' "$ISCC" "/DAppVersion=$APP_VERSION" "/DPackageDir=$(cygp
 INSTALLER_NAME="VibeChat-$APP_VERSION-win64-setup.exe"
 [[ -s "$STAGE/output/$INSTALLER_NAME" ]] || { echo "ERROR: compiler did not produce $INSTALLER_NAME" >&2; exit 1; }
 echo "INFO: installer compilation completed: elapsed=$((SECONDS - COMPILE_STARTED))s"
-mv -f "$STAGE/output/$INSTALLER_NAME" "$BUILD_DIR/installer/$INSTALLER_NAME"
+SOURCE_INSTALLER="$STAGE/output/$INSTALLER_NAME"
+if [[ "$POSE" != off ]]; then INSTALLER_NAME="${INSTALLER_NAME%-setup.exe}-pose-$POSE-setup.exe"; fi
+mv -f "$SOURCE_INSTALLER" "$BUILD_DIR/installer/$INSTALLER_NAME"
 echo "INFO: installer created: $BUILD_DIR/installer/$INSTALLER_NAME"

@@ -10,6 +10,7 @@
         <file>icons/mic.png</file>
         <file>icons/send.png</file>
         <file>icons/app_icon.webp</file>
+        <file>icons/chevron-down.xpm</file>
         <file>sounds/msg_incoming.mp3</file>
         <file>sounds/call_incoming.mp3</file>
         <file>sounds/radio_incoming.mp3</file>

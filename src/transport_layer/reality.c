@@ -24,9 +24,9 @@
 #include <string.h>
 #include <time.h>
 #include <openssl/evp.h>
-#include <openssl/kdf.h>
 #include <openssl/hmac.h>
 #include <openssl/crypto.h>
+#include <sodium.h>
 
 // TLS-константы
 #define TLS_RECORD_HANDSHAKE   0x16
@@ -75,7 +75,7 @@ static void rbuf_patch_u16(struct rbuf *b, size_t pos, uint16_t v) {
     } else DEBUG_ERROR(DEBUG_CATEGORY_REALITY, "Hello length patch outside buffer: offset=%zu cap=%zu", pos, b->cap);
 }
 
-// ─── Крипто-хелперы (OpenSSL) ───
+// ─── Крипто-хелперы ───
 
 static int reality_gen_keypair(uint8_t priv[32], uint8_t pub[32]) {
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_X25519, NULL);
@@ -140,23 +140,8 @@ void reality_client_config_set_defaults(struct reality_client_config *cfg) {
 }
 
 static int reality_x25519(const uint8_t priv[32], const uint8_t pub[32], uint8_t shared[32]) {
-    EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, priv, 32);
-    if (!pkey) return -1;
-    EVP_PKEY *peer = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, pub, 32);
-    if (!peer) { EVP_PKEY_free(pkey); return -1; }
-    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(pkey, NULL);
-    if (!ctx) { EVP_PKEY_free(pkey); EVP_PKEY_free(peer); return -1; }
-    int rc = -1;
-    if (EVP_PKEY_derive_init(ctx) <= 0) goto out;
-    if (EVP_PKEY_derive_set_peer(ctx, peer) <= 0) goto out;
-    size_t len = 32;
-    if (EVP_PKEY_derive(ctx, shared, &len) <= 0 || len != 32) goto out;
-    rc = 0;
-out:
-    EVP_PKEY_CTX_free(ctx);
-    EVP_PKEY_free(pkey);
-    EVP_PKEY_free(peer);
-    return rc;
+    if (sodium_init() < 0) { DEBUG_ERROR(DEBUG_CATEGORY_REALITY, "X25519 initialization failed"); return -1; }
+    return crypto_scalarmult_curve25519(shared, priv, pub);
 }
 
 static int reality_aes_gcm_seal(const uint8_t key[32], const uint8_t nonce[12],

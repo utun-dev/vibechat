@@ -448,6 +448,16 @@ int main(void) {
 
     struct TOPO_NODE* first = record(&inst, 100, "old", 1);
     assert(topo_node_verify(first) == 0);
+    assert(topo_node_verify(first) == 0);
+    first->x25519_self_sig[0] ^= 1;
+    assert(topo_node_verify(first) < 0 && topo_node_sqlite_snapshot_put(inst.topo_sqlite_db, first) < 0);
+    first->x25519_self_sig[0] ^= 1;
+    first->v4_addrs->port++;
+    assert(topo_node_verify(first) < 0 && !topo_node_registry_store(&groups, first));
+    first->v4_addrs->port--;
+    first->devgroup.member_sig[0] = 1; /* Такая неполная запись даёт прежние канонические байты. */
+    assert(topo_node_verify(first) < 0);
+    first->devgroup.member_sig[0] = 0;
     first->timestamp++;
     assert(topo_node_verify(first) < 0); /* timestamp защищён подписью */
     first->timestamp--;

@@ -27,22 +27,27 @@ int merkle_tree_branch_hash(uint8_t level, const uint8_t* children, uint8_t hash
 /* DROP/CREATE всей merkle_tree_hash, включая чужие namespace; не создаёт свою транзакцию.
  * Вызывающий затем восстанавливает индекс из моделей. 0/-1. */
 int merkle_tree_init(sqlite3* db);
+
 /* Прочитать хеш уровня 0..5 с нормализованным prefix; отсутствующий узел даёт нули.
  * 0 либо отрицательный код SQLite; при ошибке выходной hash не меняется, включая ошибку finalize. */
 int merkle_tree_get(sqlite3* db, const char* ns, uint8_t level, uint64_t prefix, uint8_t hash[MT_HASH_SIZE]);
+
 /* Прочитать 32 дочерних хеша узла уровня 0..4 с нормализованным prefix; отсутствующие — нули.
  * Индекс массива — следующие 5 бит ключа. 0 либо отрицательный код SQLite; при ошибке массив не меняется.
  * Проверяются типы/размеры хешей и нормализованные префиксы из индекса. */
 int merkle_tree_children(sqlite3* db, const char* ns, uint8_t level, uint64_t prefix,
         uint8_t hashes[MT_BUCKETS][MT_HASH_SIZE]);
+
 /* Пересчитать лист ключа и родителей в транзакции вызывающего.
  * SHA256(0x4d || level:1 || данные): leaf_hash добавляет данные листа, родитель — 32 дочерних хеша.
  * Пустые узлы удаляются; обход прекращается на первом неизменившемся хеше.
  * 1 = индекс изменился, 0 = прежний хеш, отрицательный код SQLite = ошибка (транзакцию нужно откатить).
  * Код leaf/чтения/записи сохраняется до caller, включая IOERR/CORRUPT для остановки DB worker. */
 int merkle_tree_update(sqlite3* db, const char* ns, uint64_t key, merkle_leaf_hash_fn leaf_hash, void* ctx);
+
 /* Оставить старшие level*5 бит ключа, остальные обнулить; уровень 0 — корень. */
 uint64_t merkle_sync_level_prefix(uint64_t key, uint8_t level);
+
 /* Число байтов для старших level*5 бит; 0 для корня или недопустимого уровня. */
 uint8_t merkle_sync_prefix_bytes(uint8_t level);
 

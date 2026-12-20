@@ -43,6 +43,8 @@ object LogManager {
     fun videoDebug(message: String) { NativeLib.videoLog(false, message) }
     fun videoTrace(message: String) { NativeLib.videoLog(true, message) }
 
+    inline fun videoTrace(message: () -> String) { if (NativeLib.videoTraceEnabled()) videoTrace(message()) }
+
     private val history = LogHistory(100000)
     val revision = history.revision
 

@@ -336,6 +336,24 @@ class CallAudioRouterRoutingTest {
         diagnostic("start sco")
     }
 
+    @Test fun headsetPermissionFollowsTheCallOutputInsteadOfTheButton() {
+        ChatApplication.instance.permissionGranted = false
+        audio.devices += wired
+        router.start()
+        assertTrue(router.headsetAvailable)
+        assertFalse(router.headsetNeedsBluetoothPermission())
+        audio.devices += bt; event()
+        assertTrue(router.headsetNeedsBluetoothPermission())
+        // Telecom предлагает только провод, хотя AudioManager видит оба устройства.
+        val connection = UtunConnection().apply { headsetAvailable = true; bluetoothAvailable = false }
+        router.bindTelecom(connection)
+        assertFalse(router.headsetNeedsBluetoothPermission())
+        connection.bluetoothAvailable = true
+        assertTrue(router.headsetNeedsBluetoothPermission())
+        ChatApplication.instance.permissionGranted = true
+        assertFalse(router.headsetNeedsBluetoothPermission())
+    }
+
     @Test fun telecomOwnsRouteAndAvailabilityWithoutGlobalCommands() {
         val connection = UtunConnection().apply { headsetAvailable = true; confirmedRoute = AudioRoute.EARPIECE }
         router.bindTelecom(connection); router.start()

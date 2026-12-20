@@ -47,6 +47,7 @@ enum config_profile_status {
 /* Только существующий INI. replace_invalid разрешает заменить только непригодную пару.
  * Сначала проверяются прочие опции с исходной нумерацией строк; my_node_id удаляется при записи. */
 enum config_profile_status config_prepare_profile(const char *filename, int replace_invalid);
+
 /* После явного подтверждения заменить ключ существующего остановленного профиля. SQLite не меняется. */
 enum config_profile_status config_replace_profile_key(const char* filename);
 

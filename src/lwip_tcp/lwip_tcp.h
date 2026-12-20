@@ -274,9 +274,11 @@ struct lwip_tcp_ctx {
 // Lifecycle
 struct lwip_tcp_ctx* lwip_tcp_init(struct UASYNC *ua, tcp_output_fn output, void *output_arg);
 void lwip_tcp_destroy(struct lwip_tcp_ctx *ctx);
+
 // До создания PCB: задать IPv4 MTU 68..1500 для начального/объявляемого/согласованного MSS.
 // ctx принадлежит вызывающему; LERR_OK при успехе, LERR_ARG при неверных аргументах/уже созданных списках PCB.
 err_t lwip_tcp_set_mtu(struct lwip_tcp_ctx *ctx, uint16_t mtu);
+
 void lwip_tcp_set_timer(struct lwip_tcp_ctx *ctx,
                         uint16_t interval_ms, uint16_t rto_min_ms, uint16_t rto_max_ms);
 
@@ -287,6 +289,7 @@ void lwip_tcp_input(struct lwip_tcp_ctx *ctx, struct pbuf *p,
 // PCB operations
 struct tcp_pcb* tcp_new(struct lwip_tcp_ctx *ctx);
 err_t tcp_bind(struct tcp_pcb *pcb, uint32_t ip, uint16_t port);
+
 // Создаёт listener. Без предварительного bind принимает на любом порту после поиска точного совпадения.
 struct tcp_pcb* tcp_listen(struct tcp_pcb *pcb);
 err_t tcp_connect(struct tcp_pcb *pcb, uint32_t ip, uint16_t port, tcp_connected_fn connected);

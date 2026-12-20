@@ -33,12 +33,16 @@ struct ble_neighbor {
 /* config копируется, instance заимствован. NULL при ошибке. TX для ETCP ограничен одним пакетом. */
 /* require_known_node=1 для штатного приложения, 0 только для изолированных аппаратных проб без базы/групп. */
 struct ble_etcp* ble_etcp_create(struct UASYNC* ua, struct UTUN_INSTANCE* instance, const struct ble_config* config, int require_known_node);
+
 /* Заимствованный транспорт для start/advertise/policy; пакеты ETCP обслуживает драйвер. */
 struct ble_transport* ble_etcp_radio(struct ble_etcp* driver);
+
 /* Копировать до capacity свежих соседей в output; возвращает число скопированных записей. */
 size_t ble_etcp_neighbors(struct ble_etcp* driver, struct ble_neighbor* output, size_t capacity);
+
 /* Начать GATT к свежему соседу по ID; 0=начато/уже существует, -1=отказ с логом. */
 int ble_etcp_connect(struct ble_etcp* driver, uint64_t node_id);
+
 /* Отменить попытки групп, закрыть свои ETCP-линки и радио. NULL допустим. */
 void ble_etcp_destroy(struct ble_etcp* driver);
 #ifdef __cplusplus

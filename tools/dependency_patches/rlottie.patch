@@ -120,3 +120,95 @@
              break;
          }
          --contentBudget;  // charge for this copy's own group wrapper
+--- a/src/lottie/lottieparser.cpp
++++ b/src/lottie/lottieparser.cpp
+@@ -738,8 +738,8 @@
+         // don't have a valid bodymovin header
+         return;
+     }
+-    if (comp->mStartFrame > comp->mEndFrame) {
+-        // reveresed animation? missing data?
++    if (comp->mStartFrame >= comp->mEndFrame) {
++        lottieWarning("Invalid animation interval: ip=%ld op=%ld", comp->mStartFrame, comp->mEndFrame);
+         return;
+     }
+     if (!IsValid()) {
+--- a/src/vector/stb/stb_image.h
++++ b/src/vector/stb/stb_image.h
+@@ -3813,10 +3813,7 @@
+ {
+    int result;
+    stbi__jpeg* j = (stbi__jpeg*) (stbi__malloc(sizeof(stbi__jpeg)));
+-   if (!j) {
+-      stbi__errpuc("outofmem", "Out of memory");
+-      return 0;
+-   }
++   if (!j) return stbi__err("outofmem", "Out of memory");
+    j->s = s;
+    result = stbi__jpeg_info_raw(j, x, y, comp);
+    STBI_FREE(j);
+@@ -4855,13 +4852,13 @@
+                for (i=0; i < c.length; ++i)
+                   palette[i*4+3] = stbi__get8(s);
+             } else {
+-               if (!(s->img_n & 1)) return stbi__err("tRNS with alpha","Corrupt PNG");
+-               if (c.length != (stbi__uint32) s->img_n*2) return stbi__err("bad tRNS len","Corrupt PNG");
++               const int channels = s->img_n;
++               if (channels != 1 && channels != 3) return stbi__err("tRNS with alpha","Corrupt PNG");
++               if (c.length != (stbi__uint32) channels*2) return stbi__err("bad tRNS len","Corrupt PNG");
+                has_trans = 1;
+-               if (z->depth == 16) {
+-                  for (k = 0; k < s->img_n; ++k) tc16[k] = (stbi__uint16)stbi__get16be(s); // copy the values as-is
+-               } else {
+-                  for (k = 0; k < s->img_n; ++k) tc[k] = (stbi_uc)(stbi__get16be(s) & 255) * stbi__depth_scale_table[z->depth]; // non 8-bit images will be larger
++               for (k = 0; k < channels; ++k) {
++                  if (z->depth == 16) tc16[k] = (stbi__uint16)stbi__get16be(s);
++                  else tc[k] = (stbi_uc)(stbi__get16be(s) & 255) * stbi__depth_scale_table[z->depth];
+                }
+             }
+             break;
+--- a/src/vector/varenaalloc.cpp
++++ b/src/vector/varenaalloc.cpp
+@@ -38,8 +38,11 @@
+ }
+ 
+ void VArenaAlloc::reset() {
++    char* const block = fFirstBlock;
++    const uint32_t size = fFirstSize;
++    const uint32_t heapSize = fFirstHeapAllocationSize;
+     this->~VArenaAlloc();
+-    new (this) VArenaAlloc{fFirstBlock, fFirstSize, fFirstHeapAllocationSize};
++    new (this) VArenaAlloc{block, size, heapSize};
+ }
+ 
+ void VArenaAlloc::installFooter(FooterAction* action, uint32_t padding) {
+--- a/src/vector/vcowptr.h
++++ b/src/vector/vcowptr.h
+@@ -41,19 +41,23 @@
+     };
+     model* mModel;
+ 
++    static model* defaultModel()
++    {
++        static model default_s;
++        return &default_s;
++    }
++
+ public:
+     using element_type = T;
+ 
+-    vcow_ptr()
++    vcow_ptr() : mModel(defaultModel())
+     {
+-        static model default_s;
+-        mModel = &default_s;
+         ++mModel->mRef;
+     }
+ 
+     ~vcow_ptr()
+     {
+-        if (mModel && (--mModel->mRef == 0)) delete mModel;
++        if (mModel && --mModel->mRef == 0 && mModel != defaultModel()) delete mModel;
+     }
+ 
+     template <class... Args>

@@ -3,6 +3,7 @@
 #endif
 #include "disk.h"
 #include "../../lib/debug_config.h"
+#include "../../lib/file_io.h"
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
@@ -36,43 +37,7 @@ static int disk_error(const char* operation, const char* path) {
 }
 
 #ifdef _WIN32
-struct disk_parent { HANDLE held[66]; unsigned count; wchar_t path[4096]; };
-
-/* Раскрываем относительные пути и добавляем префикс Win32 для длинных путей диска или UNC. */
-static int disk_wide(const char* path, wchar_t* wide, size_t cap) {
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, (int)cap)) {
-        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: UTF-8 path conversion failed path=%s winerr=%lu", path, GetLastError());
-        return MF_INVALID_PATH;
-    }
-    for (wchar_t* part = wide; *part; part++) if (*part == L'/') *part = L'\\';
-    if (!wcsncmp(wide, L"\\\\?\\", 4) || !wcsncmp(wide, L"\\\\.\\", 4)) return MF_OK;
-
-    wchar_t absolute[4096];
-    DWORD length = GetFullPathNameW(wide, sizeof(absolute) / sizeof(*absolute), absolute, NULL);
-    if (!length || length >= sizeof(absolute) / sizeof(*absolute)) {
-        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: absolute path conversion failed path=%s length=%lu winerr=%lu",
-                   path, length, length ? 0UL : GetLastError());
-        return MF_INVALID_PATH;
-    }
-    const wchar_t* prefix = L"";
-    const wchar_t* tail = absolute;
-    // Для создания каталога Win32 оставляет место для добавления короткого имени 8.3.
-    if (length >= MAX_PATH - 12 && wcsncmp(absolute, L"\\\\.\\", 4) && wcsncmp(absolute, L"\\\\?\\", 4)) {
-        int unc = absolute[0] == L'\\' && absolute[1] == L'\\';
-        prefix = unc ? L"\\\\?\\UNC\\" : L"\\\\?\\";
-        if (unc) { tail += 2; length -= 2; }
-        DEBUG_TRACE(DEBUG_CATEGORY_MEDIA, "member_files: extended Windows path chars=%lu unc=%d path=%s", length, unc, path);
-    }
-    size_t prefix_length = wcslen(prefix);
-    if (prefix_length + length >= cap) {
-        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "member_files: Windows path does not fit chars=%zu capacity=%zu path=%s",
-                   prefix_length + length, cap, path);
-        return MF_INVALID_PATH;
-    }
-    wmemcpy(wide, prefix, prefix_length);
-    wmemcpy(wide + prefix_length, tail, length + 1);
-    return MF_OK;
-}
+struct disk_parent { HANDLE held[66]; unsigned count; wchar_t path[FILE_IO_PATH_MAX]; };
 
 static int disk_win_error(const char* operation) {
     DWORD e = GetLastError();
@@ -118,7 +83,7 @@ static int disk_parent_open(struct mf_disk_root* root, const char* path, struct 
     size_t root_length = strlen(root->path);
     int separator = root_length && root->path[root_length - 1] != '/' && root->path[root_length - 1] != '\\';
     int n = snprintf(full, sizeof(full), "%s%s%s", root->path, separator ? "/" : "", path);
-    if (n < 0 || (size_t)n >= sizeof(full) || disk_wide(full, p->path, 4096)) return MF_INVALID_PATH;
+    if (n < 0 || (size_t)n >= sizeof(full) || file_io_wide(full, p->path)) return MF_INVALID_PATH;
     size_t begin = root_length + separator;
     char relative[DISK_LIST_PATH_CAPACITY];
     if (strlen(path) >= sizeof(relative)) return MF_INVALID_PATH;
@@ -127,8 +92,8 @@ static int disk_parent_open(struct mf_disk_root* root, const char* path, struct 
         if (*s != '/') continue;
         size_t at = begin + (size_t)(s - relative);
         char saved = full[at]; full[at] = 0;
-        wchar_t dir[4096];
-        int result = disk_wide(full, dir, 4096); full[at] = saved;
+        wchar_t dir[FILE_IO_PATH_MAX];
+        int result = file_io_wide(full, dir); full[at] = saved;
         if (result || p->count >= 66) { disk_parent_close(p); return MF_INVALID_PATH; }
         HANDLE h = CreateFileW(dir, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -142,8 +107,8 @@ static int disk_parent_open(struct mf_disk_root* root, const char* path, struct 
 }
 
 static int disk_root_open(struct mf_disk_root* root, const char* path, int create) {
-    wchar_t wide[4096];
-    if (strlen(path) >= sizeof(root->path) || disk_wide(path, wide, 4096)) return MF_INVALID_PATH;
+    wchar_t wide[FILE_IO_PATH_MAX];
+    if (strlen(path) >= sizeof(root->path) || file_io_wide(path, wide)) return MF_INVALID_PATH;
     if (create && !CreateDirectoryW(wide, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return disk_win_error("create root");
     root->handle = CreateFileW(wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -268,16 +233,16 @@ int mf_disk_sync(int fd) { return _commit(fd) ? disk_error("sync", NULL) : MF_OK
 int mf_disk_close(int fd) { return _close(fd) ? disk_error("close", NULL) : MF_OK; }
 
 int mf_disk_local_open(const char* path, int create, int* fd) {
-    wchar_t wide[4096]; if (disk_wide(path, wide, 4096)) return MF_INVALID_PATH;
+    wchar_t wide[FILE_IO_PATH_MAX]; if (file_io_wide(path, wide)) return MF_INVALID_PATH;
     *fd = _wopen(wide, _O_BINARY | (create ? _O_RDWR | _O_CREAT | _O_EXCL : _O_RDONLY), _S_IREAD | _S_IWRITE);
     return *fd < 0 ? disk_error("local open", path) : MF_OK;
 }
 int mf_disk_local_publish(const char* from, const char* to) {
-    wchar_t a[4096], b[4096]; if (disk_wide(from, a, 4096) || disk_wide(to, b, 4096)) return MF_INVALID_PATH;
+    wchar_t a[FILE_IO_PATH_MAX], b[FILE_IO_PATH_MAX]; if (file_io_wide(from, a) || file_io_wide(to, b)) return MF_INVALID_PATH;
     return MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? MF_OK : disk_win_error("local publish");
 }
 int mf_disk_local_remove(const char* path) {
-    wchar_t wide[4096]; if (disk_wide(path, wide, 4096)) return MF_INVALID_PATH;
+    wchar_t wide[FILE_IO_PATH_MAX]; if (file_io_wide(path, wide)) return MF_INVALID_PATH;
     if (DeleteFileW(wide) || GetLastError() == ERROR_FILE_NOT_FOUND) return MF_OK;
     return disk_win_error("local remove");
 }

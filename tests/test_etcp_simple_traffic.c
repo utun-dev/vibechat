@@ -57,6 +57,8 @@ static int create_temp_configs(void) {
     if (!f) { fprintf(stderr, "Failed to create server config file\n"); return -1; }
     fprintf(f,
         "[global]\n"
+        "crypto_tx_threads=1\n"
+        "crypto_rx_threads=1\n"
 
         "my_private_key=38240cb82199e504686507f11f6eaa4f740fde6f0c425c495e49a523019a5d68\n"
         "my_public_key=7eed321823c7cb73564d958d516c37d7cb4b2455b6222cd5a0aab5b6bdcacb5d\n"
@@ -75,6 +77,8 @@ static int create_temp_configs(void) {
     if (!f) { fprintf(stderr, "Failed to create client config file\n"); test_unlink(server_config_path); return -1; }
     fprintf(f,
         "[global]\n"
+        "crypto_tx_threads=1\n"
+        "crypto_rx_threads=1\n"
 
         "my_private_key=704f2e012c8fa8768130cb0f988a997dccb628372bc5ceccacc78dcbfec5916f\n"
         "my_public_key=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b6274f\n"
@@ -193,6 +197,16 @@ static void test_timeout(void* arg) {
     }
 }
 
+static uint64_t recent_packets(const struct UTUN_INSTANCE* inst, enum etcp_packet_direction direction) {
+    uint64_t total = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        const struct etcp_packet_sizes* s = &inst->packet_size_history.windows[i].sizes;
+        total += s->overflow[direction];
+        for (unsigned j = 0; j < ETCP_PACKET_SIZE_BINS; ++j) total += s->bins[direction][j];
+    }
+    return total;
+}
+
 int main(void) {
     if (create_temp_configs() != 0) return 1;
 
@@ -238,6 +252,16 @@ int main(void) {
 
     if (packet_timeout_id) uasync_cancel_timeout(ua, packet_timeout_id);
     if (global_timeout_id) uasync_cancel_timeout(ua, global_timeout_id);
+
+    if (test_completed == 1) {
+        uint64_t tx = recent_packets(client_instance, ETCP_PACKET_TX), rx = recent_packets(server_instance, ETCP_PACKET_RX);
+        if (!client_instance->packet_transport || !server_instance->packet_transport || !tx || !rx) {
+            DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "threaded UDP histogram incomplete: client_tx=%llu server_rx=%llu transport=%d/%d",
+                (unsigned long long)tx, (unsigned long long)rx, !!client_instance->packet_transport, !!server_instance->packet_transport);
+            test_completed = 2;
+        } else DEBUG_INFO(DEBUG_CATEGORY_ETCP, "threaded UDP histogram: client_tx=%llu server_rx=%llu",
+            (unsigned long long)tx, (unsigned long long)rx);
+    }
 
     if (server_instance) { server_instance->running = 0; utun_instance_destroy(server_instance); }
     if (client_instance) { client_instance->running = 0; utun_instance_destroy(client_instance); }

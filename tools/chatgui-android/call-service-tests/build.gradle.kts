@@ -9,6 +9,7 @@ kotlin {
             "com/utun/chat/data/RouterHostEnvironment.kt", "com/utun/chat/data/RadioHostEnvironment.kt",
             "com/utun/chat/data/CallServiceHost.kt", "com/utun/chat/data/CallService.kt", "com/utun/chat/data/CallController.kt",
             "com/utun/chat/data/CallState.kt", "com/utun/chat/data/CallAudioRouter.kt", "com/utun/chat/data/CoreActivity.kt",
+            "com/utun/chat/data/MicrophoneCapture.kt",
             "com/utun/chat/data/PhoneMediaDispatcher.kt", "com/utun/chat/data/MemberFilesProtocol.kt",
             "com/utun/chat/data/SettingsOperations.kt",
             "com/utun/chat/data/RadioAutoSettings.kt", "com/utun/chat/data/StreamServiceHost.kt",

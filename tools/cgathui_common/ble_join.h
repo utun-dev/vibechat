@@ -12,9 +12,12 @@ struct ble_join;
  * NULL при ошибке; provider уже зарегистрирован при успехе. */
 struct ble_join* ble_join_create(struct UTUN_INSTANCE* inst, struct ble_transport* radio,
                                 ble_link_id (*connect)(void*, const uint8_t key[32]), void (*wake)(void*), void* arg);
+
 void ble_join_destroy(struct ble_join* join); /* Снять provider, очистить ограниченные очереди; NULL допустим. */
+
 /* Состояние GATT; CLOSED отменяет только соответствующую криптографическую сессию. */
 void ble_join_connection(struct ble_join* join, ble_link_id link, uint64_t peer, enum ble_state state);
+
 /* 1=bootstrap-пакет обработан/отклонён, 0=обычный пакет приглашения. bytes заимствованы. */
 int ble_join_receive(struct ble_join* join, ble_link_id link, const uint8_t* bytes, size_t len);
 void ble_join_run(struct ble_join* join); /* Продвинуть handshake/TX, deadlines и deferred callbacks ядра. */

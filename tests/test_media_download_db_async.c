@@ -6,6 +6,8 @@
 #include "../src/chat/chat_core_priv.h"
 #include "../src/db_schema.h"
 #include "../src/attachments/store.h"
+#include "test_utils.h"
+#include "media_cm_fixture.h"
 #include <assert.h>
 #include <pthread.h>
 #include <openssl/sha.h>
@@ -36,8 +38,8 @@ int __wrap_group_policy_member_keys(struct UTUN_INSTANCE* inst, const char* chan
 int __wrap_md_send_key(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t peer[32], const uint8_t* data, size_t bytes, int force) {
     (void)inst; (void)group; (void)peer; (void)data; (void)bytes; (void)force; return 0;
 }
-int __wrap_media_delivery_discover(struct TOPO_GROUP* group, const uint8_t request[16], const uint8_t media[16], const uint8_t hash[32]) {
-    assert(pthread_equal(loop, pthread_self()) && group && request && media && hash);
+int __wrap_media_delivery_discover(struct TOPO_GROUP* group, const uint8_t request[16], const struct media_discovery_item* items, unsigned count) {
+    assert(pthread_equal(loop, pthread_self()) && group && request && items && count == 1);
     return 0;
 }
 void __wrap_media_delivery_send_have_block(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t peer[32],
@@ -115,7 +117,7 @@ static void start(struct UTUN_INSTANCE* inst, int number) {
     struct media_index_result result = {.file_size=sizeof(payload)-1, .block_size=sizeof(payload)-1, .num_blocks=1,
         .block_ids=block, .block_sigs=signature}; memcpy(result.media_id, media, 16); memcpy(result.content_hash, hash, 32);
     char path[1024]; snprintf(path, sizeof(path), "%s/%d.bin", directory, number); calls = 0; status = 0;
-    assert(!media_download_start(inst, 123, &result, path, directory, author_key, finished, NULL, NULL, NULL));
+    assert(!media_download_start(inst, 123, &result, path, directory, author_key, finished, NULL, NULL, NULL, 0));
     memset(media, 0xee, 16); memset(block, 0xee, 16); /* start копирует IDs, SIG/hash и path до возврата. */
 }
 static struct media_download* ready_download(struct UTUN_INSTANCE* inst, int number) {
@@ -126,8 +128,18 @@ static struct media_download* ready_download(struct UTUN_INSTANCE* inst, int num
 static void deliver(struct UTUN_INSTANCE* inst, int number) {
     struct media_download* dl = ready_download(inst, number);
     struct media_pkt_discovery_offer offer = {.subcmd=MEDIA_SUBCMD_DISCOVERY_OFFER};
-    memcpy(offer.media_id, dl->media_id, 16); memcpy(offer.request_id, dl->query_id, 16); memcpy(offer.content_hash, dl->content_hash, 32);
+    memcpy(offer.request_id, dl->query_id, 16); offer.available[0] = 1;
+    cm_hold = 1;
+    unsigned opened = cm_opens;
     media_download_handle_discovery_offer(inst, 123, holder_key, (const uint8_t*)&offer, sizeof(offer));
+    uasync_poll(inst->ua, 0);
+    struct md_pull* w = &dl->blocks[0].primary;
+    assert(w->reserving && cm_opens == opened);
+    assert(cm_grant(inst,123,holder_key,(const uint8_t*)&w->reserve,sizeof(w->reserve)));
+    assert(cm_opens == opened+1 && dl->blocks[0].state == MD_BLK_CONN);
+    cm_emit(cm_last,CONN_EVENT_UP);
+    cm_hold = 0;
+    uasync_poll(inst->ua, 0);
     assert(dl->blocks[0].state == MD_BLK_REQ);
     uint8_t packet[MEDIA_BLOCK_CHUNK_HDR_SIZE + sizeof(payload)-1] = {0}; struct media_pkt_block_chunk* chunk = (void*)packet;
     chunk->subcmd = MEDIA_SUBCMD_BLOCK_CHUNK; chunk->data_len = sizeof(payload)-1;
@@ -148,7 +160,9 @@ int main(void) {
     assert(sc_identity_generate(x, secret, holder_key, holder_seed) == SC_OK);
     assert(!sc_ed25519_sign(seed, payload, sizeof(payload)-1, signature)); SHA256(payload, sizeof(payload)-1, hash);
     struct UASYNC* ua = uasync_create(); assert(ua); struct chat_core_ctx cc = {0};
-    struct UTUN_INSTANCE inst = {.ua=ua, .node_id=42, .my_ed25519_pubkey={42}, .chat_core=&cc, .chat_content_started=1, .group_generation=1};
+    struct UTUN_INSTANCE inst = {.ua=ua, .node_id=42, .chat_core=&cc, .chat_content_started=1, .group_generation=1};
+    uint8_t local_seed[32];
+    assert(sc_identity_generate(x, secret, inst.my_ed25519_pubkey, local_seed) == SC_OK);
     struct TOPO_GROUPS groups = {.instance=&inst, .group_list=queue_new(ua, 16, 0, sizeof(uint64_t), "fixture routes")};
     struct TOPO_GROUP* group = (void*)queue_entry_new(sizeof(*group) - sizeof(group->ll));
     assert(groups.group_list && group);
@@ -177,5 +191,5 @@ int main(void) {
     inst.db_worker = db_async_create(ua, filename, 4, sql_done, NULL); wait_flag(ua, &sql_calls); assert(!sql_status);
     run(&inst, DB_ASYNC_READ, count, &expected); assert(!db_async_destroy(inst.db_worker)); etcp_router_destroy(&inst); queue_clear(groups.group_list); queue_free(groups.group_list); uasync_destroy(ua, 0);
     for (int n = 1; n <= 6; n++) { char path[1024]; snprintf(path, sizeof(path), "%s/%d.bin", directory, n); assert(!unlink(path) || errno == ENOENT); }
-    assert(!unlink(filename) && !rmdir(directory)); puts("FILE/RW download: durable track/index, copied input, SQL failure and stop/restart: OK"); return 0;
+    assert(!test_remove_tree(directory)); puts("FILE/RW download: durable track/index, copied input, SQL failure and stop/restart: OK"); return 0;
 }

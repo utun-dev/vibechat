@@ -15,16 +15,19 @@
 static int fixture_member_hash(void* ctx, const char* ns, uint8_t level, uint64_t prefix, EVP_MD_CTX* hash) {
     (void)ctx; (void)ns; (void)level; (void)prefix; (void)hash; return 0;
 }
+
 // Вернуть пустую страницу: len=0, more=0, next обнулён; output-параметры обязательны.
 static int fixture_member_page(void* ctx, const char* ns, uint64_t prefix, int av, const merkle_key_t* after,
         uint8_t* data, size_t* len, merkle_key_t* next, int* more) {
     (void)ctx; (void)ns; (void)prefix; (void)av; (void)after; (void)data;
     *len = 0; *more = 0; memset(next, 0, sizeof(*next)); return 0;
 }
+
 // Принять только пустой MEMBERS payload (0), непустой отвергнуть (-1), состояние не меняется.
 static int fixture_member_apply(void* ctx, const char* ns, const uint8_t peer[32], const uint8_t* data, size_t len) {
     (void)ctx; (void)ns; (void)peer; (void)data; return len ? -1 : 0;
 }
+
 /* После init ядра/db_sync и регистрации таблиц; inst обязателен, db_sync должен быть enabled.
  * 0 — CHAT_LOG зарегистрирована/уже была, -1 — отказ. Созданный Merkle при отказе CHAT_LOG не откатывается. */
 static int setup_history_model(struct UTUN_INSTANCE* inst) {

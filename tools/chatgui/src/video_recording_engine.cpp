@@ -18,6 +18,7 @@
 #include <cmath>
 extern "C" {
 #include "opus_codec.h"
+#include "audio_compressor.h"
 #include "call/call_video_playout.h"
 #include "chat/chat_attachment.h"
 }
@@ -38,6 +39,7 @@ struct VideoRecordingEngine::Impl {
     std::mutex lock;
     std::condition_variable wake;
     std::deque<Event> queue;
+    unsigned queuedAudioFrames = 0; // Под lock; лимит в PCM-фреймах независимо от размера аппаратного блока.
     std::thread worker;
     bool stop = false, pause = false, resume = false, waitingCpu = false, cpu = false, cpuAnswered = false;
     bool preview = false, destroying = false, prepared = false, resumeAttempt = false;
@@ -52,8 +54,8 @@ struct VideoRecordingEngine::Impl {
     QImage lastImage;
     QTimer timer;
 };
-VideoRecordingEngine::VideoRecordingEngine(QObject* parent)
-    : QObject(parent), m(std::make_unique<Impl>()), m_video(this, VideoCapture::Usage::Stream) {
+VideoRecordingEngine::VideoRecordingEngine(MicSettingsReader readMic, QObject* parent)
+    : QObject(parent), m(std::make_unique<Impl>()), m_readMic(readMic), m_video(this, VideoCapture::Usage::Recording) {
     connect(&m_video, &VideoCapture::devicesChanged, this, [this](const VideoCaptureDevices& devices) {
         m->sources.clear();
         for (const auto& d : devices) m->sources.append({static_cast<StreamVideoSource::Kind>(d.kind), d.name, d.id, d.size, d.modes});
@@ -88,9 +90,9 @@ VideoRecordingEngine::VideoRecordingEngine(QObject* parent)
         }
         if (m->state == Starting && m->prepared && !m_video.closing() && !m_audio.closing()) activate();
         if (m->preview && AudioCaptureLease::phoneReserved.load()) closeCapture();
-        if (m->accepting && AudioCaptureLease::phoneReserved.load()) fail(text("Video recording stopped for the call"));
+        if ((m->accepting || m->state == Starting) && AudioCaptureLease::phoneReserved.load()) fail(text("Video recording stopped for the call"));
         if (m->exited && !m_audio.closing() && !m_video.closing()) m_lease.release();
-        if (m->accepting && m->config.audio) {
+        if (m->accepting && m->config.audioInput == StreamAudioInput::Microphone) {
             m_audio.recover();
             if (nowUs() - m->audioAt.load() > 1000000) fail(text("The microphone stopped delivering audio"));
         }
@@ -108,7 +110,8 @@ VideoRecordingEngine::VideoRecordingEngine(QObject* parent)
     });
     m->timer.start();
     connect(SoundManager::instance(), &SoundManager::contextAboutToReset, this, [this] {
-        if (m->accepting && m->config.audio) fail(text("The audio device was disconnected"));
+        if ((m->accepting && m->config.audioInput == StreamAudioInput::Microphone) || m_audio.subscribed())
+            fail(text("The audio device was disconnected"));
         m_audio.close();
     });
 }
@@ -194,8 +197,40 @@ void VideoRecordingEngine::preview(const StreamPublishConfig& config, bool enabl
 void VideoRecordingEngine::activate() {
     if (m->state != Starting || !m->prepared || m_video.closing() || m_audio.closing()) return;
     m->prepared = false;
-    m->activation = nowUs(); m->nextFrame = 0; m->lastImage = {}; m->preview = false;
-    m->accepting = true;
+    if (m->config.audioInput == StreamAudioInput::Microphone) {
+        const bool opened = m_audio.open(SoundManager::instance()->captureDevice(), AudioCapture::Role::Stream, 2, 0,
+            [this](int, int) {
+                std::lock_guard<std::mutex> guard(m->lock); ++m->audioEpoch; m->audioSequence = 0; return true;
+            }, [] {}, [this](const AudioCapture::Frame& frame) {
+                std::lock_guard<std::mutex> guard(m->lock);
+                if (m->stop || m->pause || !m->accepting) return;
+                if (frame.gapBefore) { ++m->audioEpoch; m->audioSequence = 0; }
+                const uint64_t sequence = m->audioSequence; m->audioSequence += frame.frames;
+                if (!frame.pcm || !frame.frames || frame.missing) { ++m->missingAudio; return; }
+                m->audioAt = nowUs();
+                if (m->queuedAudioFrames + frame.frames > 48000) { ++m->dropped; return; }
+                Impl::Event event; event.pts = frame.timeUs; event.pcm.resize(frame.frames * 4);
+                event.sequence = sequence; event.epoch = m->audioEpoch; event.route = frame.route; event.measured = frame.measured;
+                auto* pcm = reinterpret_cast<int16_t*>(event.pcm.data());
+                for (unsigned i = 0; i < frame.frames; ++i) {
+                    pcm[2*i] = m->muted ? 0 : frame.pcm[i * frame.channels];
+                    pcm[2*i+1] = m->muted ? 0 : frame.pcm[i * frame.channels + (frame.channels == 2 ? 1 : 0)];
+                }
+                m->queue.push_back(std::move(event)); m->queuedAudioFrames += frame.frames; m->wake.notify_all();
+            }, false, [this](bool ready) {
+                if (ready) activateVideo(); else fail(text("Microphone capture was not started."));
+            });
+        if (!opened) {
+            if (!m_audio.awaitingDecision()) fail(text("Could not start the microphone. Disable audio or choose another device."));
+            return;
+        }
+    }
+    activateVideo();
+}
+
+void VideoRecordingEngine::activateVideo() {
+    if (m->state != Starting) return;
+    m->activation = nowUs(); m->audioAt = m->activation; m->nextFrame = 0; m->lastImage = {}; m->preview = false;
     auto c = m->config;
     // Камера может иметь другой аппаратный размер; выход encoder остаётся фиксированным.
     int width = c.video.width, height = c.video.height;
@@ -208,32 +243,9 @@ void VideoRecordingEngine::activate() {
             c.video.width, c.video.height, c.video.fps);
         c.video.fps = modes[index].fps;
     }
+    m->accepting = true;
     m_video.configure({true, c.source.id, width, height, c.video.fps, static_cast<VideoCaptureKind>(c.source.kind), c.showCursor});
-    if (!m->accepting) return;
-    if (m->config.audio) {
-        m->audioAt = nowUs();
-        const bool opened = m_audio.open(SoundManager::instance()->captureDevice(), AudioCapture::Role::Stream, 2, 0,
-            [this](int, int) {
-                std::lock_guard<std::mutex> guard(m->lock); ++m->audioEpoch; m->audioSequence = 0; return true;
-            }, [] {}, [this](const AudioCapture::Frame& frame) {
-                std::lock_guard<std::mutex> guard(m->lock);
-                if (m->stop || m->pause || !m->accepting) return;
-                const uint64_t sequence = m->audioSequence; m->audioSequence += frame.frames;
-                if (!frame.pcm || !frame.frames || frame.missing) { ++m->missingAudio; return; }
-                m->audioAt = nowUs();
-                if (m->queue.size() >= 100) { ++m->dropped; return; }
-                Impl::Event event; event.pts = frame.timeUs; event.pcm.resize(frame.frames * 4);
-                event.sequence = sequence; event.epoch = m->audioEpoch; event.route = frame.route; event.measured = frame.measured;
-                auto* pcm = reinterpret_cast<int16_t*>(event.pcm.data());
-                for (unsigned i = 0; i < frame.frames; ++i) {
-                    pcm[2*i] = m->muted ? 0 : frame.pcm[i * frame.channels];
-                    pcm[2*i+1] = m->muted ? 0 : frame.pcm[i * frame.channels + (frame.channels == 2 ? 1 : 0)];
-                }
-                m->queue.push_back(std::move(event)); m->wake.notify_all();
-            });
-        if (!opened) { fail(text("Could not start the microphone. Disable audio or choose another device.")); return; }
-    }
-    setState(Recording);
+    if (m->accepting) setState(Recording);
 }
 void VideoRecordingEngine::closeCapture() {
     { std::lock_guard<std::mutex> guard(m->lock); m->accepting = false; }
@@ -250,6 +262,7 @@ void VideoRecordingEngine::run() {
     if (valid && opus_codec_encoder_delay(opus.get(), &delay) < 0) { valid = false; error = text("Could not read audio encoder delay"); }
     if (valid && !file.open(m->path, m->fixed.video, delay)) { valid = false; error = file.error(); }
     int16_t pcm[1920]{}; int used = 0;
+    std::unique_ptr<audio_compressor, decltype(&audio_compressor_destroy)> compressor(nullptr, audio_compressor_destroy);
     bool firstAudioPacket = true;
     auto samples = [&](const int16_t* data, qint64 count) {
         while (count > 0 && valid) {
@@ -258,6 +271,9 @@ void VideoRecordingEngine::run() {
             else memset(pcm + used * 2, 0, n * 4);
             used += n; count -= n; audioSamples += n;
             if (used == 960) {
+                if (compressor && audio_compressor_process_frame(compressor.get(), pcm, pcm, 1920)) {
+                    error = text("Could not process recording audio"); valid = false; return;
+                }
                 if (firstAudioPacket) {
                     int peak = 0; double energy = 0;
                     for (int16_t value : pcm) { peak = std::max(peak,std::abs(int(value))); energy += double(value) * value; }
@@ -283,6 +299,17 @@ void VideoRecordingEngine::run() {
             }
             if (m->stop) break;
             config = m->config; m->resume = false;
+        }
+        compressor.reset();
+        if (config.audioInput == StreamAudioInput::Microphone) {
+            stream_mic_compressor_settings settings{};
+            if (m_readMic && m_readMic(settings)) compressor.reset(audio_compressor_create());
+            if (!compressor || audio_compressor_configure_live(compressor.get(), 48000, 2, settings.enabled,
+                    settings.max_gain_db, settings.rise_rate, 0, 0)) {
+                error = text("Could not start the recording audio compressor"); valid = false; break;
+            }
+            DEBUG_INFO(DEBUG_CATEGORY_VIDEO, "recording microphone compressor enabled=%d effective=%d max_gain=%ddB rise=%d",
+                settings.enabled, audio_compressor_is_enabled(compressor.get()), settings.max_gain_db, settings.rise_rate);
         }
         const uint64_t generation = m->generation.load();
         LiveVideoEncoder encoder;
@@ -357,7 +384,8 @@ void VideoRecordingEngine::run() {
             { std::unique_lock<std::mutex> lock(m->lock);
               m->wake.wait(lock, [this] { return m->stop || m->pause || !m->queue.empty(); });
               if (m->queue.empty()) { if (m->stop || m->pause) break; else continue; }
-              event = std::move(m->queue.front()); m->queue.pop_front(); }
+              event = std::move(m->queue.front()); m->queue.pop_front();
+              m->queuedAudioFrames -= event.pcm.size() / 4; }
             if (!event.image.isNull()) {
                 if (anchor < 0) anchor = event.pts;
                 qint64 pts = segmentStart + event.pts - anchor;
@@ -366,7 +394,7 @@ void VideoRecordingEngine::run() {
                 if (!(valid = encoder.encode(image, pts, pts - lastKey >= 1000000, frames))) { error = encoder.error(); break; }
                 output(frames);
                 // Без микрофона заполняем звуковую дорожку тишиной; живой PCM имеет собственный непрерывный счётчик.
-                if (haveVideo && valid && !config.audio)
+                if (haveVideo && valid && config.audioInput != StreamAudioInput::Microphone)
                     samples(nullptr, std::max<qint64>(0, end * 48000 / 1000000 - audioSamples));
                 if (end / 1000 >= ATTACHMENT_DURATION_MAX_MS) {
                     error = text("The maximum recording duration was reached");
@@ -444,6 +472,12 @@ void VideoRecordingEngine::run() {
             DEBUG_DEBUG(DEBUG_CATEGORY_VIDEO, "recording PCM segment boundary silence_samples=%lld video_end_us=%lld audio_samples=%lld",
                 (long long)padding, (long long)end, (long long)audioSamples);
             samples(nullptr, padding); end = std::max(end, audioSamples * 1000000 / 48000);
+        }
+        if (compressor) {
+            const auto clips = audio_compressor_clip_count(compressor.get());
+            const auto gain = audio_compressor_gain_db(compressor.get());
+            if (clips) DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "recording microphone compressor clipped samples=%u final_gain=%.1fdB", clips, gain);
+            else DEBUG_INFO(DEBUG_CATEGORY_VIDEO, "recording microphone compressor complete gain=%.1fdB", gain);
         }
         m->duration = end;
         { std::lock_guard<std::mutex> guard(m->lock); if (!valid || m->stop) break; }

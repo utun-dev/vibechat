@@ -57,20 +57,26 @@ struct reality_session {
 };
 // После обоих Finished удаляет transcript и handshake-секреты, сохраняя send/recv; NULL допустим.
 void reality_session_handshake_done(struct reality_session *s);
+
 // Освобождает transcript и стирает весь контекст; NULL допустим, повторный вызов безопасен.
 void reality_session_cleanup(struct reality_session *s);
+
 // Старт клиента: собирает Hello и сохраняет контекст для client_accept; cap >= REALITY_MAX_CH_SIZE.
 // now — Unix-секунды. 0/REALITY_ERR_*; written действителен только при успехе.
 int reality_session_client_start(struct reality_session *s, const struct reality_client_config *cfg, uint32_t now,
                                   uint8_t *out, size_t cap, size_t *written);
+
 // Старт сервера: проверяет нормализованный ClientHello и выводит ключи; cap >= REALITY_MAX_SH_SIZE.
 // Проверяет время/short_id, но уникальность Hello проверяет replay-кеш reality_io; 0/REALITY_ERR_*.
 int reality_session_server_start(struct reality_session *s, const struct reality_server_config *cfg, uint32_t now,
                                   const uint8_t *ch, size_t len, uint8_t *out, size_t cap, size_t *written);
+
 // Клиент принимает один полный ServerHello после client_start и выводит traffic/Finished-ключи; 0/REALITY_ERR_*.
 int reality_session_client_accept(struct reality_session *s, const uint8_t *sh, size_t len);
+
 // Добавляет точные handshake-байты (с handshake-заголовком) в SHA256 transcript; 0/-1.
 int reality_transcript_add(struct reality_session *s, const uint8_t *data, size_t len);
+
 // Вычисляет 32 байта Finished для текущего transcript; sending выбирает свой/чужой ключ; 0/-1.
 int reality_finished(struct reality_session *s, int sending, uint8_t out[32]);
 

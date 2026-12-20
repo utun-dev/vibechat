@@ -48,23 +48,29 @@ int chat_answer_encode(const struct chat_poll_answer* answer, uint8_t* out, size
 int chat_answer_decode(const uint8_t* data, size_t len, struct chat_poll_answer* answer);
 int chat_reactions_encode(const uint8_t* ids, size_t count, uint8_t* out, size_t capacity);
 int chat_reactions_decode(const uint8_t* data, size_t len, uint8_t ids[CHAT_REACTION_SELECTED_MAX], size_t* count);
+
 /* Постоянный общий каталог: существующие номера не менять. NULL при неверном номере. */
 const char* chat_reaction_emoji(unsigned id);
+
 /* Структурная проверка data, независимая от наличия исходного сообщения. 0/-1. */
 int chat_feedback_validate_data(uint8_t kind, const uint8_t* data, size_t len);
+
 /* SQLite-проекция. target возвращает 0 для известного сообщения, 1 для отсутствующего, <0 при ошибке. */
 int chat_poll_target(struct sqlite3* db, const char* channel, const uint8_t message_id[32], struct chat_poll* poll, int* is_poll);
 int chat_poll_answer_allowed(const struct chat_poll* poll, const struct chat_poll_answer* answer);
+
 /* Восстановить варианты ответа из битовой маски кеша. 0/-1. */
 int chat_poll_answer_from_cache(uint32_t choices, const char* custom, struct chat_poll_answer* out);
 
 /* Публикация подписанного poll: 0/-1, out_id — общий ID сохранённого сообщения. */
 int chat_poll_create(struct UTUN_INSTANCE* inst, const char* channel, const struct chat_poll* poll, uint8_t out_id[32]);
+
 /* Снимок сообщения и итогов: pending (нет исходного сообщения), poll, reactions, mine.
  * SQL/worker: db — соединение владельца, self — ID локального узла для mine (0 отключает выделение своих ответов).
  * 0 либо отрицательный SQLite-код; json обязателен,при успехе получает u_malloc-строку,при отказе NULL.
  * Не меняет данные/версии; runtime/регистрация истории не нужны, отсутствие истории даёт pending. */
 int chat_feedback_snapshot(struct sqlite3* db, const uint8_t self[32], const char* channel, const uint8_t message_id[32], char** json);
+
 /* JSON-команды poll_create, vote, react, feedback, reaction_catalog. 0/-1.
  * Command — NUL JSON<=16384байт,channel — публичный Ed25519 группы в строчном HEX.
  * Ошибка возвращает JSON с error,при OOM/неверных аргументах возможен NULL;result обязателен.

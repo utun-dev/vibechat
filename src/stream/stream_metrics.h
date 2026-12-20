@@ -54,14 +54,20 @@ struct stream_metric_snapshot {
 
 /* Обнулить историю/состояние и установить период source flush100мс. metrics обязателен. */
 void stream_metrics_init(struct stream_metrics *metrics);
+
 /* seq!=UINT64_MAX, bytes>0, flags только TIME_RESET; время не раньше последнего принятого блока.
  * OK — новый блок, DUPLICATE — seq<=последнего, ERR_ARGUMENT/STATE — неверный вызов/ended/регресс времени.
  * Первый блок, разрыв seq, TIME_RESET или пауза>=65536мс меняют базу lag, не стирая историю проблем. */
 int stream_metrics_observe(struct stream_metrics *metrics, uint64_t seq, uint16_t timestamp_ms, uint8_t flags,
                            uint32_t bytes, uint64_t now_ms);
+
 /* Также обнаруживает полную остановку; episode учитывается в момент превышения порога, не на каждом poll.
  * До первого блока возвращает WAIT и обнулённый snapshot; при ошибке snapshot остаётся прежним. */
 int stream_metrics_poll(struct stream_metrics *metrics, uint64_t now_ms, struct stream_metric_snapshot *snapshot);
+
+/* Обновить признак stopped без обхода истории. OK после первого блока, WAIT до него, ERR_* при ошибке. */
+int stream_metrics_check_progress(struct stream_metrics *metrics, uint64_t now_ms);
+
 /* Запретить observe и сбросить stopped; история продолжает стареть, poll остаётся доступен. NULL — ошибка с логом. */
 void stream_metrics_end(struct stream_metrics *metrics);
 

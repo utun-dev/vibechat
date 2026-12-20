@@ -80,4 +80,19 @@ class StreamVideoPlaybackLifecycleTest {
         assertFalse(MediaCodec.created.single().released)
         resume.countDown(); player.close(); assertTrue(MediaCodec.created.single().released)
     }
+
+    @Test fun fastOutputUsesCallbacksAndDoesNotWaitForPresentationClock() {
+        val gate = StreamVideoSurfaceGate()
+        val player = StreamVideoPlayback(9, surface, 0, {}, {}, gate).also { players.add(it); it.start() }
+        player.update(-1, 1_000_000, 0)
+        player.offer(frame(900_000)); player.offer(frame(990_000))
+        await("fresh picture rendered from async callback") { player.state.shown == 1L }
+        assertEquals(1L, player.state.discarded)
+        val codec = MediaCodec.created.single()
+        assertEquals(listOf(990_000L), codec.renderedPts.toList())
+        gate.revoke(); player.offer(frame(1_000_000))
+        await("revoked surface consumes without rendering") { player.state.decoded == 3L }
+        assertEquals(listOf(990_000L), codec.renderedPts.toList())
+        player.finish(); await("asynchronous EOS") { player.state.ended }
+    }
 }

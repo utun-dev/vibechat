@@ -11,19 +11,30 @@ import java.util.concurrent.ConcurrentHashMap
 /** Положение сенсора конкретной камеры; ручной поворот относится только к трансляции. */
 data class StreamPreviewCamera(val sensor: Int, val front: Boolean) {
     fun rotation(displayDegrees: Int): Int = (sensor + (if (front) displayDegrees else -displayDegrees) + 360) % 360
+
+    /** В портретном RGBA оси уже поменялись местами. Для задней камеры сначала отражаем буфер по вертикали. */
+    internal fun transposedRotation(displayDegrees: Int): Int {
+        val angle = rotation(displayDegrees)
+        return if (front) (450 - angle) % 360 else (90 + angle) % 360
+    }
 }
 
-data class StreamPreviewFormat(val width: Int, val height: Int, val camera: StreamPreviewCamera, val realtimeTimestamp: Boolean = false) {
+data class StreamPreviewFormat(val width: Int, val height: Int, val camera: StreamPreviewCamera,
+                               val realtimeTimestamp: Boolean = false, val gpu: Boolean = false, val sensorBuffer: Boolean = false,
+                               val rolling: Boolean = false) {
     fun aspect(displayDegrees: Int): Float = if (camera.rotation(displayDegrees) % 180 == 0) width.toFloat() / height else height.toFloat() / width
 
-    /** TextureView уже учитывает SENSOR_ORIENTATION; остаётся компенсация поворота экрана. */
-    fun textureRotation(displayDegrees: Int): Int = (360 - displayDegrees) % 360
+    /** У HardwareBuffer нет матрицы SurfaceTexture с поворотом сенсора и отражением фронтальной камеры. */
+    fun textureRotation(displayDegrees: Int): Int =
+        if (sensorBuffer) camera.rotation(displayDegrees) else (360 - displayDegrees) % 360
 
     fun corners(displayDegrees: Int): FloatArray = when (textureRotation(displayDegrees)) {
         90 -> floatArrayOf(1f, 0f, 1f, 1f, 0f, 1f, 0f, 0f)
         180 -> floatArrayOf(1f, 1f, 0f, 1f, 0f, 0f, 1f, 0f)
         270 -> floatArrayOf(0f, 1f, 0f, 0f, 1f, 0f, 1f, 1f)
         else -> floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
+    }.also { points ->
+        if (sensorBuffer && camera.front) for (x in points.indices step 2) points[x] = 1f - points[x]
     }
 }
 
@@ -36,10 +47,22 @@ internal class StreamPreviewLease(private val close: () -> Unit) {
     @Synchronized fun release() { check(references > 0); if (references == 1) close(); references-- }
 }
 
+internal data class PreviewStamp(val swapNs: Long, val firstReadyNs: Long, val sample: StreamFrameTrace.Frame?)
+
+/** Surface принадлежит SurfaceHolder. Перед уничтожением UI отзывает право EGL на вывод. */
+internal class RawPreviewWindow(val surface: Surface, format: StreamPreviewFormat, display: Int, val layer: RawPreviewLayer? = null) {
+    val gate = StreamVideoSurfaceGate()
+    @Volatile var corners = format.corners(display)
+}
+
 /** Физический output живёт до последней ссылки; отказ одного Android release не пропускает другой. */
-private class StreamPreviewResource(val texture: SurfaceTexture) {
+private class StreamPreviewResource(val texture: SurfaceTexture?, val window: RawPreviewWindow? = null) {
+    // Короткая история связывает callback TextureView с конкретным swap, в том числе при пропуске обновлений.
+    val stamps = java.util.concurrent.atomic.AtomicReferenceArray<PreviewStamp>(8)
+    var nextStamp = 0
     companion object { private val retained = ConcurrentHashMap.newKeySet<StreamPreviewResource>() }
-    val surface = Surface(texture)
+    @Volatile var displayedNs = 0L
+    val surface = window?.surface ?: Surface(checkNotNull(texture))
     private var surfaceOwned = true
     private var textureOwned = true
     private var closing = false
@@ -47,7 +70,7 @@ private class StreamPreviewResource(val texture: SurfaceTexture) {
     private var delay = 250L
     private var scheduled = false
     private val retry = Runnable { synchronized(this) { scheduled = false; close() } }
-    val lease = StreamPreviewLease { close() }
+    val lease = StreamPreviewLease { if (window == null) close() }
 
     @Synchronized fun close(retryOnly: Boolean = false) {
         if (retryOnly && !closing) return
@@ -56,7 +79,7 @@ private class StreamPreviewResource(val texture: SurfaceTexture) {
         if (surfaceOwned) try { surface.release(); surfaceOwned = false } catch (e: Exception) {
             LogManager.addLog("ERROR", "video", "preview Surface release failed resource=${System.identityHashCode(this)}; retained: $e")
         }
-        if (textureOwned) try { texture.release(); textureOwned = false } catch (e: Exception) {
+        if (textureOwned) try { checkNotNull(texture).release(); textureOwned = false } catch (e: Exception) {
             LogManager.addLog("ERROR", "video", "preview texture release failed resource=${System.identityHashCode(this)}; retained: $e")
         }
         if (!surfaceOwned && !textureOwned) {
@@ -76,8 +99,25 @@ private class StreamPreviewResource(val texture: SurfaceTexture) {
  * Последний release передаёт неосвобождённые Android ресурсы process cleanup с retry 250 мс..30 с. */
 class StreamPreviewTarget private constructor(private val resource: StreamPreviewResource) {
     internal constructor(texture: SurfaceTexture) : this(StreamPreviewResource(texture))
-    val texture get() = resource.texture
+    internal constructor(window: RawPreviewWindow) : this(StreamPreviewResource(null, window))
+    internal val window get() = resource.window
+    val texture get() = checkNotNull(resource.texture)
     val surface get() = resource.surface
+    internal var displayedNs: Long
+        get() = resource.displayedNs
+        set(value) { resource.displayedNs = value }
+    // SurfaceView получает буферы через SurfaceControl, у него нет callback TextureView.
+    internal fun canDraw(previousSwapNs: Long) = window != null || displayedNs >= previousSwapNs
+    internal fun recordPreview(swapNs: Long, sample: StreamFrameTrace.Frame?, firstReadyNs: Long = 0) {
+        resource.stamps.set(resource.nextStamp++ and 7, PreviewStamp(swapNs, firstReadyNs, sample))
+    }
+    internal fun previewStamp(swapNs: Long): PreviewStamp? {
+        for (i in 0 until resource.stamps.length()) {
+            val stamp = resource.stamps.get(i)
+            if (stamp?.swapNs == swapNs) return stamp
+        }
+        return null
+    }
     @Volatile internal var released = false
         private set
     @Synchronized internal fun retain(): StreamPreviewTarget {
@@ -118,6 +158,7 @@ internal class StreamPreviewViewResources(private val preview: StreamPreview) {
  * При исключении listener ссылка отменяется; queued receiver обязан игнорировать released target.
  * Нулевой target снимает output; callback выполняется под монитором и не должен ждать camera worker. */
 class StreamPreview {
+    internal val stats = StreamStats()
     private var target: StreamPreviewTarget? = null
     private var owner: ((StreamPreviewTarget?) -> Unit)? = null
     private var closed = false
@@ -126,8 +167,10 @@ class StreamPreview {
     private val mutable = MutableStateFlow(StreamPreviewState())
     val state: StateFlow<StreamPreviewState> = mutable
 
-    @Synchronized fun attach(texture: SurfaceTexture): StreamPreviewTarget {
-        val next = StreamPreviewTarget(texture)
+    fun attach(texture: SurfaceTexture) = attach(StreamPreviewTarget(texture))
+    internal fun attach(window: RawPreviewWindow) = attach(StreamPreviewTarget(window))
+
+    @Synchronized private fun attach(next: StreamPreviewTarget): StreamPreviewTarget {
         if (closed) { LogManager.addLog("WARN", "video", "direct preview attach after capture stopped"); return next }
         val previous = target
         target = next.retain(); publish(); previous?.release()

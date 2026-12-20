@@ -7,6 +7,7 @@
 #include <limits.h>
 
 #ifdef _WIN32
+#include <wchar.h>
 static SRWLOCK temp_mutex = SRWLOCK_INIT;
 #define TEMP_LOCK() AcquireSRWLockExclusive(&temp_mutex)
 #define TEMP_UNLOCK() ReleaseSRWLockExclusive(&temp_mutex)
@@ -29,14 +30,91 @@ static void file_io_temp_untrack(struct file_io_temp *output) {
 }
 
 #ifdef _WIN32
-/* Общие пути API — UTF-8; ANSI Win32 API не применяется. */
+/* Нормализуем путь до добавления префикса: после него Win32 не разбирает /, . или ... */
 int file_io_wide(const char *path, wchar_t wide[FILE_IO_PATH_MAX]) {
-    if (path && *path && strlen(path) < FILE_IO_PATH_MAX
-        && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, FILE_IO_PATH_MAX)) return 0;
-    DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file invalid UTF-8/oversized path winerr=%lu", GetLastError());
-    return -1;
+    if (!path || !*path || strlen(path) >= FILE_IO_PATH_MAX) {
+        DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file empty/oversized Windows path"); return -1;
+    }
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, FILE_IO_PATH_MAX)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file UTF-8 path conversion failed path=%s winerr=%lu", path, GetLastError()); return -1;
+    }
+    for (wchar_t *p = wide; *p; p++) if (*p == L'/') *p = L'\\';
+    if (!wcsncmp(wide, L"\\\\?\\", 4) || !wcsncmp(wide, L"\\\\.\\", 4)) return 0;
+
+    wchar_t absolute[FILE_IO_PATH_MAX];
+    DWORD length = GetFullPathNameW(wide, FILE_IO_PATH_MAX, absolute, NULL);
+    if (!length || length >= FILE_IO_PATH_MAX) {
+        DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file absolute Windows path failed path=%s length=%lu winerr=%lu",
+                    path, length, length ? 0UL : GetLastError()); return -1;
+    }
+    if (length < MAX_PATH - 12) { wmemcpy(wide, absolute, length + 1); return 0; }
+    /* Создание каталогов ограничено раньше MAX_PATH: Windows оставляет место для имени 8.3. */
+    int unc = absolute[0] == L'\\' && absolute[1] == L'\\';
+    const wchar_t *prefix = unc ? L"\\\\?\\UNC\\" : L"\\\\?\\";
+    size_t prefix_length = wcslen(prefix), skip = unc ? 2 : 0;
+    if (prefix_length + length - skip >= FILE_IO_PATH_MAX) {
+        DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file extended Windows path exceeds buffer path=%s length=%lu", path, length); return -1;
+    }
+    wmemcpy(wide, prefix, prefix_length);
+    wmemcpy(wide + prefix_length, absolute + skip, length + 1 - skip);
+    DEBUG_TRACE(DEBUG_CATEGORY_SYS, "file extended Windows path chars=%lu unc=%d path=%s", length, unc, path);
+    return 0;
 }
 #endif
+
+static int file_io_ensure_directory(const char *path, unsigned mode) {
+#ifdef _WIN32
+    (void)mode;
+    wchar_t wide[FILE_IO_PATH_MAX];
+    if (file_io_wide(path, wide)) return -1;
+    if (CreateDirectoryW(wide, NULL)) return 0;
+    DWORD error = GetLastError();
+    if (error == ERROR_ALREADY_EXISTS) {
+        DWORD attrs = GetFileAttributesW(wide);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    }
+    DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file mkdir failed or not a directory path=%s winerr=%lu", path, error);
+#else
+    if (!mkdir(path, mode)) return 0;
+    int error = errno;
+    if (error == EEXIST) {
+        struct stat info;
+        if (!stat(path, &info) && S_ISDIR(info.st_mode)) return 0;
+    }
+    DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file mkdir failed or not a directory path=%s errno=%d", path, error);
+#endif
+    return -1;
+}
+
+int file_io_mkdir_parents(const char *path, unsigned mode) {
+    if (!path || !*path || strlen(path) >= FILE_IO_PATH_MAX) {
+        DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file mkdir invalid/oversized path"); return -1;
+    }
+    char copy[FILE_IO_PATH_MAX]; strcpy(copy, path);
+    char *start = copy;
+#ifdef _WIN32
+    for (char *p = copy; *p; p++) if (*p == '\\') *p = '/';
+    if (copy[1] == ':' && copy[2] == '/') start += 2;
+    else if (copy[0] == '/' && copy[1] == '/') {
+        char *server = strchr(copy + 2, '/');
+        char *share = server ? strchr(server + 1, '/') : NULL;
+        int device = server == copy + 3 && (copy[2] == '?' || copy[2] == '.');
+        if (!share || server == copy + 2 || share == server + 1 || device) {
+            DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file mkdir invalid or non-DOS Windows path=%s", path); return -1;
+        }
+        start = share; /* //server/share — существующий корень, не каталог для создания. */
+    }
+#endif
+    while (*start == '/') start++;
+    for (char *p = strchr(start, '/'); p; p = strchr(p + 1, '/')) {
+        if (p[-1] == '/') continue;
+        *p = 0;
+        if (file_io_ensure_directory(copy, mode)) return -1;
+        *p = '/';
+    }
+    DEBUG_DEBUG(DEBUG_CATEGORY_SYS, "file parent directories ready path=%s", path);
+    return 0;
+}
 
 int file_io_inspect(const char *path, int follow, struct file_io_info *info) {
     if (!path || !*path || strlen(path) >= FILE_IO_PATH_MAX || !info) {
@@ -64,6 +142,8 @@ int file_io_inspect(const char *path, int follow, struct file_io_info *info) {
             uint64_t size = ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
             valid = size <= INT64_MAX;
             result.size = (int64_t)size;
+            uint64_t modified = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) | data.ftLastWriteTime.dwLowDateTime;
+            if (modified >= UINT64_C(116444736000000000)) result.modified_ms = (modified - UINT64_C(116444736000000000)) / 10000;
             result.identity[0] = data.dwVolumeSerialNumber;
             result.identity[1] = ((uint64_t)data.nFileIndexHigh << 32) | data.nFileIndexLow;
         }
@@ -83,6 +163,11 @@ int file_io_inspect(const char *path, int follow, struct file_io_info *info) {
         DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file size out of range path=%s", path); return -1;
     }
     result.size = (int64_t)data.st_size;
+#if defined(__APPLE__)
+    if (data.st_mtime > 0) result.modified_ms = (uint64_t)data.st_mtime * 1000 + data.st_mtimespec.tv_nsec / 1000000;
+#else
+    if (data.st_mtime > 0) result.modified_ms = (uint64_t)data.st_mtime * 1000 + data.st_mtim.tv_nsec / 1000000;
+#endif
     result.identity[0] = data.st_dev; result.identity[1] = data.st_ino;
 #endif
     *info = result;
@@ -158,6 +243,40 @@ int file_io_sync_file(const char *path) {
         DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file sync close failed path=%s errno=%d", path, errno); result = -1;
     }
     return result;
+}
+
+int file_io_ensure_regular(const char *path) {
+    struct file_io_info info;
+    int found = file_io_inspect(path, 0, &info);
+    if (!found && info.type == FILE_IO_REGULAR) return 0;
+    if (found != 1) {
+        DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file create requires missing/regular path=%s status=%d", path, found); return -1;
+    }
+#ifdef _WIN32
+    wchar_t wide[FILE_IO_PATH_MAX];
+    if (file_io_wide(path, wide)) return -1;
+    int fd = _wopen(wide, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+    if (fd >= 0 && !_close(fd)) return 0;
+#else
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd >= 0 && !close(fd)) return 0;
+#endif
+    DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file exclusive create/close failed path=%s errno=%d", path, errno);
+    return -1;
+}
+
+int file_io_resize(const char *path, uint32_t size) {
+    FILE* file = file_io_open_update(path);
+    if (!file) return -1;
+#ifdef _WIN32
+    int error = _chsize_s(_fileno(file), size);
+#else
+    int error = ftruncate(fileno(file), (off_t)size) ? errno : 0;
+#endif
+    if (fclose(file) && !error) error = errno ? errno : EIO;
+    if (!error) return 0;
+    DEBUG_ERROR(DEBUG_CATEGORY_SYS, "file resize failed path=%s size=%u errno=%d", path, size, error);
+    return -1;
 }
 
 int file_io_sync_directory(const char *path) {

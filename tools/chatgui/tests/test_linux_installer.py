@@ -268,6 +268,10 @@ assert sys.argv[1:4] in (['--only', 'common', '--if-needed'], ['--only', 'rlotti
 with pathlib.Path(''' + repr(str(dependency_log)) + ''').open('a') as log:
     log.write(sys.argv[2] + '\\n')
 ''')
+    write(gui / 'motion/prepare.py', '''import pathlib, sys
+assert sys.argv[1] == '--build' and sys.argv[3] == '-j' and int(sys.argv[4]) > 0
+(pathlib.Path(sys.argv[2]) / 'motion-ready').touch()
+''')
     # Локальная rlottie хранит уведомления рядом с исходниками, отдельно от каталога ELF-сборки.
     rlottie = write(gui / 'rlottie_build/librlottie.so.0.2', 'local runtime fixture\n')
     write(gui / 'rlottie_src/COPYING', 'rlottie LGPL notice\n')
@@ -314,14 +318,30 @@ int main(int argc, char **argv) {
     return 0;
 }
 ''')
+    write(gui / 'test_fixture.c', '#include <stdlib.h>\nint main(void) { return getenv("FAIL_CHATGUI_TEST") != NULL; }\n')
     write(gui / 'CMakeLists.txt', '''cmake_minimum_required(VERSION 3.21)
 project(vibechat VERSION 1.2.3 LANGUAGES C)
+enable_testing()
 file(WRITE "${CMAKE_BINARY_DIR}/chatgui_version.txt" "${PROJECT_VERSION}\\n")
 option(CHATGUI_BUILD_DEB "Prepare the DEB" OFF)
 option(CHATGUI_BUILD_USER_ARCHIVE "Prepare the user archive" OFF)
+option(CHATGUI_MOTION "Prepare video interpolation" OFF)
+if(NOT CHATGUI_MOTION OR NOT EXISTS "${CMAKE_BINARY_DIR}/motion-ready")
+    message(FATAL_ERROR "Linux must prepare and enable video interpolation")
+endif()
 add_executable(vibechat main.c)
+add_executable(test_fixture test_fixture.c)
+add_test(NAME test_fixture COMMAND test_fixture)
+add_library(LC3plus SHARED helper.c)
+add_dependencies(vibechat LC3plus)
+set(CHATGUI_LC3PLUS_LIBRARY "${CMAKE_CURRENT_BINARY_DIR}/libLC3plus.so")
 find_package(ZLIB REQUIRED)
 target_link_libraries(vibechat PRIVATE "${CMAKE_SOURCE_DIR}/runtime/libfixture.so.1" dl ZLIB::ZLIB)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(OPTIONAL QUIET IMPORTED_TARGET vibechat-optional-test)
+if(OPTIONAL_FOUND)
+    target_link_libraries(vibechat PRIVATE PkgConfig::OPTIONAL)
+endif()
 set(QT_PACKAGE Qt6)
 set(GUI_CAPTURE_ENABLED 1)
 set(QT_QMAKE "${CMAKE_SOURCE_DIR}/qmake")
@@ -330,6 +350,9 @@ configure_file(fixture-icon.png "${CHATGUI_ICON_PNG}" COPYONLY)
 add_custom_target(chatgui_icon_png DEPENDS "${CHATGUI_ICON_PNG}")
 set(UTUN_LICENSE_FILES "${CMAKE_SOURCE_DIR}/../../LICENSE" "${CMAKE_SOURCE_DIR}/../../LICENSING"
     "${CMAKE_SOURCE_DIR}/../../THIRD_PARTY_NOTICES")
+add_custom_target(vibechat_licenses ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:vibechat>/licenses"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${UTUN_LICENSE_FILES} "$<TARGET_FILE_DIR:vibechat>/licenses")
 include(installer/linux.cmake)
 ''')
     for args in (('--deb', '--asan'), ('--deb', '--debug'), ('--deb', '-j0'), ('--invalid',), ('--deb', '-j')):
@@ -348,7 +371,38 @@ include(installer/linux.cmake)
     assert not (gui / 'build-deb').exists()
     run('bash', str(gui / 'build_nix.sh'), '-j2')
     assert executable.stat().st_mtime_ns == compiled_at, 'Returning to ordinary build relinked the shared Release'
+    assert not (build / 'test_fixture').exists(), 'Desktop build compiled a test target'
+    assert (build / 'licenses/LICENSE').is_file(), 'Desktop build skipped license files'
+    assert not (build / 'Testing/Temporary/LastTest.log').exists(), 'Desktop build ran CTest'
     print('PASS: ordinary Release and DEB use one executable without relinking in either direction', flush=True)
+
+    # Временный SDK удалён вместе с заголовками, библиотекой и описанием pkg-config.
+    sdk = root / 'sdk'
+    write(sdk / 'lib/pkgconfig/vibechat-optional-test.pc', f'''Name: vibechat-optional-test
+Description: Optional build dependency
+Version: 1.0
+Libs: -L"{sdk}/lib" -lvibechat-optional
+Cflags: -I"{sdk}/include"
+''')
+    (sdk / 'include').mkdir()
+    library = sdk / 'lib/libvibechat-optional.so'
+    library.symlink_to(runtime / 'libhelper.so.1')
+    run('cmake', '-S', str(gui), '-B', str(build), f'-DCMAKE_PREFIX_PATH={sdk}')
+    cache = build / 'CMakeCache.txt'
+    assert str(library) in cache.read_text()
+    shutil.rmtree(sdk)
+    recovered = run('bash', str(gui / 'build_nix.sh'), '-j2')
+    assert str(library) in recovered.stderr and str(library) not in cache.read_text()
+    assert 'INFO: configuring' not in run('bash', str(gui / 'build_nix.sh'), '-j2').stdout
+    print('PASS: a removed pkg-config dependency triggers one reconfiguration and the optional fallback', flush=True)
+
+    tested = run('bash', str(gui / 'build_nix.sh'), '--tests', '-j2')
+    assert (build / 'test_fixture').is_file() and '100% tests passed' in tested.stdout, tested.stdout
+    environment['FAIL_CHATGUI_TEST'] = '1'
+    failed_test = run('bash', str(gui / 'build_nix.sh'), '--tests', '--deb', '-j2', ok=False)
+    del environment['FAIL_CHATGUI_TEST']
+    assert 'ChatGUI tests failed' in failed_test.stderr and 'CPack:' not in failed_test.stdout
+    print('PASS: --tests builds and runs tests; failure stops packaging', flush=True)
     assert run('dpkg-deb', '-f', str(artifact), 'Package').stdout.strip() == 'vibechat'
     dependencies = run('dpkg-deb', '-f', str(artifact), 'Depends').stdout
     assert 'libc6' in dependencies and 'libasound2' in dependencies
@@ -369,6 +423,7 @@ include(installer/linux.cmake)
     stage = root / 'extracted'
     run('dpkg-deb', '-x', str(artifact), str(stage))
     app = stage / 'opt/vibechat'
+    assert (app / 'bin/libLC3plus.so').is_file()
     assert (stage / 'usr/bin/vibechat').resolve() == app / 'bin/vibechat'
     assert (stage / 'usr/share/applications/org.utun.vibechat.desktop').exists()
     assert (stage / 'usr/share/pixmaps/org.utun.vibechat.png').exists()

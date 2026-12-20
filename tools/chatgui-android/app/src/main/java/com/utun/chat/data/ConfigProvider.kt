@@ -1,6 +1,7 @@
 package com.utun.chat.data
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.os.Build
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -59,9 +60,15 @@ internal enum class StandbyGroupDelivery(val wireValue: Int) {
  */
 class ConfigProvider(private val context: Context) {
     private val streamLowLatencyKey = booleanPreferencesKey("stream_low_latency")
-    val streamLowLatency: Flow<Boolean> = context.dataStore.data.map { it[streamLowLatencyKey] ?: false }.distinctUntilChanged()
-    suspend fun saveStreamLowLatency(low: Boolean) {
-        try { context.dataStore.edit { it[streamLowLatencyKey] = low } }
+    val streamPlaybackPolicy = context.dataStore.data.map {
+        StreamPlaybackPolicy.fromSaved(it[streamLowLatencyKey])
+    }.distinctUntilChanged()
+    suspend fun saveStreamPlaybackPolicy(policy: StreamPlaybackPolicy) {
+        try {
+            context.dataStore.edit { prefs ->
+                if (policy.saved == null) prefs.remove(streamLowLatencyKey) else prefs[streamLowLatencyKey] = policy.saved
+            }
+        }
         catch (e: Exception) { LogManager.addLog("ERROR", "stream", "Playback policy save failed: $e"); throw e }
     }
     val changes = SettingsOperations()
@@ -106,12 +113,20 @@ class ConfigProvider(private val context: Context) {
     private val streamCodec = intPreferencesKey("stream_capture_codec")
     private val streamRotation = intPreferencesKey("stream_capture_rotation")
     private val streamBitrate = intPreferencesKey("stream_capture_bitrate")
+    private val streamStripes = intPreferencesKey("stream_capture_stripes")
+    private val streamPreferRaw = booleanPreferencesKey("stream_capture_prefer_raw")
+    private val streamFullRate120 = booleanPreferencesKey("stream_capture_full_rate_120")
+    private val streamExposure4ms = booleanPreferencesKey("stream_capture_exposure_4ms")
     private val streamAudio = booleanPreferencesKey("stream_capture_audio")
     private val photoCamera = stringPreferencesKey("photo_capture_camera")
     private val photoWidth = intPreferencesKey("photo_capture_width")
     private val photoHeight = intPreferencesKey("photo_capture_height")
     private val photoJpegQuality = intPreferencesKey("photo_capture_jpeg_quality")
     private val photoRotation = intPreferencesKey("photo_capture_rotation")
+    private val fileCache = intPreferencesKey("file_player_cache_mib")
+    private val fileCutout = booleanPreferencesKey("file_player_use_cutout")
+    private val fileFit = booleanPreferencesKey("file_player_fit_controls")
+    private val fileScale = intPreferencesKey("file_player_cache_percent")
     private val videoCamera = stringPreferencesKey("video_capture_camera")
     private val videoHeight = intPreferencesKey("video_capture_height")
     private val videoCodec = intPreferencesKey("video_capture_codec")
@@ -125,6 +140,7 @@ class ConfigProvider(private val context: Context) {
     private val callJitterMaxReserveMs = intPreferencesKey("call_jitter_max_reserve_ms")
     private val callVideoBitrateRange = stringPreferencesKey("call_video_bitrate_range_kbps")
     private val chatCompressorEnabled = intPreferencesKey("chat_compressor_enabled")
+    private val liveMicStagesKey = intPreferencesKey("live_mic_stages")
     private val noiseSuppressionEnabledKey = intPreferencesKey("chat_noise_suppression_enabled")
     private val noiseSuppressionDbKey = intPreferencesKey("chat_noise_suppression_db")
     private val chatCompressorMaxGainDb = intPreferencesKey("chat_compressor_max_gain_db")
@@ -325,6 +341,30 @@ class ConfigProvider(private val context: Context) {
         LogManager.addLog("INFO", "Capture", "Photo settings saved: $settings")
     }
 
+    data class FileLayout(val fit: Boolean = false, val useCutout: Boolean = true)
+
+    suspend fun filePlayerSettings() = configFiles.submit("load file player settings") {
+        val prefs = context.dataStore.data.first()
+        val layout = FileLayout(prefs[fileFit] ?: false, prefs[fileCutout] ?: true)
+        val limit = prefs[fileCache] ?: 0
+        val scale = prefs[fileScale] ?: 100
+        if (limit in listOf(0, 32, 64, 128, 256, 512) && scale in listOf(25, 50, 75, 100)) Triple(limit, scale, layout)
+        else {
+            LogManager.addLog("WARN", "video", "Invalid cache limit=$limit scale=$scale, using defaults")
+            Triple(0, 100, layout)
+        }
+    }.await()
+
+    fun saveFilePlayerLayout(layout: FileLayout) = configFiles.submit("save file player layout") {
+        context.dataStore.edit { it[fileFit] = layout.fit; it[fileCutout] = layout.useCutout }
+        LogManager.addLog("INFO", "video", "File player layout=$layout")
+    }
+
+    fun saveFilePlayerSettings(limit: Int, percent: Int) = configFiles.submit("save video cache") {
+        context.dataStore.edit { it[fileCache] = limit; it[fileScale] = percent }
+        LogManager.addLog("INFO", "video", "Saved cache limitMiB=$limit scale=$percent")
+    }
+
     suspend fun getVideoCaptureSettings(): VideoCaptureSettings = configFiles.submit("load video capture") {
         val prefs = context.dataStore.data.first()
         try { VideoCaptureSettings(prefs[videoCamera] ?: "", prefs[videoHeight] ?: 720, prefs[videoCodec] ?: 1, prefs[videoBitrate] ?: 2_000_000,
@@ -396,14 +436,21 @@ class ConfigProvider(private val context: Context) {
 
     suspend fun getStreamCaptureSettings(): StreamCaptureSettings = configFiles.submit("load stream capture") {
         val prefs = context.dataStore.data.first()
+        val stripes = prefs[streamStripes] ?: if (prefs[booleanPreferencesKey("stream_capture_single_stripe")] == true) 1
+            else prefs[intPreferencesKey("stream_capture_raw_stripes")] ?: 0
         StreamCaptureSettings(prefs[streamCamera] ?: "", prefs[streamWidth] ?: 1280, prefs[streamHeight] ?: 720,
             prefs[streamFps] ?: 30, prefs[streamCodec] ?: StreamVideoCodec.H264.id, prefs[streamRotation] ?: StreamOrientation.AUTO.degrees,
-            prefs[streamBitrate], prefs[streamAudio] ?: true)
+            prefs[streamBitrate], prefs[streamAudio] ?: true, stripes, prefs[streamExposure4ms] ?: false, prefs[streamFullRate120] ?: false,
+            preferRaw = prefs[streamPreferRaw] ?: true)
     }.await()
 
     fun saveStreamCaptureSettings(config: StreamCaptureConfig?, audio: Boolean?): Deferred<Unit> = configFiles.submit("save stream capture") {
         context.dataStore.edit { prefs ->
             config?.let {
+                prefs[streamStripes] = it.stripeCount
+                prefs[streamPreferRaw] = it.preferRaw
+                prefs[streamExposure4ms] = it.exposure4ms
+                prefs[streamFullRate120] = it.mode.fullRate120
                 prefs[streamCamera] = it.mode.camera
                 prefs[streamWidth] = it.mode.width; prefs[streamHeight] = it.mode.height; prefs[streamFps] = it.mode.fps
                 prefs[streamCodec] = it.mode.videoCodec.id; prefs[streamRotation] = it.orientation.degrees
@@ -585,6 +632,38 @@ class ConfigProvider(private val context: Context) {
     @Suppress("unused")
     fun onRadioSettingsApplied(requestId: Long, success: Boolean) {
         RadioAudioEngine.instance().onSettingsApplied(requestId, success)
+    }
+
+    /** Единый снимок редактора тракта и загрузки native при запуске. */
+    internal fun audioPath(): AudioPath = runBlocking {
+        val p = context.dataStore.data.first()
+        fun value(key: String, default: Int, range: IntRange) =
+            (p[intPreferencesKey("audio_path_$key")] ?: default).coerceIn(range)
+        AudioPath(
+            AudioPath.Mic.entries[value("input", 0, AudioPath.Mic.entries.indices)],
+            AudioPath.Speaker.entries[value("output", 0, AudioPath.Speaker.entries.indices)],
+            value("periods", 0, 0..4), value("reserve", 6, 2..40), value("fixed", 0, 0..1) != 0,
+            value("gain", 20, 1..60), value("rise", 2, 1..100),
+            (p[liveMicStagesKey] ?: AndroidMicDsp.DEFAULT) and AndroidMicDsp.DEFAULT, value("exclusive", 1, 0..1) != 0,
+            AudioPath.capacitySetting(p[intPreferencesKey("audio_path_capacity")] ?: 0))
+    }
+
+    internal suspend fun saveAudioPath(path: AudioPath) {
+        context.dataStore.edit { p ->
+            fun put(key: String, value: Int) { p[intPreferencesKey("audio_path_$key")] = value }
+            put("input", path.input.ordinal)
+            put("output", path.output.ordinal)
+            put("exclusive", if (path.exclusive) 1 else 0)
+            put("periods", path.periods)
+            put("capacity", AudioPath.capacitySetting(path.inputCapacity))
+            put("reserve", path.reserveMs)
+            put("fixed", if (path.fixedRate) 1 else 0)
+            put("gain", path.gain)
+            put("rise", path.rise)
+            p[liveMicStagesKey] = path.stages
+        }
+        AndroidMicDsp.applyPath(path)
+        LogManager.addLog("INFO", "AudioSettings", "Applied audio path $path")
     }
 
     fun getNoiseSuppressionSettings(): NoiseSuppressionSettings = runBlocking {
@@ -1013,21 +1092,19 @@ class ConfigProvider(private val context: Context) {
     }
 
     /** Только в configFiles: оба текста из одного снимка; dormant-секции сохраняются, в runtime не передаются. */
-    private fun saveConfig(snapshot: ConfigSnapshot, servers: List<ServerEntry>, commented: List<ServerEntry>): String {
+    private fun saveConfig(snapshot: ConfigSnapshot, servers: List<ServerEntry>, commented: List<ServerEntry>) {
         val text = buildConfigFromServers(snapshot, servers, commented)
-        val runtime = if (commented.isEmpty()) text else buildConfigFromServers(snapshot, servers)
         configFiles.replace(File(snapshot.directory, "utun.cfg"), text)
         LogManager.addLog("INFO", "CFG", "saveServersToConfig: ${servers.size} active, ${commented.size} commented, " +
             "hide_my_sockets=${snapshot.preferences[hideMySocketsKey] ?: true} " +
             "storage_unit_size=${intValue("chat.storage_autoload_maxsize_mb", snapshot.preferences)}M " +
             "storage_total_size=${intValue("chat.storage_maxsize_gb", snapshot.preferences)}G; " +
             servers.joinToString(", ") { "${it.ifName}=${it.protocol}:${it.port}" })
-        return runtime
     }
 
     /** Формирует INI из готового снимка; не читает DataStore/файлы и не сохраняет результат. */
     private fun buildConfigFromServers(snapshot: ConfigSnapshot, servers: List<ServerEntry>,
-                                       commented: List<ServerEntry> = emptyList()): String {
+                                       commented: List<ServerEntry> = emptyList(), networks: Map<String, Long> = emptyMap()): String {
         val prefs = snapshot.preferences
         val pubKey = stringValue("node.public_key", prefs, snapshot.keys) ?: ""
         val privKey = stringValue("node.private_key", prefs, snapshot.keys) ?: ""
@@ -1050,7 +1127,7 @@ class ConfigProvider(private val context: Context) {
             appendLine("[gui]")
             appendLine("utun_enabled=${intValue("gui.utun_enabled", prefs)}")
             appendLine()
-            for (srv in servers) appendServerSection(this, srv, false)
+            for (srv in servers) appendServerSection(this, srv, false, networks[srv.ifName])
             for (srv in commented) appendServerSection(this, srv, true)
             MonitoringSettings.read(prefs).appendConfig(this)
             appendLine("[allowed_keys]")
@@ -1135,7 +1212,7 @@ class ConfigProvider(private val context: Context) {
     }
 
     /** Append one [server:...] section; comment=true prefixes each line with '#'. */
-    private fun appendServerSection(sb: StringBuilder, srv: ServerEntry, comment: Boolean) {
+    private fun appendServerSection(sb: StringBuilder, srv: ServerEntry, comment: Boolean, network: Long? = null) {
         val family = if (srv.bindIp.contains(":")) "v6" else "v4"
         val p = if (comment) "#" else ""
         val addr = if (family == "v6") "[::]" else srv.bindIp.ifBlank { "0.0.0.0" }
@@ -1144,6 +1221,7 @@ class ConfigProvider(private val context: Context) {
         sb.appendLine("${p}type=public")
         sb.appendLine("${p}transport=${srv.protocol}")
         if (family == "v6") sb.appendLine("${p}netif=${srv.ifName}")
+        if (network != null) sb.appendLine("android_network=${network.toULong()}")
         sb.appendLine()
     }
 
@@ -1189,5 +1267,12 @@ class ConfigProvider(private val context: Context) {
         LogManager.addLog("INFO", "CFG", "buildConfigText: mode=$mode protocols=${protocols.configValue} " +
             "active=${active.size} inactive=${inactive.size}; " + active.joinToString(", ") { "${it.ifName}=${it.protocol}:${it.port}" })
         saveConfig(snapshot, active, inactive)
+        // Дескриптор сети живёт только до её отключения. На диск его не сохраняем.
+        val manager = checkNotNull(context.getSystemService(ConnectivityManager::class.java)) { "ConnectivityManager unavailable" }
+        val networks = NetworkChangeMonitor.networkHandles(manager)
+        for (name in active.map { it.ifName }.distinct()) {
+            if (name !in networks) LogManager.addLog("WARN", "NET", "No Android network for $name, using OS routing")
+        }
+        buildConfigFromServers(snapshot, active, networks = networks)
     }
 }

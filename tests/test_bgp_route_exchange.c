@@ -372,6 +372,10 @@ int main(void) {
     struct ETCP_LINK* ab_link2 = find_client_link(inst_a, 1);
     struct ETCP_LINK* bc_link  = find_client_link(inst_b, 0);
     ASSERT(ab_link1 && ab_link2, "A↔B links not found");
+    // В фазе 6 ETCP может пересоздать оба клиента. Локальные сокеты a_srv1 и a_srv2
+    // принадлежат instance и сохраняются на протяжении всего сценария.
+    struct ETCP_SOCKET* ab_socket1 = ab_link1->conn;
+    ASSERT(ab_socket1 && ab_link2->conn && ab_socket1 != ab_link2->conn, "A↔B needs two different UDP sockets");
     ASSERT(bc_link, "B↔C link not found");
 
     test_loss_init(&loss_ab, inst_a, g_node_id_b);
@@ -422,10 +426,21 @@ int main(void) {
 
     // --- Phase 7: Restore one A↔B link (ab1 only, ab2 stays dead) ---
     PHASE("7: Restore one A↔B link");
-    test_loss_set(&loss_ab, 1, NULL, ab_link1);
+    test_loss_set(&loss_ab, 1, NULL, ab_socket1);
+    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "BGP restore only client path A→B socket=%p local_port=%u",
+        (void*)ab_socket1, ss_get_port(&ab_socket1->local_addr));
     ASSERT(wait_for("BGP A→C restored via one link", cond_bgp_a_to_c, PHASE_TIMEOUT_TB), "bgp A→C restored 2");
     ASSERT(wait_for("BGP C→A restored via one link", cond_bgp_c_to_a, PHASE_TIMEOUT_TB), "bgp C→A restored 2");
 
+    unsigned restored = 0;
+    struct ETCP_CONN* ab = instance_find_conn(inst_a, g_node_id_b);
+    for (struct ETCP_LINK* l = ab ? ab->links : NULL; l; l = l->next) {
+        if (!l->link_status) continue;
+        DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "BGP restored A→B link=%u socket=%p server=%u", l->local_link_id, (void*)l->conn, l->is_server);
+        ASSERT(!l->is_server && l->conn == ab_socket1, "unexpected A↔B path restored");
+        restored++;
+    }
+    ASSERT(restored == 1, "expected exactly one working A↔B path");
     DEBUG_INFO(DEBUG_CATEGORY_BGP, "=== ALL PHASES PASSED ===");
     test_phase = 1;
 

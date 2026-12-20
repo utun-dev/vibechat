@@ -179,7 +179,7 @@ bool NodeConfig::read(bool checkIdentity) {
             else if (key == "debug_file") next.m_debugFile = value;
             else if (key == "debug_level") next.m_debugLevel = value;
             else if (key == "theme") {
-                if (value == "dark" || value == "light") next.m_theme = value;
+                if (value == "dark" || value == "graphite" || value == "light") next.m_theme = value;
                 else DEBUG_WARN(DEBUG_CATEGORY_CONFIG, "GUI theme: invalid preference; using dark path=%s line=%d",
                                 qPrintable(m_path), i + 1);
             } else if (key == "language") {
@@ -221,7 +221,7 @@ bool NodeConfig::save() {
         {"my_node_name", m_nodeName.toUtf8().size() < 64 && !m_nodeName.contains('#')},
         {"db_path", !m_dbPath.contains('#')}, {"debug_file", !m_debugFile.contains('#')},
         {"auto_socket_protocols", m_autoSocketProtocols == "tcp" || m_autoSocketProtocols == "udp" || m_autoSocketProtocols == "tcp+udp"},
-        {"theme", m_theme == "dark" || m_theme == "light"},
+        {"theme", m_theme == "dark" || m_theme == "graphite" || m_theme == "light"},
         {"language", m_language == "system" || m_language == "en" || m_language == "ru"}
     };
     for (const auto& check : checks) {
@@ -234,7 +234,7 @@ bool NodeConfig::save() {
     if (!config_read_lines(m_path, lines, true)) return false;
     if (newFile) {
         lines = QStringList{"[global]", "connection_order=" CONNECTION_ORDER_DEFAULT, "hide_my_sockets=yes", "",
-                 "[control]", "", "[gui]", "", "[debug]", "",
+                 "[control]", "allow=127.0.0.1/32", "", "[gui]", "", "[debug]", "",
                  "[allowed_keys]", "allow_all=yes", "", "[ntp]", "enabled=yes", "server=pool.ntp.org",
                  "server=time.google.com", "server=time.cloudflare.com", "server=time.windows.com",
                  "server=ntp1.vniiftri.ru", "server=ntp2.vniiftri.ru", "interval=3600", ""};
@@ -274,7 +274,8 @@ bool NodeConfig::save() {
         if (!config_update_in_lines(lines, "debug", entry.left(equal).trimmed(), entry.mid(equal + 1).trimmed(), true)) return false;
     }
     if (!config_write_lines(m_path, lines)) return false;
-    if (newFile) DEBUG_INFO(DEBUG_CATEGORY_CONFIG, "GUI profile created path=%s connection_order=%s hide_my_sockets=yes",
+    if (newFile) DEBUG_INFO(DEBUG_CATEGORY_CONFIG,
+                            "GUI profile created path=%s connection_order=%s hide_my_sockets=yes control_allow=127.0.0.1/32",
                             qPrintable(m_path), CONNECTION_ORDER_DEFAULT);
     return true;
 }

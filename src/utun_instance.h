@@ -25,6 +25,7 @@ extern "C" {
 #include "transport_layer/etcp_tx_stats.h"
 #include "config_parser.h"
 #include "stcp_link.h"
+#include "transport_layer/etcp_packet_stats.h"
 #include "firewall.h"
 #include "eim_nat.h"
 #include "nat_transport.h"
@@ -128,6 +129,7 @@ struct peer_sleep_cbk_entry {
 // Состояние одного узла. Вложенные модули освобождаются через их lifecycle API.
 struct UTUN_INSTANCE {
     struct etcp_tx_history tx_history; // секундное окно ACK всех транспортов ядра
+    struct etcp_packet_size_history packet_size_history; // Секундная гистограмма ETCP TX/RX всех подключений.
     struct reality_owner reality_owner; // relay и replay-кеш REALITY данного ядра
     uint8_t core_started, utun_started, chat_started; // Успешный запуск ядра / UTUN / полного чат-сервиса.
     uint8_t group_started, chat_content_started, kanban_started; // Общий runtime групп / подготовка истории чата / канбан.
@@ -160,6 +162,8 @@ struct UTUN_INSTANCE {
     struct topo_rtt_pending* rtt_pending; /* Накопители RTT узлов/endpoints; только uasync, stop до DB teardown. */
     struct db_async* db_worker;        // Общая очередь SQL; при переносе чтений открывается строго READONLY, без второго writer.
     struct packet_transport* packet_transport; // Автономные TX/RX и общие криптопулы; создаётся при первом сетевом endpoint.
+    struct crypto_pool* rs_pool;     // Ограниченные задания выбора профиля и восстановления UDP DATA.
+    uint8_t rs_stopping;             // Больше не принимать задания и результаты при остановке пула.
     struct group_policy_cache* group_access; // Подтверждённые права/ключи групп; только uasync, заменяются после commit.
     void* node_loads;                  // struct topo_node_load*: только uasync, запросы отменяются до закрытия worker.
     uint8_t node_load_stopping;        // Запрещает новые node-load во время постоянной остановки/уничтожения.
@@ -248,8 +252,13 @@ struct UTUN_INSTANCE {
     // etcp_router bindings и seq-connections (per-instance service routing)
     struct ETCP_ROUTER_BINDINGS router_bindings;
     struct ll_queue* router_conns;
+    struct router_pipeline* router_pipeline; // FIFO приёма и диспетчер криптографии SVC_ROUTE (owner uasync).
     struct multicast_ctx* multicast; // принадлежит ядру, общий для всех topo-групп
     uint64_t router_loop_drops;     // пакеты, вернувшиеся в уже посещённый узел
+    uint64_t router_loop_prevented; // из-за visited не осталось пригодных выходов
+    uint64_t router_loop_detours;   // вместо возврата выбран другой выход
+    uint64_t router_unsafe_tx;      // нарушен инвариант перед сериализацией транзитного пакета
+    uint64_t router_short_misses;   // нет однозначной привязки короткого адреса группы
     uint64_t router_path_errors;    // некорректный или переполненный список пройденных узлов
     struct CONN_MGR* conn_mgr;       // заимствован у UTUN-группы; NULL при остановленном UTUN
     struct DB_SYNC* db_sync;         // Distributed DB sync (может быть NULL)
@@ -264,7 +273,7 @@ struct UTUN_INSTANCE {
     struct join_key_entry* join_keys;     // зарегистрированные ключи приглашений
     struct join_relay* join_relays;        // обратные маршруты сквозных кадров JOIN
     int join_stopping;                   // запрещает JOIN при остановке сервиса
-    struct chat_invite_build_req* invite_gui_request; // текущее построение ссылки для GUI
+    struct chat_invite_build_req* invite_gui_request; // активное окно выдачи ссылки, включая ожидание отправки
     struct dm_state*      dm;             // личные сообщения
     struct dm_mb_state*   dm_mailbox;     // хранилище личных сообщений для получателей
     struct dm_media_state* dm_media;      // собственные файлы и промежуточное ciphertext-хранилище DM
@@ -284,10 +293,6 @@ struct UTUN_INSTANCE {
     uint8_t group_sleep_mode;                // Эффективный режим, объявляемый пирам.
     chat_event_handler_fn chat_event_handler;  // получатель событий чата
     void*                 headless;       // контекст TCP-управления headless-чатом
-
-    // E2E encryption cache — per-peer sc_context_t with derived session key
-#define E2E_CTX_CACHE_SIZE 8
-    struct { struct secure_channel ctx; uint8_t valid; } e2e_ctx_cache[E2E_CTX_CACHE_SIZE];
 
     struct broadcast_ctx* broadcast;   // Broadcast protocol instance handler (ETCP_ID_BROADCAST dispatcher)
 
@@ -335,6 +340,7 @@ struct UTUN_INSTANCE {
  * Уже открывает listeners, SQLite/топологию, router/proxy и мониторинг; core/UTUN/chat ещё не запущены.
  * Возвращает instance либо NULL с освобождением частично созданных ресурсов. */
 struct UTUN_INSTANCE* utun_instance_create(struct UASYNC* ua, const char* config_file);
+
 /* Синхронный offline bootstrap как create, без updater/файлового parse: config содержит корректные ключи.
  * Успех передаёт владение config ядру; при NULL config остаётся caller (node_id мог быть исправлен).
  * debug меняет общий logger процесса даже при отказе; log_file выбирается только до открытия файлового logger. */
@@ -348,35 +354,44 @@ struct UTUN_INSTANCE* utun_instance_create_from_config(struct UASYNC* ua, struct
 typedef void (*utun_instance_ready_fn)(void* arg, struct UTUN_INSTANCE* instance, const struct db_async_result* result);
 struct UTUN_INSTANCE* utun_instance_create_from_config_async(struct UASYNC* ua, struct utun_config* config,
     utun_instance_ready_fn done, void* arg);
+
 /* Как create из ASCIIZ config_text; строка заимствована лишь на вызов. Использует mkstemp в /tmp,
  * updater и файловый parse, затем unlink. Нужна доступная ФС; ошибки дают NULL. */
 struct UTUN_INSTANCE* utun_instance_create_from_str(struct UASYNC* ua, const char* config_text);
+
 /* Остановить сервисы/транспорт и освободить instance/config; NULL допустим. UASYNC остаётся caller.
  * Выполняет drain отложенных callbacks и join media workers; вызывать вне callbacks и без параллельных обращений.
  * Заимствованные SQLite statements/backup должны быть закрыты caller; BUSY логируется и переводится в close_v2. */
 void utun_instance_destroy(struct UTUN_INSTANCE* instance);
+
 /* Запустить репликацию, NCD/keepalive, [client], control и время; без вступления в группы. Первый успех: running=core_started=1.
  * При core_started возвращает 0 без изменения running. Ошибка — -1; подготовленные ресурсы остаются для retry/destroy.
  * Отказ NTP/STUN не фатален. NULL/разрушаемый instance отклоняется. */
 int utun_core_start(struct UTUN_INSTANCE* instance);
+
 /* Uasync: запустить чат через WRITE prepare → commit → noSQL runtime activation.
  * Нужен core_start и готовая БД; SQLite остаётся только у RW worker. done(arg,result) обязателен, ровно один раз.
  * Отказ/OOM/FULL может завершиться синхронно; во время принятой работы stop отменяет позднюю activation.
  * Ошибка SQL сохраняет прежний runtime; ошибка activation очищает частичный новый сервис.
  * inst/arg живут до done/drain. Не вызывать destroy из done; RAM допускает синхронный старт. */
 void chat_service_start_async(struct UTUN_INSTANCE* instance, db_async_done_fn done, void* arg);
+
 /* Тот же WRITE prepare/activation только для общей службы групп: MEMBERS/JOIN/роли/профили,
  * без запуска истории чата, DM и медиа. done/lifetime/отмена как у chat_service_start_async.
  * Нужен для независимого канбана и восстановления ранее запущенных сервисов. */
 void group_service_start_async(struct UTUN_INSTANCE* instance, db_async_done_fn done, void* arg);
+
 /* Запустить UTUN-группу, TUN/NAT по конфигу и отдельные запросы к [client]. Нужны core_start и топология.
  * 0 — успех/уже запущен; -1 — откат ресурсов UTUN, ядро и чат сохраняются. */
 int utun_service_start(struct UTUN_INSTANCE* instance);
+
 /* Остановить UTUN, сохранив ядро и чат. Повтор допустим. */
 void utun_service_stop(struct UTUN_INSTANCE* instance);
+
 /* Последовательно core_start → UTUN (при наличии топологии) → чат (chatserver_enabled).
  * 0/-1; ошибка позднего сервиса сохраняет ранее запущенные сервисы. */
 int utun_instance_init(struct UTUN_INSTANCE *instance);
+
 /* Перечитать config_file через updater; ua должен совпадать с instance->ua. Всегда использовать результат.
  * Ошибка подготовки сохраняет прежний указатель. Смена негорячих global/подсетей либо automatic servers
  * пересоздаёт ядро с прежними core/UTUN/chat/running; повторные server-имена также требуют restart.
@@ -385,27 +400,36 @@ int utun_instance_init(struct UTUN_INSTANCE *instance);
  * Ручные endpoints обновляются по имени и всем параметрам, неизменённые сохраняются (включая port=0).
  * Частичный reload не транзакционный: отказ endpoint логируется, новый config сохраняется для следующего retry. */
 struct UTUN_INSTANCE *utun_instance_reload(struct UTUN_INSTANCE *instance, struct UASYNC *ua, const char *config_file);
+
 /* Снять running и разбудить цикл; ресурсы освобождает destroy(), а не stop(). */
 void utun_instance_stop(struct UTUN_INSTANCE *instance);
+
 /* Общий переключатель TUN (по умолчанию 0): влияет на последующий UTUN start и proxy test mode при create. */
 void utun_instance_set_tun_init_enabled(int enabled);
+
 /* Общий переключатель топологии (по умолчанию 1): влияет на последующие create, включая открытие SQLite. */
 void utun_instance_set_topo_group_enabled(int enabled);
+
 /* Сохраняет желаемый режим frontend; stream owners удерживают ACTIVE до последнего close.
  * Применяет эффективную активность и мобильный standby до уведомления подписчиков; выполнять в uasync-потоке.
  * Повторная команда согласует фактический режим без повторного BGP-события. SERVER — успешный no-op.
  * 0 — успех, -1 — NULL/ошибка standby с откатом режима. phone_state не меняется. */
 int utun_set_client_activity(struct UTUN_INSTANCE* instance, int active);
+
 /* Подписки уникальны по fn+arg, новые идут в голову; arg заимствован. NULL instance/fn — no-op,
  * OOM логируется без добавления. Remove из callback безопасен; память удерживается до конца внешней рассылки.
  * Новая подписка не получает уже начатое событие, но участвует во вложенном. Destroy внутри callback запрещён. */
 void utun_add_activity_cbk(struct UTUN_INSTANCE* instance, utun_activity_cbk_fn fn, void* arg);
+
 /* Удалить подписку fn+arg; отсутствие — no-op. Вложенная новая активность отменяет остаток старого события. */
 void utun_remove_activity_cbk(struct UTUN_INSTANCE* instance, utun_activity_cbk_fn fn, void* arg);
+
 /* Подписка на смену состояния конкретного транспорта; nesting исполняется синхронно до продолжения внешней рассылки. */
 void utun_add_peer_sleep_cbk(struct UTUN_INSTANCE* instance, peer_sleep_cbk_fn fn, void* arg);
+
 /* Удалить peer-sleep подписку fn+arg; отсутствие/NULL — no-op. */
 void utun_remove_peer_sleep_cbk(struct UTUN_INSTANCE* instance, peer_sleep_cbk_fn fn, void* arg);
+
 /* Синхронно передать заимствованный conn и sleeping (1 сон, 0 пробуждение); NULL допустим. */
 void utun_fire_peer_sleep_cbk(struct ETCP_CONN* conn, int sleeping);
 
@@ -415,11 +439,14 @@ void utun_instance_diagnose_leaks(struct UTUN_INSTANCE* instance, const char* ph
 
 /* Заимствованное соединение по полному проверенному X25519, NULL при отсутствии. */
 struct ETCP_CONN* instance_find_conn_by_key(struct UTUN_INSTANCE* inst, const uint8_t x[SC_PUBKEY_SIZE]);
+
 /* Найти подтверждённое соединение участника по каноническому Ed25519. NULL, если handshake ещё не завершил проверку ключа. */
 struct ETCP_CONN* instance_find_conn_by_ed(struct UTUN_INSTANCE* inst, const uint8_t ed[SC_PUBKEY_SIZE]);
+
 /* По числовому адресу ETCP возвращает только однозначное соединение, иначе NULL.
  * Оба поиска выполняются в потоке ядра; наличие записи не гарантирует UP. */
 int instance_lookup_conn(struct UTUN_INSTANCE* inst, uint64_t node_id, struct ETCP_CONN** result); /* 1 найден, 0 нет, -1 пустая запись, -2 коллизия; result обязателен. */
+
 static inline struct ETCP_CONN* instance_find_conn(struct UTUN_INSTANCE* inst, uint64_t node_id) {
     struct ETCP_CONN* conn;
     instance_lookup_conn(inst, node_id, &conn);

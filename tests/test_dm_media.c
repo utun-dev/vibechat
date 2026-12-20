@@ -18,6 +18,8 @@
 #include "../src/chat/chat_setting.h"
 #include "../src/dm/dm_core.h"
 #include "../src/dm/dm_crypto.h"
+#include "../src/chat/chat_media.h"
+#include "../src/dm/dm_history.h"
 #include "../src/dm/dm_media.h"
 #include "../src/dm/dm_media_priv.h"
 #include "../src/routing_layer/topo_node_sqlite.h"
@@ -48,6 +50,8 @@ struct media_test {
     size_t body_len;
     unsigned phase, ticks, heartbeats, work_ticks;
     uint64_t recovery_start;
+    struct chat_media_ref manual;
+    int media_ready, adjacent_ready, stale_rejected;
     int expiry_armed;
     int failed;
     void* timer;
@@ -232,6 +236,24 @@ static void hex(const uint8_t* p, size_t len, char* out) {
 }
 
 /* Четыре ядра используют разные БД; клиентские физические линки сходятся на S. */
+static void media_update(void* arg, uint64_t id, const struct chat_media_snapshot* s) {
+    struct media_test* t = arg;
+    DEBUG_INFO(DEBUG_CATEGORY_DM, "DM API id=%llu seq=%llu state=%s error=%s", (unsigned long long)id,
+        (unsigned long long)s->ref.seq, chat_media_state_name(s->state), chat_media_error_name(s->error));
+    if (id == 2) {
+        if (s->ref.seq != 2 || s->info.kind != ATTACHMENT_VIDEO || strcmp(s->info.name, "offline.mp4") || s->info.duration_ms != 3000)
+            failure(t, "DM previous video by metadata");
+        else t->adjacent_ready = 1;
+    } else if (id == 3) {
+        if (s->error != CHAT_MEDIA_MISSING || *s->path) failure(t, "stale DM generation");
+        else t->stale_rejected = 1;
+    } else if (s->state == CHAT_MEDIA_READY) {
+        if (!*s->path || s->ref.seq != 4 || s->size != FILE_BYTES || s->received != s->total || strcmp(s->info.name, "manual.bin")) failure(t, "DM API ready");
+        else t->media_ready = 1;
+        chat_media_unsubscribe(t->nodes[B], (struct chat_media_listener){id, media_update, t});
+    } else if (s->error || *s->path) failure(t, "DM API before ready");
+}
+
 static int start_node(struct media_test* t, int index) {
     char path[768], pub[65], priv[65], server[65], db[768];
     hex(t->keys[index].public_key, 32, pub); hex(t->seed[index], 32, priv);
@@ -901,16 +923,25 @@ static void tick(void* arg) {
         if (live(b, t->ids[A]) && live(a, t->ids[B])) {
             if (value(a, "SELECT count(*) FROM dm_custody WHERE ready=1 AND delete_on_open=1") != 1 ||
                 chat_setting_get_int(a, "dm_media_delete_on_open", -1) != 0 ||
-                dm_media_user_action(b, t->conv, t->ed[A], 4, 0)) { failure(t, "frozen policy/manual download"); return; }
+                !dm_history_generation(b, t->conv)) { failure(t, "frozen policy/manual download"); return; }
+            strcpy(t->manual.space, t->conv); memcpy(t->manual.message, t->ed[A], 32);
+            t->manual.seq = 4; t->manual.generation = dm_history_generation(b, t->conv);
+            struct chat_media_ref stale = t->manual; stale.generation++;
+            if (chat_media_subscribe(b, &t->manual, CHAT_MEDIA_FETCH, (struct chat_media_listener){1, media_update, t}) ||
+                chat_media_find_adjacent(b, &t->manual, ATTACHMENT_VIDEO, -1, (struct chat_media_listener){2, media_update, t}) ||
+                chat_media_get(b, &stale, (struct chat_media_listener){3, media_update, t})) {
+                failure(t, "DM API admission"); return;
+            }
             t->phase++;
         }
         break;
     case 14:
-        if (file_correct(t, B) && value(a, "SELECT count(*) FROM dm_files WHERE seq=4 AND receipt IS NOT NULL") == 1) {
+        if (t->media_ready && t->adjacent_ready && t->stale_rejected && file_correct(t, B) &&
+            value(a, "SELECT count(*) FROM dm_files WHERE seq=4 AND receipt IS NOT NULL") == 1) {
             if (value(a, "SELECT count(*) FROM dm_custody WHERE ready=1 AND delete_on_open=1") != 1) {
                 failure(t, "FILE_RECEIVED deleted delete-on-open custody"); return;
             }
-            if (dm_media_user_action(b, t->conv, t->ed[A], 4, 1)) { failure(t, "user open acknowledgement"); return; }
+            if (chat_media_opened(b, &t->manual)) { failure(t, "user open acknowledgement"); return; }
             t->phase++;
         }
         break;

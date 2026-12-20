@@ -9,6 +9,7 @@
 #include <QPoint>
 #include <QPushButton>
 #include <QSet>
+#include <QRegion>
 #include <functional>
 
 struct ChatTextSelection {
@@ -24,6 +25,7 @@ struct ChatTextSelection {
 class ChatSelectionDelegate {
 public:
     virtual ~ChatSelectionDelegate() = default;
+
     virtual QPair<int, int> selectionRange(const QStyleOptionViewItem& option, const QModelIndex& index,
                                           const QPoint& first, const QPoint& last) const = 0;
 };
@@ -31,7 +33,7 @@ public:
 class ChatView : public QListView {
     Q_OBJECT
 public:
-    /* parent владеет виджетом; создаёт свой вертикальный scrollbar и кнопку вниз, но не модель/MessageDelegate. */
+    /* parent владеет виджетом; настраивает вертикальную прокрутку и кнопку вниз, но не модель/MessageDelegate. */
     explicit ChatView(QWidget *parent = nullptr);
 
     /* Загрузить QPixmap из файла/ресурса, затемнить чёрным с alpha=64/255 и запросить repaint мозаичного фона.
@@ -39,18 +41,27 @@ public:
     void setBackgroundImage(const QString &path);
     void setHistoricalWindow(bool enabled); // Старое окно истории: кнопка вниз видима и на нижней позиции; данные не меняются.
 
+    // Из paint делегата: объединяет постеры и кольца загрузки в один кадр. Координаты относительно viewport.
+    void animateMedia(const QRect& rect) const;
+
     bool hasSelection() const { return m_selStart.isValid(); } // Проверяет собственное выделение, не QItemSelectionModel.
+
     QModelIndex selStart() const { return QModelIndex(m_selStart); } // Строка начала drag; может быть ниже selEnd.
+
     QModelIndex selEnd()   const { return QModelIndex(m_selEnd); } // Последняя строка drag; индексы могут стать invalid у модели.
+
     bool isSelecting()     const { return m_selecting; } // Кнопка ещё удерживается и drag уже преодолел порог 5 px.
+
     const ChatTextSelection &textSelection() const; // Актуальная геометрия; заимствована до следующего изменения вида.
     QString selectedText(const QModelIndex& index) const; // Только непустой фрагмент одного неизменённого сообщения; иначе пусто.
 
     bool isRowSelected(const QModelIndex &idx) const; // Включительный диапазон номеров строк; idx ожидается из той же модели.
+
     /* Сохранить hit-test ссылки: fn(index, viewport point) → строка ссылки либо пусто. Пустой fn отключает ссылки.
      * Callback вызывается в GUI при hover/release; hover может передать invalid index.
      * Вызывающий обеспечивает lifetime захваченных объектов на время их использования callback. */
     void setLinkHitTest(std::function<QString(const QModelIndex&, const QPoint&)> fn) { m_linkHitTest = std::move(fn); }
+
     // Кнопка Copy под viewport point для hover-курсора; callback живёт по тем же правилам, что hit-test ссылки.
     void setCodeCopyHitTest(std::function<bool(const QModelIndex&, const QPoint&)> fn) { m_codeCopyHitTest = std::move(fn); }
 
@@ -63,6 +74,7 @@ protected:
     /* Up/Down/PgUp/PgDown/End без модификаторов от внешнего объекта; обрабатывает только visible/enabled вид. */
     bool eventFilter(QObject *object, QEvent *event) override;
     bool viewportEvent(QEvent *event) override; // Leave снимает hover-index, чтобы новый вход снова запустил анимацию.
+    void changeEvent(QEvent* event) override; // Обновляет значок перехода к последнему сообщению при смене темы.
     void paintEvent(QPaintEvent *event) override; // Фон/обычное рисование, затем снимок видимых анимаций по ролям текста/реакций.
     void resizeEvent(QResizeEvent *event) override; // Планирует layout строк и обновляет кнопку вниз.
     void scrollContentsBy(int dx, int dy) override; // Базовая прокрутка и repaint viewport для tiled-фона/анимаций.
@@ -74,6 +86,7 @@ protected:
 private:
     /* Прокрутить историю по клавише без модификаторов; true, если событие принято. Фокус сохраняется. */
     bool scrollWithKey(QKeyEvent *event);
+
     /* Одна строка: выбранный UTF-16 фрагмент либо весь видимый текст; несколько — [time] author: text по возрастанию row.
      * Пишет только QClipboard::Clipboard, без selection clipboard; без собственного выделения ничего не меняет. */
     void copySelection();
@@ -84,6 +97,7 @@ private:
     QPersistentModelIndex m_selEnd; // Последняя строка диапазона, направление drag сохраняется.
     mutable ChatTextSelection m_textSel; // Точки и вычисляемый при чтении диапазон; active сохраняется после release.
     QPersistentModelIndex m_lastHovered; // Для однократного animationTriggered при входе в другую строку.
+    mutable QRegion m_mediaFrame; // Области следующего кадра. Пустая область означает отсутствие таймера.
     QSet<QString> m_visibleAnimations; // Ключ channel/id/outgoing/path на последнем paint; удаление из видимости само не даёт сигнал.
     QPersistentModelIndex m_pressIndex; // Кандидат click/начала drag, снимается при release.
     QPoint m_pressPos; // Координата события press для порога drag и проверки click.

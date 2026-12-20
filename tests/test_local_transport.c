@@ -206,10 +206,12 @@ int main(int argc, char** argv) {
     REQUIRE(!local_transport_set_name(b, "Телефон"));
     test_clock_run_for(ua, 10000);
     REQUIRE(peers(a, 2, "Телефон") == 1);
+    struct local_interface found[2];
+    REQUIRE(local_transport_peer_interfaces(a, (const uint8_t[32]){2}, found, 2) > 0 && found[0].index == loopback_index);
 
     /* Потеря ACK приводит к повтору UDP, но callback получателя выполняется один раз. */
     drop_ack = 1;
-    REQUIRE(!local_transport_send(a, (const uint8_t[32]){2}, 101, "invitation", 10));
+    REQUIRE(!local_transport_send_on_interface(a, (const uint8_t[32]){2}, 101, "invitation", 10, loopback_index));
     REQUIRE(local_transport_send(a, (const uint8_t[32]){2}, 101, "invitation", 10) < 0);
     test_clock_run_for(ua, 30000);
     REQUIRE(rb.received == 1 && ra.delivered == 1 && !ra.failed && ra.request == 101);

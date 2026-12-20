@@ -36,6 +36,7 @@ void video_ffmpeg_errors_end(struct video_ffmpeg_errors* errors);
  * рабочие потоки сохраняют error/warn. begin/end должны выполняться в одном потоке. */
 void video_codec_probe_begin(void);
 void video_codec_probe_end(void);
+
 /* Возвращает debug вместо error/warn/info внутри пробы; level — DEBUG_LEVEL_* из debug_config.h. */
 int video_codec_log_level(int level);
 
@@ -46,6 +47,7 @@ int video_codec_log_level(int level);
 #define VIDEO_TARGET_MAX_HEIGHT  720
 #define VIDEO_TARGET_MAX_BITRATE 2000000      // 2 Mbit (только видео)
 #define VIDEO_TARGET_AUDIO_BITRATE 128000     // AAC 128 kbit
+#define VIDEO_REMUX_MAX_AUDIO_BITRATE (VIDEO_TARGET_AUDIO_BITRATE + VIDEO_TARGET_AUDIO_BITRATE / 100) // Допуск 1% к среднему битрейту AAC.
 #define VIDEO_PATH_MAX 1024                  // Размер буфера пути с завершающим NUL; длинные пути отклоняются.
 
 /* ── информация о видеофайле ── */
@@ -76,7 +78,7 @@ int video_get_info(const char* path, struct video_info* out);
 
 /*
  * 0 — достаточно remux MOV/MP4/Matroska в MP4; 1 — нужно перекодирование выбранных потоков.
- * Проверяет известные bitrate, размеры, H.264/YUV420P и AAC при наличии аудио.
+ * Проверяет известные bitrate, размеры, H.264/YUV420P и AAC при наличии аудио. Для AAC допускается превышение цели на 1%.
  * NULL, неизвестный профиль или сборка без FFmpeg — 1. Выход start всегда формируется как MP4.
  */
 int video_needs_transcode(const struct video_info* info);
@@ -99,6 +101,11 @@ struct media_async;
 int video_transcode_start(struct media_async* owner, struct UASYNC* ua,
                           const char* src, const char* dst,
                           void (*done)(void* arg, int err, const struct video_info* info), void* arg);
+
+/* Тот же запуск с отдельным счётчиком конкретной задачи. progress живёт до done либо равен NULL. */
+struct ma_progress;
+int video_transcode_start_progress(struct media_async* owner, struct UASYNC* ua, const char* src, const char* dst,
+                                   void (*done)(void*, int, const struct video_info*), void* arg, struct ma_progress* progress);
 
 /* Глобальный прогресс 0..1000; 1000 — временный файл подготовлен, публикация ещё может ожидаться.
  * -1 — активной задачи нет. Читать можно из любого потока; active/progress не являются единым снимком. */

@@ -37,7 +37,7 @@ int main(void) {
     packet(a, a->input_send_q, 1, 80); packet(b, b->input_wait_ack, 2, 120);
     a->normalizer->data = memory_pool_alloc(inst->data_pool); CHECK(a->normalizer->data); a->normalizer->data_ptr = 10;
     struct etcp_tx_snapshot s; uint64_t now = get_time_us();
-    CHECK(etcp_tx_get_snapshot(inst, now, &s) == 0 && s.connections == 2 && s.inflight_bytes == 200 && s.queued_bytes == 10);
+    CHECK(etcp_tx_get_snapshot(inst, now, &s) == 0 && s.connections == 2 && s.inflight_bytes == 120 && s.queued_bytes == 90);
     etcp_ack_recv(a, 1); etcp_ack_recv(a, 1);
     CHECK(inst->tx_history.total == 80 && !a->unacked_bytes);
     CHECK(a->diagnostic_acked_bytes == 80 && a->diagnostic_ack_us);

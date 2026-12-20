@@ -19,12 +19,14 @@ function(utun_setup_voice LIB_DIR CALL_DIR)
     set(UTUN_VOICE_SOURCES
         ${CALL_DIR}/call_audio.c
         ${CALL_DIR}/call_tones.c
+        ${CALL_DIR}/voice_gap.cpp
         ${CALL_DIR}/call_jitter.cpp
         ${CALL_DIR}/call_delay.cpp
         ${CALL_DIR}/call_timeline.cpp
         ${_src_dir}/radio/radio_jitter.cpp
         ${_src_dir}/radio/radio_audio.c
         ${_src_dir}/stream/stream_playback_audio.cpp
+        ${_src_dir}/stream/pcm_catchup.cpp
         ${_st_dir}/source/SoundTouch/SoundTouch.cpp
         ${_st_dir}/source/SoundTouch/TDStretch.cpp
         ${_st_dir}/source/SoundTouch/RateTransposer.cpp
@@ -49,6 +51,7 @@ function(utun_setup_voice LIB_DIR CALL_DIR)
         ${_src_dir}/media_delivery
         ${_src_dir}/media_async
         ${LIB_DIR}
+        ${LIB_DIR}/speexdsp/include
         ${LIB_DIR}/libopus/include
         ${_st_dir}/include
         ${_st_dir}/include/soundtouch

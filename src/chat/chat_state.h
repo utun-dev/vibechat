@@ -16,6 +16,7 @@ struct chat_state_change {
 /* Work для DB_ASYNC_WRITE; data=struct chat_state_change*. SQLITE_OK/положительная ошибка.
  * Не открывает/не завершает транзакцию. При ошибке caller делает rollback; changed не публиковать. */
 int chat_state_write(sqlite3* db, void* data);
+
 /* Uasync: скопировать key/value и сохранить. done(arg,result) необязателен, вызывается ровно один раз.
  * До принятия возможен синхронный отказ. inst и arg живут до завершения/закрытия worker.
  * RW backend пишет worker; переходный READONLY backend использует прежнего писателя.
@@ -27,6 +28,7 @@ typedef void (*chat_sound_loaded_fn)(void* arg, const struct db_async_result* re
 /* Прочитать настройку канала через READ worker. Строка channel копируется до возврата.
  * Поздний результат после stop/restart ->CANCELLED. RAM без worker использует legacy getter. */
 void chat_sound_read(struct UTUN_INSTANCE* inst, const char* channel, chat_sound_loaded_fn done, void* arg);
+
 /* Сохранить через общий state writer и разослать значение только после успешного commit.
  * done необязателен; если сервис уже сменился, commit всё равно сообщается, рассылка пропускается.
  * Повтор сохранённого значения повторяет best-effort рассылку. */

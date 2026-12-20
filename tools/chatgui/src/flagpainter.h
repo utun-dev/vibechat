@@ -23,6 +23,7 @@ public:
     static void draw(QPainter* p, uint8_t flags, int x, int y, int sz);
     static void drawServer(QPainter* p, int x, int y, int sz); // серверная стойка в квадрате sz×sz
     static void drawStorage(QPainter* p, int x, int y, int sz); // цилиндр с обручами, целиком внутри квадрата sz×sz
+
     // Контур рации заданного цвета, без заливки; общий для участников и списка каналов.
     static void drawRadio(QPainter* p, int x, int y, int sz, const QColor& color) {
         p->save();

@@ -1,0 +1,98 @@
+--- a/src/plugins/multimedia/ffmpeg/qwindowscamera.cpp
++++ b/src/plugins/multimedia/ffmpeg/qwindowscamera.cpp
+@@ -123,6 +123,22 @@
+ }
+ 
+-ComPtr<IMFMediaType> findVideoType(IMFSourceReader *reader, const QCameraFormat &format)
+-{
++struct VibeChatCameraRate {
++    UINT32 numerator = 0, denominator = 0;
++    double fps() const { return denominator ? double(numerator) / denominator : 0; }
++};
++
++VibeChatCameraRate vibeChatCameraRate(IMFMediaType *type, REFGUID attribute)
++{
++    VibeChatCameraRate rate;
++    if (FAILED(MFGetAttributeRatio(type, attribute, &rate.numerator, &rate.denominator)))
++        return {};
++    return rate;
++}
++
++ComPtr<IMFMediaType> findVideoType(IMFSourceReader *reader, const QCameraFormat &format, int requestedFps)
++{
++    ComPtr<IMFMediaType> best;
++    VibeChatCameraRate bestRate;
++    bool updateRate = false;
+     for (DWORD i = 0;; ++i) {
+         ComPtr<IMFMediaType> candidate;
+@@ -147,7 +163,22 @@
+             continue;
+ 
+-        return candidate;
+-    }
+-    return {};
++        if (!requestedFps)
++            return candidate;
++
++        // Size and pixel format are not unique when a camera has both 60 and 120 FPS modes.
++        const auto nominal = vibeChatCameraRate(candidate.Get(), MF_MT_FRAME_RATE);
++        const bool update = nominal.fps() + 0.5 < requestedFps;
++        const auto rate = update ? vibeChatCameraRate(candidate.Get(), MF_MT_FRAME_RATE_RANGE_MAX) : nominal;
++        if (rate.fps() + 0.5 < requestedFps)
++            continue;
++        if (!best || rate.fps() < bestRate.fps() || (rate.fps() == bestRate.fps() && updateRate && !update)) {
++            best = std::move(candidate);
++            bestRate = rate;
++            updateRate = update;
++        }
++    }
++    if (best && updateRate && FAILED(MFSetAttributeRatio(best.Get(), MF_MT_FRAME_RATE, bestRate.numerator, bestRate.denominator)))
++        return {};
++    return best;
+ }
+ 
+@@ -184,3 +215,20 @@
+-        auto videoType = findVideoType(m_reader.Get(), format);
+-        if (videoType) {
+-            if (setCameraReaderFormat(m_reader.Get(), videoType.Get())) {
++        auto *owner = m_windowsCamera.parent();
++        const int requestedFps = owner ? owner->property("_vibechatRequestedCameraFps").toInt() : 0;
++        auto videoType = findVideoType(m_reader.Get(), format, requestedFps);
++        const bool configured = videoType && setCameraReaderFormat(m_reader.Get(), videoType.Get());
++        if (requestedFps > 0) {
++            ComPtr<IMFMediaType> actual;
++            const HRESULT result = configured ? m_reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, actual.GetAddressOf()) : E_FAIL;
++            const double negotiated = SUCCEEDED(result) ? vibeChatCameraRate(actual.Get(), MF_MT_FRAME_RATE).fps() : 0;
++            if (negotiated + 0.5 < requestedFps) {
++                const auto message = QStringLiteral("Camera did not open the requested high frame rate (%1 FPS, negotiated %2)")
++                    .arg(requestedFps).arg(negotiated);
++                qWarning().noquote() << message << Qt::hex << result;
++                m_windowsCamera.updateError(QCamera::CameraError, message);
++                return false;
++            }
++            owner->setProperty("_vibechatNegotiatedCameraFps", negotiated);
++            qInfo() << "Camera high frame rate requested" << requestedFps << "negotiated" << negotiated;
++        }
++        if (videoType) {
++            if (configured) {
+--- a/src/multimedia/windows/qwindowsvideodevices.cpp
++++ b/src/multimedia/windows/qwindowsvideodevices.cpp
+@@ -144,2 +144,2 @@
+-    if (SUCCEEDED(MFGetAttributeRatio(mediaFormat, MF_MT_FRAME_RATE_RANGE_MIN, &num, &den)))
+-        minFr = float(num) / float(den);
++    if (SUCCEEDED(MFGetAttributeRatio(mediaFormat, MF_MT_FRAME_RATE_RANGE_MIN, &num, &den)) && den)
++        minFr = float(num) / float(den);
+@@ -147,2 +147,11 @@
+-    if (SUCCEEDED(MFGetAttributeRatio(mediaFormat, MF_MT_FRAME_RATE_RANGE_MAX, &num, &den)))
+-        maxFr = float(num) / float(den);
++    if (SUCCEEDED(MFGetAttributeRatio(mediaFormat, MF_MT_FRAME_RATE_RANGE_MAX, &num, &den)) && den)
++        maxFr = float(num) / float(den);
++
++    // Fixed high-rate modes may advertise only the nominal rate, with no min/max attributes.
++    if ((!minFr || !maxFr) && SUCCEEDED(MFGetAttributeRatio(mediaFormat, MF_MT_FRAME_RATE, &num, &den)) && den) {
++        const float nominal = float(num) / float(den);
++        if (nominal >= 60.5f) {
++            if (!maxFr) maxFr = nominal;
++            if (!minFr) minFr = nominal <= maxFr ? nominal : maxFr;
++        }
++    }

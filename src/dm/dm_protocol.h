@@ -75,6 +75,7 @@ int dm_message_verify_targets(const struct dm_message_view* view);
  * x/ed (если не NULL) получают по 32 байта. Для DEVICE всегда -1. */
 int dm_message_target_key(const struct dm_message_view* view, const uint8_t ed[32]);
 int dm_message_target(const struct dm_message_view* view, uint64_t node, uint8_t x[32], uint8_t ed[32]);
+
 /* 0/-1: прочитать node/side по индексу GROUPS-snapshot, без проверки подписи. */
 int dm_message_target_at(const struct dm_message_view* view, unsigned index, struct dm_target* out);
 
@@ -84,6 +85,7 @@ int dm_message_target_at(const struct dm_message_view* view, unsigned index, str
  * DM_CONTEXT_MAX достаточно. Источник включается, неизвестные устройства не ищутся. */
 int dm_context_encode(struct UTUN_INSTANCE* inst, const struct dm_party parties[2],
     uint8_t* out, size_t capacity, size_t* length);
+
 /* SQL/worker: тот же контекст по db и копии identity, без runtime.
  * SQLITE_OK либо положительный SQLite-код; out/length меняются только при успехе.
  * Caller задаёт согласованную транзакцию чтения/записи; все SQL statements закрываются до возврата. */

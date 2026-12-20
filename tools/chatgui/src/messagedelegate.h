@@ -4,6 +4,7 @@
  * Общий voice playback принадлежит VoicePlayer/SoundManager; timer/view отслеживаются через QPointer.
  * Paint не запускает I/O/декодеры и не двигает playback clock; позиция обновляется таймером из PCM cursor. */
 #pragma once
+#include "video_source.h"
 #include <cstdint>
 
 #include <QStyledItemDelegate>
@@ -31,7 +32,7 @@ enum MessageDataRole {
     MsgVoiceDurationRole = Qt::UserRole + 13,
     MsgVoiceFileRole    = Qt::UserRole + 14,
     MsgVoicePlayStateRole = Qt::UserRole + 15,
-    MsgVoicePlayPosRole   = Qt::UserRole + 16,
+    MsgVoicePlayPosRole   = Qt::UserRole + 16, /* Доля 0..1, если нет локального PCM-курсора. */
     MsgVoiceWaveformRole  = Qt::UserRole + 17,
     MsgVoiceFileSizeRole  = Qt::UserRole + 18,
     MsgVoiceBlockSizeRole = Qt::UserRole + 19,
@@ -39,9 +40,8 @@ enum MessageDataRole {
     MsgVoiceSigsRole      = Qt::UserRole + 22,
     MsgFileDisplayNameRole = Qt::UserRole + 23,
     MsgFileSizeRole       = Qt::UserRole + 24,
-    MsgFileDownloadStateRole = Qt::UserRole + 25,
+    MsgFileDownloadStateRole = Qt::UserRole + 25, /* 0 — доступно по сети, 1 — загружается, 2 — готово. */
     MsgChannelIdRole      = Qt::UserRole + 26,
-    MsgFileDownloadProgressRole = Qt::UserRole + 27,
     MsgMediaBlocksDoneRole  = Qt::UserRole + 28,
     MsgMediaNumBlocksRole   = Qt::UserRole + 29,
     MsgVoiceDownloadPendingRole = Qt::UserRole + 30,
@@ -64,33 +64,40 @@ enum MessageDataRole {
     MsgReplyQuoteRole      = Qt::UserRole + 46, /* Неизменяемый полный фрагмент, пусто для обычного ответа. */
     MsgAvatarPlaceholderRole = Qt::UserRole + 48, /* Инициалы до появления превью. */
     MsgRevisionRole          = Qt::UserRole + 49,
+    MsgVideoPosterTimeRole   = Qt::UserRole + 50, // Монотонная метка появления локального постера, мс.
 };
 
 class MessageDelegate : public QStyledItemDelegate, public ChatSelectionDelegate {
     Q_OBJECT
 public:
-    static constexpr int kAvatar = 54; // Общий размер аватара; узкий режим убирает его из строки.
+    static constexpr int kAvatar = 34; // Общий размер аватара; узкий режим убирает его из строки.
 
     explicit MessageDelegate(QObject *parent = nullptr);
 
     // Отрисовать строку и вернуть её высоту по ролям модели; model/index должны жить до возврата.
     void paint(QPainter *painter, const QStyleOptionViewItem &option,
                const QModelIndex &index) const override;
+
     QSize sizeHint(const QStyleOptionViewItem &option,
                    const QModelIndex &index) const override;
+
     bool editorEvent(QEvent *event, QAbstractItemModel *model,
                      const QStyleOptionViewItem &option,
                      const QModelIndex &index) override;
+
     // Полная ссылка под point в viewport (включая сокращённый invite), либо пусто вне текста/ссылки.
     QString linkAt(const QStyleOptionViewItem& option, const QModelIndex& index, const QPoint& point) const;
+
     // Номер блока под кнопкой Copy в viewport, -1 вне кнопок; тот же layout, что при рисовании.
     int codeCopyAt(const QStyleOptionViewItem& option, const QModelIndex& index, const QPoint& point) const;
+
     // UTF-16 границы в видимом тексте; точки локальны строке. Общий расчёт для подсветки, Copy и цитирования.
     QPair<int, int> selectionRange(const QStyleOptionViewItem& option, const QModelIndex& index,
                                    const QPoint& first, const QPoint& last) const override;
 
     // Привязать положительную длительность и живой PCM id к filePath после успешного VoicePlayer callback.
     static void startAutoPlay(const QString& filePath, float actualDurationSec, uint64_t playbackId);
+
     // Остановить player, отменить подготовку и очистить общий voice state/timer; повтор безопасен.
     static void stopAllAutoPlay();
 
@@ -98,8 +105,11 @@ public:
     void setReactionsEnabled(bool enabled) { m_reactionsEnabled = enabled; }
 
     // GUI callbacks заимствуют path/index на время вызова; download возвращает true только после принятия команды.
-    void setVideoOpenCallback(std::function<void(const QString&)> cb) { m_videoOpenCb = std::move(cb); }
+    VideoOrigin videoOrigin(const QStyleOptionViewItem& option, const QModelIndex& index); // Снимок и поиск карточки при возврате.
+    void setVideoOpenCallback(std::function<void(const QString&, const VideoOrigin&)> cb) { m_videoOpenCb = std::move(cb); }
+
     void setImageOpenCallback(std::function<void(const QString&)> cb) { m_imageOpenCb = std::move(cb); }
+
     void setDownloadCallback(std::function<bool(const QModelIndex&)> cb) { m_downloadCb = std::move(cb); }
 signals:
     void attachmentOpening(const QModelIndex& index); // Сохранить адрес сообщения до асинхронного открытия.
@@ -131,7 +141,8 @@ private:
         QRect statusRect;
         QRect deliveryRect;
         int totalHeight;
-        bool narrow = false;
+        bool showAvatar = false; // В широкой ленте показываем собеседника и загруженное фото автора исходящего.
+        QString dayLabel; // Только на первой строке календарного дня по местному времени.
         bool emojiOnly = false;
         int emojiCount = 0;
         QRect emojiArea;
@@ -140,18 +151,12 @@ private:
         bool isFile = false;
         bool isVideo = false;
         bool isImage = false;
-        QRect voicePlayBtnRect;
+        QRect mediaControl; // Общая позиция кнопки, иконки файла или кольца загрузки внутри вложения.
         QRect voiceWaveformRect;
         QRect voiceDurationRect;
         QRect voiceTimeRect;
         QString voiceDuration;
-        int mediaBarColor = 0; /* 0=gray, 1=yellow, 2=green */
-        QRect mediaBarRect;
-        QRect progressBarRect;
-        float progressFrac = 0.0f;
         QRect videoThumbRect;
-        QRect videoPlayBtnRect;
-        QRect videoDurBadgeRect;
         QRect imageThumbRect;
         QRect imageBadgeRect;
         QRect reactionTime;
@@ -160,7 +165,8 @@ private:
     };
 
     bool m_reactionsEnabled = true; // Чат поддерживает реакции; обсуждение Kanban — без реакций.
-    std::function<void(const QString&)> m_videoOpenCb;
+    std::weak_ptr<VideoSource> m_currentVideo; // Рамка существует, пока окно держит источник.
+    std::function<void(const QString&, const VideoOrigin&)> m_videoOpenCb;
     std::function<void(const QString&)> m_imageOpenCb;
     QPersistentModelIndex m_messagePress; // Кандидат меню; открываем только без drag и в той же строке.
     QPoint m_messagePressPosition;
@@ -187,25 +193,30 @@ private:
 
     Layout calcLayout(const QStyleOptionViewItem &option,
                       const QModelIndex &index) const;
+
     Layout calcBodyLayout(const QStyleOptionViewItem& option, const QModelIndex& index) const;
     void paintBody(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index, const Layout& layout) const;
     void drawReactions(QPainter* painter, const Layout& layout, const QStyleOptionViewItem& option) const;
+
     void drawQuote(QPainter *p, const Layout &L,
                    const QModelIndex &index, const QStyleOptionViewItem &opt) const;
+
     void drawBubble(QPainter *p, const Layout &L, const QStyleOptionViewItem &opt) const;
+
     void drawStatusBar(QPainter *p, const Layout &L,
                        const QModelIndex &index, const QStyleOptionViewItem &opt) const;
+
     void drawAvatar(QPainter *p, const Layout &L,
                     const QModelIndex &index) const;
 
-    static constexpr int kGap      = 8;
-    static constexpr int kRadius   = 10;
-    static constexpr int kPadH     = 12;
+    static constexpr int kGap      = 10;
+    static constexpr int kRadius   = 16;
+    static constexpr int kPadH     = 14;
     static constexpr int kPadTop   = 8;
-    static constexpr int kPadBot   = 6;
-    static constexpr int kTail     = 6;
-    static constexpr int kMarginH  = 8;
-    static constexpr int kItemGap  = 3;
+    static constexpr int kPadBot   = 9;
+    static constexpr int kMarginH  = 26;
+    static constexpr int kItemGap  = 15;
+    static constexpr int kDayHeight = 54; // Отступы и плашка между днями.
     static constexpr int kQuoteGap = 4;
     static constexpr int kQuotePadH = 6;
     static constexpr int kQuotePadV = 6;

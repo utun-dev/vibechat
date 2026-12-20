@@ -17,12 +17,15 @@
  * inst/db/sql обязательны; вызывающий проверяет bind/step для чтения и всегда освобождает statement.
  * Для записи владение можно передать dm_media_step; prepare сам транзакцию не начинает. */
 sqlite3_stmt* dm_media_prepare(struct UTUN_INSTANCE* inst, const char* sql);
+
 /* Шаг записи, затем finalize (включая ошибку): statement передаётся во владение helper.
  * 0 только при SQLITE_DONE и успешном finalize, иначе -1 с логом; NULL даёт -1 после ошибки prepare.
  * Не предназначен для SELECT; bind проверяет вызывающий, внутри транзакции rollback делает вызывающий. */
 int dm_media_step(struct UTUN_INSTANCE* inst, sqlite3_stmt* st);
+
 /* Выполнить SQL без результата: 0/-1 с логом. Владение транзакцией определяется SQL вызывающего. */
 int dm_media_exec(struct UTUN_INSTANCE* inst, const char* sql);
+
 /* Заимствованный координатор mailbox либо NULL при остановленном/отсутствующем inst.
  * Не освобождать; действителен до dm_mailbox_destroy в том же uasync-потоке. */
 struct dm_mb_media* dm_mailbox_get_media(struct UTUN_INSTANCE* inst);

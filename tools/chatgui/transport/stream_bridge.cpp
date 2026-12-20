@@ -1,5 +1,6 @@
 #include "stream_bridge.h"
 #include <mutex>
+#include <atomic>
 #include <map>
 #include <set>
 
@@ -40,8 +41,17 @@ StreamRecord takeRecord(uint64_t id, stream_viewer_record* r) {
     case STREAM_VIEWER_CLOSED: record.kind = StreamRecordKind::Closed; break;
     case STREAM_VIEWER_VIDEO_END: record.kind = StreamRecordKind::VideoEnd; break;
     case STREAM_VIEWER_AUDIO_END: record.kind = StreamRecordKind::AudioEnd; break;
+    case STREAM_VIEWER_VIDEO_RESET: record.kind = StreamRecordKind::VideoReset; break;
+    case STREAM_VIEWER_AUDIO_RESET:
+        record.kind = StreamRecordKind::AudioReset; record.seekPts = r->seek_pts; record.firstAudioPts = r->first_audio_pts; break;
     }
-    record.id = id; record.pts = r->pts; record.format = r->format; record.flags = r->flags; record.reason = r->reason;
+    record.id = id; record.pts = r->pts; record.frameId = r->frame_id; record.stripe = r->stripe; record.format = r->format; record.flags = r->flags; record.reason = r->reason;
+    record.timing = r->timing; record.readyMono = r->ready_mono; record.readyUnix = r->ready_unix; record.vadActive = r->vad_active;
+    if (r->kind == STREAM_VIEWER_VIDEO) {
+        record.firstSeq = r->first_seq; record.lastSeq = r->last_seq;
+        record.receivedMono = r->received_mono; record.pulled = stream_latency_now();
+        record.requestedMono = r->requested_mono; record.preparedMono = r->prepared_mono;
+    }
     record.data = QByteArray(reinterpret_cast<const char*>(r->data), static_cast<int>(r->length));
     u_free(r); return record;
 }
@@ -109,6 +119,11 @@ void gui_stream_detach(UTUN_INSTANCE* inst) {
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "desktop stream bridge detached");
 }
 
+uint64_t gui_stream_next_id() {
+    static std::atomic<uint64_t> serial{0};
+    return ++serial;
+}
+
 bool gui_stream_watch(const QString& group, uint64_t owner) {
     std::lock_guard<std::mutex> guard(bridge.lock);
     if (bridge.inst && !bridge.pending) {
@@ -120,9 +135,9 @@ bool gui_stream_watch(const QString& group, uint64_t owner) {
     bridge.watches[owner] = group; bridge.watchChanges.insert(owner); return true;
 }
 
-bool gui_stream_open(uint64_t id, const QString& group, const uint8_t source[32], uint64_t epoch, void (*notify)(void*), void* arg) {
+bool gui_stream_open(uint64_t id, const QString& group, const uint8_t source[32], uint64_t epoch, void (*notify)(void*), void* arg, bool audio) {
     std::lock_guard<std::mutex> guard(bridge.lock);
-    if (stream_viewer_open(bridge.viewers, id, groupAddress(group), stream_address_read(source), epoch, STREAM_MEDIA_TRACK_VIDEO | STREAM_MEDIA_TRACK_AUDIO) < 0) return false;
+    if (stream_viewer_open(bridge.viewers, id, groupAddress(group), stream_address_read(source), epoch, STREAM_MEDIA_TRACK_VIDEO | (audio ? STREAM_MEDIA_TRACK_AUDIO : 0)) < 0) return false;
     if (notify && stream_viewer_set_notify(bridge.viewers, id, notify, arg) < 0) {
         stream_viewer_stop(bridge.viewers, id); return false;
     }
@@ -148,11 +163,11 @@ bool gui_stream_pull(uint64_t id, StreamRecord& record, int64_t position, bool w
 }
 
 bool gui_stream_pull_batch(uint64_t id, std::deque<StreamRecord>& records, int64_t position,
-                            unsigned videoBudget, int64_t audioAhead) {
+                            unsigned videoBudget, int64_t audioAhead, bool independent) {
     std::lock_guard<std::mutex> guard(bridge.lock);
     auto* r = stream_viewer_pull(bridge.viewers, id);
     if (!r) {
-        if (bridge.viewers) stream_viewer_request(bridge.viewers, id, position, videoBudget, audioAhead, STREAM_VIEWER_BATCH_RECORDS);
+        if (bridge.viewers) stream_viewer_request_tracks(bridge.viewers, id, position, videoBudget, audioAhead, STREAM_VIEWER_BATCH_RECORDS, independent);
         return false;
     }
     while (r) { auto* next = r->next; records.push_back(takeRecord(id, r)); r = next; }
@@ -162,6 +177,21 @@ bool gui_stream_pull_batch(uint64_t id, std::deque<StreamRecord>& records, int64
 stream_audio_meter* gui_stream_audio_meter(uint64_t id) {
     std::lock_guard<std::mutex> guard(bridge.lock);
     return stream_viewer_audio_meter(bridge.viewers, id);
+}
+
+stream_video_output_meter* gui_stream_video_output_meter(uint64_t id) {
+    std::lock_guard guard(bridge.lock);
+    return stream_viewer_video_output_meter(bridge.viewers, id);
+}
+
+bool gui_stream_frame_meter_enable(uint64_t id, bool enable) {
+    std::lock_guard guard(bridge.lock);
+    return stream_viewer_frame_meter_enable(bridge.viewers, id, enable) == 0;
+}
+
+stream_frame_meter* gui_stream_frame_meter(uint64_t id) {
+    std::lock_guard guard(bridge.lock);
+    return stream_viewer_frame_meter(bridge.viewers, id);
 }
 
 bool gui_stream_status(uint64_t id, stream_media_status& status) {
@@ -179,17 +209,46 @@ bool gui_stream_resync(uint64_t id) {
     return stream_viewer_resync(bridge.viewers, id) == 0;
 }
 
+bool gui_stream_seek_track(uint64_t id, unsigned track, int64_t pts) {
+    std::lock_guard<std::mutex> guard(bridge.lock);
+    return stream_viewer_seek_track(bridge.viewers, id, track, pts) == 0;
+}
+
 bool gui_stream_ready() { std::lock_guard<std::mutex> guard(bridge.lock); return bridge.inst != nullptr; }
 
-bool gui_stream_publish_open(uint64_t id, const QString& group, const stream_media_format& format) {
+bool gui_stream_publish_open(uint64_t id, const QString& group, const stream_media_format& format, etcp_rs_limits limits) {
     std::lock_guard<std::mutex> guard(bridge.lock);
-    return stream_publisher_open(bridge.publisher, id, groupAddress(group), &format) == 0;
+    return stream_publisher_open_with_limits(bridge.publisher, id, groupAddress(group), &format, limits) == 0;
+}
+
+bool gui_stream_publish_rs_limits(uint64_t id, etcp_rs_limits limits) {
+    std::lock_guard<std::mutex> guard(bridge.lock);
+    return stream_publisher_set_rs_limits(bridge.publisher, id, limits) == 0;
+}
+namespace {
+int publishFeed(uint64_t id, bool video, unsigned stripe, uint64_t pts, bool key, bool fullKey, const QByteArray& data,
+                const stream_media_format* format, const stream_latency_source* timing, StreamPublishFeedTiming* diagnostic, bool vadActive) {
+    const uint64_t before = diagnostic ? stream_latency_now() : 0;
+    std::lock_guard<std::mutex> guard(bridge.lock);
+    const uint64_t locked = diagnostic ? stream_latency_now() : 0;
+    const int result = stream_publisher_feed_timed(bridge.publisher, id, video, stripe, pts, key, fullKey,
+        reinterpret_cast<const uint8_t*>(data.constData()), static_cast<size_t>(data.size()), format, timing, vadActive);
+    if (diagnostic) *diagnostic = {locked - before, stream_latency_now() - locked};
+    return result;
+}
 }
 int gui_stream_publish_feed(uint64_t id, bool video, uint64_t pts, bool key, const QByteArray& data,
-                            const stream_media_format* format) {
-    std::lock_guard<std::mutex> guard(bridge.lock);
-    return stream_publisher_feed(bridge.publisher, id, video, pts, key,
-        reinterpret_cast<const uint8_t*>(data.constData()), static_cast<size_t>(data.size()), format);
+                            const stream_media_format* format, const stream_latency_source* timing, StreamPublishFeedTiming* diagnostic,
+                            bool vadActive) {
+    if (video && format && format->stripes) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "desktop publisher requires stripe feed for striped format"); return -1;
+    }
+    return publishFeed(id, video, 0, pts, key, key, data, format, timing, diagnostic, vadActive);
+}
+int gui_stream_publish_stripe(uint64_t id, unsigned stripe, uint64_t pts, bool key, bool fullKey, const QByteArray& data,
+                              const stream_media_format& format, const stream_latency_source* timing, StreamPublishFeedTiming* diagnostic) {
+    if (!format.stripes) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "desktop publisher stripe feed requires striped format"); return -1; }
+    return publishFeed(id, true, stripe, pts, key, fullKey, data, &format, timing, diagnostic, false);
 }
 bool gui_stream_publish_audio(uint64_t id, bool enabled) {
     std::lock_guard<std::mutex> guard(bridge.lock);

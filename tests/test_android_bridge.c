@@ -525,7 +525,7 @@ static int check_worker_requests(const char* directory) {
     REQUIRE(test_unlink(cancelled_file) == -1 && errno == ENOENT);
     REQUIRE(instance_lite_post(worker_payload_run, &payload, NULL, worker_payload_discard) == -1 && payload == -1);
     REQUIRE(utun_bridge_attachment_download("1", 1) == -1);
-    REQUIRE(utun_bridge_request_invite_candidates("1") == -1 && utun_bridge_request_invite_link("1", (const uint8_t[32]){1}, 1) == -1);
+    REQUIRE(utun_bridge_request_invite_candidates("1") == -1 && utun_bridge_request_invite_link("1", (const uint8_t[32]){1}, 1, NULL) == -1);
     REQUIRE(utun_bridge_dm_start(peer.ed, "1", "peer") == -1);
     REQUIRE(!utun_bridge_dm_start_wait(peer.ed, "5041e6345de057406d1334eb35ea1d554f4792a1cde0c46f0d8f6bda4f7c8951", "peer", 0));
     REQUIRE(!utun_bridge_clear_database(path));

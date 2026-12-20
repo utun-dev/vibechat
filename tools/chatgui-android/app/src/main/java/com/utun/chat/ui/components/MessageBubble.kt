@@ -1,5 +1,7 @@
 package com.utun.chat.ui.components
 
+import com.utun.chat.data.chatTimeUs
+import com.utun.chat.data.chatTiming
 import com.utun.chat.R
 import androidx.compose.ui.res.stringResource
 import android.Manifest
@@ -429,10 +431,12 @@ private fun VideoBubble(message: Message, textColor: Color,
 
     LaunchedEffect(message.filePath) {
         if (message.filePath.isNotEmpty()) {
+            val started = chatTimeUs()
             val meta = try { withContext(Dispatchers.IO) { VideoFileMetadata().use { it.preview(message.filePath) } } }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { LogManager.addLog("WARN", "Video", "Preview failed id=${message.id}: $e"); null }
             thumb = meta?.bitmap
+            chatTiming { "preview mid=${message.messageId} kind=video ok=${thumb != null} us=${chatTimeUs() - started}" }
             durMs = meta?.durationMs?.takeIf { it > 0 } ?: message.videoDurationMs
         }
     }
@@ -510,6 +514,7 @@ private fun ImageBubble(message: Message, textColor: Color,
     }
     LaunchedEffect(message.filePath) {
         if (message.filePath.isNotEmpty()) {
+            val started = chatTimeUs()
             bmp = withContext(Dispatchers.IO) {
                 try {
                     val image = PhotoUtil.decodeFitted(message.filePath, 640)
@@ -521,6 +526,7 @@ private fun ImageBubble(message: Message, textColor: Color,
                     null
                 }
             }
+            chatTiming { "preview mid=${message.messageId} kind=image ok=${bmp != null} us=${chatTimeUs() - started}" }
             decoded = true
         }
     }

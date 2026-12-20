@@ -135,7 +135,6 @@ static const struct schema_table tables[] = {
     {"dm_delivery", "(conv_id TEXT NOT NULL,author BLOB NOT NULL CHECK(typeof(author)='blob' AND length(author)=32),seq INTEGER NOT NULL,"
         "recipient BLOB NOT NULL CHECK(typeof(recipient)='blob' AND length(recipient)=32),receipt BLOB,"
         "first_attempt INTEGER NOT NULL DEFAULT 0,direct_until INTEGER NOT NULL DEFAULT 0,retry_at INTEGER NOT NULL DEFAULT 0,"
-        "supernode BLOB CHECK(length(supernode)=32),submitted_to BLOB CHECK(length(submitted_to)=32),submitted_hash BLOB,"
         "PRIMARY KEY(conv_id,author,seq,recipient))"},
     {"dm_sequence", "(ed25519 BLOB PRIMARY KEY NOT NULL CHECK(typeof(ed25519)='blob' AND length(ed25519)=32),value INTEGER NOT NULL)"},
     {"dm_files", "(id BLOB PRIMARY KEY,conv_id TEXT NOT NULL,dir INTEGER NOT NULL,seq INTEGER NOT NULL,author BLOB NOT NULL CHECK(typeof(author)='blob' AND length(author)=32),"
@@ -167,7 +166,12 @@ static const struct schema_table tables[] = {
     {"dm_pending_messages", "(recipient BLOB NOT NULL CHECK(length(recipient)=32),sender BLOB NOT NULL CHECK(length(sender)=32),seq INTEGER NOT NULL,msg BLOB NOT NULL,"
         "retry_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(recipient,sender,seq))"},
     {"dm_mail_receipts", "(recipient BLOB NOT NULL CHECK(length(recipient)=32),sender BLOB NOT NULL CHECK(length(sender)=32),seq INTEGER NOT NULL,receipt BLOB NOT NULL,"
-        "PRIMARY KEY(recipient,sender,seq))"},
+        "retry_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(recipient,sender,seq))"},
+    {"dm_mail_assignments", "(sender BLOB NOT NULL CHECK(length(sender)=32),recipient BLOB NOT NULL CHECK(length(recipient)=32),seq INTEGER NOT NULL,"
+        "node BLOB NOT NULL CHECK(length(node)=32),conv_id TEXT NOT NULL,body_hash BLOB NOT NULL CHECK(length(body_hash)=32),"
+        "grouped INTEGER NOT NULL,token BLOB NOT NULL CHECK(length(token)=16),stored INTEGER NOT NULL DEFAULT 0,"
+        "receipt BLOB,retry_at INTEGER NOT NULL DEFAULT 0,"
+        "PRIMARY KEY(sender,recipient,seq,node))"},
     {"dm_history", "(conv_id TEXT PRIMARY KEY,generation INTEGER NOT NULL,hidden INTEGER NOT NULL)"},
     {"dm_local_files", "(path TEXT PRIMARY KEY,conv_id TEXT NOT NULL,generation INTEGER NOT NULL,busy INTEGER NOT NULL DEFAULT 0,"
         "retry_at INTEGER NOT NULL DEFAULT 0)"},
@@ -209,6 +213,11 @@ static const struct schema_table tables[] = {
     {"chat_heads", "(group_id BLOB NOT NULL CHECK(typeof(group_id)='blob' AND length(group_id)=32) REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
         "id BLOB NOT NULL CHECK(length(id)=32),bucket INTEGER NOT NULL,wire BLOB NOT NULL CHECK(length(wire)=146),"
         "PRIMARY KEY(group_id,id)) WITHOUT ROWID"},
+    /* Без FK на channels. При удалении группы остаётся граница безопасного продолжения личного журнала. */
+    {"chat_own_checkpoint", "(member_id BLOB NOT NULL CHECK(length(member_id)=32),group_id BLOB NOT NULL CHECK(length(group_id)=32),"
+        "seq INTEGER NOT NULL CHECK(seq>=0),hash BLOB NOT NULL CHECK(length(hash)=32),"
+        "confirmed INTEGER NOT NULL CHECK(confirmed BETWEEN 0 AND seq),conflict INTEGER NOT NULL DEFAULT 0 CHECK(conflict>=0),"
+        "acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN(0,1)),PRIMARY KEY(member_id,group_id)) WITHOUT ROWID"},
     {"chat_own_review", "(member_id BLOB NOT NULL CHECK(length(member_id)=32),group_id BLOB NOT NULL REFERENCES channels(ed25519_pubkey) ON DELETE CASCADE,"
         "first_seq INTEGER NOT NULL CHECK(first_seq>0),last_seq INTEGER NOT NULL CHECK(last_seq>=first_seq),"
         "PRIMARY KEY(member_id,group_id)) WITHOUT ROWID"},
@@ -287,6 +296,10 @@ static int schema_failure(sqlite3* db, const char* object, const char* reason, i
 
 static const char* table_body(const char* name, const char* type) {
     if (!type) {
+        // Локальные метки плеера. В профилях без плеера таблица может отсутствовать до первой записи.
+        if (!strcmp(name, "video_bookmarks"))
+            return "(content_hash BLOB NOT NULL CHECK(typeof(content_hash)='blob' AND length(content_hash)=32),"
+                   "position_ms INTEGER NOT NULL CHECK(position_ms>=0),PRIMARY KEY(content_hash,position_ms)) WITHOUT ROWID";
         if (!strncmp(name, "peers_", 6) && strlen(name + 6) == 64 && strspn(name + 6, "0123456789abcdef") == 64) type = "peers";
     }
     unsigned limit = sizeof(tables) / sizeof(tables[0]) - (type ? 0 : 1);
@@ -528,7 +541,7 @@ static int schema_create(sqlite3* db) {
         || schema_object(db, "chat_action_scopes", "view", chat_action_scopes_view, 1) ? -1 : 0;
 }
 
-/* Эталон уже содержит общие таблицы; добавляем только обнаруженные шаблоны групп. */
+/* Эталон уже содержит общие таблицы. Добавляем обнаруженные таблицы групп и локальные таблицы плеера. */
 static int schema_check_reference(sqlite3* db, sqlite3* expected) {
     sqlite3_stmt* st = NULL;
     int rc = sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", -1, &st, NULL);
@@ -537,7 +550,7 @@ static int schema_check_reference(sqlite3* db, sqlite3* expected) {
         if (!name) {
             sqlite3_finalize(st); return schema_error(db, NULL, "table name unavailable", 0);
         }
-        int dynamic = !strncmp(name, "peers_", 6);
+        int dynamic = !strncmp(name, "peers_", 6) || !strcmp(name, "video_bookmarks");
         if (!table_body(name, NULL)) {
             schema_error(db, name, "unknown table", 1); sqlite3_finalize(st); return -1;
         }
@@ -605,7 +618,7 @@ int db_schema_init(sqlite3* db) {
     if (rc != SQLITE_DONE || final != SQLITE_OK) return schema_error(db, NULL, db ? sqlite3_errmsg(db) : "database unavailable", 0);
     if (sqlite3_exec(db, "SAVEPOINT create_database", NULL, NULL, NULL) != SQLITE_OK)
         return schema_error(db, NULL, sqlite3_errmsg(db), 0);
-    if (schema_create(db)) goto fail;
+    if (schema_create(db) || db_schema_table(db, "video_bookmarks", NULL)) goto fail;
     if (sqlite3_exec(db, "RELEASE create_database", NULL, NULL, NULL) != SQLITE_OK) {
         schema_error(db, NULL, sqlite3_errmsg(db), 0); goto fail;
     }

@@ -67,6 +67,15 @@ int rs_encode(struct rs_codec *ctx, uint64_t seq, const uint8_t *input, size_t l
 int rs_decode(struct rs_codec *ctx, const uint8_t *const blocks[], size_t block_size,
               uint8_t *output, size_t output_capacity);
 
+/* Добавить DATA-символ index к r проверочным символам symbol_size байт. Parity обнуляет вызывающий;
+ * длина length <= symbol_size, недостающий хвост нулевой. Заголовки RS_HEADER_SIZE не используются. */
+int rs_accumulate_symbol(struct rs_codec *ctx, unsigned index, const uint8_t *data, size_t length,
+                         uint8_t *const parity[], size_t symbol_size);
+
+/* Восстановить только отсутствующие DATA-символы, без wire-заголовков. symbols[0..n) — NULL для пропуска.
+ * Для каждого недостающего DATA output[i] должен вмещать symbol_size байт. Буферы не перекрываются. */
+int rs_recover_symbols(struct rs_codec *ctx, const uint8_t *const symbols[], uint8_t *const output[], size_t symbol_size);
+
 #ifdef __cplusplus
 }
 #endif

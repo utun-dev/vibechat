@@ -27,13 +27,19 @@ def package(build):
     required = ('platforms/libqxcb.so', 'platforms/libqoffscreen.so', 'imageformats/libqjpeg.so',
                 'imageformats/libqwebp.so', 'tls/libqopensslbackend.so', 'multimedia/libffmpegmediaplugin.so')
     plugins = [plugins_dir / name for name in required]
-    objects = [binary, *plugins]
+    codec = build / 'libLC3plus.so'
+    motion = build / 'vibechat-motion'
+    profile = (build / 'chatgui_pose.txt').read_text().strip()
+    helpers = [motion]
+    if profile != 'off':
+        helpers.append(build / 'vibechat-pose')
+    objects = [binary, codec, *helpers, *plugins]
     system_files = {plugin.resolve() for plugin in plugins}
     for obj in objects:
         if not obj.is_file():
             raise RuntimeError(f'Required runtime file missing: {obj}')
         dynamic = run('readelf', '-d', str(obj))
-        if obj == binary and re.search(r'\((?:RPATH|RUNPATH)\)', dynamic):
+        if obj in (binary, *helpers) and re.search(r'\((?:RPATH|RUNPATH)\)', dynamic):
             raise RuntimeError(f'Application contains a runtime search path: {dynamic}')
         dependencies = run('ldd', str(obj))
         if 'not found' in dependencies:
@@ -62,7 +68,7 @@ def package(build):
         (work / 'debian/control').write_text('Source: vibechat\n\nPackage: vibechat\nArchitecture: amd64\nDescription: VibeChat\n')
         # Приватные Qt ABI не имеют shlibs для сторонних пакетов. Для плагинов проверяем
         # их пакет и версию ниже; согласованность Qt обеспечивают зависимости этого пакета.
-        result = run('dpkg-shlibdeps', '--warnings=1', '-O', str(binary), cwd=work)
+        result = run('dpkg-shlibdeps', '--warnings=1', '-O', str(binary), str(codec), *map(str, helpers), cwd=work)
         if not result.startswith('shlibs:Depends='):
             raise RuntimeError(f'Invalid dependency result: {result}')
         dependencies = result.removeprefix('shlibs:Depends=').split(', ')
@@ -76,10 +82,17 @@ def package(build):
         if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)+', version):
             raise RuntimeError(f'Invalid application version: {version}')
         name = f'vibechat-{version}-ubuntu-26.04-amd64'
+        if profile != 'off':
+            name += f'-pose-{profile}'
         payload = work / name
         (payload / 'bin').mkdir(parents=True)
         shutil.copy2(binary, payload / 'bin/vibechat')
+        shutil.copy2(codec, payload / 'bin/libLC3plus.so')
         run('strip', str(payload / 'bin/vibechat'))
+        run('cmake', '--install', str(build), '--component', 'motion', '--prefix', str(payload), '--strip')
+        for helper in helpers:
+            if not (payload / 'bin' / helper.name).is_file():
+                raise RuntimeError(f'Missing {helper.name} in user archive')
         shutil.copy2(build / 'app_icon.png', payload / 'icon.png')
         for filename in ('install.sh', 'check.sh', 'uninstall.sh'):
             shutil.copy2(GUI / 'installer/user' / filename, payload / filename)

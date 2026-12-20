@@ -226,9 +226,11 @@ const char *tcp_debug_state_str(enum tcp_state s);
 err_t tcp_send_empty_ack(struct tcp_pcb *pcb);
 err_t tcp_send_fin(struct tcp_pcb *pcb);
 err_t tcp_enqueue_flags(struct tcp_pcb *pcb, uint8_t flags);
+
 void  tcp_rst(struct tcp_pcb *pcb, uint32_t seqno, uint32_t ackno,
               uint32_t local_ip, uint32_t remote_ip,
               uint16_t local_port, uint16_t remote_port);
+
 err_t tcp_rexmit(struct tcp_pcb *pcb);
 err_t tcp_rexmit_rto_prepare(struct tcp_pcb *pcb);
 void  tcp_rexmit_rto_commit(struct tcp_pcb *pcb);
@@ -266,6 +268,7 @@ extern tcp_trace_fn g_tcp_trace;
 
 void lwip_tcp_trace_record(struct lwip_tcp_ctx *ctx, char event, uint32_t seq,
                            uint16_t len, uint16_t wnd, uint16_t rto, int16_t rtime, uint8_t state);
+
 void lwip_tcp_trace_dump(struct lwip_tcp_ctx *ctx);
 void lwip_tcp_trace_clear(struct lwip_tcp_ctx *ctx);
 void lwip_tcp_stats_dump(struct lwip_tcp_ctx *ctx);

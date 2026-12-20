@@ -44,8 +44,10 @@ extern "C" {
  * При ошибке вызывающий выполняет destroy, включая частично созданный контекст. */
 int  call_headless_init(struct UASYNC* ua, struct UTUN_INSTANCE* inst,
                         const char* bind_ip, int port);
+
 /* Снять callback, отменить таймер и освободить listener/клиентов/кодеки до call_destroy и destroy ua. NULL допустим. */
 void call_headless_destroy(struct UTUN_INSTANCE* inst);
+
 // port=0 при init выбирает ОС; 0 для остановленной службы или при ошибке.
 uint16_t call_headless_get_port(struct UTUN_INSTANCE* inst);
 

@@ -61,7 +61,7 @@ static int seed_work(sqlite3* db, void* arg) {
         " VALUES(%llu,'global',x'%s',x'%s'),(%llu,'later',x'%s',x'%s')",
         (unsigned long long)catalogue_id[0], x[0], ed[0], (unsigned long long)catalogue_id[1], x[1], ed[1]);
     assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
-    snprintf(profile, sizeof(profile), "{\"stream_source\":\"0000000000000001:8:2:%u:1\","
+    snprintf(profile, sizeof(profile), "{\"stream_source\":\"0000000000000001:8:2:%u:1:64:3\","
         "\"stream_subscriptions\":\"%s:0000000000000001\"}", STREAM_RS_DEFAULT_SIZE, ed[0]);
     for (unsigned i = 0; i < 2; i++) {
         const char* channel = channel_keys[i]; char table[72]; snprintf(table, sizeof(table), "peers_%s", channel);

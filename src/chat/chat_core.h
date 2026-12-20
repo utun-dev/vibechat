@@ -37,11 +37,14 @@ int chat_service_start(struct UTUN_INSTANCE* inst);
 /* Остановить чат, сохранив ядро, UTUN и БД. Повтор допустим; вызывать вне callbacks чата.
  * Отменяет доставку и ждёт native media workers; длительная задача может задержать stop. */
 void chat_service_stop(struct UTUN_INSTANCE* inst);
+
 /* Uasync: номер текущего initialized chat_core,0 при отсутствии/остановке. Номер меняется при каждом init,
  * включая reuse адреса cc; подходит для guard/publish отложенных операций. inst живёт до DB drain. */
 uint64_t chat_core_generation(struct UTUN_INSTANCE* inst);
+
 /* Подзапрос окна видимой истории. ?1 — размер, ?2 — ID якоря для around, ?3 — channel_id. */
 const char* chat_history_window_sql(int around);
+
 /* Uasync в начале общего group stop, до media drain: запретить новые команды/публикацию, generation getter вернёт0.
  * SQL/ожиданий нет, ресурсы сохраняются для завершения callbacks. Повтор безопасен; затем вызвать destroy. */
 void chat_core_quiesce(struct UTUN_INSTANCE* inst);
@@ -65,11 +68,14 @@ struct chat_core_bootstrap;
  * SQLITE_OK/positive SQLite code; при успехе out получает собственный snapshot, при отказе NULL. */
 int chat_core_prepare(struct sqlite3* db, const struct chat_core_bootstrap_input* input, struct chat_core_bootstrap** out);
 void chat_core_bootstrap_free(struct chat_core_bootstrap* prepared);
+
 /* Uasync после commit: создать cc/подписки/кеши настроек и media_base без SQL; prepared заимствован до возврата.
  * Каналы/остальные модули активирует startup chain; готовность ещё не публикуется.0/-1, retry создаёт новый generation. */
 int chat_core_activate(struct UTUN_INSTANCE* inst, const struct chat_core_bootstrap* prepared);
+
 /* Uasync/noSQL: однократно DB_READY после завершения всех startup activations. */
 void chat_core_publish_ready(struct UTUN_INSTANCE* inst);
+
 /* Uasync/noSQL: immutable проверенная база медиа, заимствована до core destroy; NULL до activation.
  * Для асинхронной задачи скопировать строку до submit. */
 const char* chat_core_media_base(struct UTUN_INSTANCE* inst);
@@ -243,8 +249,10 @@ void chat_core_create_channel_trampoline(void* arg);
  * name — NUL-строка<=127байт,не обрезается. Проверяет RNG/генерацию/извлечение/подписи;
  * временные приватные ключи очищаются. Внешняя транзакция отклоняется до генерации. */
 uint64_t chat_core_create_channel_auto(struct UTUN_INSTANCE* inst, const char* name);
+
 /* Создать группу протокола chat или kanban. Результат и условия те же. */
 uint64_t group_core_create_auto(struct UTUN_INSTANCE* inst, const char* name, const char* type);
+
 /* То же создание с выбранными начальными правами чат-группы. */
 uint64_t group_core_create_auto_with_policy(struct UTUN_INSTANCE* inst, const char* name, const char* type,
     struct chat_initial_policy policy);
@@ -276,6 +284,7 @@ void chat_core_delete_channel_trampoline(void* arg);
 
 /* Проверка канонического Ed25519 группы в HEX. Возвращает 1 для допустимого ключа, иначе 0. */
 int chat_channel_valid(const char* text);
+
 /* Десятичный ID личной беседы в диапазоне 1..INT64_MAX. Возвращает ID либо 0 при ошибке формата. */
 uint64_t chat_numeric_id(const char* text);
 
@@ -505,6 +514,7 @@ int chat_core_save_member(struct UTUN_INSTANCE* inst, const char* channel, const
  * Queued stop отменяет запись, поздний commit после stop не публикует runtime-события. arg заимствован до done. */
 void chat_core_save_member_async(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t ed[32],
     const char* nickname, const char* owner_json, db_async_done_fn done, void* arg);
+
 /* SQL/worker в WRITE caller: та же частичная правка без runtime/BEGIN/COMMIT.
  * context — frozen self/Ed25519/время, секреты очищает caller; nickname/owner_json заимствованы на вызов.
  * SQLITE_OK/положительный код, stale ver=>BUSY. changes — MS_APPLY flags только при успехе.

@@ -17,11 +17,13 @@ class MessageNotification : public QWidget {
 public:
     MessageNotification();
     ~MessageNotification() override;
+
     // target — ключ владельца (десятичный channel_id либо dm:conv_id), sender/channel — только отображаемые строки.
     // Экран: trayGeometry.center() → preferredScreen → primaryScreen; без пригодного экрана окно скрывается.
     // preferredScreen заимствован на вызов; содержимое/target копируются, старый countdown отменяется.
     void showMessage(const QString& target, const QString& sender, const QString& channel,
                      const QRect& trayGeometry, QScreen* preferredScreen = nullptr);
+
     // Скрыть без activated, остановить timer/monitor; reason — строка причины для лога, например "close-button".
     void dismiss(const char* reason);
 

@@ -36,40 +36,50 @@ enum peer_record_state { PEER_CURRENT = 0, PEER_BACKUP = 2 };
  * 0/-1; несовместимость не меняет БД, причину получает GUI/CLI через db_schema_last_error().
  * db открывает и закрывает вызывающий. */
 int topo_node_sqlite_init(sqlite3* db);
+
 /* Проверить и сохранить полный подписанный NODEINFO без групповых полей;старый/равный timestamp даёт0 без замены.
  * Возврат0/-1,свой savepoint проверяет bind/step/finalize/RELEASE;отказ откатывает запись.
  * При неудачном rollback открытая транзакция требует rollback/закрытия БД владельцем. */
 int topo_node_sqlite_snapshot_put(sqlite3* db, struct TOPO_NODE* ni);
+
 /* SQL/worker: варианты записи с точным положительным SQLite-кодом вместо legacy0/-1.
  * Сохраняют savepoint/проверки базовых функций; caller worker открывает общую WRITE-транзакцию.
  * node должен быть собственным замороженным снимком, без ссылок на runtime/пулы uasync. */
 int topo_node_sqlite_snapshot_write(sqlite3* db, struct TOPO_NODE* node);
 int topo_node_sqlite_addrs_write(sqlite3* db, uint64_t node_id, struct TOPO_NODE* node);
+
 /* SQL/worker: записать проверенную идентичность; ключи/имя заимствованы только до возврата.
  * update_ts — версия, created_at — Unix seconds; SQLITE_OK/положительная ошибка, без собственного COMMIT. */
 int topo_node_sqlite_node_write(sqlite3* db, uint64_t node_id, const char* name,
     const uint8_t* x25519, const uint8_t* ed25519, uint64_t update_ts, time_t created_at);
+
 /* SQL/worker: атомарная проекция node_type/storage/deleted из адресов и adm_tags.
  * Только SQLite, без runtime; SQLITE_OK/положительный код, caller управляет внешним commit. */
 int topo_node_sqlite_nodeinfo_write(sqlite3* db, const uint8_t x[32]);
+
 /* SQL/worker: собственный список групп, в которых есть CURRENT-запись указанного Ed25519.
  * out/count обязательны; нет групп => NULL/0, ошибка => NULL/0. Массив освобождается u_free.
  * Возвращает SQLITE_OK/положительный SQLite-код; для допуска нужен отдельный policy cache. */
 int topo_node_sqlite_member_channels_read(sqlite3* db, const uint8_t ed[32], uint8_t (**out)[32], int* count);
+
 /* SQL/worker: добавить неподписанный BGP-плейсхолдер, не заменяя уже известного мембера.
  * channel_id — существующая группа; ключи32 байта, caller проверил NODEINFO; SQLITE_OK/положительный код. */
 int topo_node_sqlite_member_placeholder_write(sqlite3* db, const char* channel_id, uint64_t node_id,
     const uint8_t* x25519, const uint8_t* ed25519);
+
 /* Сохранённый timestamp (Unix microseconds),в том числе после инвалидирования record;отсутствие даёт0.
  * Возвращает0/-1;при SQL/форматной ошибке *out не меняется. out обязателен. */
 int topo_node_sqlite_snapshot_timestamp(sqlite3* db, uint64_t node_id, uint64_t* out);
+
 /* SQL/worker: тот же timestamp с точным положительным SQLite-кодом;out меняется только при успехе.
  * Отсутствие =>0; читать до назначения следующего собственного timestamp внутри caller WRITE. */
 int topo_node_sqlite_snapshot_time_read(sqlite3* db, uint64_t node_id, const uint8_t* x, uint64_t* out);
+
 /* Прочитать connection_order из сохранённого подписанного снимка для карточки узла.
  * out — буфер 256 байт. 0 — успех (пусто, если снимка/политики ещё нет), -1 — ошибка с логом.
  * Не подставляет локальную/default политику вместо неизвестной политики пира. */
 int topo_node_sqlite_get_connection_order(sqlite3* db, const uint8_t x[32], char out[256]);
+
 /* SQL/worker: тот же снимок порядка соединений, 0/положительный SQLite-код без потери IOERR/CORRUPT.
  * out вмещает256 байт, пустая строка означает неизвестный порядок; при ошибке также очищается. */
 int topo_node_sqlite_connection_order_read(sqlite3* db, const uint8_t x[32], char out[256]);
@@ -90,11 +100,13 @@ enum topo_node_record_kind {
 /* Загрузить запись для точного X25519. При key=NULL числовой адрес должен быть однозначным. */
 int topo_node_sqlite_record_lookup(sqlite3* db, uint64_t node_id, const uint8_t* key, enum topo_node_record_kind kind, struct topo_node_record** out);
 int topo_node_sqlite_record_read(sqlite3* db, uint64_t node_id, enum topo_node_record_kind kind, struct topo_node_record** out);
+
 /* Uasync: построить незарегистрированный узел из самостоятельного снимка, не обращаясь к SQLite.
  * record заимствован и не меняется; groups обязателен для всех видов, кроме IDENTITY; пулы живы до возврата.
  * Для IDENTITY groups необязателен. NULL — нет/невалидные данные либо OOM; отказ освобождает частичный узел.
  * Успешный узел передать registry либо уничтожить topo_node_destroy(groups,node). */
 struct TOPO_NODE* topo_node_sqlite_record_build(struct TOPO_GROUPS* groups, const struct topo_node_record* record);
+
 /* Любой поток после передачи владения: освободить только самостоятельный снимок, NULL допустим.
  * Не вызывать одновременно с read/build или другим free того же снимка. */
 void topo_node_sqlite_record_free(struct topo_node_record* record);
@@ -143,6 +155,7 @@ int topo_node_sqlite_channel_put_description(sqlite3* db, const char* channel_id
     const uint8_t* x25519_pub, const uint8_t* x25519_priv,
     const uint8_t* ed25519_pub, const uint8_t* ed25519_priv,
     const uint8_t* signature);
+
 /* SQL/worker: тот же UPSERT в WRITE caller с точным положительным SQLite-кодом до cleanup/savepoint rollback.
  * Проверяет JSON, immutable type и схему peers; подпись/идентичность проверяет caller до записи.
  * SAVEPOINT не завершает внешнюю транзакцию. При любом отказе caller откатывает WRITE. */
@@ -153,6 +166,7 @@ int topo_node_sqlite_channel_put_description_write(sqlite3* db, const char* chan
 /* Проверить формат версионной peers_<id> и локальные поля; 0/-1, идемпотентно.
  * Старый формат с UNIQUE(node_id) не поддерживается; ошибка не изменяет его записи. */
 int topo_node_sqlite_member_local_init(sqlite3* db, const char* channel_id);
+
 /* SQL/worker, WRITE caller: тот же schema check/create, SQLITE_OK/точный положительный SQLite-код. */
 int topo_node_sqlite_member_local_init_write(sqlite3* db, const char* channel_id);
 
@@ -163,6 +177,7 @@ int topo_node_sqlite_member_local_init_write(sqlite3* db, const char* channel_id
  * 0/-1; savepoint откатывает в том числе DROP TABLE, внешняя транзакция сохраняется.
  * При ошибке rollback вызывающий проверяет autocommit; открытая транзакция требует остановки/закрытия БД владельцем. */
 int topo_node_sqlite_channel_delete(sqlite3* db, const char* channel_id);
+
 /* SQL/worker в WRITE caller: удалить metadata/динамические таблицы/Merkle группы.
  * SQLITE_OK/положительный SQLite-код, включая prepare/bind/step/finalize. Собственных BEGIN/savepoint нет;
  * при любой ошибке caller обязан откатить всю WRITE. Runtime/файлы/события отдельно после commit. */
@@ -203,16 +218,21 @@ int topo_node_sqlite_member_allowed(sqlite3* db, const char* channel_id, uint64_
  * 0 — найдено, LOOKUP_MISSING — удостоверение ещё не проверено/нет допуска, LOOKUP_ERROR — ошибка. */
 int topo_node_sqlite_member_keys(sqlite3* db, const char* channel_id, uint64_t node_id, int active,
     uint8_t x[32], uint8_t ed[32]);
+
 /* Найти Ed25519 допущенного участника по полному X25519 в данной группе. Возврат как у member_keys. */
 int topo_node_sqlite_member_ed_by_x(sqlite3* db, const char* channel, const uint8_t peer_x[32], uint8_t ed[32]);
+
 /* Тот же lookup для worker: error получает точный SQLite код при LOOKUP_ERROR, иначе SQLITE_OK.
  * error необязателен; сохраняет ошибки prepare/bind/step/finalize и формата даже когда connection errcode уже OK. */
 int topo_node_sqlite_member_keys_ex(sqlite3* db, const char* channel_id, uint64_t node_id, int active,
     uint8_t x[32], uint8_t ed[32], int* error);
+
 /* Найти проверенного участника по Ed25519. id — числовое поле локальной проекции, статусы TOPO_SQLITE_LOOKUP_*. */
 int topo_node_sqlite_member_local_id(sqlite3* db, const char* channel, const uint8_t author[32], int active, uint64_t* id, int* error);
+
 /* Транспорт для первой MEMBERS сверки: полная неудалённая запись, ещё без admitted. 1/0; ошибка запрещает. */
 int topo_node_sqlite_member_transport_allowed(sqlite3* db, const char* channel_id, uint64_t node_id);
+
 /* Проверить пару ключей: transport=1 требует полную неудалённую запись; 0 — также verified и admitted.
  * При transport=0 разрешён поиск только по X25519 (ed=NULL). 1 — разрешено, 0 — нет или ошибка. */
 int topo_node_sqlite_member_key_allowed(sqlite3* db, const char* channel_id, const uint8_t key[32], const uint8_t ed[32], int transport);
@@ -228,6 +248,7 @@ int topo_node_sqlite_member_owner_put(sqlite3* db, const char* channel_id, const
  * Подпись и время приглашения выдаёт после успешного finalize при found=1. При сбое возвращает точную SQLite-причину. */
 int topo_node_sqlite_member_join_read(sqlite3* db, const char* channel_id, const uint8_t ed[32],
     uint8_t signature[64], uint64_t* epoch, int* found);
+
 /* Прочитать обязательный JOIN. Возвращает 0 или отрицательную SQLite-причину, включая -SQLITE_NOTFOUND. */
 int topo_node_sqlite_member_get_join(sqlite3* db, const char* channel_id, const uint8_t ed[32],
     uint8_t* join_sig_out, uint64_t* join_ts_out);
@@ -268,8 +289,10 @@ int topo_node_sqlite_channel_set_privs(sqlite3* db, const char* channel_id,
 
 /* Установить online=0/1 существующей строки; 0/-1. Отсутствующая строка даёт 0 без вставки. */
 int topo_node_sqlite_node_set_online(sqlite3* db, uint64_t node_id, int online);
+
 /* online из nodes; 0, если записи нет или запрос не выполнен. */
 int topo_node_sqlite_node_get_online(sqlite3* db, uint64_t node_id);
+
 /* Скопировать ровно 32 байта Ed25519 из nodes: 0 — найден, LOOKUP_MISSING — нет строки/ключа,
  * LOOKUP_ERROR — аргументы/SQL/повреждённый размер. При отказе выход не меняется.
  * Значение байтов не определяет наличие ключа; криптографическую пригодность проверяет операция verify. */
@@ -283,6 +306,7 @@ int topo_node_sqlite_nodeinfo_updated(sqlite3* db, const uint8_t x[32]);
 /* SQL/worker: обновить nodes.rtt, единицы 0.1 ms. Открытая WRITE caller обязательна.
  * SQLITE_OK/код SQLite; отсутствующий узел допустим, новая идентичность не создаётся. */
 int topo_node_sqlite_update_rtt(sqlite3* db, const uint8_t x[32], uint16_t rtt);
+
 /* SQL/worker: обновить только совпадающий endpoint; алиасы socket_id/address_kind получают ту же оценку.
  * endpoint копируется caller; rtt>0. Транзакция/результат как у update_rtt, отсутствие endpoint допустимо. */
 int topo_node_sqlite_update_address_rtt(sqlite3* db, const uint8_t x[32], const struct topo_rtt_endpoint* endpoint, uint16_t rtt);
@@ -300,6 +324,7 @@ int topo_node_sqlite_update_address_rtt(sqlite3* db, const uint8_t x[32], const 
  * Вызывающий передаёт владение через topo_node_registry_store() либо вызывает topo_node_destroy().
  */
 struct TOPO_NODE* topo_node_sqlite_node_load(sqlite3* db, struct TOPO_GROUPS* groups, uint64_t node_id);
+
 /* Синхронно загрузить только известную идентичность nodes, без адресов/подписи/timestamp; вызывать в uasync.
  * Для NCD с независимо подтверждённым LAN-адресом. Проверяет размеры ключей и node_id=derive(X25519).
  * Владельческий TOPO_NODE или NULL; уничтожить topo_node_destroy либо передать registry. */
@@ -321,11 +346,13 @@ struct topo_connect_peer {
  * Массив содержит только собственные значения, принадлежит caller/u_free; можно читать в worker. */
 int topo_node_sqlite_get_connect_peers(sqlite3* db, const char* channel_id,
                                      struct topo_connect_peer** out, size_t* out_count);
+
 /* Нижеследующие выборки: 0/-1, пусто/ошибка — NULL/0, частичный массив не выдаётся; освобождение u_free.
  * connected/supernode ограничены участниками канала, self не исключают, deleted=1 исключают.
  * public/local — глобальные адреса с записью nodes, исключены self и deleted=1 в указанном канале;
  * наличие членства в канале не требуется. public: addr_type 1/2, local: 0/3; фильтра port!=0 нет. */
 int topo_node_sqlite_get_connected_peers(sqlite3* db, const char* channel_id, uint64_t** out_ids, int* out_count);
+
 /* Лучший подтверждённый тип публикуемых endpoint: DIRECT(1), EIM(2), STRICT(3), иначе0.
  * Исключает адреса без порта, LOCAL/PRIVATE; использует ту же классификацию, что проекция SQLite. */
 unsigned topo_node_best_confirmed_type(const struct TOPO_NODE *node);

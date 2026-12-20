@@ -35,18 +35,22 @@ public:
     ~CallWindow() override; // Снимает video callbacks и останавливает движок; native-команда отправляется только через closeEvent/кнопки.
 
     void setCallId(quint64 id) { m_callId = id; } // Ненулевой ID до действий пользователя; setter сам не запускает сессию.
+
     quint64 callId() const { return m_callId; } // ID для команд моста и сигнала closed.
 
     void setPeerName(const QString& name); // Имя, буквенная аватарка и заголовок отдельного видеоокна.
     void setBgpPath(const QString& path); // Текст пути; показывается в диагностике Active при непустой строке.
     void setConnectionType(uint8_t type, const QByteArray& nextHop); // 0/1/2/3 — нет/direct/reverse/indirect; nextHop в tooltip только для 3.
+
     // rtt/buffer/minimum/maximum/reserve — мс; tempo=100 для 1x, dropped/underruns — счётчики; min/max за 10с.
     void setAudioStats(int rtt, int buffer, int tempo, int dropped, int underruns, int minimum, int maximum, int reserve);
     void setState(State s); // Локальное GUI-состояние; каждый Active сбрасывает длительность/mute, Ended останавливает видео/таймер.
     void setMediaWarning(const QString& text); // Подпись последствий принятия; пустая скрывает её.
+
     State state() const { return m_state; } // Текущее локальное состояние представления.
 
 signals:
+    void audioSettingsRequested(); // Показать общий тракт звонка в главном окне.
     void closed(quint64 callId); // После локальной очистки/постановки команды; удаления QWidget и ожидания native-ответа здесь нет.
 
 protected:

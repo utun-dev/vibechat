@@ -29,17 +29,22 @@ class MemberFileBrowser : public QDialog {
 public:
     // db не передаёт владение и должен жить дольше окна; parent владеет диалогом по правилам QObject.
     explicit MemberFileBrowser(DbManager* db, QWidget* parent = nullptr);
+
     // Отменить ожидаемые запросы/передачу; дочерний batch при уничтожении ждёт своего локального worker.
     ~MemberFileBrowser() override;
+
     // Полный адрес группы в channel; пустой owner выбирает виртуальный корень всех участников.
     // Заполняет серверы/владельцев из БД и начинает LIST/QUOTA; при занятом окне сохраняет прежний контекст.
     void setChannel(const QString& channel, const QByteArray& owner = {});
+
     // Внешний drop: выбрать корень своей ноды, предложить сервер и запустить Upload абсолютных paths.
     // Занятое окно отклоняет новый drop; активная очередь сохраняет своё назначение.
     void uploadOwnFiles(const QString& channel, const QStringList& paths);
+
     // Заимствованный CHAT_EVT_MEMBER_FILES_RESPONSE: group:32/server:32 и wire mf_message.
     // Чужой контекст и устаревшие ID игнорируются; подходящий ответ сначала предлагается активному batch.
     void onResponse(const uint8_t* data, int length);
+
     // Заимствованный CHAT_EVT_MEMBER_FILES_TRANSFER; сначала batch, затем одиночная передача.
     void onTransfer(const uint8_t* data, int length);
 signals:
@@ -48,8 +53,10 @@ signals:
 protected:
     // Принимать только локальные Copy-drop в каталог своей ноды; показывать подсказку на дереве.
     bool eventFilter(QObject* target, QEvent* event) override;
+
     // При активном batch отложить закрытие до его finished, инициировав отмену.
     void closeEvent(QCloseEvent* event) override;
+
     // Escape/reject использует тот же порядок отмены batch перед закрытием.
     void reject() override;
 private:
@@ -68,9 +75,11 @@ private:
     QList<MemberFileEntry> selectedEntries() const; // Снимок выделения в порядке дерева, с remote/version/type.
     MemberFileBatch* createBatch(MemberFileBatch::Mode mode); // Создать дочернюю очередь с progress/conflict; caller задаёт finished.
     void download(bool open); // Предложить назначение: очередь для дерева/выделения, одиночная передача для файла.
+
     // clipboard=true публикует URI в буфер; иначе destination задаёт каталог, пустой destination запускает drag.
     void exportFile(bool clipboard, const QString& destination = {});
     void publishExport(const QStringList& paths); // Передать готовые локальные URI и Copy MIME системному буферу обмена.
+
     // Подготовить одиночную передачу с ожидаемым version; true означает публикацию команды через bridge.
     bool startTransfer(const QString& remote, const QString& local, bool upload, const QByteArray& version);
     void mutate(uint8_t command); // MKDIR/RENAME либо подтверждённая рекурсивная очередь Remove для своего owner.

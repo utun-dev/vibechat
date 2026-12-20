@@ -52,9 +52,21 @@ set_source_files_properties(${CALL_DIR}/call_audio.c ${CALL_DIR}/call_tones.c PR
 set_source_files_properties(${SRC_DIR}/radio/radio_audio.c PROPERTIES LANGUAGE C)
 set_target_properties(utun_voice PROPERTIES
     C_STANDARD 99 C_STANDARD_REQUIRED ON
-    CXX_STANDARD 11 CXX_STANDARD_REQUIRED ON
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     POSITION_INDEPENDENT_CODE ON
 )
+
+# LC3plus ETSI V1.9.2. Как и в его CMake, исключаем обе программы, fft/*.c включаются из lc3plus_fft.c.
+set(LC3PLUS_DIR "${TOOLS_DIR}/.cache/dependencies/lc3plus/1.9.2")
+if(NOT EXISTS "${LC3PLUS_DIR}/lc3plus.h")
+    message(FATAL_ERROR "LC3plus sources missing. Run tools/chatgui-android/prepare_build.sh")
+endif()
+file(GLOB LC3PLUS_SRC CONFIGURE_DEPENDS "${LC3PLUS_DIR}/*.c")
+list(FILTER LC3PLUS_SRC EXCLUDE REGEX "/(ccConvert|codec_exe)\\.c$")
+add_library(utun_lc3plus STATIC ${LC3PLUS_SRC})
+target_compile_options(utun_lc3plus PRIVATE -O3)
+target_include_directories(utun_lc3plus PUBLIC "${LC3PLUS_DIR}")
+set_target_properties(utun_lc3plus PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 
 # Prebuilt OpenSSL (cross-compiled for Android)
 set(OPENSSL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/openssl/${ANDROID_ABI})
@@ -71,10 +83,24 @@ set_target_properties(onnxruntime PROPERTIES
 )
 
 # OBJECT library: compile .c once, link into SHARED
+if(UTUN_CHAT_PROFILE)
+    list(APPEND UTUN_DEFINES UTUN_CHAT_PROFILE)
+endif()
 add_library(utun_core OBJECT ${UTUN_SOURCES})
 target_link_libraries(utun_core PRIVATE utun_sodium)
 # Покадровый YUV-цикл должен укладываться в 30fps и в debug APK; остальные исходники сохраняют режим сборки.
 set_source_files_properties("${LIB_DIR}/video_plane.c" PROPERTIES COMPILE_OPTIONS "-O2")
+# В debug на Q8 без оптимизации расчёт фильтров отстаёт от ADC на сотни мс.
+set(MIC_DSP_SOURCES
+    ${JNI_DIR}/android_mic_dsp.cpp
+    ${LIB_DIR}/voice_dsp/mic_processor.cpp
+    ${LIB_DIR}/voice_dsp/mumble_echo.cpp
+    ${LIB_DIR}/voice_dsp/hihat_filter.cpp
+    ${LIB_DIR}/voice_dsp/hihat_alignment.cpp
+)
+set_source_files_properties(${MIC_DSP_SOURCES} ${_SPEEXDSP_SRC} PROPERTIES COMPILE_OPTIONS "-O2")
+set_source_files_properties(${JNI_DIR}/android_call_input_jni.cpp ${JNI_DIR}/android_call_output_jni.cpp
+    PROPERTIES COMPILE_DEFINITIONS __ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__ COMPILE_OPTIONS "-O2")
 target_include_directories(utun_core PRIVATE
     ${UTUN_INCLUDE_DIRS} ${JNI_DIR} ${OPENSSL_DIR}/include ${ORT_DIR}/include
 )
@@ -90,17 +116,36 @@ add_library(utun SHARED
     ${LIB_DIR}/ble/ble_transport.c
     ${LIB_DIR}/ble/ble_identity.c
     ${JNI_DIR}/android_stream_jni.c
+    ${JNI_DIR}/android_stream_lc3plus.c
+    ${JNI_DIR}/android_recording_audio_jni.c
     ${JNI_DIR}/android_call_video_jni.c
-    ${JNI_DIR}/android_call_output_jni.c
+    ${JNI_DIR}/android_call_output_jni.cpp
+    ${JNI_DIR}/../../chatgui/src/pcm_underrun.cpp
+    ${JNI_DIR}/android_call_input_jni.cpp
+    ${JNI_DIR}/android_file_audio.cpp
+    ${JNI_DIR}/android_file_jpeg.c
+    ${JNI_DIR}/../../cgathui_common/video/video_scrub_audio.cpp
+    ${JNI_DIR}/android_mp3_listener.cpp
+    ${JNI_DIR}/../../cgathui_common/mp3/mp3_listener.cpp
+    ${JNI_DIR}/../../cgathui_common/mp3/mp3_network_sink.cpp
+    ${MIC_DSP_SOURCES}
     ${JNI_DIR}/android_udp_log.c
     $<TARGET_OBJECTS:utun_core>
 )
 
 target_include_directories(utun PRIVATE
+    ${JNI_DIR}/../../cgathui_common/video
     ${UTUN_INCLUDE_DIRS} ${JNI_DIR} ${OPENSSL_DIR}/include ${ORT_DIR}/include
 )
 target_compile_definitions(utun PRIVATE ${UTUN_DEFINES} __ANDROID__)
-set_target_properties(utun PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+set_target_properties(utun PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 
 find_library(log-lib log)
-target_link_libraries(utun ${log-lib} openssl_crypto utun_sodium utun_voice onnxruntime aaudio dl)
+target_link_libraries(utun ${log-lib} openssl_crypto utun_sodium utun_voice utun_lc3plus onnxruntime aaudio dl android jnigraphics EGL GLESv2 m)
+
+# Загружается отдельно только на API 33+, без зависимости основного JNI от новых API AHardwareBuffer.
+set(RAW_GPU_DIR ${JNI_DIR}/../../camera_gpu_probe)
+add_library(stream_raw SHARED ${RAW_GPU_DIR}/gpu.c)
+target_compile_definitions(stream_raw PRIVATE __ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__ STREAM_RAW_APP)
+target_compile_options(stream_raw PRIVATE -O2 -Wno-unguarded-availability)
+target_link_libraries(stream_raw PRIVATE android mediandk EGL GLESv3 log m)

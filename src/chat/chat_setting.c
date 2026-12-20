@@ -8,6 +8,7 @@
 #include "chat_setting.h"
 #include "chat_local.h"
 #include "../call/call.h"
+#include "../radio/radio.h"
 #include "../call/call_video_rate.h"
 #include "../stream/stream.h"
 #include "../utun_instance.h"
@@ -68,10 +69,12 @@ static const struct chat_setting_def g_setting_defs[] = {
     {"radio_vad_compressor_max_gain_db", CHAT_SETTING_INT, 10, 1, 60},
     {"radio_vad_threshold",         CHAT_SETTING_INT,  50, 10, 95},   /* порог вероятности речи, % */
     {"radio_auto_hangover_ms",       CHAT_SETTING_INT,  200, 50, 2000},/* тишина до авто-отбоя */
-    {"media_download_max_peers",    CHAT_SETTING_INT,  3,   1, 16},
+    {"media_download_max_peers",    CHAT_SETTING_INT,  4,   1, 16},
     {"storage_backfill_days",       CHAT_SETTING_INT,  7,   1, 365},
     {"dm_media_ttl_sec",            CHAT_SETTING_INT, 604800, 1, 31536000}, /* TTL custody M: 7 суток */
     {"dm_media_storage_mb",         CHAT_SETTING_INT, 1024, 1, 1048576}, /* включая зарезервированные загрузки */
+    {"dm_mailbox_mb",               CHAT_SETTING_INT, 64, 1, 1048576}, /* сообщения, квитанции и координация файлов */
+    {"dm_mailbox_jobs",             CHAT_SETTING_INT, 16384, 1, 1048576}, /* число поручений на S */
     {"dm_media_delete_on_open",     CHAT_SETTING_BOOL, 1, 0, 1}, /* 0: до загрузки всеми адресатами; 1: до открытия */
     {"standby_active_sec",         CHAT_SETTING_INT,  2,   1, 3600},
     {"standby_sleep_sec",          CHAT_SETTING_INT,  60,  1, 86400},
@@ -234,6 +237,9 @@ int chat_setting_set(struct UTUN_INSTANCE* inst, const char* name, const char* v
     if (!result && !strcmp(name, "radio_vad_compressor_max_gain_db") &&
         audio_compressor_set_vad_max_gain(chat_setting_get_int(inst, name, 10))) {
         DEBUG_ERROR(DEBUG_CATEGORY_VAD, "chat_setting: VAD max gain apply failed"); return -3;
+    }
+    if (!result && !strcmp(name, "radio_opus_bitrate") && radio_apply_bitrate(inst, chat_setting_get_int(inst, name, 32))) {
+        DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "chat_setting: stored '%s' but could not apply bitrate", name); return -3;
     }
     if (!result && !strcmp(name, "opus_codec_preset") && inst->call_audio_ops && inst->call_audio_ops->set_codec_preset &&
         inst->call_audio_ops->set_codec_preset(inst, chat_setting_get_int(inst, name, 1))) {

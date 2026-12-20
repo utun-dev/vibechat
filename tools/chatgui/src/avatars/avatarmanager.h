@@ -19,58 +19,79 @@ class AvatarManager : public QObject {
 public:
     /* Регистрирует instance() и запускает таймер; db должен оставаться доступным до разрушения менеджера. */
     explicit AvatarManager(DbManager* db, QObject* parent = nullptr);
+
     /* Останавливает таймер, ждёт worker и при готовом ядре запрашивает отмену известных m_jobs. */
     ~AvatarManager() override;
+
     /* Заимствованный указатель на активный менеджер, nullptr вне его времени жизни. */
     static AvatarManager* instance();
+
     /* Одноразово готовит кеш аккаунта и читает сохранённый default; до открытия БД/получения myNodeId ничего не делает.
      * ready становится true только после успешного worker-результата; ошибка сообщает statusChanged. */
     void initialize();
+
     /* При открытой БД и готовом ядре запрашивает полные таблицы участников всех локальных каналов. */
     void refreshMembers();
+
     /* channel — десятичный ID; data — count записей CHAT_MEMBER_DISPLAY_SIZE внутри length байтов, заимствуется на вызов.
      * full заменяет таблицу группы; false обновляет только переданные записи. Изменения запускают own-upload/pump. */
     void onMembers(const QString& channel, int count, const uint8_t* data, int length, bool full = true);
+
     /* Удаляет ссылку/ожидание изображения и роль сервера участника, сообщает changed. */
     void removeMember(const QString& channel, const QByteArray& owner);
+
     /* Принимают заимствованные на вызов payload событий gui_bridge: ответ member_files, завершение передачи
      * (51 байт, фаза 2) и результат публикации ссылки (17 байт). Чужие/устаревшие ID не обрабатываются. */
     void onResponse(const uint8_t* data, int length);
     void onTransfer(const uint8_t* data, int length);
     void onPublished(const uint8_t* data, int length);
+
     /* Возвращает готовое превью или пустое QImage и планирует чтение/скачивание; готовность сообщает changed.
      * channel — Ed25519 группы в HEX. Пустой ключ выбирает ссылку owner из доступной группы с наименьшим ключом. */
     QImage image(const QString& channel, const QByteArray& owner);
+
     /* Собственный узел и суперузлы со storage_role из всех групп; доступность проверяется при загрузке. */
     QMap<QByteArray, QString> servers() const;
+
     /* Начинает worker-подготовку локального source; требует ready, ненулевой server и готовое ядро.
      * crop — нормализованный после EXIF квадрат из selectAvatarCrop, пустой — центральный квадрат.
      * Пока текущая подготовка занята, повтор игнорируется; clearDefault отменяет поколение и позволяет новый upload.
      * Устаревший worker не меняет default/preparing. Из обработчиков сигналов подготовки можно удалить manager. */
     void uploadDefault(const QString& source, const QByteArray& server, const QRectF& crop = {});
+
     /* Открывает контекст истории owner, сбрасывая прежний; channel выбирается так же, как в image.
      * Сначала выдаёт текущий хеш, затем каталог по убыванию времени файлов (при равенстве — по хешу).
      * Не создаёт окно; отсутствие ссылки сообщает через galleryError. */
     void openGallery(const QString& channel, const QByteArray& owner);
+
     /* Закрывает каталог и отменяет задания только галереи; загрузки превью, нужные image(), сохраняются. */
     void closeGallery();
+
     /* Снимает задержку повтора для изображений галереи и повторяет каталог, если нет активного LIST. */
     void retryGallery();
+
     /* Хеши манифестов без .json; текущая ссылка участника присутствует даже при отсутствии в каталоге. */
     QStringList gallery() const { return m_gallery; }
+
     /* Хеш ссылки участника при openGallery, а не выбранный пользователем элемент окна. */
     QString galleryCurrent() const { return m_galleryRef.hash; }
+
     /* Как image(), но только для хеша из открытой галереи; original запрашивает исходник (декодируется до 2048). */
     QImage galleryImage(const QString& hash, bool original = false);
+
     /* При ready и готовом ядре сохраняет отказ от default и планирует очистку своих ссылок в группах.
      * Инвалидирует подготовку/старые upload, но не удаляет объекты кеша и серверную историю. */
     void clearDefault();
+
     /* Только готовое превью default из RAM; само чтение/скачивание не запускает. */
     QImage defaultImage() const;
+
     /* Выбранный сервер default, пустой ключ — default не установлен. */
     QByteArray defaultServer() const { return m_defaultServer; }
+
     /* Успешная инициализация дискового кеша, независимо от готовности сети/ядра. */
     bool ready() const { return m_ready; }
+
     /* Фактический сервер ссылки и ожидание новой копии; выбор defaultServer сюда не подставляется. */
     QString storageLocation(const QString& channel, const QByteArray& owner) const;
     QString profileStorageLocations() const;
@@ -78,12 +99,16 @@ public:
 signals:
     /* Изменилась ссылка либо доступность её пикселей; получатель повторно вызывает image. */
     void changed(const QString& channel, const QByteArray& owner);
+
     /* Обновились серверы либо изображения/default, используемые UI выбора сервера. */
     void serversChanged();
+
     /* Текст состояния подготовки, загрузки или ошибки default. */
     void statusChanged(const QString& status);
+
     /* Обновился каталог/кеш галереи; получатель повторно читает gallery/galleryImage. */
     void galleryChanged();
+
     /* Ошибка каталога/скачивания в открытой галерее; повтор доступен через retryGallery. */
     void galleryError(const QString& error);
 private:
@@ -104,34 +129,49 @@ private:
     /* Ключ контекста «десятичная группа:Ed25519 в HEX». */
     static QString key(const QString& group, const QByteArray& owner);
     QString describeStorage(const Ref& ref) const;
+
     /* Дедуплицированное чтение кеша в worker с возвратом результата в GUI-поток. */
     void loadCache(const QString& hash, bool original = false);
+
     /* Возвращает пиксели из RAM или планирует диск/сеть с учётом backoff; права сервера проверяет ядро. */
     QImage fetch(const Ref& ref, bool original, bool gallery);
+
     /* Переходит к STAT следующего объекта upload, после последнего публикует ссылку. */
     void nextUpload(Job& job);
+
     /* Запрашивает страницу avatars; cursor=0 начинает каталог, version продолжает тот же снимок. */
     void listGallery(quint64 cursor = 0, const QByteArray& version = {});
+
     /* Уведомляет UI, использующий hash, включая открытый каталог. */
     void notify(const QString& hash);
+
     /* Планирует приведение своей ссылки в группе к выбранному default, если контекст и кеш готовы. */
     void scheduleOwn(const QString& group);
+
     /* Суперузел со storage: прежний, выбранный пользователем либо минимальный ID;0 — кандидатов нет. */
     QByteArray replica(const QString& group) const;
+
     /* Убирает дубликаты; upload/исходники ставит в начало очереди, превью — в конец. */
     void enqueue(const Job& job);
+
     /* Отбрасывает устаревшие задания и запускает очередь до лимита двух активных Job. */
     void pump();
+
     /* Посылает MF-команду с новым request_id; инвалидирует ссылку job в m_jobs. false завершает Job с ошибкой. */
     bool post(Job& job, int command);
+
     /* Начинает загрузку/скачивание текущего объекта с ограничением размера. */
     void transfer(Job& job);
+
     /* Передаёт свою ссылку (или очистку) chat_core только при актуальном поколении default. */
     void publish(Job& job);
+
     /* Удаляет Job, назначает backoff 5..160 секунд при ошибке и откладывает следующий pump в event loop. */
     void finish(quint64 id, int status);
+
     /* Сохраняет default в ui_state через ядро: server_hex/hash.json либо «-» для явного отказа. */
     void saveDefault();
+
     /* Убирает queued upload и запрашивает отмену активных, кроме уже переданной в chat_core публикации. */
     void cancelUploads();
     DbManager* m_db;                              /* Заимствованная БД аккаунта. */

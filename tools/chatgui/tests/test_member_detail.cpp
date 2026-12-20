@@ -20,6 +20,7 @@
 #include <QMessageBox>
 #include <QDir>
 #include <QPainter>
+#include <QPaintEvent>
 #include <QMouseEvent>
 #include <QHelpEvent>
 #include <QContextMenuEvent>
@@ -153,7 +154,7 @@ class MemberDetailTest : public QObject {
         return event.isAccepted();
     }
     static bool context(AccountList& panel, const QString& actionText, const std::function<void()>& change = {}, int row = 0) {
-        auto* view = panel.findChild<QListView*>();
+        auto* view = panel.findChild<QListView*>("memberItems");
         const QPoint point = view->visualRect(view->model()->index(row, 0)).center();
         bool clicked = false;
         QTimer choose, deadline; choose.setSingleShot(true); deadline.setSingleShot(true);
@@ -178,6 +179,146 @@ class MemberDetailTest : public QObject {
         return invoked && clicked;
     }
 private slots:
+    void routeCapacityAndQuality() {
+        for (int count = 0; count <= 15; ++count) {
+            for (int capacity = 1; capacity <= 16; ++capacity) {
+                const auto shown = MemberRouteWidget::slotsFor(count, capacity);
+                QCOMPARE(shown.size(), qMin(count, capacity));
+                QCOMPARE(shown.count(-1), int(count > capacity));
+                if (count && capacity > 1) QCOMPARE(shown.back(), count - 1);
+                if (count && capacity > 2) QCOMPARE(shown.front(), 0);
+                int last = -1;
+                for (int index : shown) if (index >= 0) { QVERIFY(index > last); QVERIFY(index < count); last = index; }
+            }
+        }
+        QVector<RouteLink> links{{1, "UDP", "Wi-Fi", 60, 8, 10, true}, {2, "UDP", "LTE", 50, 34, 120, true},
+            {3, "TCP", "Wi-Fi", 150, 17, 40, true}, {4, "UDP", {}, 5, 0, 0, false}};
+        QCOMPARE(RouteLink::choose(links, 0), 0);
+        links[1].loss = 10; links[1].jitter = 10;
+        QCOMPARE(RouteLink::choose(links, 0), 1);
+        QCOMPARE(RouteLink::choose(links, 1), 0);
+        links[0].rtt = 0;
+        QCOMPARE(RouteLink::choose(links, 1), 1);
+        links[1].loss = 65535;
+        QCOMPARE(links[1].values().last(), QStringLiteral("—"));
+        for (auto& link : links) link.up = false;
+        QCOMPARE(RouteLink::choose(links, 1), -1);
+    }
+
+    void routeOverlayFollowsSelectedPeer() {
+        QWidget host;
+        host.resize(620, 560); host.show();
+        AccountList panel(nullptr, nullptr, &host);
+        panel.resize(267, 720); panel.show();
+        fill(panel, testChannel, row(7, true, 4, 870, 3, 1) + row(8) + row(9, true, 5, 0, 2, 0, true));
+        QVERIFY(select(panel, 0));
+        auto bytes = reply(requests.back(), {testEd(7), testEd(8)});
+        bytes.append(QByteArray(CHAT_MEMBER_DETAIL_LINK_SIZE, 0));
+        bytes[CHAT_MEMBER_DETAIL_LINK_COUNT_OFF] = 1;
+        auto* link = reinterpret_cast<uint8_t*>(bytes.data()) + CHAT_MEMBER_DETAIL_HEADER_SIZE + 64;
+        link[1] = 3; link[2] = 1; strcpy(reinterpret_cast<char*>(link + 62), "UDP");
+        link[3] = 1;
+        link[4] = link[23] = 4;
+        link[5] = link[24] = 10;
+        link[8] = 1; link[27] = 2;
+        link[CHAT_MEMBER_DETAIL_IP_HINT_OFF] = CHAT_NAT_LOCAL;
+        link[CHAT_MEMBER_DETAIL_QUALITY_OFF + 8] = 60;
+        deliver(bytes);
+        auto* overlay = host.findChild<QWidget*>("memberNetworkPanel");
+        auto* route = panel.findChild<MemberRouteWidget*>();
+        QVERIFY(route && overlay && !overlay->isVisible());
+        QVERIFY(route->accessibleName().startsWith("peer7 → peer8 → You"));
+        route->click();
+        QVERIFY(overlay->isVisible());
+        auto* fullPath = overlay->findChild<QListView*>("memberFullRoute");
+        QVERIFY(fullPath && fullPath->isVisible());
+        auto* legend = overlay->findChild<QWidget*>("memberNatLegend");
+        QVERIFY(legend);
+        QStringList titles;
+        for (auto* label : legend->findChildren<QLabel*>()) if (label->font().bold()) titles.append(label->text());
+        QCOMPARE(titles.size(), 5);
+        for (int type : {CHAT_NAT_STRICT, CHAT_NAT_EIM_PUNCH, CHAT_NAT_EIM_OPEN, CHAT_NAT_DIRECT, CHAT_NAT_LOCAL})
+            QVERIFY(titles.contains(MemberRouteWidget::natText(type)));
+        QVERIFY(MemberRouteWidget::natText(CHAT_NAT_EIM_UNTESTED) != MemberRouteWidget::natText(CHAT_NAT_EIM_OPEN));
+        QVERIFY(MemberRouteWidget::natText(CHAT_NAT_DIRECT_UNTESTED).endsWith('?'));
+        QVERIFY(MemberRouteWidget::natText(CHAT_NAT_UNKNOWN).endsWith('?'));
+        QVERIFY(fullPath->model()->index(0, 0).data().toString().endsWith(MemberRouteWidget::natText(CHAT_NAT_STRICT)));
+        QCOMPARE(fullPath->model()->index(1, 0).data().toString(), QString("peer8"));
+        QVERIFY(fullPath->model()->index(2, 0).data().toString().endsWith(MemberRouteWidget::natText(CHAT_NAT_LOCAL)));
+        auto* text = overlay->findChild<QTextEdit*>("memberDetailText");
+        QVERIFY(text->toPlainText().contains("Local links to peer8"));
+        QVERIFY(text->toPlainText().contains("RTT 6 ms"));
+        host.resize(320, 420);
+        QVERIFY(host.rect().contains(overlay->geometry()));
+        overlay->findChild<QPushButton*>("memberNetworkClose")->click();
+        QVERIFY(!overlay->isVisible());
+        panel.findChild<QPushButton*>("showMemberNetwork")->click();
+        QVERIFY(overlay->isVisible());
+        QVERIFY(select(panel, 1));
+        QVERIFY(!overlay->isVisible());
+        QVERIFY(!text->toPlainText().contains("Local links to peer8"));
+    }
+
+    void deviceInterfaces() {
+        QCOMPARE(DeviceInterfaces::shortWindowsName("Беспроводная сеть 2"), QString("Wi-Fi 2"));
+        QCOMPARE(DeviceInterfaces::shortWindowsName("Local Area Connection 3"), QString("Ethernet 3"));
+        QCOMPARE(DeviceInterfaces::shortWindowsName("Сетевое подключение Bluetooth"), QString("Bluetooth"));
+        QCOMPARE(DeviceInterfaces::shortWindowsName("Local Area Connection Office"), QString("Local Area Connection Office"));
+
+        DeviceInterfaces panel(nullptr);
+        panel.resize(510, 420);
+        panel.show();
+        QVector<MemberSockSnap> sockets{
+            {1, 2001, 0, 0, "tun0", 90001, QHostAddress("10.0.0.1"), 1},
+            {2, 2002, 0, 0, "tun0", 90001, QHostAddress("fe80::a"), 1},
+            {3, 2003, 0, 0, "tun0", 90001, QHostAddress("febf::1"), 2},
+            {4, 2004, 0, 0, "tun0", 90001, QHostAddress("10.0.0.1"), 6},
+            {5, 2005, 0, 0, "tap1", 90002, QHostAddress("10.0.0.2"), 2}
+        };
+        panel.setSnapshot(sockets, "RUT2-2");
+        auto rows = panel.findChildren<QAbstractButton*>("deviceInterface");
+        QCOMPARE(rows.size(), 2);
+        QVERIFY(rows[0]->toolTip().contains("link-local"));
+        QVERIFY(!rows[1]->toolTip().contains("link-local"));
+        QVERIFY(rows[0]->accessibleName().contains("TUN"));
+        QVERIFY(rows[1]->accessibleName().contains("TAP"));
+        QVERIFY(rows[0]->accessibleDescription().contains("REA  10.0.0.1:2004"));
+        for (int w : {510, 357, 267, 220}) {
+            panel.resize(w, 420);
+            QCoreApplication::processEvents();
+            QVERIFY(!panel.grab().isNull());
+            QVERIFY(rows[0]->toolTip().contains("fe80::a"));
+            QVERIFY(rows[0]->width() <= panel.width());
+        }
+        rows[0]->click();
+        sockets[1].linksUp++;
+        panel.setSnapshot(sockets, "RUT2-2");
+        QCOMPARE(panel.findChild<QAbstractButton*>("deviceInterface"), rows[0]);
+        sockets.append({6, 2006, 0, 0, "tun0", 90001, QHostAddress("fd00::1"), 2});
+        panel.setSnapshot(sockets, "RUT2-2");
+        auto* updated = panel.findChild<QAbstractButton*>("deviceInterface");
+        QVERIFY(updated && updated->isChecked());
+        QVERIFY(!updated->toolTip().contains("link-local"));
+        QVERIFY(updated->toolTip().contains("fd00::1"));
+    }
+
+    void routeLayouts() {
+        MemberRouteWidget widget(nullptr);
+        MemberRoute route;
+        route.peer = {"Alice", {}, 3}; route.self = {"You", {}, 2}; route.rtt = 870;
+        route.link = {1, "UDP", "Wi-Fi", 60, 8, 10, true};
+        for (int i = 0; i <= 15; ++i) {
+            widget.setRoute(route);
+            for (auto size : {QSize(200, 104), QSize(240, 150), QSize(267, 174), QSize(340, 208), QSize(500, 324), QSize(700, 360)}) {
+                widget.resize(size);
+                const auto pix = widget.grab();
+                QVERIFY(!pix.isNull());
+                QCOMPARE(pix.size(), size * pix.devicePixelRatio());
+            }
+            route.via.append({QStringLiteral("Long member name %1").arg(i), {}});
+        }
+    }
+
     void cardAssignmentButtonUsesItsOwnTargetAndPreservesCalls() {
         QStandardItemModel model(1, 1); const auto index = model.index(0, 0);
         model.setData(index, testEd(42), MemberListModel::AvatarEdRole);
@@ -195,7 +336,7 @@ private slots:
         click(QPoint(option.rect.right() - 17, option.rect.center().y()));
         QCOMPARE(assignments.size(), 1); QCOMPARE(assignments.first().first().toString(), key);
         assigned = 1; click(QPoint(option.rect.right() - 17, option.rect.center().y())); QCOMPARE(assignments.size(), 2);
-        click(QPoint(option.rect.right() - 81, option.rect.center().y())); QCOMPARE(calls.size(), 1);
+        click(QPoint(option.rect.right() - 88, option.rect.center().y())); QCOMPARE(calls.size(), 1);
         // Самого себя можно назначать, но удалённые записи и заголовки устройств не являются исполнителями.
         model.setData(index, true, Qt::UserRole + 2); click(QPoint(option.rect.right() - 17, option.rect.center().y()));
         QCOMPARE(assignments.size(), 3);
@@ -242,7 +383,7 @@ private slots:
         fill(panel, testChannel, row(node)); QVERIFY(select(panel, 0));
         deliver(reply(requests.back()));
         const auto text = body(panel);
-        QVERIFY2(text.contains(expected + "\n── Addresses ──"), qPrintable(text));
+        QVERIFY2(text.contains(expected + "\nIP addresses"), qPrintable(text));
         manager.setDb(nullptr);
     }
 
@@ -308,7 +449,7 @@ private slots:
                 nullptr, nullptr, nullptr) == SQLITE_OK, sqlite3_errmsg(database));
             QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(action).center());
         });
-        auto* view = panel.findChild<QListView*>(); const auto point = view->visualRect(view->model()->index(0, 0)).center();
+        auto* view = panel.findChild<QListView*>("memberItems"); const auto point = view->visualRect(view->model()->index(0, 0)).center();
         QVERIFY(openContext(view, point)); QVERIFY(inspected);
         QCOMPARE(sent.count(), allowed && online && !self && !revoked ? 1 : 0);
         if (!sent.isEmpty()) {
@@ -319,8 +460,8 @@ private slots:
     }
     void narrowRowsHideActionsInPaintClicksAndTooltips() {
         const struct { int width, actions, badges; } cases[] = {
-            {300, 3, 0}, {210, 2, 0}, {180, 1, 0}, {150, 0, 0},
-            {240, 2, CHAT_MEMBER_FLAG_ADMIN | CHAT_MEMBER_FLAG_MODER}
+            {300, 4, 0}, {210, 3, 0}, {180, 2, 0}, {160, 1, 0}, {150, 0, 0},
+            {240, 3, CHAT_MEMBER_FLAG_ADMIN | CHAT_MEMBER_FLAG_MODER}
         };
         for (const auto& test : cases) {
             QStandardItemModel model(1, 1); const auto index = model.index(0, 0);
@@ -330,24 +471,25 @@ private slots:
             model.setData(index, QIcon(avatar), Qt::DecorationRole);
             QListView view; view.setModel(&model); AccountDelegate delegate;
             QStyleOptionViewItem option; option.rect = QRect(0, 0, test.width, MemberListModel::kRowHeight);
+            option.palette.setColor(QPalette::PlaceholderText, QColor("#9E9E9E")); option.palette.setColor(QPalette::Window, Qt::white);
             option.palette.setColor(QPalette::AlternateBase, Qt::white); option.palette.setColor(QPalette::Text, QColor(20, 50, 100));
             QImage image(option.rect.size(), QImage::Format_RGB32); image.fill(Qt::white);
             { QPainter painter(&image); delegate.paint(&painter, option, index); }
             QSignalSpy radios(&delegate, &AccountDelegate::radioCallRequested), calls(&delegate, &AccountDelegate::callRequested);
-            QSignalSpy mutes(&delegate, &AccountDelegate::radioMuteRequested);
+            QSignalSpy mutes(&delegate, &AccountDelegate::radioMuteRequested), menus(&delegate, &AccountDelegate::menuRequested);
             const struct { int offset, minimum; const char* color; QSignalSpy* spy; } buttons[] = {
-                {95, 3, "#4CAF50", &radios}, {63, 2, "#E53935", &calls}, {31, 1, "#9E9E9E", &mutes}
+                {99, 4, "#007963", &radios}, {75, 3, "#E53935", &calls}, {51, 2, "#9E9E9E", &mutes}, {27, 1, "#9E9E9E", &menus}
             };
             for (const auto& button : buttons) {
                 const bool visible = test.actions >= button.minimum;
                 if (!test.badges) {
                     int pixels = 0;
                     for (int y = 0; y < image.height(); ++y)
-                        for (int x = option.rect.right() - button.offset; x < option.rect.right() - button.offset + 28; ++x)
+                        for (int x = option.rect.right() - button.offset; x < option.rect.right() - button.offset + 24; ++x)
                             pixels += image.pixelColor(x, y) == QColor(button.color);
                     QCOMPARE(pixels > 0, visible);
                 }
-                const QPoint point(option.rect.right() - button.offset + 14, option.rect.center().y());
+                const QPoint point(option.rect.right() - button.offset + 12, option.rect.center().y());
                 QMouseEvent press(QEvent::MouseButtonPress, point, point, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
                 QMouseEvent release(QEvent::MouseButtonRelease, point, point, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
                 delegate.editorEvent(&press, &model, option, index); delegate.editorEvent(&release, &model, option, index);
@@ -357,6 +499,27 @@ private slots:
             }
         }
     }
+    void optionsButtonOpensMemberMenu() {
+        AccountList panel; panel.resize(350, 480); panel.show();
+        fill(panel, testChannel, row(7) + row(8));
+        auto* view = panel.findChild<QListView*>("memberItems"); QVERIFY(view);
+        const auto second = view->visualRect(view->model()->index(1, 0));
+        bool inspected = false;
+        QTimer closer;
+        connect(&closer, &QTimer::timeout, &panel, [&] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu) return;
+            const auto close = qScopeGuard([menu] { menu->close(); });
+            QVERIFY(header(panel).endsWith("peer8"));
+            bool found = false;
+            for (auto* label : menu->findChildren<QLabel*>()) if (label->text() == "peer8") found = true;
+            QVERIFY(found); inspected = true;
+        });
+        closer.start(20);
+        QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(second.right() - 16, second.center().y()));
+        QTRY_VERIFY(inspected);
+    }
+
     void contextKeepsClickedMemberSelected_data() {
         QTest::addColumn<bool>("previousGroup");
         QTest::newRow("previous-member") << false;
@@ -370,7 +533,7 @@ private slots:
             memset(first.data() + CHAT_MEMBER_DEVGROUP_OFF, 42, 32); memcpy(first.data() + CHAT_MEMBER_DEVGROUP_NAME_OFF, "Devices", 8);
         }
         const auto snapshot = first + target + extra; fill(panel, testChannel, snapshot);
-        auto* view = panel.findChild<QListView*>(); QVERIFY(view);
+        auto* view = panel.findChild<QListView*>("memberItems"); QVERIFY(view);
         QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier,
                           view->visualRect(view->model()->index(0, 0)).topLeft() + QPoint(100, 16));
         const QPoint point = view->visualRect(view->model()->index(1, 0)).topLeft() + QPoint(100, 16);
@@ -484,7 +647,7 @@ private slots:
             panel.model()->setChannel(testChannel, true);
             panel.onMemberList(testChannel, 1, reinterpret_cast<const uint8_t*>(member.constData()), member.size());
         }
-        auto* view = panel.findChild<QListView*>();
+        auto* view = panel.findChild<QListView*>("memberItems");
         auto* grouped = qobject_cast<GroupedMemberModel*>(view->model()); QVERIFY(grouped);
         if (grouped->index(0, 0).data(GroupedMemberModel::GroupHeaderRole).toBool()) QVERIFY(grouped->toggle(0));
         view->doItemsLayout(); const int targetRow = grouped->rowCount() - 1;
@@ -509,7 +672,11 @@ private slots:
         const auto count = requests.size();
         QVERIFY(select(panel, 0)); deliver(reply(pending)); QApplication::processEvents();
         QCOMPARE(requests.size(), count); QVERIFY(body(panel).isEmpty()); QVERIFY(!text->isVisible());
-        panel.setDetailsEnabled(true); QVERIFY(text->isVisible());
+        panel.setDetailsEnabled(true);
+        QVERIFY(panel.findChild<MemberRouteWidget*>()->isVisible());
+        QVERIFY(!text->isVisible());
+        panel.findChild<QPushButton*>("showMemberNetwork")->click();
+        QVERIFY(text->isVisible());
         QVERIFY(select(panel, 0)); QVERIFY(requests.size() > count);
     }
 
@@ -619,10 +786,130 @@ private slots:
         QCOMPARE(grouped.index(1).data(GroupedMemberModel::GroupBranchRole).toInt(), 0);
     }
 
+    void radioUpdatesOnlySpeakingDevicesAndTheirActionHeader() {
+        MemberListModel source; source.setChannel(testChannel, true);
+        GroupedMemberModel grouped(&source);
+        auto first = row(7), second = row(9);
+        for (auto* bytes : {&first, &second}) {
+            memset(bytes->data() + CHAT_MEMBER_DEVGROUP_OFF, 42, 32); memcpy(bytes->data() + CHAT_MEMBER_DEVGROUP_NAME_OFF, "My devices", 11);
+        }
+        auto deleted = row(11);
+        deleted[CHAT_MEMBER_FLAGS_OFF] = CHAT_MEMBER_FLAG_DELETED;
+        const auto data = first + row(8) + second + row(10, true, 0, 0xffff, 255, 0, true) + deleted;
+        source.onMemberList(testChannel, 5, reinterpret_cast<const uint8_t*>(data.constData()), data.size());
+        QSignalSpy changes(&grouped, &QAbstractItemModel::dataChanged);
+        QSignalSpy resets(&grouped, &QAbstractItemModel::modelReset);
+        auto expectChangedRows = [&](const QList<int>& expected) {
+            QList<int> rows;
+            for (const auto& args : changes) {
+                QCOMPARE(args.at(2).value<QVector<int>>(), QVector<int>{MemberListModel::RadioSpeakingRole});
+                const int first = args.at(0).value<QModelIndex>().row(), last = args.at(1).value<QModelIndex>().row();
+                for (int i = first; i <= last; ++i) rows.append(i);
+            }
+            changes.clear();
+            QCOMPARE(rows, expected);
+        };
+
+        source.setRadioState(testChannel, true, false);
+        source.onRadioTalk(testChannel, testEd(9), true); // Свёрнутое устройство не является целью действий.
+        source.onRadioTalk(testChannel, testEd(11), true); // Служебный заголовок удалённых не показывает речь.
+        QVERIFY(changes.isEmpty());
+        source.onRadioTalk(testChannel, testEd(7), true);
+        expectChangedRows({1});
+        QVERIFY(grouped.index(1).data(MemberListModel::RadioSpeakingRole).toBool());
+        source.setRadioState(testChannel, true, true);
+        expectChangedRows({0});
+        source.onRadioTalk(testChannel, testEd(8), true);
+        expectChangedRows({2});
+        QCOMPARE(resets.size(), 0);
+
+        QVERIFY(grouped.toggle(1));
+        QCOMPARE(resets.size(), 1);
+        source.onRadioTalk(testChannel, testEd(9), false);
+        expectChangedRows({3});
+        source.onRadioTalk(testChannel, testEd(7), false);
+        expectChangedRows({1, 2});
+        source.setRadioState(testChannel, false, false);
+        expectChangedRows({4, 0});
+        QCOMPARE(resets.size(), 1);
+    }
+
+    void snapshotRefreshOnlyNotifiesChangedRowsUnlessGroupingChanges() {
+        MemberListModel source; source.setChannel(testChannel, false);
+        GroupedMemberModel grouped(&source);
+        auto list = [&](const QByteArray& data) {
+            source.onMemberList(testChannel, 4, reinterpret_cast<const uint8_t*>(data.constData()), data.size());
+        };
+        auto update = [&](const QByteArray& data) {
+            source.onMemberUpdated(testChannel, reinterpret_cast<const uint8_t*>(data.constData()));
+        };
+        const auto first = row(7), second = row(8), third = row(9), fourth = row(10);
+        list(first + second + third + fourth);
+        QSignalSpy changes(&grouped, &QAbstractItemModel::dataChanged);
+        QSignalSpy resets(&grouped, &QAbstractItemModel::modelReset);
+        QSignalSpy snapshots(&source, &MemberListModel::snapshotChanged);
+
+        update(second);
+        QVERIFY(changes.isEmpty()); QCOMPARE(snapshots.size(), 1);
+        QCOMPARE(snapshots.first().first().toByteArray(), testEd(8));
+        list(first + second + third + fourth);
+        QVERIFY(changes.isEmpty()); QCOMPARE(snapshots.size(), 2);
+        const auto live = row(8, true, 5, 97);
+        update(live);
+        QCOMPARE(changes.size(), 1);
+        QCOMPARE(changes[0][0].value<QModelIndex>(), grouped.index(1));
+        QCOMPARE(changes[0][1].value<QModelIndex>(), grouped.index(1));
+        QVERIFY(grouped.index(1).data(Qt::UserRole + 1).toString().contains("9.7ms"));
+
+        changes.clear();
+        list(row(7, false) + live + third + row(10, false));
+        QCOMPARE(changes.size(), 2);
+        QCOMPARE(changes[0][0].value<QModelIndex>(), grouped.index(0)); QCOMPARE(changes[0][1].value<QModelIndex>(), grouped.index(0));
+        QCOMPARE(changes[1][0].value<QModelIndex>(), grouped.index(3)); QCOMPARE(changes[1][1].value<QModelIndex>(), grouped.index(3));
+        QVERIFY(resets.isEmpty());
+
+        auto groupFirst = first, groupThird = third;
+        for (auto* bytes : {&groupFirst, &groupThird}) {
+            memset(bytes->data() + CHAT_MEMBER_DEVGROUP_OFF, 42, 32); memcpy(bytes->data() + CHAT_MEMBER_DEVGROUP_NAME_OFF, "My devices", 11);
+        }
+        changes.clear();
+        list(groupFirst + live + groupThird + fourth);
+        QCOMPARE(resets.size(), 1);
+        QVERIFY(changes.isEmpty());
+        QCOMPARE(grouped.rowCount(), 3);
+        QCOMPARE(grouped.index(0).data(Qt::DisplayRole).toString(), QStringLiteral("My devices"));
+        QCOMPARE(grouped.index(1).data(MemberListModel::AvatarEdRole).toByteArray(), testEd(8));
+        QCOMPARE(grouped.index(2).data(MemberListModel::AvatarEdRole).toByteArray(), testEd(10));
+    }
+
+    void radioRepaintsOnlyTheChangedVisibleRow() {
+        AccountList panel; panel.resize(420, 400);
+        auto talking = row(8); talking[CHAT_MEMBER_FLAGS_OFF] = CHAT_MEMBER_FLAG_RADIO | CHAT_MEMBER_FLAG_PHONE_KNOWN;
+        fill(panel, testChannel, row(7) + talking + row(9) + row(10));
+        auto* view = panel.findChild<QListView*>("memberItems"); QVERIFY(view);
+        panel.model()->setRadioState(testChannel, true, false);
+        panel.show();
+        QTest::qWait(10);
+        const QRect speaker = view->visualRect(view->model()->index(1, 0));
+        QVERIFY(view->viewport()->rect().contains(speaker));
+        class PaintRegion : public QObject {
+        public:
+            QRegion painted;
+            bool eventFilter(QObject*, QEvent* e) override {
+                if (e->type() == QEvent::Paint) painted |= static_cast<QPaintEvent*>(e)->region();
+                return false;
+            }
+        } paint;
+        view->viewport()->installEventFilter(&paint);
+        panel.model()->onRadioTalk(testChannel, testEd(8), true);
+        QTRY_VERIFY(paint.painted.intersects(speaker));
+        QVERIFY((paint.painted - QRegion(speaker)).isEmpty());
+    }
+
     void dmDevicesStaySeparatedAndRejectStaleSnapshots() {
         AccountList panel; panel.resize(420, 600); panel.show(); panel.setChannel("dm:42", 7);
         auto* tree = panel.findChild<QTreeWidget*>("dmDevices"); QVERIFY(tree && tree->isVisible());
-        QVERIFY(!panel.findChild<QListView*>()->isVisible());
+        QVERIFY(!panel.findChild<QListView*>("memberItems")->isVisible());
         auto snapshot = [](quint64 generation, const QByteArray& entries, int count) {
             QByteArray bytes(13, 0); bytes[0] = 2; bytes[1] = '4'; bytes[2] = '2';
             mf_put64(reinterpret_cast<uint8_t*>(bytes.data()) + 3, generation); bytes[11] = count;
@@ -645,7 +932,7 @@ private slots:
         apply(snapshot(7, peer, 1)); QCOMPARE(tree->topLevelItem(0)->childCount(), 0);
         QCOMPARE(tree->topLevelItem(1)->childCount(), 1);
         apply(snapshot(7, {}, 0)); QCOMPARE(tree->topLevelItem(1)->childCount(), 0);
-        panel.setChannel(testChannel); QVERIFY(!tree->isVisible()); QVERIFY(panel.findChild<QListView*>()->isVisible());
+        panel.setChannel(testChannel); QVERIFY(!tree->isVisible()); QVERIFY(panel.findChild<QListView*>("memberItems")->isVisible());
         apply(snapshot(7, own + peer, 3)); QCOMPARE(tree->topLevelItemCount(), 0);
     }
 
@@ -698,7 +985,7 @@ private slots:
         }
         memset(foreign.data() + CHAT_MEMBER_DEVGROUP_OFF, 43, 32); memcpy(foreign.data() + CHAT_MEMBER_DEVGROUP_NAME_OFF, "Other devices", 14);
         fill(panel, testChannel, peer + foreign + row(8) + self);
-        auto* view = panel.findChild<QListView*>(); auto* devices = panel.findChild<QListView*>("devgroupDevices");
+        auto* view = panel.findChild<QListView*>("memberItems"); auto* devices = panel.findChild<QListView*>("devgroupDevices");
         auto* detailHeader = panel.findChild<QLabel*>("memberDetailHeader");
         QVERIFY(devices && detailHeader); QVERIFY(!panel.findChild<QPushButton*>("devgroupRename"));
         QCOMPARE(view->model()->rowCount(), 3);
@@ -716,7 +1003,7 @@ private slots:
         if (!screenshot.isEmpty()) QVERIFY(panel.grab().save(screenshot));
         QSignalSpy calls(&panel, &AccountList::callRequested);
         const QRect peerRect = devices->visualRect(devices->model()->index(1, 0));
-        QTest::mouseClick(devices->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(peerRect.right() - 49, peerRect.center().y()));
+        QTest::mouseClick(devices->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(peerRect.right() - 64, peerRect.center().y()));
         QCOMPARE(calls.size(), 1); QCOMPARE(calls.last()[1].toByteArray(), QByteArray(31, '\0') + char(7)); QVERIFY(!calls.last()[3].toBool());
         QVERIFY(devices->isVisible()); QVERIFY(requests.empty());
         const QPoint peerPoint(peerRect.left() + 100, peerRect.center().y());
@@ -745,7 +1032,7 @@ private slots:
         QCOMPARE(messages.last()[1].toByteArray(), QByteArray(31, '\0') + char(9)); QVERIFY(messages.last()[3].toBool());
         QVERIFY(!QApplication::activePopupWidget()); QVERIFY(devgroupRequests.empty());
         panel.onMemberRemoved(testChannel, QByteArray(31, '\0') + char(9)); QVERIFY(!devices->isVisible());
-        QVERIFY(detailHeader->isVisible());
+        QVERIFY(!detailHeader->isVisible());
         clickGroup(0); QVERIFY(devices->isVisible());
         const QRect memberRect = devices->visualRect(devices->model()->index(0, 0));
         QTest::mouseClick(devices->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(memberRect.left() + 100, memberRect.center().y()));
@@ -772,7 +1059,7 @@ private slots:
         QCOMPARE(QString::fromUtf8(devgroupRequests.back().text), QString::fromUtf8("Мои устройства"));
         QByteArray response(9, 0); mf_put64(reinterpret_cast<uint8_t*>(response.data()), devgroupRequests.back().request_id); response[8] = 1;
         response += "{}"; devgroupCallback(reinterpret_cast<const uint8_t*>(response.constData()), response.size());
-        auto* view = panel.findChild<QListView*>();
+        auto* view = panel.findChild<QListView*>("memberItems");
         const QRect rect = view->visualRect(view->model()->index(0, 0));
         QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(rect.left() + 100, rect.center().y()));
         QVERIFY(!panel.findChild<QPushButton*>("devgroupRename"));
@@ -842,12 +1129,12 @@ private slots:
         palette.setColor(QPalette::Window, dark ? QColor(32, 32, 32) : QColor(240, 240, 240));
         palette.setColor(QPalette::WindowText, dark ? QColor(220, 220, 220) : Qt::black);
         palette.setColor(QPalette::Base, dark ? QColor(24, 24, 24) : Qt::white);
-        palette.setColor(QPalette::AlternateBase, dark ? QColor(38, 38, 38) : QColor(247, 247, 247));
+        palette.setColor(QPalette::Window, dark ? QColor(38, 38, 38) : QColor(247, 247, 247));
         palette.setColor(QPalette::Text, dark ? QColor(220, 220, 220) : Qt::black);
         palette.setColor(QPalette::Mid, dark ? QColor(30, 30, 30) : QColor(160, 160, 160));
         QApplication::setPalette(palette);
         AccountList panel; panel.resize(380, 240); panel.show();
-        auto* view = panel.findChild<QListView*>();
+        auto* view = panel.findChild<QListView*>("memberItems");
         auto device = row(7);
         memset(device.data() + CHAT_MEMBER_DEVGROUP_OFF, 42, 32); memcpy(device.data() + CHAT_MEMBER_DEVGROUP_NAME_OFF, "My devices", 11);
         fill(panel, testChannel, device + row(8));
@@ -858,7 +1145,7 @@ private slots:
         QCOMPARE(view->model()->index(1, 0).data(GroupedMemberModel::GroupBranchRole).toInt(), 2);
         const QRect child = view->visualRect(view->model()->index(1, 0));
         const QImage image = view->viewport()->grab().toImage();
-        const QColor background = palette.color(QPalette::AlternateBase);
+        const QColor background = palette.color(QPalette::Window);
         auto contrast = [&](int x, int y) { return qAbs(image.pixelColor(x, y).lightness() - background.lightness()); };
         DEBUG_DEBUG(DEBUG_CATEGORY_GENERAL, "single device branch: dark=%d background=%s mid=%s text=%s vertical_contrast=%d corner_contrast=%d",
             dark, qPrintable(background.name()), qPrintable(palette.color(QPalette::Mid).name()),
@@ -901,6 +1188,37 @@ private slots:
         QCOMPARE(grouped.index(0).data(MemberListModel::AvatarEdRole).toByteArray(), QByteArray(31, '\0') + char(7));
     }
 
+    void selectedDeviceReceivesGroupActionsWithoutFallback() {
+        AccountList panel; panel.resize(380, 620); panel.show();
+        auto first = row(7), second = row(8);
+        for (auto* bytes : {&first, &second}) {
+            memset(bytes->data() + CHAT_MEMBER_DEVGROUP_OFF, 42, 32);
+            memcpy(bytes->data() + CHAT_MEMBER_DEVGROUP_NAME_OFF, "My devices", 11);
+        }
+        fill(panel, testChannel, first + second);
+        auto* view = panel.findChild<QListView*>("memberItems"); QVERIFY(view);
+        auto* grouped = qobject_cast<GroupedMemberModel*>(view->model()); QVERIFY(grouped);
+        QSignalSpy calls(&panel, &AccountList::callRequested), radio(&panel, &AccountList::radioCallRequested);
+        QVERIFY(grouped->toggle(0)); QCoreApplication::processEvents();
+        QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, view->visualRect(grouped->index(2)).center());
+        QCoreApplication::processEvents();
+        QVERIFY(grouped->index(0).data(GroupedMemberModel::TargetedRole).toBool());
+        const QRect rect = view->visualRect(grouped->index(0));
+        const QPoint phone(rect.right() - 64, rect.center().y()), ptt(rect.right() - 88, rect.center().y());
+        QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, phone);
+        QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, ptt);
+        QCOMPARE(calls.size(), 1); QCOMPARE(calls.first()[1].toByteArray(), testEd(8)); QVERIFY(!calls.first()[3].toBool());
+        QCOMPARE(radio.size(), 1); QCOMPARE(radio.first()[1].toByteArray(), testEd(8)); QVERIFY(!radio.first()[2].toBool());
+        second[CHAT_MEMBER_ONLINE_OFF] = 0;
+        panel.onMemberUpdated(testChannel, reinterpret_cast<const uint8_t*>(second.constData()));
+        QVERIFY(!grouped->index(0).data(GroupedMemberModel::CallAvailableRole).toBool());
+        QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, phone);
+        QCOMPARE(calls.size(), 1);
+        panel.setDeviceButtons(true);
+        QVERIFY(!grouped->index(0).data(GroupedMemberModel::TargetedRole).toBool());
+        QVERIFY(grouped->index(0).data(GroupedMemberModel::CallAvailableRole).toBool());
+    }
+
     void devgroupControlsFollowFirstOnlineDeviceAndKeepFirstAvatar() {
         AccountList panel; panel.resize(380, 350); panel.show();
         auto first = row(7, false), second = row(8), third = row(9);
@@ -908,7 +1226,7 @@ private slots:
             memset(bytes->data() + CHAT_MEMBER_DEVGROUP_OFF, 42, 32); memcpy(bytes->data() + CHAT_MEMBER_DEVGROUP_NAME_OFF, "My devices", 11);
         }
         fill(panel, testChannel, first + second + third + row(10));
-        auto* view = panel.findChild<QListView*>();
+        auto* view = panel.findChild<QListView*>("memberItems");
         auto* grouped = qobject_cast<GroupedMemberModel*>(view->model()); QVERIFY(grouped);
         QSignalSpy calls(&panel, &AccountList::callRequested), radioCalls(&panel, &AccountList::radioCallRequested);
         const auto group = grouped->index(0);
@@ -919,8 +1237,8 @@ private slots:
         QCOMPARE(avatar, qvariant_cast<QIcon>(panel.model()->index(0).data(Qt::DecorationRole)).pixmap(34, 34).toImage());
         QTest::qWait(10);
         const QRect rect = view->visualRect(group);
-        const QPoint call(rect.right() - 49, rect.center().y()), radio(rect.right() - 81, rect.center().y());
-        const QPoint mute(rect.right() - 17, rect.center().y());
+        const QPoint call(rect.right() - 64, rect.center().y()), radio(rect.right() - 88, rect.center().y());
+        const QPoint mute(rect.right() - 40, rect.center().y());
         QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, call);
         QCOMPARE(calls.size(), 1); QCOMPARE(calls.last()[1].toByteArray(), QByteArray(31, '\0') + char(8));
         QCOMPARE(calls.last()[2].toString(), QString("My devices"));
@@ -968,7 +1286,7 @@ private slots:
         AccountDelegate delegate;
         QStyleOptionViewItem option; option.rect = QRect(0, 0, 340, MemberListModel::kRowHeight);
         const QColor background("#FFFFFF");
-        option.palette.setColor(QPalette::AlternateBase, background);
+        option.palette.setColor(QPalette::Window, background); option.palette.setColor(QPalette::PlaceholderText, QColor("#9E9E9E"));
         auto image = [&] {
             QImage result(option.rect.size(), QImage::Format_RGB32); result.fill(background);
             QPainter painter(&result); delegate.paint(&painter, option, header); painter.end(); return result;
@@ -976,16 +1294,16 @@ private slots:
         auto colors = [](const QImage& image, int rightOffset, const QColor& color) {
             int count = 0;
             for (int y = 0; y < image.height(); ++y)
-                for (int x = image.width() - rightOffset - 1; x < image.width() - rightOffset + 27; ++x)
+                for (int x = image.width() - rightOffset - 1; x < image.width() - rightOffset + 23; ++x)
                     count += image.pixelColor(x, y) == color;
             return count;
         };
         const auto activeImage = image();
-        QVERIFY(colors(activeImage, 95, QColor("#4CAF50")) > 0);
-        QVERIFY(colors(activeImage, 63, QColor("#E53935")) > 0);
-        QVERIFY(colors(activeImage, 31, QColor("#9E9E9E")) > 0);
+        QVERIFY(colors(activeImage, 99, QColor("#007963")) > 0);
+        QVERIFY(colors(activeImage, 75, QColor("#E53935")) > 0);
+        QVERIFY(colors(activeImage, 51, QColor("#9E9E9E")) > 0);
         QSignalSpy calls(&delegate, &AccountDelegate::callRequested), toggles(&delegate, &AccountDelegate::groupToggleRequested);
-        for (int offset : {81, 49, 17}) {
+        for (int offset : {88, 64, 40}) {
             const QPoint point(option.rect.right() - offset, option.rect.center().y());
             QMouseEvent press(QEvent::MouseButtonPress, point, point, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
             QMouseEvent release(QEvent::MouseButtonRelease, point, point, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
@@ -995,14 +1313,14 @@ private slots:
         busy[CHAT_MEMBER_FLAGS_OFF] = CHAT_MEMBER_FLAG_PHONE_KNOWN;
         source.onMemberUpdated(testChannel, reinterpret_cast<const uint8_t*>(busy.constData()));
         QCOMPARE(header.data(Qt::UserRole + 3).toInt(), int(CHAT_MEMBER_FLAG_PHONE_KNOWN));
-        QCOMPARE(colors(image(), 63, QColor("#E53935")), 0); // Удалённый busy-аккаунт не влияет на группу.
-        QCOMPARE(colors(image(), 95, QColor("#4CAF50")), 0); // self не окрашивает выключенную рацию в зелёный.
+        QCOMPARE(colors(image(), 75, QColor("#E53935")), 0); // Удалённый busy-аккаунт не влияет на группу.
+        QCOMPARE(colors(image(), 99, QColor("#007963")), 0); // self не окрашивает выключенную рацию в зелёный.
         self[CHAT_MEMBER_ONLINE_OFF] = 0; busy[CHAT_MEMBER_ONLINE_OFF] = 0;
         source.onMemberUpdated(testChannel, reinterpret_cast<const uint8_t*>(self.constData()));
         source.onMemberUpdated(testChannel, reinterpret_cast<const uint8_t*>(busy.constData()));
         QVERIFY(!header.data(MemberListModel::OnlineRole).toBool());
         const auto offlineImage = image();
-        for (int offset : {95, 63}) QCOMPARE(colors(offlineImage, offset, background), 28 * offlineImage.height());
+        for (int offset : {99, 75}) QCOMPARE(colors(offlineImage, offset, background), 24 * offlineImage.height());
     }
 
     void flatModelPreservesRowsSnapshotsAndPersistentIndexes() {
@@ -1238,10 +1556,15 @@ private slots:
             auto* socket = data + CHAT_MEMBER_DETAIL_HEADER_SIZE;
             socket[0] = 1; socket[4] = 0x35; socket[5] = 5;
             strcpy(reinterpret_cast<char*>(socket + 10), "ethernet_32778");
+            socket[CHAT_MEMBER_DETAIL_SOCK_FAMILY_OFF] = 4; socket[CHAT_MEMBER_DETAIL_SOCK_PROTO_OFF] = 1;
+            memcpy(socket + CHAT_MEMBER_DETAIL_SOCK_ADDR_OFF, "\xc0\x00\x02\x01", 4);
             deliver(bytes);
             const auto text = body(panel);
             DEBUG_DEBUG(DEBUG_CATEGORY_CONNECTION, "member interface ownership: selected=%d card=%s", selected, qPrintable(text));
             QCOMPARE(text.contains("ethernet_32778"), selected == 0);
+            auto* interfaces = panel.findChild<DeviceInterfaces*>();
+            QCOMPARE(interfaces->isVisible(), selected == 0);
+            if (!selected) QVERIFY(interfaces->findChild<QAbstractButton*>("deviceInterface")->toolTip().contains("192.0.2.1"));
             QVERIFY(text.contains("[sock1] UDP"));
             QVERIFY(text.contains(selected == 0 ? "192.0.2.1:1333" : "192.0.2.2:2444"));
         }
@@ -1281,7 +1604,7 @@ private slots:
         const auto reordered = row(8) + live;
         panel.onMemberList(testChannel, 2, reinterpret_cast<const uint8_t*>(reordered.constData()), reordered.size());
         QVERIFY(header(panel).contains("peer7"));
-        QCOMPARE(panel.findChild<QListView*>()->currentIndex().row(), 1);
+        QCOMPARE(panel.findChild<QListView*>("memberItems")->currentIndex().row(), 1);
     }
 
     void selectionAndViewportSurviveUpdateDuringPress_data() {

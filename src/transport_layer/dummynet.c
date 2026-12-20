@@ -40,8 +40,10 @@ struct dummynet_pkt {
     uint8_t data[DUMMYNET_MAX_PKT_SIZE];
     size_t len;
     uint64_t recv_time_tb;
+    uint64_t queued_us; // После распространения, до сериализации.
     uint32_t delay_ms;
     int direction;
+    int lost; // Вероятность из настроек при поступлении. Решение исполняется после передачи.
 };
 
 /**
@@ -63,6 +65,7 @@ struct dummynet_dir {
     struct ll_queue* queue;
 
     void* shaper_timer;
+    uint64_t arrival_us;          // Строго возрастающая метка приёма до добавления задержки.
     uint64_t tx_finish_ns;        // абсолютный срок; дробные миллисекунды не теряются между пакетами
     int tx_started;
 
@@ -85,6 +88,9 @@ struct dummynet {
     uint16_t listen_port;
 
     struct dummynet_dir dirs[DUMMYNET_DIR_COUNT];
+    dummynet_wait_fn observe_wait;
+    dummynet_release_fn observe_release; // План и факт выпуска для диагностики коротких интервалов.
+    dummynet_delay_fn sample_delay; // Необязательный профиль задержки стенда.
     struct memory_pool* pkt_pool;
     struct delay_cb_arg* delays;  // владение аргументами/пакетами всех ожидающих delay-таймеров
     struct dummynet_freeze_spec freezes[DUMMYNET_MAX_FREEZE_TYPES];
@@ -125,6 +131,20 @@ static int dummynet_get_direction(struct dummynet* dn, const struct sockaddr_sto
     return -1;
 }
 
+void dummynet_set_wait_observer(struct dummynet* dn, dummynet_wait_fn observe) {
+    dn->observe_wait = observe;
+}
+
+void dummynet_set_release_observer(struct dummynet* dn, dummynet_release_fn observe) {
+    dn->observe_release = observe;
+    DEBUG_DEBUG(DEBUG_CATEGORY_DUMMYNET, "UDP release observer=%s", observe ? "enabled" : "disabled");
+}
+
+void dummynet_set_delay_sampler(struct dummynet* dn, dummynet_delay_fn sample) {
+    dn->sample_delay = sample;
+    DEBUG_DEBUG(DEBUG_CATEGORY_DUMMYNET, "UDP delay profile=%s", sample ? "per-packet" : "fixed+random");
+}
+
 /* Отправляет пакет и планирует следующую отправку */
 static void dummynet_process_queue(struct dummynet* dn, int dir_idx) {
     struct dummynet_dir* dir = &dn->dirs[dir_idx];
@@ -135,17 +155,21 @@ static void dummynet_process_queue(struct dummynet* dn, int dir_idx) {
     while (dir->queue->head) {
         struct dummynet_pkt* pkt = (struct dummynet_pkt*)dir->queue->head->data;
         if (!dir->tx_started) {
-            if (dir->bandwidth_kbps) dir->tx_finish_ns += ((uint64_t)pkt->len * 8000000 + dir->bandwidth_kbps - 1) /
+            uint32_t line = etcp_ethernet_line_bytes(IP_UDP_OVERHEAD_V4 + pkt->len);
+            if (dn->observe_wait) {
+                uint64_t start_us = dir->tx_finish_ns / 1000;
+                dn->observe_wait(dn, dir_idx, pkt->queued_us, start_us > pkt->queued_us ? start_us - pkt->queued_us : 0, line);
+            }
+            if (dir->bandwidth_kbps) dir->tx_finish_ns += ((uint64_t)line * 8000000 + dir->bandwidth_kbps - 1) /
                 dir->bandwidth_kbps;
             dir->tx_started = 1;
         }
         if (dir->tx_finish_ns > now_ns) {
-            uint64_t wait_tb = (dir->tx_finish_ns - now_ns + 99999) / 100000;
-            if (wait_tb > INT_MAX) wait_tb = INT_MAX;
-            dir->shaper_timer = uasync_set_timeout(dn->ua, (int)wait_tb, dir, dummynet_shaper_callback, "dummynet_shaper");
+            uint64_t deadline_us = (dir->tx_finish_ns + 999) / 1000;
+            dir->shaper_timer = uasync_set_timeout_at_us(dn->ua, deadline_us, dir, dummynet_shaper_callback, "dummynet_shaper");
             if (!dir->shaper_timer) {
-                DEBUG_ERROR(DEBUG_CATEGORY_DUMMYNET, "Dir %d: shaper timer failed bytes=%zu queued=%u wait_tb=%llu; dropping head",
-                            dir_idx, pkt->len, dir->stats.queue_size, (unsigned long long)wait_tb);
+                DEBUG_ERROR(DEBUG_CATEGORY_DUMMYNET, "Dir %d: shaper timer failed bytes=%zu queued=%u deadline_us=%llu; dropping head",
+                            dir_idx, pkt->len, dir->stats.queue_size, (unsigned long long)deadline_us);
                 struct ll_entry* failed = queue_data_get(dir->queue);
                 queue_entry_free(failed); dir->stats.dropped++; dir->stats.queue_size--;
                 dir->tx_started = 0; dir->tx_finish_ns = now_ns;
@@ -155,17 +179,29 @@ static void dummynet_process_queue(struct dummynet* dn, int dir_idx) {
             return;
         }
         struct ll_entry* entry = queue_data_get(dir->queue);
-        ssize_t n = socket_sendto(dn->sock, pkt->data, pkt->len, (struct sockaddr*)&dir->dest_addr, dir->dest_len);
-        if (n != (ssize_t)pkt->len) {
-            DEBUG_ERROR(DEBUG_CATEGORY_DUMMYNET, "Dir %d: sendto bytes=%zd expected=%zu error=%s", dir_idx, n,
-                pkt->len, socket_strerror(socket_get_error()));
-            dir->stats.dropped++;
+        // Случайная потеря происходит после узкого места. Переданный кадр занимает полное время линии.
+        unsigned line = etcp_ethernet_line_bytes(IP_UDP_OVERHEAD_V4 + pkt->len);
+        dir->stats.serialized_packets++;
+        dir->stats.serialized_line_bytes += line;
+        uint64_t elapsed_us = (get_time_tb() - pkt->recv_time_tb) * 100;
+        uint64_t propagation_us = (uint64_t)pkt->delay_ms * 1000;
+        uint64_t queued_us = elapsed_us > propagation_us ? elapsed_us - propagation_us : 0;
+        dir->stats.queue_delay_sum_us += queued_us;
+        if (queued_us > dir->stats.max_queue_delay_us) dir->stats.max_queue_delay_us = queued_us;
+        if (pkt->lost) {
+            dir->stats.lost++;
+            DEBUG_TRACE(DEBUG_CATEGORY_DUMMYNET, "Dir %d: simulated loss after serialization line_bytes=%u", dir_idx, line);
         } else {
-            dir->stats.sent++; dir->stats.sent_bytes += n;
-            uint64_t elapsed_us = (get_time_tb() - pkt->recv_time_tb) * 100;
-            uint64_t propagation_us = (uint64_t)pkt->delay_ms * 1000;
-            uint64_t queued_us = elapsed_us > propagation_us ? elapsed_us - propagation_us : 0;
-            if (queued_us > dir->stats.max_queue_delay_us) dir->stats.max_queue_delay_us = queued_us;
+            ssize_t n = socket_sendto(dn->sock, pkt->data, pkt->len, (struct sockaddr*)&dir->dest_addr, dir->dest_len);
+            if (n != (ssize_t)pkt->len) {
+                DEBUG_ERROR(DEBUG_CATEGORY_DUMMYNET, "Dir %d: sendto bytes=%zd expected=%zu error=%s", dir_idx, n,
+                    pkt->len, socket_strerror(socket_get_error()));
+                dir->stats.dropped++;
+            } else {
+                if (dn->observe_release) dn->observe_release(dn, dir_idx, dir->tx_finish_ns / 1000, get_time_us(), pkt->data, pkt->len);
+                dir->stats.sent++; dir->stats.sent_bytes += n;
+                dir->stats.sent_line_bytes += line;
+            }
         }
         dir->stats.queue_size--;
         queue_entry_free(entry);
@@ -322,6 +358,7 @@ static void dummynet_receive(struct dummynet* dn, const uint8_t* buf, size_t n, 
 
     dir->stats.recv++;
     dir->stats.recv_bytes += n;
+    dir->stats.recv_line_bytes += etcp_ethernet_line_bytes(IP_UDP_OVERHEAD_V4 + n);
     if (n > DUMMYNET_MAX_PKT_SIZE) {
         DEBUG_WARN(DEBUG_CATEGORY_DUMMYNET, "Dir %d: oversized UDP packet bytes=%zu limit=%d source=%s",
                    dir_idx, n, DUMMYNET_MAX_PKT_SIZE, sockaddr_storage_to_str(src_addr).str);
@@ -330,17 +367,6 @@ static void dummynet_receive(struct dummynet* dn, const uint8_t* buf, size_t n, 
     if (dir->mode == DUMMYNET_DROP) {
         dir->stats.lost++; dir->stats.blocked++;
         return;
-    }
-
-    /* Random loss check */
-    if (dir->loss_permille > 0) {
-        uint32_t roll = (uint32_t)rand() % 1000;
-        if (roll < dir->loss_permille) {
-            dir->stats.lost++;
-            DEBUG_DEBUG(DEBUG_CATEGORY_DUMMYNET, "Packet lost randomly (roll=%u, threshold=%u)",
-                       roll, dir->loss_permille);
-            return;
-        }
     }
 
     if (dir->stats.queue_size >= dir->max_queue_pkts) {
@@ -363,10 +389,20 @@ static void dummynet_receive(struct dummynet* dn, const uint8_t* buf, size_t n, 
     memcpy(pkt->data, buf, n);
     pkt->recv_time_tb = get_time_tb();
     pkt->direction = dir_idx;
+    pkt->lost = dir->loss_permille && (uint32_t)rand() % 1000 < dir->loss_permille;
 
     /* Вычисляем задержку */
-    uint32_t delay_ms = dir->delay_fixed_ms + random_range(dir->delay_random_ms);
-    int delay_tb = MS_TO_TB(delay_ms);
+    uint32_t delay_ms = dn->sample_delay ? dn->sample_delay(dn, dir_idx)
+                                         : dir->delay_fixed_ms + random_range(dir->delay_random_ms);
+    if (delay_ms > DUMMYNET_MAX_DELAY_MS) {
+        DEBUG_WARN(DEBUG_CATEGORY_DUMMYNET, "Dir %d: sampled delay %u ms exceeds limit, using %u ms", dir_idx, delay_ms, DUMMYNET_MAX_DELAY_MS);
+        delay_ms = DUMMYNET_MAX_DELAY_MS;
+    }
+    // У таймеров с общим сроком нет FIFO. Разделяем совпавшие метки приёма на 1 мкс.
+    // Разные задержки (джиттер или иной маршрут) по-прежнему могут менять порядок.
+    uint64_t now = get_time_us();
+    dir->arrival_us = now > dir->arrival_us ? now : dir->arrival_us + 1;
+    uint64_t deadline_us = dir->arrival_us + (uint64_t)delay_ms * 1000;
     pkt->delay_ms = delay_ms;
 
     DEBUG_DEBUG(DEBUG_CATEGORY_DUMMYNET, "Dir %d: packet recv (%zu bytes), delay %u ms",
@@ -386,7 +422,7 @@ static void dummynet_receive(struct dummynet* dn, const uint8_t* buf, size_t n, 
     if (dn->delays) dn->delays->prev = targ;
     dn->delays = targ;
 
-    targ->timer = uasync_set_timeout(dn->ua, delay_tb, targ, dummynet_delay_callback, "dummynet_delay");
+    targ->timer = uasync_set_timeout_at_us(dn->ua, deadline_us, targ, dummynet_delay_callback, "dummynet_delay");
     if (!targ->timer) {
         DEBUG_ERROR(DEBUG_CATEGORY_DUMMYNET, "Failed to set delay timer");
         dir->stats.dropped++;
@@ -435,6 +471,7 @@ static void dummynet_delay_callback(void* user_arg) {
     int dir_idx = pkt->direction;
     struct dummynet_dir* dir = &dn->dirs[dir_idx];
     dir->delay_timer_fire++;
+    pkt->queued_us = dn->observe_wait ? get_time_us() : 0;
 
     /* Добавляем в очередь */
     // При провале queue_data_put сам освобождает entry, повторный free дал бы double-free.
@@ -769,6 +806,7 @@ static ssize_t dummynet_filter_send_hook(socket_t fd, const void* buf, size_t le
     (void)link;
     df->stats.recv++;
     df->stats.recv_bytes += len;
+    df->stats.recv_line_bytes += etcp_ethernet_line_bytes((addr && addr->sa_family == AF_INET6 ? IP_UDP_OVERHEAD_V6 : IP_UDP_OVERHEAD_V4) + len);
     if (addr && addr->sa_family == AF_INET && df->block_count > 0) {
         const struct sockaddr_in* sin = (const struct sockaddr_in*)addr;
         for (uint8_t i = 0; i < df->block_count; i++) {
@@ -787,7 +825,10 @@ static ssize_t dummynet_filter_send_hook(socket_t fd, const void* buf, size_t le
         }
     }
     ssize_t sent = socket_sendto(fd, buf, len, addr, addr_len);
-    if (sent == (ssize_t)len) { df->stats.sent++; df->stats.sent_bytes += len; }
+    if (sent == (ssize_t)len) {
+        df->stats.sent++; df->stats.sent_bytes += len;
+        df->stats.sent_line_bytes += etcp_ethernet_line_bytes((addr && addr->sa_family == AF_INET6 ? IP_UDP_OVERHEAD_V6 : IP_UDP_OVERHEAD_V4) + len);
+    }
     else {
         df->stats.dropped++;
         DEBUG_ERROR(DEBUG_CATEGORY_DUMMYNET, "Inline UDP send failed bytes=%zd expected=%zu error=%s",
@@ -833,6 +874,7 @@ int dummynet_filter_attach(struct dummynet_filter* df, struct ETCP_LINK* link) {
     }
     dummynet_filter_detach(df);
     df->link = link;
+    etcp_ack_repeat_carrier_reset(link);
     link->send_hook = dummynet_filter_send_hook;
     link->send_hook_ctx = df;
     link->send_hook_release = dummynet_filter_link_closed;
@@ -845,6 +887,7 @@ void dummynet_filter_detach(struct dummynet_filter* df) {
     struct ETCP_LINK* link = df->link;
     if (link->send_hook == dummynet_filter_send_hook && link->send_hook_ctx == df) {
         link->send_hook = NULL; link->send_hook_ctx = NULL;
+        etcp_ack_repeat_carrier_reset(link);
     } else DEBUG_WARN(DEBUG_CATEGORY_DUMMYNET, "Inline filter hook replaced externally path=%u; preserving replacement", link->local_link_id);
     if (link->send_hook_release == dummynet_filter_link_closed) link->send_hook_release = NULL;
     df->link = NULL;

@@ -2,6 +2,7 @@
  * encrypted_meta, encrypted_file. Metadata nonce имеет part=UINT64_MAX.
  * Полный подписанный hash защищает заголовок вместе с обеими частями ciphertext. */
 #include "encrypted_file.h"
+#include "media_async.h"
 #include "media_crypto.h"
 #include "../transport_layer/secure_channel.h"
 #include "media_async.h"
@@ -36,6 +37,11 @@ int encrypted_file_validate_type(const char* type) {
 /* Подготовить контейнер в эксклюзивном temp; конечный target не открывается для записи. */
 int encrypted_file_write(const char* source, const char* target, struct file_io_temp* output, const uint8_t key[32],
                          const uint8_t author[32], const uint8_t id[16], const struct attachment_info* info, const char* type) {
+    return encrypted_file_write_progress(source, target, output, key, author, id, info, type, NULL);
+}
+
+int encrypted_file_write_progress(const char* source, const char* target, struct file_io_temp* output, const uint8_t key[32],
+    const uint8_t author[32], const uint8_t id[16], const struct attachment_info* info, const char* type, struct ma_progress* progress) {
     if (!output || output->file || output->temporary[0]) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "encrypted file: write requires inactive output owner"); return -1;
     }
@@ -65,7 +71,7 @@ int encrypted_file_write(const char* source, const char* target, struct file_io_
     memcpy(header, "UTENC002", 8); memcpy(header + 8, id, 16);
     header[32] = (uint8_t)(length >> 8); header[33] = (uint8_t)length;
     if (fwrite(header, 1, sizeof(header), out) != sizeof(header) || fwrite(cipher, 1, length, out) != length ||
-        media_encrypt_stream(key, author, id, in, out, &size, hash)) goto done;
+        media_encrypt_stream(key, author, id, in, out, &size, hash, progress, progress ? ma_file_size(source) : 0)) goto done;
     for (unsigned i = 0; i < 8; i++) header[24 + i] = (uint8_t)(size >> (56 - i * 8));
     memcpy(header + 34, hash, 32);
     reason = "cannot rewrite container header";

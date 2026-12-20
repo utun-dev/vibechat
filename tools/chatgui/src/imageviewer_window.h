@@ -18,15 +18,19 @@ class ImageViewerWindow : public QWidget {
 public:
     /* parent владеет виджетом; без parent время жизни контролирует вызывающий код. */
     explicit ImageViewerWindow(QWidget *parent = nullptr);
+
     /* Синхронно читает path с EXIF-поворотом; успех сбрасывает масштаб/смещение, ошибка очищает изображение и логируется. */
     void loadFile(const QString& path);
+
     /* Заменяет изображение и сбрасывает вид; пустое изображение включает текст заглушки. */
     void loadImage(const QImage& image);
+
     /* Текст при пустом изображении; пустая строка выбирает стандартное сообщение об ошибке. */
     void setPlaceholder(const QString& text) { m_placeholder = text; update(); }
 
 signals:
     void fileOpened(const QString& path); // Успешная загрузка файла явным просмотрщиком.
+
     /* Испускается из closeEvent до стандартного закрытия QWidget; для удаления используйте deleteLater. */
     void closed();
 
@@ -44,12 +48,16 @@ protected:
 private:
     /* Возвращает вписанный размер, нулевое смещение и снимает состояние перетаскивания. */
     void resetView();
+
     /* Ограничивает смещение краями увеличенного изображения; по вписавшейся оси смещение равно нулю. */
     void clampOffset();
+
     /* Показывает кнопку/подсказку с анимацией и перезапускает таймер скрытия на 1 секунду. */
     void showOverlay();
+
     /* Запускает затухание кнопки/подсказки на 300 мс. */
     void hideOverlay();
+
     /* Перезапускает anim от текущей прозрачности eff к target за durMs миллисекунд. */
     void fadeTo(QPropertyAnimation* anim, QGraphicsOpacityEffect* eff,
                 int durMs, double target);

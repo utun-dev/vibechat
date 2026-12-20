@@ -86,6 +86,70 @@ static int hc_response_ok(sqlite3* db, const char* response, int id) {
     int ok = sqlite3_column_int(st, 2); assert(sqlite3_finalize(st) == SQLITE_OK); return ok;
 }
 
+static void check_send_types(struct UTUN_INSTANCE* inst, socket_t peer, const char* channel) {
+    sqlite3* db = inst->topo_sqlite_db;
+    char request[512], response[65536];
+    snprintf(request, sizeof(request), "{\"id\":50,\"cmd\":\"send\",\"ch\":\"%s\",\"data\":\"default\"}\n", channel);
+    hc_request_line(inst, peer, request, response);
+    assert(hc_response_ok(db, response, 50));
+    snprintf(request, sizeof(request),
+        "{\"id\":51,\"cmd\":\"send\",\"ch\":\"%s\",\"data\":\"explicit\",\"content_type\":\"text/markdown\"}\n", channel);
+    hc_request_line(inst, peer, request, response);
+    assert(hc_response_ok(db, response, 51));
+    sqlite3_stmt* row = NULL;
+    assert(sqlite3_prepare_v2(db, "SELECT json_extract(data,'$.ct') FROM chat_history WHERE channel_id=?1"
+        " AND json_extract(data,'$.d') IN ('default','explicit') ORDER BY json_extract(data,'$.d')", -1, &row, NULL) == SQLITE_OK);
+    assert(sqlite3_bind_text(row, 1, channel, -1, SQLITE_STATIC) == SQLITE_OK);
+    assert(sqlite3_step(row) == SQLITE_ROW && !strcmp((const char*)sqlite3_column_text(row, 0), "text/plain"));
+    assert(sqlite3_step(row) == SQLITE_ROW && !strcmp((const char*)sqlite3_column_text(row, 0), "text/markdown"));
+    assert(sqlite3_step(row) == SQLITE_DONE && sqlite3_finalize(row) == SQLITE_OK);
+}
+
+static void check_media(struct UTUN_INSTANCE* inst, socket_t peer, const char* channel) {
+    sqlite3* db = inst->topo_sqlite_db;
+    sqlite3_stmt* row = NULL;
+    assert(!sqlite3_prepare_v2(db, "SELECT lower(hex(message_id)) FROM chat_history WHERE channel_id=? AND json_extract(data,'$.ct')="
+        "'application/octet-stream' LIMIT 1", -1, &row, NULL));
+    assert(!sqlite3_bind_text(row, 1, channel, -1, SQLITE_STATIC) && sqlite3_step(row) == SQLITE_ROW);
+    char id[65]; strcpy(id, (const char*)sqlite3_column_text(row, 0)); assert(!sqlite3_finalize(row));
+    char request[512], response[65536], identity[200];
+    snprintf(identity, sizeof(identity), "\"ch\":\"%s\",\"message_id\":\"%s\"", channel, id);
+    snprintf(request, sizeof(request), "{\"id\":61,\"cmd\":\"media_get\",%s}\n", identity);
+    hc_request_line(inst, peer, request, response);
+    DEBUG_INFO(DEBUG_CATEGORY_CONTROL, "Media get %s", response);
+    assert(hc_response_ok(db, response, 61) && strstr(response, "\"state\":\"ready\"") && strstr(response, "\"total\":16") &&
+        strstr(response, "\"path\":") && strstr(response, "input.bin"));
+    snprintf(request, sizeof(request), "{\"id\":62,\"cmd\":\"media_watch\",\"fetch\":1,%s}\n", identity);
+    hc_request_line(inst, peer, request, response);
+    assert(strstr(response, "\"watch\":62"));
+    if (!strstr(response, "\"event\":\"media\"")) hc_receive(inst->ua, peer, response, sizeof(response), 0);
+    assert(strstr(response, "\"event\":\"media\"") && strstr(response, "\"state\":\"ready\""));
+    hc_request_line(inst, peer, "{\"id\":63,\"cmd\":\"media_unwatch\",\"watch\":62}\n", response);
+    assert(hc_response_ok(db, response, 63));
+    hc_request_line(inst, peer, "{\"id\":64,\"cmd\":\"media_unwatch\",\"watch\":62}\n", response);
+    assert(!hc_response_ok(db, response, 64));
+    /* Одинаковое время двух видео, первое скрыто. Между курсором и видео больше одного окна GUI. */
+    char sql[2000];
+    snprintf(sql, sizeof(sql),
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<207)"
+        " INSERT INTO chat_messages SELECT group_id,cast(printf('%%032d',i) AS blob),author_ed,created_at+min(i,206),"
+        " edited_at,author_seq,revision,CASE WHEN i>=206 THEN json_set(data,'$.ct','video/mp4') ELSE '{\"ct\":\"text\",\"d\":\"x\"}' END,i=206"
+        " FROM chat_messages,n WHERE message_id=x'%s';"
+        " INSERT INTO chat_message_local(group_id,message_id) SELECT group_id,message_id FROM chat_messages WHERE group_id=x'%s'"
+        " AND length(CAST(message_id AS text))=32 AND CAST(message_id AS text) GLOB '00000000*'", id, channel);
+    assert(!sqlite3_exec(db, sql, NULL, NULL, NULL));
+    snprintf(request, sizeof(request), "{\"id\":65,\"cmd\":\"media_adjacent\",\"direction\":1,%s}\n", identity);
+    hc_request_line(inst, peer, request, response);
+    assert(hc_response_ok(db, response, 65) && strstr(response, "\"state\":\"idle\"") && !strstr(response, "\"path\":") &&
+        strstr(response, "323037\"") && strstr(response, "video/mp4"));
+    snprintf(request, sizeof(request), "{\"id\":66,\"cmd\":\"media_adjacent\",\"direction\":-1,%s}\n", identity);
+    hc_request_line(inst, peer, request, response);
+    assert(hc_response_ok(db, response, 66) && strstr(response, "\"reason\":\"end\""));
+    snprintf(request, sizeof(request), "{\"id\":67,\"cmd\":\"media_download\",%s}\n", identity);
+    hc_request_line(inst, peer, request, response);
+    assert(hc_response_ok(db, response, 67) && strstr(response, "\"state\":\"ready\""));
+}
+
 int main(void) {
     test_thread = pthread_self();
     debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN); debug_set_category_level(DEBUG_CATEGORY_CONTROL, DEBUG_LEVEL_DEBUG);
@@ -145,6 +209,7 @@ int main(void) {
     assert(hc_response_ok(inst->topo_sqlite_db, response, 33) && !strstr(response, "My devices"));
     uint64_t slot = chat_core_create_channel_auto(inst, "media"); assert(slot);
     const char* channel = topo_groups_channel(inst->topo_groups, slot); assert(channel);
+    check_send_types(inst, peer, channel);
     char rename_request[2048];
     snprintf(rename_request, sizeof(rename_request),
         "{\"id\":40,\"cmd\":\"group_info\",\"ch\":\"%s\",\"description\":\"{\\n\\\"name\\\":\\\"media\\\",\\n\\\"ver\\\":2,\\\"group_type\\\":\\\"chat\\\",\\\"options\\\":{\\\"flag\\\":true}\\n}\"}\n",
@@ -200,6 +265,7 @@ int main(void) {
     FILE* file = fopen(source, "wb"); assert(file && fwrite("headless fixture", 1, 16, file) == 16 && !fclose(file));
     snprintf(attach, sizeof(attach), "{\"id\":12,\"cmd\":\"attach\",\"ch\":\"%s\",\"path\":\"%s\"}\n", channel, source);
     hc_request_line(inst, peer, attach, response); assert(hc_response_ok(inst->topo_sqlite_db, response, 12));
+    check_media(inst, peer, channel);
     struct headless_client* cli = hc_of(inst)->clients;
     char first[20000], second[10000]; memset(first, 'a', sizeof(first)); memset(second, 'b', sizeof(second));
     short_write = 7; cli_send(cli, first, sizeof(first)); cli_send(cli, second, sizeof(second)); short_write = 0;

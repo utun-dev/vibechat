@@ -320,23 +320,49 @@ void stcp_flush_pending(struct stcp_conn *c) {
 
 // ====== unified recv ======
 
+/* Место в конце линейного буфера. Только непрочитанные байты переживают уплотнение и рост. */
+static int stcp_recv_reserve(struct stcp_conn *c, size_t extra) {
+    size_t len = c->recv_buf_len, offset = c->recv_buf_offset, capacity = c->recv_buf_cap;
+    if (extra <= capacity - offset - len) return 0;
+    if (extra > STCP_RECV_BUF_MAX - len) return ENOBUFS;
+    if (len + extra <= capacity) {
+        memmove(c->recv_buf, c->recv_buf + offset, len);
+        DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "stcp rx compacted moved_bytes=%zu consumed_bytes=%zu capacity=%zu", len, offset, capacity);
+    } else {
+        size_t next = capacity ? capacity * 2 : STCP_RECV_BUF_INIT;
+        if (next < len + extra) next = len + extra;
+        if (next > STCP_RECV_BUF_MAX) next = STCP_RECV_BUF_MAX;
+        uint8_t *buffer = u_malloc(next);
+        if (!buffer) return ENOMEM;
+        if (len) memcpy(buffer, c->recv_buf + offset, len);
+        u_free(c->recv_buf);
+        c->recv_buf = buffer; c->recv_buf_cap = next;
+        DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "stcp rx grew moved_bytes=%zu old_capacity=%zu capacity=%zu", len, capacity, next);
+    }
+    c->recv_buf_offset = 0;
+    return 0;
+}
+
+int stcp_recv_append(struct stcp_conn *c, const uint8_t *data, size_t len) {
+    if (!len) return 0;
+    int error = stcp_recv_reserve(c, len);
+    if (error) return error;
+    memcpy(c->recv_buf + c->recv_buf_offset + c->recv_buf_len, data, len);
+    c->recv_buf_len += len;
+    return 0;
+}
+
 int stcp_conn_read(struct stcp_conn *c) {
     if (c->reality_io) return reality_io_read(c);
     if (c->state == STCP_STATE_CLOSED || c->state == STCP_STATE_ERROR) return -1;
-    if (!c->recv_buf) {
-        c->recv_buf_cap = STCP_RECV_BUF_INIT;
-        c->recv_buf = u_malloc(c->recv_buf_cap);
-        if (!c->recv_buf) { stcp_conn_do_close(c, ENOMEM); return -1; }
+    size_t available = STCP_RECV_BUF_MAX - c->recv_buf_len;
+    int error = available ? stcp_recv_reserve(c, available < 4096 ? available : 4096) : ENOBUFS;
+    if (error) {
+        DEBUG_WARN(DEBUG_CATEGORY_ETCP, "stcp recv buffer unavailable: err=%d buffered=%zu", error, c->recv_buf_len);
+        stcp_conn_do_close(c, error); return -1;
     }
-    if (c->recv_buf_len + 4096 > c->recv_buf_cap) {
-        size_t new_cap = c->recv_buf_cap * 2;
-        if (new_cap > STCP_RECV_BUF_MAX) new_cap = STCP_RECV_BUF_MAX;
-        if (new_cap <= c->recv_buf_cap) { stcp_conn_do_close(c, ENOBUFS); return -1; }
-        uint8_t *nb = u_realloc(c->recv_buf, new_cap);
-        if (!nb) { stcp_conn_do_close(c, ENOMEM); return -1; }
-        c->recv_buf = nb; c->recv_buf_cap = new_cap;
-    }
-    ssize_t n = recv(c->sock, c->recv_buf + c->recv_buf_len, c->recv_buf_cap - c->recv_buf_len, 0);
+    size_t tail = c->recv_buf_offset + c->recv_buf_len;
+    ssize_t n = recv(c->sock, c->recv_buf + tail, c->recv_buf_cap - tail, 0);
     if (n < 0) {
         int err = socket_get_error();
         if (err == ERR_AGAIN || err == ERR_WOULDBLOCK) return 0;
@@ -358,19 +384,24 @@ void stcp_recv_set(struct stcp_conn *c, size_t need, int streaming,
     if (streaming) { c->recv_in_meta = 1; c->recv_need = 2; }
 }
 
+static void stcp_recv_consume(struct stcp_conn *c, size_t size) {
+    c->recv_buf_len -= size;
+    c->recv_buf_offset = c->recv_buf_len ? c->recv_buf_offset + size : 0;
+}
+
 static void stcp_recv_process(struct stcp_conn *c) {
     if (!c || c->state == STCP_STATE_CLOSED || c->state == STCP_STATE_ERROR) return;
 
     while (c->recv_buf_len > 0 && !c->rx_paused && !c->finish_requested) {
+        uint8_t *head = c->recv_buf + c->recv_buf_offset;
         if (!c->recv_streaming) {
             if (c->recv_buf_len < c->recv_need) return;
             void (*cb)(struct stcp_conn*, uint8_t*, size_t) = c->recv_on_chunk;
             if (!cb) return;
             size_t consumed = c->recv_need;
-            cb(c, c->recv_buf, consumed);
+            cb(c, head, consumed);
             if (c->state == STCP_STATE_CLOSED || c->state == STCP_STATE_ERROR) return;
-            memmove(c->recv_buf, c->recv_buf + consumed, c->recv_buf_len - consumed);
-            c->recv_buf_len -= consumed;
+            stcp_recv_consume(c, consumed);
             if (c->recv_streaming) continue;
             if (c->recv_need == 0) return;
             continue;
@@ -379,11 +410,11 @@ static void stcp_recv_process(struct stcp_conn *c) {
         // stream mode
         if (c->recv_in_meta) {
             if (c->recv_buf_len < 2) return;
-            if (!c->transport && sc_stream_xor(&c->stream_recv, c->recv_buf, 2) != SC_OK) {
+            if (!c->transport && sc_stream_xor(&c->stream_recv, head, 2) != SC_OK) {
                 DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "stcp_recv_try stream_xor header failed");
                 stcp_conn_do_close(c, ECANCELED); return;
             }
-            uint16_t msg_size = (uint16_t)c->recv_buf[0] | ((uint16_t)c->recv_buf[1] << 8);
+            uint16_t msg_size = (uint16_t)head[0] | ((uint16_t)head[1] << 8);
             if (msg_size > STCP_MAX_MSG_SIZE) {
                 DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "stcp_recv_try msg too large: %u", msg_size);
                 stcp_conn_do_close(c, 4); return;
@@ -396,14 +427,14 @@ static void stcp_recv_process(struct stcp_conn *c) {
         if (c->recv_buf_len < c->recv_need) return;
 
         if (!c->transport && c->recv_need > 2) {
-            if (sc_stream_xor(&c->stream_recv, c->recv_buf + 2, c->recv_need - 2) != SC_OK) {
+            if (sc_stream_xor(&c->stream_recv, head + 2, c->recv_need - 2) != SC_OK) {
                 DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "stcp_recv_try stream_xor payload failed");
                 stcp_conn_do_close(c, ECANCELED); return;
             }
         }
 
         size_t data_len = (size_t)c->recv_msg_size;
-        uint8_t *plain = c->recv_buf + 2;
+        uint8_t *plain = head + 2;
         if (stcp_check_crc(plain, data_len) != 0) {
 #ifdef UTUN_HAVE_STANDBY
             standby_log_rx("tcp undecryptable", stcp_conn_peer_str(c));
@@ -411,11 +442,11 @@ static void stcp_recv_process(struct stcp_conn *c) {
             stcp_conn_do_close(c, 5); return;
         }
 
+        size_t consumed = c->recv_need;
         if (c->recv_on_chunk) c->recv_on_chunk(c, plain, data_len);
         if (c->state == STCP_STATE_CLOSED || c->state == STCP_STATE_ERROR) return;
 
-        memmove(c->recv_buf, c->recv_buf + c->recv_need, c->recv_buf_len - c->recv_need);
-        c->recv_buf_len -= c->recv_need;
+        stcp_recv_consume(c, consumed);
         c->recv_in_meta = 1;
         c->recv_need = 2;
     }
@@ -451,17 +482,12 @@ static void transport_event(void *arg, const struct stream_event *event) {
         return;
     }
     if (!event->size) return; // REALITY control-record.
-    if (event->size > STCP_RECV_BUF_MAX - c->recv_buf_len) {
-        DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "TCP decoded buffer full: buffered=%zu incoming=%zu", c->recv_buf_len, event->size);
-        stcp_conn_do_close(c, ENOBUFS); return;
+    int error = stcp_recv_append(c, event->data, event->size);
+    if (error) {
+        DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "TCP decoded buffer append failed: err=%d buffered=%zu incoming=%zu",
+                    error, c->recv_buf_len, event->size);
+        stcp_conn_do_close(c, error); return;
     }
-    size_t needed = c->recv_buf_len + event->size;
-    if (needed > c->recv_buf_cap) {
-        uint8_t *p = u_realloc(c->recv_buf, needed);
-        if (!p) { DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "TCP decoded buffer allocation failed: %zu", needed); stcp_conn_do_close(c, ENOMEM); return; }
-        c->recv_buf = p; c->recv_buf_cap = needed;
-    }
-    memcpy(c->recv_buf + c->recv_buf_len, event->data, event->size); c->recv_buf_len = needed;
     c->last_read_us = event->received_us; stcp_recv_try(c);
 }
 
@@ -477,7 +503,8 @@ void stcp_transport_attach(struct stcp_conn *c) {
     cfg.send_key = c->stream_send.key; cfg.recv_key = c->stream_recv.key;
     cfg.send_offset = c->stream_send.offset; cfg.recv_offset = c->stream_recv.offset; cfg.received_us = c->last_read_us;
     size_t prefix = c->recv_in_meta ? 0 : 2; // Уже расшифрованная длина остаётся в старом автомате STCP.
-    cfg.recv_cipher = c->recv_buf ? c->recv_buf + prefix : NULL; cfg.recv_cipher_size = c->recv_buf_len - prefix;
+    cfg.recv_cipher = c->recv_buf ? c->recv_buf + c->recv_buf_offset + prefix : NULL;
+    cfg.recv_cipher_size = c->recv_buf_len - prefix;
     cfg.send_wire_size = c->send_len - c->send_offset + c->wire_bytes;
     uint8_t *wire = cfg.send_wire_size ? u_malloc(cfg.send_wire_size) : NULL;
     if (cfg.send_wire_size && !wire) { DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "TCP handoff wire allocation failed"); stcp_conn_do_close(c, ENOMEM); return; }
@@ -489,6 +516,7 @@ void stcp_transport_attach(struct stcp_conn *c) {
     c->transport = stream_transport_create(&cfg, transport_event, c); u_free(wire);
     if (!c->transport) { stcp_conn_do_close(c, ECANCELED); return; }
     c->recv_buf_len = prefix;
+    if (!prefix) c->recv_buf_offset = 0;
     u_free(c->send_buf); c->send_buf = NULL; c->send_len = c->send_offset = 0; stcp_wire_clear(c);
     if (c->rx_paused) stream_transport_pause(c->transport, 1);
     stcp_flush_pending(c); queue_resume_callback(c->tx_queue);
@@ -569,7 +597,7 @@ void stcp_conn_do_close(struct stcp_conn *c, int err) {
 
     if (c->socket_id) { uasync_remove_socket_t(c->ua, c->sock); c->socket_id = NULL; }
     if (c->sock != SOCKET_INVALID) { socket_close_wrapper(c->sock); c->sock = SOCKET_INVALID; }
-    if (c->recv_buf) { u_free(c->recv_buf); c->recv_buf = NULL; c->recv_buf_len = 0; c->recv_buf_cap = 0; }
+    if (c->recv_buf) { u_free(c->recv_buf); c->recv_buf = NULL; c->recv_buf_offset = c->recv_buf_len = c->recv_buf_cap = 0; }
     if (c->send_buf) { u_free(c->send_buf); c->send_buf = NULL; c->send_len = 0; }
     stcp_pending_clear(c);
     stcp_wire_clear(c);

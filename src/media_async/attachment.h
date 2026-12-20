@@ -25,14 +25,18 @@ struct attachment_info {
 };
 /* Проверить все поля и их согласованность с kind; info не меняется, NULL даёт -1. */
 int attachment_validate(const struct attachment_info* info);
+
 /* Записать полные проверенные метаданные в out ёмкостью capacity; ошибка не меняет out.
  * Вернуть точную длину wire или -1. out обязателен, ATTACHMENT_WIRE_MAX достаточно для любого kind. */
 int attachment_encode(const struct attachment_info* info, uint8_t* out, size_t capacity);
+
 /* Разобрать ровно length байт и проверить метаданные; data/info обязательны. 0/-1.
  * При ошибке info может быть изменена: результат используется только при возврате 0. */
 int attachment_decode(const uint8_t* data, size_t length, struct attachment_info* info);
+
 /* Постоянный MIME по kind: audio/opus, video/mp4, image/jpeg, image/png либо application/octet-stream. Не валидатор kind. */
 const char* attachment_content_type(enum attachment_kind kind);
+
 /* MIME готового вложения: VIDEO с именем .mkv → video/x-matroska, остальные — стандартный MIME kind. info обязателен и прошёл attachment_validate. */
 const char* attachment_info_content_type(const struct attachment_info* info);
 

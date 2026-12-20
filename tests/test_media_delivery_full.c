@@ -5,7 +5,7 @@
 // Фазы:
 //   P1: CHAT-группа (topo_groups_create_group + member_sync_put)
 //   A1: роли CHAT, запросы страниц, HAVE_BLOCK, репликация
-//   A2: admission control (OVERLOADED)
+//   A3: параллельные запросы разных частей файла
 //   B1: n1 создаёт файл → n2 инициирует загрузку → стриминг → сборка → проверка
 
 #include "test_join_id.h"
@@ -13,6 +13,7 @@
 #include <assert.h>
 #include "media_delivery_proto.h"
 #include "media_download.h"
+#include "../routing_layer/conn_mgr.h"
 #include "media_index.h"
 #include "member_sync.h"
 #include "../chat/chat_core.h"
@@ -100,15 +101,46 @@ static void mon(void* arg) {
     if (!g_result) uasync_set_timeout(g_ua, 10, NULL, mon, "md_mon");
 }
 
-static int msend(struct UTUN_INSTANCE* inst, uint64_t group, uint64_t dst, const uint8_t* data, size_t len) {
-    struct ll_entry* e = queue_entry_new(0); if (!e) return -1;
-    e->dgram = u_malloc(len + 1); if (!e->dgram) { queue_entry_free(e); return -1; }
-    e->dgram[0] = ETCP_RT_ID_MEDIA_DELIVERY; memcpy(e->dgram + 1, data, len); e->len = (uint16_t)(len + 1);
-    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "[msend] 0x%016llx → 0x%016llx svc=0x%02x subcmd=0x%02x len=%zu",
-        (unsigned long long)inst->node_id, (unsigned long long)dst, e->dgram[0], data[0], len);
-    int rc = etcp_route_send(inst, group, dst, e, 1, ROUTER_FLAG_SIGNED | ROUTER_FLAG_ENCRYPTED);
-    if (rc != 0) DEBUG_ERROR(DEBUG_CATEGORY_DEBUG, "[msend] FAILED rc=%d", rc);
-    return rc;
+/* Ручной получатель для проверки параллельных запросов. GRANTED идёт по
+ * настоящей сети, подтверждение только после локального события UP. */
+struct test_receiver {
+    struct CONN_MGR_HANDLE* handle;
+    int up;
+};
+static struct test_receiver receivers[N_NODES];
+static struct media_pkt_block_req slot_grant;
+static etcp_recv_fn standard_datagram;
+
+static void receiver_cm(struct CONN_MGR_HANDLE* h, const uint8_t peer[32], uint64_t group, enum conn_mgr_event event, void* arg) {
+    struct test_receiver* r = arg;
+    assert(h == r->handle && group == g_group_id && !memcmp(peer,g_inst[0]->my_ed25519_pubkey,32));
+    r->up = event == CONN_EVENT_UP;
+}
+
+static void receive_grant(struct ETCP_CONN* conn, struct ll_entry* entry) {
+    const uint8_t* payload = entry->dgram + ROUTER_SVC_PAYLOAD_OFF;
+    if (entry->len == ROUTER_SVC_PAYLOAD_OFF + sizeof(slot_grant) && *payload == MEDIA_SUBCMD_GRANTED &&
+        !memcmp(entry->dgram+ROUTER_SVC_SRC_ED_OFF,g_inst[0]->my_ed25519_pubkey,32))
+        memcpy(&slot_grant,payload,sizeof(slot_grant));
+    standard_datagram(conn,entry);
+}
+
+static int request_data(struct media_pkt_block_req* req, int index) {
+    struct UTUN_INSTANCE* receiver = g_inst[index];
+    struct test_receiver* r = receivers+index;
+    const uint8_t* peer = g_inst[0]->my_ed25519_pubkey;
+    memset(&slot_grant,0,sizeof(slot_grant));
+    req->subcmd = MEDIA_SUBCMD_RESERVE;
+    if (md_send_key(receiver,g_group_id,peer,(const uint8_t*)req,sizeof(*req),0)) return -1;
+    uint64_t until = get_time_tb()+25000;
+    while (!slot_grant.subcmd && get_time_tb() < until) uasync_poll(g_ua,POLL_MS);
+    if (!slot_grant.subcmd || memcmp(req->transfer_id,slot_grant.transfer_id,16) || req->lanes != slot_grant.lanes) return -1;
+    if (!r->handle && conn_mgr_open(receiver,g_group_id,peer,receiver_cm,r,&r->handle)) return -1;
+    while (!r->up && get_time_tb() < until) uasync_poll(g_ua,POLL_MS);
+    if (!r->up || req->chunk != slot_grant.chunk) return -1;
+    req->subcmd = MEDIA_SUBCMD_BLOCK_REQ;
+    memcpy(req->slot,slot_grant.slot,16);
+    return md_send_key(receiver,g_group_id,peer,(const uint8_t*)req,sizeof(*req),1);
 }
 
 /* ── Phase P1: create CHAT group + members on all nodes ── */
@@ -220,22 +252,23 @@ static void phase_a2_have_block_replication(void) {
 }
 
 /* ── helper: create test file + index before admission ── */
+static int write_test_file(const char* path, const uint8_t* data, size_t size) {
+    FILE* file = fopen(path, "wb");
+    if (!file) { perror(path); return -1; }
+    size_t written = fwrite(data, 1, size, file);
+    if (fclose(file) || written != size) { fprintf(stderr, "cannot write %s (%zu/%zu)\n", path, written, size); return -1; }
+    return 0;
+}
+
 static int create_test_file(void) {
-    char src_tmp[512]; snprintf(src_tmp, sizeof(src_tmp), "%s/test_src.bin", g_tdir);
-    char media_dir[512]; snprintf(media_dir, sizeof(media_dir), "%s/media", g_db_dir[0]);
+    const char* media_base = g_db_dir[0];
+    char media_dir[768]; snprintf(media_dir, sizeof(media_dir), "%s/media", media_base);
     utun_mkdir(media_dir, 0755);
-    char dst_path[512]; snprintf(dst_path, sizeof(dst_path), "%s/test_src.bin", media_dir);
-    char media_base[512]; snprintf(media_base, sizeof(media_base), "%s", g_db_dir[0]);
+    char dst_path[1024]; snprintf(dst_path, sizeof(dst_path), "%s/test_src.bin", media_dir);
 
     uint8_t file_data[10240];
     for (int i = 0; i < 10240; i++) file_data[i] = (uint8_t)(i & 0xFF);
-    FILE* f = fopen(src_tmp, "wb");
-    if (!f) return -1;
-    fwrite(file_data, 1, 10240, f); fclose(f);
-
-    { FILE* fin = fopen(src_tmp, "rb"), *fout = fopen(dst_path, "wb");
-      if (fin && fout) { uint8_t buf[4096]; size_t rd; while ((rd = fread(buf, 1, sizeof(buf), fin)) > 0) fwrite(buf, 1, rd, fout); }
-      if (fin) fclose(fin); if (fout) fclose(fout); }
+    if (write_test_file(dst_path, file_data, sizeof(file_data))) return -1;
 
     /* set media_base in ui_state */
     sqlite3_exec(g_inst[0]->topo_sqlite_db, "CREATE TABLE IF NOT EXISTS ui_state(key TEXT PRIMARY KEY, value TEXT)", NULL, NULL, NULL);
@@ -272,6 +305,17 @@ static int create_test_file(void) {
     return 0;
 }
 
+/* Отделяем серии запросов по завершению всех выдач, независимо от числа пробуждений uasync. */
+static void check_streams(uint8_t before, unsigned expected) {
+    const struct media_delivery_ctx* md = &g_inst[0]->md;
+    uint64_t deadline = get_time_tb() + 25000; /* 2,5 с */
+    while (((uint8_t)(md->streams_started - before) < expected || md->active_streams) && get_time_tb() < deadline)
+        uasync_poll(g_ua, POLL_MS);
+    unsigned started = (uint8_t)(md->streams_started - before);
+    if (started == expected && !md->active_streams) OK();
+    else FAIL("expected %u starts and no active streams, started=%u active=%u", expected, started, md->active_streams);
+}
+
 /* ── Phase A3: admission control (uses real file after create_test_file) ── */
 static void phase_a3_admission(void) {
     /* Дождаться маршрута CHAT-группы. */
@@ -282,25 +326,33 @@ static void phase_a3_admission(void) {
         uasync_poll(g_ua, POLL_MS); a++;
     }}
 
-    TEST("1st BLOCK_REQ → stream"); {
+    TEST("1st reservation and confirmed prefix → stream"); {
+        uint8_t before = g_inst[0]->md.streams_started;
         struct media_pkt_block_req req; memset(&req, 0, sizeof(req));
         req.subcmd = MEDIA_SUBCMD_BLOCK_REQ; assert(!media_index_generate_uuid(req.transfer_id));
-        memcpy(req.media_id, g_test_mid, 16); memcpy(req.block_id, g_test_bid0, 16);
-        msend(g_inst[1], g_group_id, g_nid[0], (const uint8_t*)&req, sizeof(req));
-        int a = 0; while (a < 500) { uasync_poll(g_ua, POLL_MS); a++; }
-        if (g_inst[0]->md.streams_started >= 1) OK(); else FAIL("started=%d", g_inst[0]->md.streams_started);
+        req.chunk = 1;
+        memcpy(req.media_id, g_test_mid, 16); memcpy(req.block_id, g_test_bid1, 16);
+        if (request_data(&req,1)) {
+            FAIL("cannot send first request"); return;
+        }
+        check_streams(before, 1);
     }
-    TEST("fill → 3 → OVERLOADED"); {
-        int before = g_inst[0]->md.streams_started;
+    /* Две части блока 0 по 4096 и 1024 байта получают разные узлы.
+     * Раньше использовали блок 1, чтобы правило первой копии не закрыло полосы блока 0.
+     * Отказ при исчерпании слотов проверяет test_media_blocks / test_indexed_source. */
+    TEST("parallel requests for two lanes and another block"); {
+        uint8_t before = g_inst[0]->md.streams_started;
         for (int i = 0; i < 3; i++) {
             struct media_pkt_block_req req; memset(&req, 0, sizeof(req));
             req.subcmd = MEDIA_SUBCMD_BLOCK_REQ; assert(!media_index_generate_uuid(req.transfer_id));
-            memcpy(req.media_id, g_test_mid, 16); memcpy(req.block_id, g_test_bid0, 16);
-            msend(g_inst[1], g_group_id, g_nid[0], (const uint8_t*)&req, sizeof(req));
+            req.chunk = i == 2;
+            if (i < 2) { req.lanes = 1u << i; req.first = i; }
+            memcpy(req.media_id, g_test_mid, 16); memcpy(req.block_id, req.chunk ? g_test_bid1 : g_test_bid0, 16);
+            if (request_data(&req,i == 1 ? 2 : 1)) {
+                FAIL("cannot send request %d", i); return;
+            }
         }
-        int a = 0; while (a < 500) { uasync_poll(g_ua, POLL_MS); a++; }
-        int started = g_inst[0]->md.streams_started - before;
-        if (started == 3) OK(); else FAIL("started=%d (expected 3, total=%d)", started, g_inst[0]->md.streams_started);
+        check_streams(before, 3);
     }
 }
 
@@ -315,10 +367,13 @@ static void phase_b1_stream_test(void) {
         memcpy(req.media_id, g_test_mid, 16); memcpy(req.block_id, g_test_bid1, 16);
         req.chunk = 1;
         g_inst[0]->md.stream_completed = 0;
-        msend(g_inst[1], g_group_id, g_nid[0], (const uint8_t*)&req, sizeof(req));
-        int a = 0;
-        while (a < 3000 && !g_inst[0]->md.stream_completed) { uasync_poll(g_ua, POLL_MS); a++; }
-        if (g_inst[0]->md.stream_completed) OK(); else FAIL("stream not completed after %dms", 3000 * POLL_MS);
+        if (request_data(&req,1)) {
+            FAIL("cannot request block 1"); return;
+        }
+        /* poll может немедленно вернуться при любой сетевой активности всех четырёх узлов. */
+        uint64_t deadline = get_time_tb() + 150000; /* 15 с */
+        while (!g_inst[0]->md.stream_completed && get_time_tb() < deadline) uasync_poll(g_ua, POLL_MS);
+        if (g_inst[0]->md.stream_completed) OK(); else FAIL("stream not completed after 15s");
     }
 }
 
@@ -329,22 +384,14 @@ static void phase_b1_stream_test(void) {
    ══════════════════════════════════════════════════════════ */
 
 static int create_truncated_file(void) {
-    char src_tmp[512]; snprintf(src_tmp, sizeof(src_tmp), "/tmp/mdl_trunc_%d.bin", getpid());
-    char media_dir[512]; snprintf(media_dir, sizeof(media_dir), "%s/media", g_db_dir[0]);
-    char dst_path[512]; snprintf(dst_path, sizeof(dst_path), "%s/trunc_src.bin", media_dir);
-    char media_base[512]; snprintf(media_base, sizeof(media_base), "%s", g_db_dir[0]);
+    const char* media_base = g_db_dir[0];
+    char dst_path[1024]; snprintf(dst_path, sizeof(dst_path), "%s/media/trunc_src.bin", media_base);
 
     /* 12288 байт, контент = (i >> 8), чтобы первый байт последнего блока отличал offset */
     const int FS = 12288, BS = 5120, NB = 3;
     uint8_t file_data[FS];
     for (int i = 0; i < FS; i++) file_data[i] = (uint8_t)(i >> 8);
-    FILE* f = fopen(src_tmp, "wb");
-    if (!f) return -1;
-    fwrite(file_data, 1, FS, f); fclose(f);
-
-    { FILE* fin = fopen(src_tmp, "rb"), *fout = fopen(dst_path, "wb");
-      if (fin && fout) { uint8_t buf[4096]; size_t rd; while ((rd = fread(buf, 1, sizeof(buf), fin)) > 0) fwrite(buf, 1, rd, fout); }
-      if (fin) fclose(fin); if (fout) fclose(fout); }
+    if (write_test_file(dst_path, file_data, sizeof(file_data))) return -1;
 
     uint8_t hash[32];
     { EVP_MD_CTX* ctx = EVP_MD_CTX_new(); EVP_DigestInit_ex(ctx, EVP_sha256(), NULL);
@@ -366,7 +413,6 @@ static int create_truncated_file(void) {
     memcpy(g_t2_mid, result.media_id, 16);
     for (int i = 0; i < NB; i++) memcpy(g_t2_bids[i], result.block_ids + i * 16, 16);
     g_truncated = result;
-    unlink(src_tmp);
     return rc;
 }
 
@@ -379,9 +425,14 @@ static void phase_b2_truncated_last_block(void) {
         char destination[1024]; snprintf(destination, sizeof(destination), "%s/media/truncated.bin", g_db_dir[1]);
         g_download_done = g_download_error = 0;
         int started = media_download_start(g_inst[1], g_group_id, &g_truncated, destination, g_db_dir[1],
-                                           g_inst[0]->my_ed25519_pubkey, downloaded, NULL, NULL, NULL);
-        int polls = 0;
-        while (!g_download_done && polls++ < 3000) uasync_poll(g_ua, POLL_MS);
+                                           g_inst[0]->my_ed25519_pubkey, downloaded, NULL, NULL, NULL, 0);
+        uint64_t start_tb = get_time_tb();
+        unsigned polls = 0;
+        while (!started && !g_download_done && get_time_tb() < start_tb + 150000) {
+            uasync_poll(g_ua, POLL_MS);
+            polls++;
+        }
+        printf(" [wait=%.1fms polls=%u] ", (get_time_tb() - start_tb) / 10.0, polls);
         FILE* file = fopen(destination, "rb");
         int correct = !started && g_download_done == 1 && !g_download_error && file;
         if (file) {
@@ -449,7 +500,7 @@ int main(void) {
             test_etcp_set_peer(g_inst[i], peer, g_inst[i - 1], "s1");
         }
         utun_instance_init(g_inst[i]);
-        char chat_db[512]; snprintf(chat_db, sizeof(chat_db), "%s/chats.db", g_db_dir[i]);
+        char chat_db[768]; snprintf(chat_db, sizeof(chat_db), "%.*s/chats.db", (int)sizeof(g_db_dir[i]), g_db_dir[i]);
         if (chat_core_init(g_inst[i], chat_db)) { FAIL("chat_core_init n%d", i); goto done; }
         if (member_sync_init(g_inst[i]) < 0) { FAIL("member_sync_init n%d", i); goto done; }
         assert(!media_index_init(g_inst[i]->topo_sqlite_db));
@@ -475,8 +526,14 @@ int main(void) {
         else FAIL("create_test_file failed");
     }}
 
+    standard_datagram = g_inst[1]->router_bindings.datagrams[ETCP_RT_ID_MEDIA_DELIVERY];
+    for (int i = 1; i <= 2; i++) g_inst[i]->router_bindings.datagrams[ETCP_RT_ID_MEDIA_DELIVERY] = receive_grant;
     phase_a3_admission();
     phase_b1_stream_test();
+    for (int i = 1; i <= 2; i++) {
+        g_inst[i]->router_bindings.datagrams[ETCP_RT_ID_MEDIA_DELIVERY] = standard_datagram;
+        if (receivers[i].handle) conn_mgr_close(receivers[i].handle);
+    }
     phase_b2_truncated_last_block();
 
     fflush(stdout); fflush(stderr);

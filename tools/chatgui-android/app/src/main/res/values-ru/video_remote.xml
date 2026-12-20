@@ -1,0 +1,23 @@
+<resources>
+    <string name="vr_title">Видеопульт</string>
+    <string name="vr_compressor">Компрессор звука</string>
+    <string name="vr_max_gain">Максимальное усиление</string>
+    <string name="vr_db">%1$d дБ</string>
+    <string name="vr_off">Выкл.</string>
+    <string name="vr_frames">Покадровая лента</string>
+    <string name="vr_frame">Кадр %1$s</string>
+    <string name="vr_prev">Назад</string>
+    <string name="vr_selected">К метке</string>
+    <string name="vr_next">Вперёд</string>
+    <string name="vr_repeat">Повтор</string>
+    <string name="vr_remove">Удалить метку %1$s?</string>
+    <string name="vr_wait">Подключение к плееру…</string>
+    <string name="vr_failed">Действие недоступно. Состояние обновлено.</string>
+    <string name="vr_previous_video">Предыдущее видео</string>
+    <string name="vr_next_video">Следующее видео</string>
+    <string name="vr_back1">Предыдущий кадр</string>
+    <string name="vr_forward1">Следующий кадр</string>
+    <string name="vr_speed">Скорость</string>
+    <string name="vr_mute">Выключить или вернуть звук</string>
+    <string name="vr_bookmarks">Метки</string>
+</resources>

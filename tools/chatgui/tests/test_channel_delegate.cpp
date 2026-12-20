@@ -1,5 +1,6 @@
 /* Рисование настоящего делегата: границы строки, pixel-шрифты и цвета состояния. */
 #include "../src/channeldelegate.h"
+#include "../src/chat_style.h"
 #include <QtTest>
 #include <QPainter>
 #include <QScopeGuard>
@@ -65,7 +66,7 @@ private slots:
                     QVERIFY2(image.pixelColor(x, y) == sentinel, qPrintable(QString("paint escaped row at %1,%2").arg(x).arg(y)));
             }
         }
-        QCOMPARE(delegate.sizeHint(option, index), QSize(200, 56));
+        QCOMPARE(delegate.sizeHint(option, index), QSize(200, section ? 29 : 61));
     }
 
     void statusColors() {
@@ -82,18 +83,26 @@ private slots:
             delegate.paint(&painter, option, index);
             return image;
         };
+        const QPoint badge(54, 43);
         model.setData(index, 1, ChannelPeersOnlineRole);
-        QCOMPARE(render().pixelColor(1, 28), QColor("#4CAF50"));
+        QCOMPARE(render().pixelColor(50, 43), QColor("#226d57"));
         model.setData(index, 0, ChannelPeersOnlineRole);
         model.setData(index, true, ChannelAutoConnectActiveRole);
-        QCOMPARE(render().pixelColor(1, 28), QColor("#FFC107"));
+        QCOMPARE(render().pixelColor(badge), QColor("#FFC107"));
         model.setData(index, false, ChannelAutoConnectActiveRole);
-        QCOMPARE(render().pixelColor(1, 28), option.palette.base().color());
+        QCOMPARE(render().pixelColor(badge), option.palette.window().color());
         model.setData(index, "dm:conversation", ChannelChannelIdRole);
         model.setData(index, false, ChannelDmOnlineRole);
-        QCOMPARE(render().pixelColor(16, 14), QColor("#b42332"));
+        QCOMPARE(render().pixelColor(badge), option.palette.window().color());
         model.setData(index, true, ChannelDmOnlineRole);
-        QCOMPARE(render().pixelColor(16, 14), QColor("#226d38"));
+        QPixmap portrait(41, 41); portrait.fill(Qt::magenta);
+        model.setData(index, QIcon(portrait), ChannelIconRole);
+        const auto online = render();
+        QCOMPARE(online.pixelColor(badge), ChatStyle::live(option.palette));
+        QCOMPARE(online.pixelColor(50, 42), option.palette.window().color());
+        QCOMPARE(online.pixelColor(47, 42), QColor(Qt::magenta));
+        model.setData(index, true, ChannelIsSectionRole);
+        QCOMPARE(delegate.sizeHint(option, index), QSize(200, 29));
     }
 };
 

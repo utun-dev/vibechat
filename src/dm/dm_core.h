@@ -61,20 +61,25 @@ static inline int dm_msg_len(const uint8_t* msg, size_t avail, size_t* out_len) 
  * Только uasync: перебирает подготовленные группы/подтверждённые права в памяти, не читает файловую БД.
  * group_id обязателен; наличие пути не гарантирует успешной последующей отправки. */
 int dm_route_group(struct UTUN_INSTANCE* inst, uint64_t peer, uint64_t preferred, uint64_t* group_id);
+
 /* 1 при доступном маршруте до полного Ed25519 в общей CHAT-группе; group_id меняется только при успехе. */
 int dm_route_group_key(struct UTUN_INSTANCE* inst, const uint8_t ed[32], uint64_t preferred, uint64_t* group_id, uint8_t service);
+
 /* Проверить role=yes у peer в любой живой общей CHAT-группе self/peer.
  * Группа объявления роли не ограничивает маршрут личной передачи. peer=self проверяет локальную роль.
  * Учитывает source=0, admitted=1, identity_verified=1, deleted=0 и действующий канал; путь не требуется.
  * 1=роль найдена, 0=нет роли/ошибка с диагностикой. role — supernode/storage, только uasync.
  * Использует подтверждённые права в памяти без файлового SQL; legacy DB handle не требуется. */
 int dm_peer_role(struct UTUN_INSTANCE* inst, uint64_t peer, const char* role);
+
 /* 1, если ключ устройства имеет указанную роль хотя бы в одной общей допущенной группе. */
 int dm_peer_role_key(struct UTUN_INSTANCE* inst, const uint8_t ed[32], const char* role);
+
 /* Проверить точную длину msg/len, conv/author/recipient/seq, descriptor и подпись указанного Ed25519 автора.
  * 0=корректно, -1=отказ. Нужна SQLite, владелец dm_core не требуется.
  * Не расшифровывает тело и не проверяет членство/роль router-отправителя: это обязанность вызывающего. */
 int dm_verify_message(struct UTUN_INSTANCE* inst, uint64_t recipient, const uint8_t* msg, size_t len);
+
 /* Проверить и расшифровать входящее тело для локального узла, атомарно сохранить историю/беседу/media.
  * Вызывающий проверяет сетевого отправителя/посредника. Общая группа автора и адресата не требуется;
  * личность автора, адресат и закреплённые стороны определяются подписанным телом и проверенными ключами.
@@ -105,10 +110,12 @@ typedef void (*dm_receive_done_fn)(void* arg, const struct dm_receive_result* re
  * inst/arg живут до done/DB drain. Legacy/RAM исполняют тот же SQL; file требует media-пути,
  * кроме точного удалённого повтора, которому достаточно сохранённого отпечатка. */
 void dm_receive_submit(struct UTUN_INSTANCE* inst, const struct dm_receive_query* query, dm_receive_done_fn done, void* arg);
+
 /* receipt — ровно 184 доступных байт: ["DMACK002":8][conv:8][seq:8][author_ed:32][recipient_ed:32][SHA256(msg):32][sig:64].
  * Проверяет идентичность и подпись B по первым 72 байтам; при msg!=NULL также точное тело msg/len.
  * 0=корректно, -1=отказ. Не проверяет наличие outbox и ничего не записывает. */
 int dm_verify_receipt(struct UTUN_INSTANCE* inst, const uint8_t receipt[DM_RECEIPT_SIZE], const uint8_t* msg, size_t len);
+
 /* Для локального автора проверить receipt и удалить только точный outbox; история/file receipt сохраняются.
  * 0=удалено либо outbox уже отсутствует, -1=ошибка/конфликт. Требуется запущенный dm_core.
  * Синхронный RAM/диагностический вход и переходный legacy writer; при RW worker использовать submit. */
@@ -131,6 +138,7 @@ void dm_receipt_submit(struct UTUN_INSTANCE* inst, const uint8_t receipt[DM_RECE
  * Поздние API callbacks получают ошибку; UI replies старого запуска подавляются. После quiesce init запрещён до destroy.
  * destroy освобождает quiesced owner; БД/outbox сохраняются. Вызывать до chat_core_destroy. */
 int  dm_core_init(struct UTUN_INSTANCE* inst);
+
 /* Worker в общей startup WRITE: схема, sequence автора self и reset локальных holds.
  * Не открывает транзакцию/не читает runtime; SQLITE_OK/положительный SQLite code. Затем uasync dm_core_init. */
 int dm_core_prepare_write(sqlite3* db, const uint8_t self[32]);
@@ -150,6 +158,7 @@ void dm_core_destroy(struct UTUN_INSTANCE* inst);
 int dm_start(struct UTUN_INSTANCE* inst, uint64_t peer_node_id,
              const uint8_t peer_x25519[32], const uint8_t peer_ed25519[32],
              const char* peer_name, const char* source_ch_id, enum dm_mode mode, uint64_t* result_conv);
+
 /* Синхронный legacy/RAM вариант: читает ключи node из SQLite в той же транзакции создания.
  * Фактический ID выдаётся после commit;0/-1. Сервисы/UI/headless используют dm_start_submit. */
 int dm_start_node(struct UTUN_INSTANCE* inst, uint64_t peer, const char* name, const char* source,
@@ -184,10 +193,12 @@ void dm_start_submit(struct UTUN_INSTANCE* inst, const struct dm_start_query* qu
  * NULL-выходы допустимы; 0=успех, -1=нет беседы/вышли из подгруппы/ошибка. Только uasync.
  * Секрет key вызывающий очищает после использования. Архив этим API не открывается. */
 int dm_conversation_access(struct UTUN_INSTANCE* inst, const char* conv, struct dm_party parties[2], uint8_t key[32]);
+
 /* Внутри транзакции выхода из подгруппы закрыть её GROUPS-беседы и исходящие очереди.
  * group_ed — прежний публичный ID подгруппы. 0/-1; без запущенного DM пустая операция.
  * Ключи истории/готовые файлы сохраняются. После commit вызвать dm_media_close_committed. */
 int dm_group_leave_prepare(struct UTUN_INSTANCE* inst, const uint8_t group_ed[32]);
+
 /* SQL-owner/WRITE: закрыть GROUPS-беседы прежней стороны group_ed[32] и удалить их исходящие очереди.
  * db и таблицы DM обязательны; runtime не нужен, BEGIN/COMMIT не выполняются. SQLITE_OK/положительный код.
  * Готовые файлы/история сохраняются; в той же транзакции вызвать dm_media_close_write, после commit — close_committed. */
@@ -254,6 +265,7 @@ typedef void (*dm_delete_done_fn)(void* arg, const struct dm_delete_result* resu
  * inst/arg живут до done/DB drain. На RAM/переходном RO используется тот же SQL через единственный legacy writer. */
 void dm_delete_submit(struct UTUN_INSTANCE* inst, const struct dm_delete_query* query, dm_delete_done_fn done, void* arg);
 void dm_delete_trampoline(void* arg);
+
 /* После commit удаления отменить ожидающий invite, READ этой истории и старых списков бесед.
  * Данные/квитанции других бесед не меняет; следующее чтение видит committed удаление. */
 void dm_cancel_pending_history(struct UTUN_INSTANCE* inst, const char* conv);
@@ -307,6 +319,7 @@ typedef void (*dm_members_done_fn)(void* arg, const struct dm_members_result* re
  * query копируется; done обязателен, arg/inst живут до результата. FULL/OOM/close тоже завершают callback.
  * Stop/restart DM и удаление истории отменяют старый результат. Файлового legacy fallback нет; RAM разрешён. */
 void dm_members_submit(struct UTUN_INSTANCE* inst, const struct dm_members_query* query, dm_members_done_fn done, void* arg);
+
 /* Забирает u_calloc(dm_messages_req), отправляет CHAT_EVT_DM_MEMBERS только при успехе. */
 void dm_members_trampoline(void* arg);
 

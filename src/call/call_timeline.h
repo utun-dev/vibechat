@@ -14,20 +14,27 @@ class CallTimeline {
 public:
     // Начать пустую карту локальной эпохи; сбрасывает ошибки, позиции, PTS и аппаратный якорь.
     void reset(uint64_t epoch);
+
     // Зарегистрировать 1..8192 входных сэмплов 48кГц до callback source; INT64_MIN/epoch=0 не дают валидный PTS.
     void feed(int64_t pts_us, unsigned samples, uint64_t source_epoch);
+
     // Callback происхождения DSP/CallDelay: Copy/Mix должны описывать непрерывный выход из зарегистрированного входа.
     void source(const soundtouch::SourceSpan& span);
+
     // Перенести только реально извлечённый PCM на шкалу устройства; повторно учитывать его в silence нельзя.
     void read(unsigned samples);
+
     // Дописать локальную тишину/тоны, удерживая последний PTS. До первого валидного источника PTS остаётся недостоверным.
     void silence(unsigned samples);
+
     // Якорь локальных часов: position — абсолютная PCM-позиция от reset, at_us — срок её вывода,
     // received_us — время наблюдения. Чужая epoch игнорируется; регрессия позиции/received или position>written
     // запрещает часы до reset. Будущий at_us учитывает очередь устройства; measured — аппаратная метка или оценка.
     void progress(uint64_t epoch, uint64_t position, int64_t at_us, int64_t received_us, bool measured);
+
     // Приостановить якорь своей эпохи до progress, сохранив PCM/PTS/позиции; прежние ошибки не сбрасывает.
     void suspend_device(uint64_t epoch);
+
     // Снимок с продвижением/очисткой карты. Якорь старше 250мс, suspend, ошибки карты или неизвестный PTS дают valid=0.
     // PTS не регрессирует: откат до 100мс удерживается, больший откат делает снимок недостоверным.
     call_clock_snapshot clock(int64_t now_us);
@@ -38,6 +45,7 @@ private:
         double pts = 0, end = 0; // PTS начала и конца, мкс; равны при удержании локальной тишины.
         bool valid = false; // Есть достоверная шкала одного источника.
         Span() = default;
+
         Span(uint64_t f, uint64_t e, unsigned n, double p, double q, bool v)
             : first(f), epoch(e), count(n), pts(p), end(q), valid(v) {}
     };
@@ -45,9 +53,13 @@ private:
         std::array<Span, N> data{}; // Фиксированное кольцо; push при заполнении возвращает false.
         size_t head = 0, count = 0; // Начало и число действующих участков.
         Span& front() { return data[head]; }
+
         const Span& back() const { return data[(head + count - 1) % N]; }
+
         void pop() { head = (head + 1) % N; --count; }
+
         void clear() { head = count = 0; }
+
         bool push(const Span& s) {
             if (count == N) return false;
             data[(head + count++) % N] = s; return true;

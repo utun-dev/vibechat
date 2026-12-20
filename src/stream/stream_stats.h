@@ -26,6 +26,8 @@ enum stream_stat_field {
     ST_NAT, /* 0 неизвестно, 1 прямой IP, 2 EIM, 3 strict; лучший подтверждённый тип. */
     ST_RELAY, ST_PHASE, ST_FINISHED, ST_OBSERVED, /* Роль, фаза, конец, наблюдаемое время после первой пачки. */
     ST_AUDIO_OBSERVED, /* Время измеренного аудиовыхода, мс, суммарно для активных плееров узла. */
+    ST_VIDEO_OUTPUT_LAG_MS, /* От последней известной позиции эфира до выведенного кадра либо UINT64_MAX. */
+    ST_VIDEO_PAUSE_MAX_MS, /* Максимальный интервал между выводами, включая текущий фриз, либо UINT64_MAX. */
     STREAM_STAT_FIELDS
 };
 struct stream_stat_sample {
@@ -43,9 +45,11 @@ struct UTUN_INSTANCE;
 /* Скопировать историю точной эпохи автора; out заранее NULL, count обнуляется; OK/ERR_*. */
 int stream_stats_read(struct UTUN_INSTANCE *inst, uint64_t group, uint64_t epoch,
                       struct stream_stat_node **out, size_t *count);
+
 /* Число зрителей точной эпохи автора по отчётам моложе 9с; relay и завершённые исключены.
  * Только uasync; при неверных inst/group/epoch пишет ошибку и возвращает 0. Историю не копирует. */
 unsigned stream_stats_viewer_count(struct UTUN_INSTANCE *inst, uint64_t group, uint64_t epoch);
+
 /* Внутренний учёт: номера ST_RX/ST_TX/ST_REMOVED задают байты; прочие события — счётчик. */
 void stream_stats_add(struct UTUN_INSTANCE *inst, const struct stream_descriptor *key, unsigned field, uint64_t value);
 #ifdef __cplusplus

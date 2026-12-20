@@ -36,15 +36,18 @@ public:
     CallDelay& operator=(const CallDelay&) = delete;
     // Ошибка обработки необратима для объекта; reset не восстанавливает valid, нужен новый экземпляр.
     bool valid() const { return !failed; }
+
     // Выдать 0..count PCM-сэмплов, без дополнения тишиной; queued не включает уже принятый этим объектом PCM.
     // output/count должны быть валидны; нехватка input даёт короткую выдачу, ошибка делает valid()==false.
     // observation_ms — окно нижней огибающей; при пакетном входе должно покрывать период пачки и джиттер.
     // protect_reserve включает мягкое замедление до0.98x при недостаточном запасе (без изменения высоты голоса).
     unsigned pull(int16_t* output, unsigned count, uint64_t queued, unsigned reserve,
                   unsigned observation_ms = 200, bool protect_reserve = false);
+
     // Удалить PCM/DSP-хвост, счётчики и фазу; внешнюю PTS-карту владелец сбрасывает отдельно.
     void reset();
     void silence(unsigned count); // Тишина устройства тоже сдвигает выходную фазу.
+
     // Снимок единственного worker; pending — исходные сэмплы, ещё не выданные, не размер готового DSP-выхода.
     Stats stats() const;
 

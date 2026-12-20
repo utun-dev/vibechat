@@ -32,12 +32,15 @@ struct dm_mb_media;
  * В legacy режиме таблицы проверяются и сроки сбрасываются синхронно.
  * Возвращает координатор либо NULL при ошибке; его освобождает dm_mailbox через destroy. */
 struct dm_mb_media* dm_mailbox_media_create(struct UTUN_INSTANCE* inst);
+
 /* Отменить таймер и незавершённые транзакции, освободить координатор; задания в БД сохраняются. NULL допустим. */
 void dm_mailbox_media_destroy(struct dm_mb_media* media);
+
 /* В транзакции записи db зарегистрировать заказ хранения сообщения msg/len для recipient.
  * Вызывающий заранее проверяет подпись и право S. Сохраняются хеш сообщения и неизменный список устройств.
  * SQLITE_OK=успех,AUTH=неверное сообщение/конфликт UUID,иначе код SQL-ошибки. Commit делает вызывающий. */
 int dm_mailbox_media_register(sqlite3* db, const uint8_t recipient_ed[32], const uint8_t* msg, size_t len);
+
 /* В uasync обработать ответ хранилища или подписанный факт получателя.
  * group/source берутся из проверенного пакета router; cmd/body/len — команда и её данные по dm_media.h.
  * Длины body: RECEIPT152,STORED/RESERVED41,DELETE_ACK/EXPIRED32,REJECT33 байта. На RW worker вход копируется до возврата.
@@ -48,6 +51,7 @@ int dm_mailbox_media_register(sqlite3* db, const uint8_t recipient_ed[32], const
  * в том числе при недоступном M. Описание задания очищается после закрытия всех назначений. */
 void dm_mailbox_media_recv(struct dm_mb_media* media, uint64_t group, const uint8_t source[32],
                             uint8_t cmd, const uint8_t* body, size_t len);
+
 /* В uasync попытаться переслать152-байтовую receipt доступным суперузлам общих групп, без SQL.
  * Вызывающий уже проверил/подписал квитанцию и зафиксировал её в БД; повторной проверки здесь нет.
  * Автор и получатель исключаются; локальный суперузел допускается. Сам вызов очередь повторов не создаёт:

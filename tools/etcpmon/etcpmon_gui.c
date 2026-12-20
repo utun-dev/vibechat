@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <wchar.h>
 //#pragma comment(lib, "comctl32.lib")
 //#pragma comment(lib, "user32.lib")
 //#pragma comment(lib, "gdi32.lib")
@@ -288,7 +289,7 @@ static void CreateControls(struct etcpmon_app* app) {
             hWnd, (HMENU)(UINT_PTR)(IDC_CH_NAME_0 + i), hInst, NULL);
         
         /* Значение под названием */
-        app->hChannelValue[i] = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
+        app->hChannelValue[i] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_READONLY | ES_CENTER,
             bx, by + 21, block_w, 22,
             hWnd, (HMENU)(UINT_PTR)(IDC_CH_VALUE_0 + i), hInst, NULL);
@@ -312,17 +313,17 @@ static void CreateControls(struct etcpmon_app* app) {
         mx + 85, my, 310, 20, hWnd, (HMENU)IDC_EDIT_ETCP_NAME, hInst, NULL);
     
     my += 25;
-    CreateWindowExA(0, "STATIC", "RTT Last:",
+    CreateWindowExA(0, "STATIC", "KA RTT min:",
         WS_CHILD | WS_VISIBLE, mx, my, 80, 20, hWnd, (HMENU)IDC_STATIC, hInst, NULL);
     app->hEditEtcpRttLast = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
         WS_CHILD | WS_VISIBLE | ES_READONLY,
         mx + 85, my, 100, 20, hWnd, (HMENU)IDC_EDIT_ETCP_RTT_LAST, hInst, NULL);
     
-    CreateWindowExA(0, "STATIC", "RTT Avg 10:",
+    CreateWindowExA(0, "STATIC", "KA RTT max:",
         WS_CHILD | WS_VISIBLE, mx + 200, my, 80, 20, hWnd, (HMENU)IDC_STATIC, hInst, NULL);
-    app->hEditEtcpRttAvg10 = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
+    app->hEditEtcpRttMax = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
         WS_CHILD | WS_VISIBLE | ES_READONLY,
-        mx + 285, my, 100, 20, hWnd, (HMENU)IDC_EDIT_ETCP_RTT_AVG10, hInst, NULL);
+        mx + 285, my, 100, 20, hWnd, (HMENU)IDC_EDIT_ETCP_RTT_MAX, hInst, NULL);
     
     my += 25;
     CreateWindowExA(0, "STATIC", "RTTAvg100:",
@@ -507,7 +508,7 @@ static void CreateControls(struct etcpmon_app* app) {
         WS_CHILD | WS_VISIBLE,
         10, y, 100, 20, hWnd, (HMENU)IDC_STATIC, hInst, NULL);
     
-    app->hListLinks = CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", "",
+    app->hListLinks = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
         WS_CHILD | WS_VISIBLE | LBS_NOTIFY | WS_VSCROLL | LBS_NOINTEGRALHEIGHT,
         10, y + 20, WINDOW_WIDTH - 20, 160, hWnd, (HMENU)IDC_LIST_LINKS, hInst, NULL);
     
@@ -871,11 +872,11 @@ static void CreateTooltips(struct etcpmon_app* app)
 
     /* ETCP Metrics */
     AddTooltip(app->hToolTip, app->hEditEtcpRttLast,
-        "etcp.rtt_last / ETCP Connection\r\nRound-trip time of the last packet (RTT), units 0.1 ms");
-    AddTooltip(app->hToolTip, app->hEditEtcpRttAvg10,
-        "etcp.rtt_avg_10 / ETCP Connection\r\nAverage RTT over last 10 packets, units 0.1 ms");
+        "etcp.rtt_last / ETCP Connection\r\nLowest TIMESTAMP RTT among live links, units 0.1 ms");
+    AddTooltip(app->hToolTip, app->hEditEtcpRttMax,
+        "etcp.max_link_rtt_tb / ETCP Connection\r\nHighest TIMESTAMP RTT across all links at last update, units 0.1 ms");
     AddTooltip(app->hToolTip, app->hEditEtcpJitter,
-        "etcp.jitter / ETCP Connection\r\nRTT spread (max - min), units 0.1 ms");
+        "etcp.jitter / ETCP Connection\r\nMean of twice the smoothed absolute RTT change per link, units 0.1 ms");
     AddTooltip(app->hToolTip, app->hEditEtcpBytesSent,
         "etcp.bytes_sent_total / ETCP Connection\r\nTotal bytes sent since connection start");
     AddTooltip(app->hToolTip, app->hEditEtcpRetrans,
@@ -1636,7 +1637,7 @@ void etcpmon_gui_update_metrics(struct etcpmon_app* app,
     HWND hMain = app->hWndMain;
     /* ETCP Metrics — обновляем ТОЛЬКО при изменении */
     UpdateEditIfChanged(hMain, IDC_EDIT_ETCP_RTT_LAST,   "%.1f ms", metrics->etcp.rtt_last/10.f);
-    UpdateEditIfChanged(hMain, IDC_EDIT_ETCP_RTT_AVG10,  "%.1f ms", metrics->etcp.rtt_avg_10/10.f);
+    UpdateEditIfChanged(hMain, IDC_EDIT_ETCP_RTT_MAX,  "%.1f ms", metrics->etcp.max_link_rtt_tb/10.f);
     UpdateEditIfChanged(hMain, IDC_EDIT_ETCP_JITTER,     "%.1f ms", metrics->etcp.jitter/10.f);
     UpdateEditIfChanged(hMain, IDC_EDIT_ETCP_BYTES_SENT, "%llu",  (unsigned long long)metrics->etcp.bytes_sent_total);
     UpdateEditIfChanged(hMain, IDC_EDIT_ETCP_RETRANS,    "%u",    metrics->etcp.retrans_count);
@@ -1755,7 +1756,9 @@ void etcpmon_gui_update_metrics(struct etcpmon_app* app,
         SendMessage(app->hListLinks, LB_RESETCONTENT, 0, 0);
         for (uint8_t i = 0; i < links_count; i++) {
             char line1[320];
-            char line2[256];
+            wchar_t line2[256], min_rtt[32] = L"\u2014";
+            if (links[i].bbr_min_rtt_tb != ETCPMON_NO_MIN_RTT)
+                swprintf(min_rtt, 32, L"%.1f ms", links[i].bbr_min_rtt_tb / 10.0);
             
             snprintf(line1, sizeof(line1),
                 "Link %u: Status=%s, EncErr=%u, DecErr=%u, "
@@ -1772,15 +1775,13 @@ void etcpmon_gui_update_metrics(struct etcpmon_app* app,
                 links[i].bandwidth,
                 links[i].nat_changes_count);
             
-            snprintf(line2, sizeof(line2),
-                "       RTT=%.1f ms, avg10=%.1f ms, TT=%.1f ms Timers: Init=%s, KA=%s, Shaper=%s | "
-                "KAsent=%u, KArecv=%u, InB/L/P=%u/%u/%u",
-                (float)links[i].rtt_last/10.0f,
-                (float)links[i].rtt_avg10/10.0f,
-                (float)links[i].tt_last/10.f,
-                links[i].init_timer_active ? "ON" : "OFF",
-                links[i].keepalive_timer_active ? "ON" : "OFF",
-                links[i].shaper_timer_active ? "ON" : "OFF",
+            swprintf(line2, 256,
+                L"       KA RTT=%.1f ms, BBR minRTT=%ls, KA relTT=%.1f ms Timers: Init=%ls, KA=%ls, Shaper=%ls | "
+                L"KAsent=%u, KArecv=%u, InB/L/P=%u/%u/%u",
+                links[i].rtt_last / 10.0, min_rtt, links[i].rel_tt_last / 10.0,
+                links[i].init_timer_active ? L"ON" : L"OFF",
+                links[i].keepalive_timer_active ? L"ON" : L"OFF",
+                links[i].shaper_timer_active ? L"ON" : L"OFF",
                 links[i].keepalive_sent,
                 links[i].keepalive_recv,
                 links[i].inflight_bytes,
@@ -1792,13 +1793,12 @@ void etcpmon_gui_update_metrics(struct etcpmon_app* app,
             const char* mode_names[] = {"STARTUP","DRAIN","PROBE_BW","PROBE_RTT"};
             const char* cycle_names[] = {"UP","DOWN","CRUISE","REFILL"};
             snprintf(line3, sizeof(line3),
-                "       BBR: mode=%s cycle=%s full_bw=%s loss=%s pace=%.1f KiB/s rtt=%u us gain=%.2f",
+                "       BBR: mode=%s cycle=%s full_bw=%s loss=%s pace=%.1f KiB/s gain=%.2f",
                 mode_names[links[i].bbr_mode > 3 ? 0 : links[i].bbr_mode],
                 cycle_names[links[i].bbr_cycle_idx > 3 ? 0 : links[i].bbr_cycle_idx],
                 links[i].bbr_full_bw_reached ? "yes" : "no",
                 links[i].bbr_loss_in_round ? "yes" : "no",
                 (float)links[i].bbr_pacing_rate / 1024.0f,
-                links[i].bbr_min_rtt_us,
                 (float)links[i].bbr_pacing_gain / 256.0f);
             snprintf(line4, sizeof(line4),
                 "       bwHi=%.1f KiB/s bwLo=%.1f KiB/s infHi=%u infLo=%u",
@@ -1808,7 +1808,7 @@ void etcpmon_gui_update_metrics(struct etcpmon_app* app,
                 links[i].bbr_inflight_lo);
             
             SendMessageA(app->hListLinks, LB_ADDSTRING, 0, (LPARAM)line1);
-            SendMessageA(app->hListLinks, LB_ADDSTRING, 0, (LPARAM)line2);
+            SendMessageW(app->hListLinks, LB_ADDSTRING, 0, (LPARAM)line2);
             SendMessageA(app->hListLinks, LB_ADDSTRING, 0, (LPARAM)line3);
             SendMessageA(app->hListLinks, LB_ADDSTRING, 0, (LPARAM)line4);
         }
@@ -1826,7 +1826,7 @@ void etcpmon_gui_clear_metrics(struct etcpmon_app* app) {
     if (!app) return;
     SetDlgItemTextA(app->hWndMain, IDC_EDIT_ETCP_NAME, "");
     SetDlgItemTextA(app->hWndMain, IDC_EDIT_ETCP_RTT_LAST, "");
-    SetDlgItemTextA(app->hWndMain, IDC_EDIT_ETCP_RTT_AVG10, "");
+    SetDlgItemTextA(app->hWndMain, IDC_EDIT_ETCP_RTT_MAX, "");
     SetDlgItemTextA(app->hWndMain, IDC_EDIT_ETCP_RTT_AVG100, "");
     SetDlgItemTextA(app->hWndMain, IDC_EDIT_ETCP_JITTER, "");
     SetDlgItemTextA(app->hWndMain, IDC_EDIT_ETCP_BYTES_SENT, "");

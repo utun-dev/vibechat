@@ -26,8 +26,10 @@ struct route_tx_window { uint64_t end_us, bytes, packets; int valid; };
 
 /* Обнулить историю и начать эпоху в now_us; meter обязателен. */
 void route_tx_meter_reset(struct route_tx_meter *meter, uint64_t now_us);
+
 /* Учесть один впервые подтверждённый payload (bytes>0); 0/-1, при ошибке история не меняется. */
 int route_tx_meter_ack(struct route_tx_meter *meter, uint64_t now_us, uint64_t bytes);
+
 /* Заполнить out суммой завершённых ячеек; 0/-1 (при ошибке out не меняется).
  * Неполное окно после reset возвращает valid=0; текущая незавершённая ячейка исключается. */
 int route_tx_meter_window(const struct route_tx_meter *meter, uint64_t now_us, struct route_tx_window *out);

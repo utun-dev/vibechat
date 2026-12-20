@@ -11,7 +11,9 @@
 class VideoCodecProbe {
 public:
     VideoCodecProbe() { video_codec_probe_begin(); }
+
     ~VideoCodecProbe() { video_codec_probe_end(); }
+
     VideoCodecProbe(const VideoCodecProbe&) = delete;
     VideoCodecProbe& operator=(const VideoCodecProbe&) = delete;
 };
@@ -21,7 +23,9 @@ public:
 class VideoCodecErrors {
 public:
     VideoCodecErrors() { video_ffmpeg_errors_begin(&m_errors); }
+
     ~VideoCodecErrors() { video_ffmpeg_errors_end(&m_errors); }
+
     VideoCodecErrors(const VideoCodecErrors&) = delete;
     VideoCodecErrors& operator=(const VideoCodecErrors&) = delete;
     const char* text() const { return m_errors.text; }

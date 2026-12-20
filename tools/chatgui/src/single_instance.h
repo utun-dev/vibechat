@@ -35,13 +35,17 @@ public:
      * При Error прекратить запуск и уничтожить объект: взятый lock сохраняется до деструктора.
      * Повторный вызов даёт Error, включая вызов после неудачного первого start. */
     Result start(const QString& url = {});
+
     // Обработчик назначается только после готовности MainWindow; последняя ожидающая ссылка доставляется один раз.
     void setUrlHandler(std::function<void(const QString&)> handler);
+
     /* Заимствованное текущее окно: мастер настройки или MainWindow; уничтожение обнуляет QPointer.
      * nullptr откладывает запросы показа. Ожидающий запрос применяется через singleShot(0)
      * после setWindow, чтобы перекрыть начальное showMinimized; несколько запросов объединяются. */
     void setWindow(QWidget* window);
+
     QString errorString() const { return m_error; } // причина Error, включая ошибку пути в конструкторе
+
     QString serverName() const { return m_name; } // вычислено в конструкторе; пусто при неверном пути
 
 private:

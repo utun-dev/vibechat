@@ -22,6 +22,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
 
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -100,6 +101,7 @@
             android:foregroundServiceType="phoneCall|microphone|camera|mediaProjection" />
 
         <service android:name=".data.StreamService" android:exported="false" android:foregroundServiceType="camera|microphone|mediaProjection" />
+        <service android:name=".data.Mp3ListenerService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
 
         <service
             android:name=".data.UtunConnectionService"
@@ -124,5 +126,6 @@
         <receiver
             android:name=".data.IncomingCallActionReceiver"
             android:exported="false" />
+        <receiver android:name=".data.Mp3RemoteMediaActionReceiver" android:exported="false" />
     </application>
 </manifest>

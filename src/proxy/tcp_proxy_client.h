@@ -111,8 +111,10 @@ struct tcp_proxy_client {
 
 // Есть место для нового локального потока, с учётом TUN в SYN_RCVD и ещё не отправленных завершений.
 int tcp_proxy_client_can_accept(const struct tcp_proxy_client* p);
+
 // Начать CONNECT; 0 — принято, отрицательный errno — немедленный отказ. failed получает errno позже.
 int tcp_proxy_client_open(struct proxy_flow* flow, const uint8_t ip[4], uint16_t port, void (*failed)(void*, int));
+
 // Доставить CLOSE/ERROR для освобождаемого потока либо сохранить его в конечном буфере завершений.
 void tcp_proxy_client_retire(struct tcp_proxy_client* p, uint32_t sid, uint8_t cmd);
 
@@ -128,9 +130,11 @@ struct tcp_proxy_client* tcp_proxy_client_create(struct UTUN_INSTANCE* inst, str
     const uint8_t via_ed[32],
     int socks_enabled, const char* socks_addr,
     int http_proxy_enabled, const char* http_proxy_addr);
+
 // Остановить listeners, освободить потоки/TUN/lwIP и снять router binding; NULL допустим.
 // Не затрагивает общие UDP/ICMP и не обнуляет inst->tcp_proxy_client.
 void tcp_proxy_client_destroy(struct tcp_proxy_client* p);
+
 // Router callback: conn->instance задаёт владельца, entry содержит метаданные router и передаёт владение.
 // Освобождает entry/dgram при любом исходе; CLOSE_ALL = пустой payload router, а не TCP-подкоманда.
 void tcp_proxy_client_router_recv_cb(struct ETCP_CONN* conn, struct ll_entry* entry);

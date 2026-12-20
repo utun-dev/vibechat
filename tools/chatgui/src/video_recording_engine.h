@@ -10,7 +10,8 @@ class VideoRecordingEngine : public QObject {
     Q_OBJECT
 public:
     enum State { Idle, Starting, Recording, Pausing, Paused, Stopping, Ready, Failed };
-    explicit VideoRecordingEngine(QObject* parent = nullptr);
+    using MicSettingsReader = bool (*)(stream_mic_compressor_settings&); // Снимок перед сегментом; вызывается worker, false при отказе.
+    explicit VideoRecordingEngine(MicSettingsReader readMic, QObject* parent = nullptr);
     ~VideoRecordingEngine() override;
     static bool supported(); // Захват Qt6, encoder и Matroska muxer доступны в сборке.
     bool start(const QString& path, const StreamPublishConfig& config); // Новый путь; асинхронный результат через stateChanged/finished.
@@ -37,11 +38,13 @@ signals:
 private:
     struct Impl;
     std::unique_ptr<Impl> m; // Очереди, синхронизация, worker, state и выбранный config.
+    const MicSettingsReader m_readMic;
     VideoCapture m_video; // GUI IPC, аппаратный backend изолирован процессом.
     AudioCapture m_audio; // Callback копирует PCM в ограниченную очередь.
     AudioCaptureLease m_lease{AudioCaptureLease::Mode::Exclusive}; // Исключает одновременный publisher/голосовой recorder.
     void setState(State state);
     void activate(); // После открытия encoder запускает источники в GUI.
+    void activateVideo(); // Микрофон открыт либо отключён пользователем.
     void closeCapture(); // Запретить admission, закрыть микрофон, остановить IPC.
     void fail(const QString& error); // Лог, уведомление, завершение пригодной части.
     void run(); // Единственный владелец encoder/Opus/mux; дренирует до pause/stop.

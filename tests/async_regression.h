@@ -34,8 +34,10 @@ struct regression_case {
  * Возврат 0 — все выбранные прошли/skip, 1 — ошибка/timeout/signal, нет совпадений или неверные аргументы.
  * Вывод ребёнка наследует stdout/stderr; ресурсный контроль выполняется только для run=0. */
 int regression_run(int argc, char** argv, const struct regression_case* cases, size_t count);
+
 // CLOCK_MONOTONIC в мс, независимо от regression_clock_shift; ошибка часов завершает процесс через abort.
 uint64_t regression_time_ms(void);
+
 // WARN для всех категорий; наличие UTUN_TEST_DEBUG добавляет DEBUG для sys/socket/timers. Вызывает и сам runner в ребёнке.
 void regression_log_init(void);
 
@@ -44,16 +46,22 @@ enum regression_alloc { FAULT_MALLOC = 1, FAULT_CALLOC = 2, FAULT_REALLOC = 4, F
  * nth=0 — все совпавшие выделения до reset, nth>0 — только N-е совпавшее. scope заимствуется на время подмены.
  * arm сбрасывает признак hit; отказ выдаёт NULL и [INJECT] с местом. Обычный malloc не перехватывается. */
 void regression_fault_arm(int mask, const char* scope, int nth);
+
 // Был хотя бы один отказ после последнего arm (0/1), не число отказов.
 int regression_fault_hit(void);
+
 // Только отключить allocation faults; hit, часы и прочие подмены не сбрасываются.
 void regression_fault_reset(void);
+
 // Заменить поправку gettimeofday в мс (0 отключает), не менять CLOCK_REALTIME/MONOTONIC или часы ОС.
 void regression_clock_shift(int64_t milliseconds);
+
 // Скопировать 0..64 события и один раз вернуть их следующим epoll_wait; нужен maxevents>=count. Новый вызов заменяет пакет.
 void regression_epoll_events(const struct epoll_event* events, int count);
+
 // Один отказ следующего epoll_ctl с данным EPOLL_CTL_* (ENOMEM); operation=0 снимает эту подмену.
 void regression_epoll_ctl_fail(int operation);
+
 // Один отказ следующего eventfd/epoll_create1 с errno=EMFILE.
 void regression_eventfd_fail(void);
 void regression_epoll_create_fail(void);

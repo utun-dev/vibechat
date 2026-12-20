@@ -94,6 +94,12 @@ int main(int argc, char** argv) {
     assert(sqlite3_prepare_v2(db, "SELECT count(*) FROM sqlite_master", -1, &st, NULL) == SQLITE_OK);
     assert(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 0); sqlite3_finalize(st);
     assert(!db_schema_init(db) && !db_schema_init(db));
+    assert(db_schema_exists(db, "video_bookmarks") == 1);
+    sql(db, "DROP TABLE video_bookmarks");
+    assert(!db_schema_check(db) && !db_schema_exists(db, "video_bookmarks"));
+    assert(!db_schema_table(db, "video_bookmarks", NULL));
+    sql(db, "INSERT INTO video_bookmarks VALUES(zeroblob(32),1234)");
+    assert(!db_schema_check(db));
     assert(!db_schema_table(db, "peers_" CHANNEL_A "", NULL));
     sql(db, "DROP INDEX dm_messages_time;CREATE INDEX \"dm_messages_time\" ON \"dm_messages\" ( CONV_ID , ts , AUTHOR , seq )");
     writes = 0; assert(sqlite3_set_authorizer(db, read_only, NULL) == SQLITE_OK);
@@ -114,13 +120,14 @@ int main(int argc, char** argv) {
         "DROP TABLE dm_sequence;CREATE TABLE dm_sequence(node_idINTEGER PRIMARY KEY,valueINTEGER NOT NULL)",
         "CREATE VIEW unknown_view AS SELECT 1",
         "CREATE TRIGGER unknown_trigger BEFORE DELETE ON channels BEGIN SELECT 1;END",
+        "ALTER TABLE video_bookmarks ADD COLUMN title TEXT",
         "DROP VIEW chat_history",
         "DROP TABLE chat_totals",
         "DROP TABLE dm_sequence;CREATE TABLE dm_sequence(\"node_id\"\"INTEGER\" PRIMARY KEY,value INTEGER NOT NULL)"
     };
     const char* names[] = {"idx_peers_" CHANNEL_A "_member_join", "peers_" CHANNEL_A "", "dm_media_jobs", "dm_outbox", "idx_na_unique", "attachment_channel_delete",
         "clock_offsets", "group_admission_pending", "peers_" CHANNEL_A "", "dm_sequence", "unknown_view", "unknown_trigger",
-        "chat_history", "chat_totals", "dm_sequence"};
+        "video_bookmarks", "chat_history", "chat_totals", "dm_sequence"};
     for (unsigned i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
         assert(sqlite3_open(":memory:", &db) == SQLITE_OK && !db_schema_init(db));
         assert(!db_schema_table(db, "peers_" CHANNEL_A "", NULL));

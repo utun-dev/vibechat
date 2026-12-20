@@ -23,6 +23,7 @@
 #include "../transport_layer/etcp_connections.h"
 #include "../transport_layer/stcp_link.h"
 #include "../transport_layer/etcp_link_io.h"
+#include "../transport_layer/etcp_tx.h"
 #include "../transport_layer/pkt_normalizer.h"
 #include "../routing_layer/topo_node.h"
 #include "../routing_layer/topo_node_sqlite.h"
@@ -320,7 +321,7 @@ static void collect_conn_metrics(struct UTUN_INSTANCE* inst, uint64_t peer_node_
         "Status: %s  Links: %d/%d  Initialized: %s  MTU: %d\n"
         "Reinit: %u  Reset: %u  Tx_state: %d\n"
         "\n--- ETCP ---\n"
-        "RTT last/avg10: %.1f/%.1f ms   Jitter: %.1f ms\n"
+        "KA RTT best live/max (all): %.1f/%.1f ms   Jitter: %.1f ms\n"
         "Bytes sent: %u   Retrans: %u   ACKs: %u\n"
         "Unacked bytes: %u   Max inflight: %u\n"
         "RX dup: %u   TX dup: %u\n"
@@ -331,7 +332,7 @@ static void collect_conn_metrics(struct UTUN_INSTANCE* inst, uint64_t peer_node_
         conn->links_up ? "UP" : "DOWN", links_up_count, link_count,
         conn->initialized ? "yes" : "no", conn->mtu,
         conn->reinit_count, conn->reset_count, conn->tx_state,
-        conn->rtt_last / 10.0f, conn->rtt_avg_10 / 10.0f, conn->jitter / 10.0f,
+        conn->rtt_last / 10.0f, conn->max_link_rtt_tb / 10.0f, conn->jitter / 10.0f,
         conn->bytes_sent_total, conn->retransmissions_count, conn->ack_packets_count,
         conn->unacked_bytes, conn->max_inflight,
         conn->rx_dup_count, conn->tx_dup_count,
@@ -376,6 +377,8 @@ static void collect_conn_metrics(struct UTUN_INSTANCE* inst, uint64_t peer_node_
 
     /* Links */
     int link_idx = 0;
+    uint64_t now_us = get_time_us(), now_tb = now_us / 100;
+    char bbr_text[ETCP_BBR_METRICS_TEXT_SIZE];
     struct ETCP_LINK* link = conn->links;
     while (link) {
         const char* is_tcp_str = link->is_tcp ? "TCP" : "UDP";
@@ -385,17 +388,23 @@ static void collect_conn_metrics(struct UTUN_INSTANCE* inst, uint64_t peer_node_
         if (strbuf_addf(&text,
             "\n--- LINK#%d: %s %s NAT=%s ---\n"
             "addr: %s -> %s\n"
-            "RTT: %.1f ms   TT: %.1f ms\n"
+            "RTT: %.1f ms   KA relTT: %.1f ms\n"
             "Keepalive: sent=%u recv=%u  period=%ums\n"
             "Inflight: %u / %u B (%u pkts)\n"
             "Encrypt: sent=%zu err=%zu  Decrypt: rcvd=%zu err=%zu\n",
             link_idx, link->link_status ? "UP" : "DOWN", is_tcp_str, link_address_profile_text(link).text,
             local.str, remote.str,
-            link->rtt_last / 10.0f, link->tt_last / 10.0f,
+            link->rtt_last / 10.0f, link->rel_tt_last / 10.0f,
             link->keepalive_sent_count, link->keepalive_recv_count, link->keepalive_interval,
             link->inflight_bytes, link->inflight_lim_bytes, link->inflight_packets,
             link->total_encrypted, link->encrypt_errors, link->total_decrypted, link->decrypt_errors) < 0) goto failed;
 
+        if (etcp_bbr_format_metrics(link, now_tb, "\n  ", bbr_text) < 0 || strbuf_addf(&text, "BBR %s\n", bbr_text) < 0) goto failed;
+        if (etcp_udp_append_monitor(&text, link, now_us) < 0) goto failed;
+        if (link->bbr) {
+            int event_length = etcp_bbr_format_last_event(link, bbr_text);
+            if (event_length < 0 || strbuf_addf(&text, "  Last BBR event: %s\n", event_length ? bbr_text : "none") < 0) goto failed;
+        }
         link = link->next; link_idx++;
     }
 
@@ -440,8 +449,10 @@ void chat_core_collect_network_stats_trampoline(void* arg) {
     if (!request) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "network stats: missing request"); return; }
     struct UTUN_INSTANCE* inst = request->inst;
     struct chat_network_stats_header header = {0};
-    header.request_id = request->request_id; header.at_ms = get_time_us() / 1000;
-    size_t size = sizeof(header);
+    uint64_t now = get_time_us();
+    header.request_id = request->request_id; header.at_ms = now / 1000;
+    struct etcp_packet_sizes packet_sizes;
+    size_t size = sizeof(header) + sizeof(packet_sizes);
     uint8_t* buffer = NULL;
     if (!inst || !request->request_id || !inst->connections) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "network stats: missing core/connections/request ID"); goto failed;
@@ -457,7 +468,9 @@ void chat_core_collect_network_stats_trampoline(void* arg) {
     }
     buffer = u_calloc(1, size);
     if (!buffer) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "network stats: allocation failed bytes=%zu", size); goto failed; }
-    uint8_t* p = buffer + sizeof(header);
+    etcp_packet_sizes_snapshot(&inst->packet_size_history, now, &packet_sizes);
+    memcpy(buffer + sizeof(header), &packet_sizes, sizeof(packet_sizes));
+    uint8_t* p = buffer + sizeof(header) + sizeof(packet_sizes);
     for (struct ll_entry* e = inst->connections->head; e; e = e->next) {
         struct conn_queue_entry* entry = (struct conn_queue_entry*)e->data;
         struct ETCP_CONN* conn = entry ? entry->conn : NULL;
@@ -471,12 +484,20 @@ void chat_core_collect_network_stats_trampoline(void* arg) {
         uint8_t* conn_record = p; p += sizeof(value);
         for (struct ETCP_LINK* link = conn->links; link; link = link->next) {
             if (link->closing) continue;
+            etcp_rx_loss_stats_flush(link, now);
             struct chat_network_stats_link item = {0};
             item.id = link->diagnostic_id; item.tx_bytes = link->diagnostic_wire_tx_bytes;
             item.rx_bytes = link->diagnostic_wire_rx_bytes; item.inflight = link->inflight_bytes;
+            item.rx_repaired = link->diagnostic_rx_repaired; item.rx_unrepaired = link->diagnostic_rx_unrepaired;
             if (etcp_link_get_snapshot(link, &item.description)) goto failed;
+            if (link->bbr) {
+                item.cwnd = link->inflight_lim_bytes; item.inflight_hi = link->bbr->inflight_hi;
+                item.bbr_phase = bbr_diagnostic_phase(link->bbr); item.bbr_event_seq = link->bbr->diag_seq;
+                memcpy(item.bbr_events, link->bbr->diag_history, sizeof(item.bbr_events));
+            }
             memcpy(p, &item, sizeof(item)); p += sizeof(item); value.link_count++;
         }
+        value.rx_repaired = conn->diagnostic_rx_repaired; value.rx_unrepaired = conn->diagnostic_rx_unrepaired;
         memcpy(conn_record, &value, sizeof(value));
     }
     memcpy(buffer, &header, sizeof(header));
@@ -503,9 +524,48 @@ void chat_core_collect_conn_metrics_trampoline(void* arg) {
 #if CHAT_MEMBER_DETAIL_MAX_HOPS != MAX_HOPS
 #error "member detail hop limit must match routing"
 #endif
-#if CHAT_MEMBER_DETAIL_LINK_SIZE != 42 + 20 + ETCP_LINK_PROTOCOL_SIZE
+#if CHAT_MEMBER_DETAIL_QUALITY_OFF != 42 + 20 + ETCP_LINK_PROTOCOL_SIZE || \
+    CHAT_MEMBER_DETAIL_IP_HINT_OFF != CHAT_MEMBER_DETAIL_QUALITY_OFF + 14 || CHAT_MEMBER_DETAIL_LINK_SIZE != CHAT_MEMBER_DETAIL_IP_HINT_OFF + 1
 #error "member detail link size must match the serialized snapshot"
 #endif
+
+static uint16_t detail_u16(const uint8_t* p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static void detail_put16(uint8_t* p, uint16_t value) {
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+}
+
+/* Не подменяем отсутствующее измерение потерь нулём. Берём до восьми последних окон текущего поколения. */
+static void detail_quality(uint8_t* p, const struct ETCP_LINK* link, uint64_t now) {
+    const uint64_t max_age = 30000000;
+    uint16_t rtt = 0, jitter = UINT16_MAX, loss = UINT16_MAX;
+    unsigned windows = 0, lost = 0;
+    if (link->link_state == 3 && link->link_status && link->initialized) {
+        if (link->timestamp_rtt_us && now - link->timestamp_rtt_us <= max_age) {
+            rtt = link->rtt_last;
+            if (link->timestamp_jitter_valid) jitter = (uint16_t)(link->jitter >> 16);
+        }
+        for (; windows < link->loss_history_count && windows < 8; windows++) {
+            unsigned index = (link->loss_history_next + ETCP_LOSS_HISTORY_SIZE - 1 - windows) % ETCP_LOSS_HISTORY_SIZE;
+            const struct ETCP_LOSS_SAMPLE* sample = &link->loss_history[index];
+            if (!sample->reported_us || now - sample->reported_us > max_age) break;
+            lost += sample->lost;
+        }
+        if (windows) {
+            unsigned packets = windows * ETCP_LOSS_WINDOW_PACKETS;
+            loss = (uint16_t)((lost * 10000 + packets / 2) / packets);
+        }
+    }
+    mf_put64(p, link->diagnostic_id);
+    detail_put16(p + 8, rtt);
+    detail_put16(p + 10, jitter);
+    detail_put16(p + 12, loss);
+    DEBUG_TRACE(DEBUG_CATEGORY_CHAT_SYNC, "member link=%llu RTT=%u jitter=%u (0.1ms) loss=%u (0.01%%) windows=%u",
+        (unsigned long long)link->diagnostic_id, rtt, jitter, loss, windows);
+}
 
 /* Проверяем размеры, адресата и все строки до изменения состояния GUI. */
 int chat_core_parse_member_detail(const uint8_t* data, size_t len, struct chat_member_detail_view* out) {
@@ -516,14 +576,20 @@ int chat_core_parse_member_detail(const uint8_t* data, size_t len, struct chat_m
     v.request_id = mf_get64(data); memcpy(v.group, data + 8, 32); memcpy(v.ed, data + 40, 32);
     v.result = data[CHAT_MEMBER_DETAIL_RESULT_OFF]; v.transport_flags = data[CHAT_MEMBER_DETAIL_RESULT_OFF + 1];
     v.own_tcp_active = (uint16_t)data[CHAT_MEMBER_DETAIL_RESULT_OFF + 2] | ((uint16_t)data[CHAT_MEMBER_DETAIL_RESULT_OFF + 3] << 8);
-    v.hop_count = data[CHAT_MEMBER_DETAIL_HOP_COUNT_OFF]; v.link_count = data[CHAT_MEMBER_DETAIL_LINK_COUNT_OFF]; v.sock_count = data[CHAT_MEMBER_DETAIL_SOCK_COUNT_OFF];
+    v.hop_count = data[CHAT_MEMBER_DETAIL_HOP_COUNT_OFF]; v.link_count = data[CHAT_MEMBER_DETAIL_LINK_COUNT_OFF]; v.sock_count = detail_u16(data + CHAT_MEMBER_DETAIL_SOCK_COUNT_OFF);
+    v.order = (const char*)data + CHAT_MEMBER_DETAIL_ORDER_OFF;
+    if (!memchr(v.order, 0, CHAT_MEMBER_DETAIL_ORDER_SIZE) || (v.order[0] && (v.result || connection_order_parse(v.order, NULL)))) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member detail: invalid connection order"); return -1;
+    }
+    v.chain_rtt = detail_u16(data + CHAT_MEMBER_DETAIL_RTT_OFF);
+    v.connection_id = mf_get64(data + CHAT_MEMBER_DETAIL_CONN_OFF);
     size_t expected = CHAT_MEMBER_DETAIL_HEADER_SIZE + (size_t)v.hop_count * 32 +
         (size_t)v.link_count * CHAT_MEMBER_DETAIL_LINK_SIZE + (size_t)v.sock_count * CHAT_MEMBER_DETAIL_SOCK_SIZE;
     if (((!v.request_id || mf_zero(v.group, 32) || mf_zero(v.ed, 32)) && v.result != CHAT_MEMBER_DETAIL_INVALID) ||
         v.result > CHAT_MEMBER_DETAIL_ERROR || v.transport_flags > 7 ||
-        v.hop_count > CHAT_MEMBER_DETAIL_MAX_HOPS || v.link_count > CHAT_MEMBER_DETAIL_MAX_LINKS ||
+        v.hop_count > CHAT_MEMBER_DETAIL_MAX_HOPS ||
         v.sock_count > CHAT_MEMBER_DETAIL_MAX_SOCKS || expected != len ||
-        (v.result && (v.transport_flags || v.own_tcp_active || v.hop_count || v.link_count || v.sock_count))) {
+        (v.result && (v.chain_rtt || v.connection_id || v.transport_flags || v.own_tcp_active || v.hop_count || v.link_count || v.sock_count))) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member detail: invalid packet request=%llu group=%s peer=%s bytes=%zu expected=%zu",
             (unsigned long long)v.request_id, sc_public_key_hex(v.group, (char[65]){0}), sc_public_key_hex(v.ed, (char[65]){0}), len, expected);
         return -1;
@@ -535,15 +601,24 @@ int chat_core_parse_member_detail(const uint8_t* data, size_t len, struct chat_m
     }
     for (int i = 0; i < v.link_count; i++) {
         const uint8_t* link = v.links + i * CHAT_MEMBER_DETAIL_LINK_SIZE;
-        if (!memchr(link + 42, 0, 20) || !link[62] || !memchr(link + 62, 0, 32) ||
+        uint16_t loss = detail_u16(link + CHAT_MEMBER_DETAIL_QUALITY_OFF + 12);
+        uint8_t hint = link[CHAT_MEMBER_DETAIL_IP_HINT_OFF];
+        if ((hint && (!link[3] || (hint != CHAT_NAT_LOCAL && hint != CHAT_NAT_UNKNOWN && hint != CHAT_NAT_DIRECT_UNTESTED))) ||
+            (loss > 10000 && loss != UINT16_MAX) || !memchr(link + 42, 0, 20) || !link[62] || !memchr(link + 62, 0, 32) ||
             link[0] > PACKET_LINK_INCOMING || link[3] > 1 ||
             (link[4] && link[4] != 4 && link[4] != 6) || (link[23] && link[23] != 4 && link[23] != 6) ||
             (!link[3] && (link[4] || link[21] || link[22] || link[23] || link[40] || link[41]))) {
             DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member detail: invalid link index=%d", i); return -1;
         }
     }
-    for (int i = 0; i < v.sock_count; i++) if (!memchr(v.socks + i * CHAT_MEMBER_DETAIL_SOCK_SIZE + 10, 0, 38)) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member detail: unterminated interface index=%d", i); return -1;
+    for (int i = 0; i < v.sock_count; i++) {
+        const uint8_t* s = v.socks + i * CHAT_MEMBER_DETAIL_SOCK_SIZE;
+        int family = s[CHAT_MEMBER_DETAIL_SOCK_FAMILY_OFF], protocol = s[CHAT_MEMBER_DETAIL_SOCK_PROTO_OFF];
+        if (!memchr(s + 10, 0, 38) || (family != 4 && family != 6) ||
+            (protocol != TOPO_PROTO_UDP && protocol != TOPO_PROTO_TCP && protocol != (TOPO_PROTO_TCP | TOPO_PROTO_REALITY))) {
+            DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member detail: invalid socket index=%d family=%d protocol=%d", i, family, protocol);
+            return -1;
+        }
     }
     *out = v;
     return 0;
@@ -578,27 +653,85 @@ static int member_detail_state(const struct chat_member_detail_req* req, struct 
     return CHAT_MEMBER_DETAIL_OK;
 }
 
+/* Только адреса текущего линка. Нулевые, групповые и неизвестные адреса не доказывают локальность. */
+static int detail_local_ip(int family, const uint8_t* ip) {
+    if (family == 4) {
+        uint32_t v4;
+        memcpy(&v4, ip, sizeof(v4));
+        return ip[0] && ip[0] < 224 && !ip_is_public(v4);
+    }
+    return family == 6 && ((ip[0] & 0xfe) == 0xfc || (ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80) ||
+        (mf_zero(ip, 15) && ip[15] == 1));
+}
+
+/* Сверяем адрес сокета с интерфейсом именно соседа, а не с внешним адресом NAT или конечной целью BGP. */
+static int detail_peer_interface(const struct ETCP_CONN* conn, const struct etcp_link_snapshot* snapshot, int tcp) {
+    const struct TOPO_NODE* peer = topo_node_registry_lookup(conn->instance->topo_groups, conn->peer_node_id, conn->crypto_ctx.peer_public_key);
+    int protocol = tcp ? TOPO_PROTO_TCP : TOPO_PROTO_UDP;
+    if (peer && snapshot->remote.family == 4) {
+        for (const struct TOPO_ADDR4* a = peer->v4_addrs; a; a = a->next)
+            if (a->type == TOPO_ADDR_INTERFACE && (a->protocol & protocol) && !memcmp(a->addr, snapshot->remote.bytes, 4)) return 1;
+    } else if (peer && snapshot->remote.family == 6) {
+        for (const struct TOPO_ADDR6* a = peer->v6_addrs; a; a = a->next)
+            if (a->type == TOPO_ADDR_INTERFACE && (a->protocol & protocol) && !memcmp(a->addr, snapshot->remote.bytes, 16)) return 1;
+    }
+    DEBUG_TRACE(DEBUG_CATEGORY_CHAT_SYNC, "member LAN rejected neighbor=%016llx reason=%s",
+        (unsigned long long)conn->peer_node_id, peer ? "socket IP not advertised on interface" : "no node info");
+    return 0;
+}
+
+/* Сравниваем только IP сокета и IP, сообщённый соседом. Порты и доступность входа — отдельные признаки. */
+static uint8_t detail_ip_hint(const struct ETCP_CONN* conn, const struct ETCP_LINK* link, const struct etcp_link_snapshot* snapshot) {
+    int family = snapshot->local.family;
+    if (!snapshot->has_ip || !family || family != snapshot->remote.family) return 0;
+    const uint8_t* local = snapshot->local.bytes;
+    const struct sockaddr_storage* seen = &link->local_as_seen_by_peer;
+    const uint8_t* observed = NULL;
+    if (family == 4 && seen->ss_family == AF_INET) observed = (const uint8_t*)&((const struct sockaddr_in*)seen)->sin_addr;
+    if (family == 6 && seen->ss_family == AF_INET6) observed = ((const struct sockaddr_in6*)seen)->sin6_addr.s6_addr;
+    size_t size = family == 4 ? 4 : 16;
+    if (detail_local_ip(family, local) && detail_local_ip(family, snapshot->remote.bytes)) {
+        if (observed && !mf_zero(observed, size) && memcmp(local, observed, size)) {
+            DEBUG_TRACE(DEBUG_CATEGORY_CHAT_SYNC, "member LAN rejected link=%llu local IP differs from observation",
+                (unsigned long long)link->diagnostic_id);
+            return 0;
+        }
+        /* INIT описывает именно этот линк, даже если интерфейсы скрыты в NODEINFO. */
+        if (link->init_peer_ip_match) {
+            DEBUG_TRACE(DEBUG_CATEGORY_CHAT_SYNC, "member LAN link=%llu source=UDP_INIT peer_ip=%s",
+                (unsigned long long)link->diagnostic_id, link->init_peer_ip_match > 0 ? "match" : "different");
+            return link->init_peer_ip_match > 0 ? CHAT_NAT_LOCAL : 0;
+        }
+        return detail_peer_interface(conn, snapshot, link->is_tcp) ? CHAT_NAT_LOCAL : 0;
+    }
+    if (!observed || mf_zero(local, size) || mf_zero(observed, size) || detail_local_ip(family, observed)) return 0;
+    return memcmp(local, observed, size) ? CHAT_NAT_UNKNOWN : CHAT_NAT_DIRECT_UNTESTED;
+}
+
 static void collect_member_detail(const struct chat_member_detail_req* req, int result) {
     struct UTUN_INSTANCE* inst = req->inst;
-    uint8_t buf[CHAT_MEMBER_DETAIL_MAX_SIZE] = {0};
-    mf_put64(buf, req->request_id); memcpy(buf + 8, req->group, 32); memcpy(buf + 40, req->ed, 32);
+    uint8_t header[CHAT_MEMBER_DETAIL_HEADER_SIZE] = {0};
+    mf_put64(header, req->request_id); memcpy(header + 8, req->group, 32); memcpy(header + 40, req->ed, 32);
     struct TOPO_GROUP* group = NULL; int state = member_detail_state(req, &group);
-    buf[CHAT_MEMBER_DETAIL_RESULT_OFF] = (uint8_t)(state ? state : result);
-    if (buf[CHAT_MEMBER_DETAIL_RESULT_OFF]) {
+    header[CHAT_MEMBER_DETAIL_RESULT_OFF] = (uint8_t)(state ? state : result);
+    if (header[CHAT_MEMBER_DETAIL_RESULT_OFF]) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "member detail: rejected request=%llu group=%s peer=%s result=%u",
-            (unsigned long long)req->request_id, sc_public_key_hex(req->group, (char[65]){0}), sc_public_key_hex(req->ed, (char[65]){0}), buf[CHAT_MEMBER_DETAIL_RESULT_OFF]);
-        chat_event_post(inst, CHAT_EVT_MEMBER_DETAIL, buf, CHAT_MEMBER_DETAIL_HEADER_SIZE); return;
+            (unsigned long long)req->request_id, sc_public_key_hex(req->group, (char[65]){0}), sc_public_key_hex(req->ed, (char[65]){0}), header[CHAT_MEMBER_DETAIL_RESULT_OFF]);
+        chat_event_post(inst, CHAT_EVT_MEMBER_DETAIL, header, CHAT_MEMBER_DETAIL_HEADER_SIZE); return;
     }
 
     uint8_t flags = 0;
-    struct ETCP_CONN* conn = instance_find_conn_by_ed(inst, req->ed);
+    struct TOPO_GROUP_NODE* node = topo_node_find_by_ed(group, req->ed);
+    const struct TOPO_NODEPATH* path = topo_node_best_path(node);
+    struct ETCP_CONN* conn = path ? path->conn : instance_find_conn_by_ed(inst, req->ed);
     if (conn) {
         flags |= 1;
         if (conn->links_up) flags |= 2;
         if (conn->initialized) flags |= 4;
     }
     uint32_t own_tcp_active = 0;
-    if (!memcmp(req->ed, inst->my_ed25519_pubkey, 32)) {
+    const int self = !memcmp(req->ed, inst->my_ed25519_pubkey, 32);
+    if (self) {
         if (inst->connections) {
             for (struct ll_entry* e = inst->connections->head; e; e = e->next) {
                 struct conn_queue_entry* ce = (struct conn_queue_entry*)e->data;
@@ -616,26 +749,60 @@ static void collect_member_detail(const struct chat_member_detail_req* req, int 
         own_tcp_active = UINT16_MAX;
     }
     for (struct ETCP_LINK* lk = conn ? conn->links : NULL; lk && link_count < CHAT_MEMBER_DETAIL_MAX_LINKS; lk = lk->next)
-        link_count++;
+        if (!lk->closing) link_count++;
 
-    uint8_t sock_count = 0;
-    for (struct ETCP_SOCKET* s = inst->etcp_sockets; s && sock_count < CHAT_MEMBER_DETAIL_MAX_SOCKS; s = s->next)
-        sock_count++;
+    struct ETCP_SOCKET* sockets[CHAT_MEMBER_DETAIL_MAX_SOCKS];
+    uint16_t sock_count = 0;
+    if (self) {
+        for (struct ETCP_SOCKET* s = inst->etcp_sockets; s; s = s->next) {
+            if (s->probe_only) continue;
+            const int family = s->interface_addr.ss_family ? s->interface_addr.ss_family : s->local_addr.ss_family;
+            if (family != AF_INET && family != AF_INET6) {
+                DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "member detail: skip socket %u missing IP family=%d", s->sock_id, family);
+                continue;
+            }
+            if (sock_count == CHAT_MEMBER_DETAIL_MAX_SOCKS) {
+                DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member detail: more than %u sockets", CHAT_MEMBER_DETAIL_MAX_SOCKS);
+                break;
+            }
+            sockets[sock_count++] = s;
+        }
+    }
 
-    struct TOPO_GROUP_NODE* node = topo_node_find_by_ed(group, req->ed);
-    uint8_t hop_count = 0;
-    const struct topo_hop* hops = topo_node_best_hop_list(node, &hop_count, NULL);
+    uint8_t hop_count = path ? path->hop_count : 0;
+    const struct topo_hop* hops = path ? path->hops : NULL;
+    const size_t size = sizeof(header) + (size_t)hop_count * 32 + (size_t)link_count * CHAT_MEMBER_DETAIL_LINK_SIZE
+        + (size_t)sock_count * CHAT_MEMBER_DETAIL_SOCK_SIZE;
+    uint8_t* buf = u_malloc(size);
+    if (!buf) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member detail: allocation failed bytes=%zu", size);
+        header[CHAT_MEMBER_DETAIL_RESULT_OFF] = CHAT_MEMBER_DETAIL_ERROR;
+        chat_event_post(inst, CHAT_EVT_MEMBER_DETAIL, header, sizeof(header)); return;
+    }
+    memcpy(buf, header, sizeof(header));
+    if (self) {
+        const char* order = inst->config->global.connection_order;
+        if (!order[0]) order = CONNECTION_ORDER_DEFAULT;
+        if (strlen(order) < CHAT_MEMBER_DETAIL_ORDER_SIZE)
+            memcpy(buf + CHAT_MEMBER_DETAIL_ORDER_OFF, order, strlen(order) + 1);
+        else DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member detail: connection order too long");
+    }
+    detail_put16(buf + CHAT_MEMBER_DETAIL_RTT_OFF, path ? topo_get_chain_rtt_avg(node) : UINT16_MAX);
+    mf_put64(buf + CHAT_MEMBER_DETAIL_CONN_OFF, conn ? conn->diagnostic_id : 0);
     buf[CHAT_MEMBER_DETAIL_RESULT_OFF + 1] = flags; buf[CHAT_MEMBER_DETAIL_RESULT_OFF + 2] = (uint8_t)own_tcp_active; buf[CHAT_MEMBER_DETAIL_RESULT_OFF + 3] = (uint8_t)(own_tcp_active >> 8);
-    buf[CHAT_MEMBER_DETAIL_HOP_COUNT_OFF] = hop_count; buf[CHAT_MEMBER_DETAIL_LINK_COUNT_OFF] = link_count; buf[CHAT_MEMBER_DETAIL_SOCK_COUNT_OFF] = sock_count;
+    buf[CHAT_MEMBER_DETAIL_HOP_COUNT_OFF] = hop_count; buf[CHAT_MEMBER_DETAIL_LINK_COUNT_OFF] = link_count; detail_put16(buf + CHAT_MEMBER_DETAIL_SOCK_COUNT_OFF, sock_count);
     uint8_t* p = buf + CHAT_MEMBER_DETAIL_HEADER_SIZE;
     for (int i = 0; i < hop_count; i++, p += 32) memcpy(p, hops[i].ed, 32);
 
-    for (struct ETCP_LINK* lk = conn ? conn->links : NULL; lk && link_count; lk = lk->next, link_count--) {
+    const uint64_t now = get_time_us();
+    for (struct ETCP_LINK* lk = conn ? conn->links : NULL; lk && link_count; lk = lk->next) {
+        if (lk->closing) continue;
+        link_count--;
         struct etcp_link_snapshot snapshot;
         if (etcp_link_get_snapshot(lk, &snapshot)) {
-            buf[CHAT_MEMBER_DETAIL_RESULT_OFF] = CHAT_MEMBER_DETAIL_ERROR;
-            memset(buf + 49, 0, CHAT_MEMBER_DETAIL_HEADER_SIZE - 49);
-            chat_event_post(inst, CHAT_EVT_MEMBER_DETAIL, buf, CHAT_MEMBER_DETAIL_HEADER_SIZE); return;
+            u_free(buf);
+            header[CHAT_MEMBER_DETAIL_RESULT_OFF] = CHAT_MEMBER_DETAIL_ERROR;
+            chat_event_post(inst, CHAT_EVT_MEMBER_DETAIL, header, sizeof(header)); return;
         }
         *p++ = snapshot.direction; *p++ = snapshot.state; *p++ = snapshot.status; *p++ = snapshot.has_ip;
         *p++ = snapshot.local.family; memcpy(p, snapshot.local.bytes, 16); p += 16;
@@ -644,9 +811,17 @@ static void collect_member_detail(const struct chat_member_detail_req* req, int 
         *p++ = (uint8_t)snapshot.remote.port; *p++ = (uint8_t)(snapshot.remote.port >> 8);
         memcpy(p, snapshot.socket_name, 20); p[19] = 0; p += 20;
         memcpy(p, snapshot.protocol, sizeof(snapshot.protocol)); p += sizeof(snapshot.protocol);
+        detail_quality(p, lk, now);
+        uint8_t hint = detail_ip_hint(conn, lk, &snapshot);
+        p[CHAT_MEMBER_DETAIL_IP_HINT_OFF - CHAT_MEMBER_DETAIL_QUALITY_OFF] = hint;
+        DEBUG_TRACE(DEBUG_CATEGORY_CHAT_SYNC, "member detail link=%llu family=%u IP evidence=%s",
+            (unsigned long long)lk->diagnostic_id, snapshot.local.family, hint == CHAT_NAT_LOCAL ? "local pair" :
+            hint == CHAT_NAT_UNKNOWN ? "translated" : hint == CHAT_NAT_DIRECT_UNTESTED ? "same IP" : "unavailable");
+        p += CHAT_MEMBER_DETAIL_LINK_SIZE - CHAT_MEMBER_DETAIL_QUALITY_OFF;
     }
 
-    for (struct ETCP_SOCKET* s = inst->etcp_sockets; s && sock_count; s = s->next, sock_count--) {
+    for (int n = 0; n < sock_count; n++) {
+        struct ETCP_SOCKET* s = sockets[n];
         uint32_t sid = s->sock_id;
         uint16_t sp = 0;
         const struct sockaddr_storage* sa = s->interface_addr.ss_family ? &s->interface_addr : &s->local_addr;
@@ -672,12 +847,22 @@ static void collect_member_detail(const struct chat_member_detail_req* req, int 
         *p++ = (uint8_t)lu; *p++ = (uint8_t)(lu >> 8);
         *p++ = (uint8_t)ld; *p++ = (uint8_t)(ld >> 8);
         memcpy(p, ifname, 38); p += 38;
+        *p++ = sa->ss_family == AF_INET6 ? 6 : 4;
+        *p++ = s->is_tcp ? TOPO_PROTO_TCP | (s->reality_enabled ? TOPO_PROTO_REALITY : 0) : TOPO_PROTO_UDP;
+        for (int i = 0; i < 4; i++) *p++ = (uint8_t)(s->netif_index >> (8 * i));
+        memset(p, 0, 16);
+        if (sa->ss_family == AF_INET) memcpy(p, &((const struct sockaddr_in*)sa)->sin_addr, 4);
+        else memcpy(p, &((const struct sockaddr_in6*)sa)->sin6_addr, 16);
+        p += 16;
+        DEBUG_TRACE(DEBUG_CATEGORY_CHAT_SYNC, "member socket id=%u ifindex=%u name=%s endpoint=%s protocol=%s",
+            sid, s->netif_index, ifname, sockaddr_storage_to_str(sa).str, !s->is_tcp ? "UDP" : s->reality_enabled ? "REA" : "TCP");
     }
 
     DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "member detail: request=%llu group=%s peer=%s hops=%u links=%u socks=%u bytes=%zu",
         (unsigned long long)req->request_id, sc_public_key_hex(req->group, (char[65]){0}), sc_public_key_hex(req->ed, (char[65]){0}),
-        buf[CHAT_MEMBER_DETAIL_HOP_COUNT_OFF], buf[CHAT_MEMBER_DETAIL_LINK_COUNT_OFF], buf[CHAT_MEMBER_DETAIL_SOCK_COUNT_OFF], (size_t)(p - buf));
+        buf[CHAT_MEMBER_DETAIL_HOP_COUNT_OFF], buf[CHAT_MEMBER_DETAIL_LINK_COUNT_OFF], detail_u16(buf + CHAT_MEMBER_DETAIL_SOCK_COUNT_OFF), (size_t)(p - buf));
     chat_event_post(inst, CHAT_EVT_MEMBER_DETAIL, buf, (int)(p - buf));
+    u_free(buf);
 }
 
 struct member_detail_query { char channel[65]; uint8_t ed[32]; int found; };

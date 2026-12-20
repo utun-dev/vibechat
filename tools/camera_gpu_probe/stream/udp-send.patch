@@ -1,0 +1,19 @@
+--- a/src/transport_layer/packet_transport.c
++++ b/src/transport_layer/packet_transport.c
+@@ -219,6 +219,8 @@
+     }
+ }
+
++#include "../../tools/camera_gpu_probe/udp_send_probe.h"
++
+ static void flush(struct packet_flow *flow) {
+     struct packet_socket *socket = flow->socket;
+     while (flow->head && flow->head->ready) {
+@@ -236,6 +238,7 @@
+                 }
+                 job->event.error = error;
+             } else if ((size_t)sent != job->output_size) job->event.error = EIO;
++            else probe_udp_sent(job);
+         }
+         if (job->event.error && !job->side->closed) DEBUG_WARN(DEBUG_CATEGORY_SOCKET, "UDP %s failed: socket=%llu error=%d bytes=%zu",
+             job->rx ? "RX" : "TX", (unsigned long long)job->event.socket_generation, job->event.error, job->input_size);

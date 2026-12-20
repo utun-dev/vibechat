@@ -171,7 +171,8 @@ static void snapshot(sqlite3* db, uint8_t out[32]) {
 }
 
 /* Проверка границы commit относится к синхронному observer свойств; UI получает отдельный READ позже. */
-static void committed(const uint8_t ed[32], const char* changed_channel, void* arg) {
+static void committed(const uint8_t ed[32], const char* changed_channel, enum member_change change, void* arg) {
+    if (change != MEMBER_CHANGE_COMMIT) return;
     (void)ed; struct UTUN_INSTANCE* inst = arg;
     if (strcmp(channel, changed_channel)) return;
     assert(sqlite3_get_autocommit(inst->topo_sqlite_db));

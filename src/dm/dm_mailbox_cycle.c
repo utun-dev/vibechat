@@ -161,9 +161,11 @@ static int cycle_candidates(sqlite3* db, struct dm_mailbox_cycle* c) {
         if (strncmp(name, "peers_", 6)) continue;
         if (!chat_channel_valid(name + 6)) continue;
         const char* table = name;
-        char sql[512]; snprintf(sql, sizeof(sql), "SELECT p.ed25519_pubkey,p.adm_tags,COALESCE(h.released,-1) FROM \"%s\" p"
+        /* Повтор на уже известном M использует его строку. Новые строки покрыты резервом dm_mail_quota. */
+        char sql[768]; snprintf(sql, sizeof(sql), "SELECT p.ed25519_pubkey,p.adm_tags,COALESCE(h.released,-1) FROM \"%s\" p"
             " LEFT JOIN dm_media_holders h ON h.node=p.ed25519_pubkey AND h.id=?1 WHERE p.record_state=0 AND p.source=0"
             " AND p.deleted=0 AND p.admitted=1 AND COALESCE(h.released,-1) IN (-1,3)"
+            " AND (h.released=3 OR (SELECT count(*) FROM dm_media_holders WHERE id=?1)<16)"
             " AND EXISTS(SELECT 1 FROM \"%s\" me WHERE me.ed25519_pubkey=?2 AND me.record_state=0) ORDER BY p.ed25519_pubkey", table, table);
         rc = cycle_id_stmt(db, c->id, sql, &st); if (rc) goto error;
         rc = sqlite3_bind_blob(st, 2, c->self, 32, SQLITE_STATIC); if (rc) goto error;

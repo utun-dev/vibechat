@@ -1,4 +1,5 @@
 #include "grouppolicydialog.h"
+#include "chat_style.h"
 #include "../transport/gui_bridge.h"
 #include <QApplication>
 #include <QComboBox>
@@ -37,7 +38,11 @@ class GroupPolicyDialog : public QDialog {
 public:
     GroupPolicyDialog(const QString& channel, QWidget* parent) : QDialog(parent), channel(channel) {
         setWindowTitle(text("Group permissions")); resize(530, 440);
+        setStyleSheet(ChatStyle::settingsStyle());
         auto* layout = new QVBoxLayout(this);
+        layout->setSpacing(13); layout->setContentsMargins(24, 20, 24, 18);
+        auto* heading = new QLabel(windowTitle(), this); heading->setStyleSheet("font-weight: 600; font-size: 19px;");
+        layout->addWidget(heading);
         layout->addWidget(new QLabel(text("Who may invite members"), this));
         mode = new QComboBox(this);
         mode->addItem(text("Owner and administrators only"), 0); mode->addItem(text("All group members"), 1);
@@ -54,7 +59,7 @@ public:
         members = new QListWidget(this); layout->addWidget(members, 1);
         status = new QLabel(this); status->setWordWrap(true); status->setTextFormat(Qt::PlainText); layout->addWidget(status);
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Close, this);
-        apply = buttons->button(QDialogButtonBox::Apply); layout->addWidget(buttons);
+        apply = buttons->button(QDialogButtonBox::Apply); apply->setProperty("primary", true); layout->addWidget(buttons);
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
         connect(apply, &QPushButton::clicked, this, [this] { request(true); });
         connect(mode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
@@ -166,8 +171,12 @@ static quint64 renameSequence = 0;
 class GroupRenameDialog : public QDialog {
 public:
     GroupRenameDialog(const QString& channel, QWidget* parent) : QDialog(parent), channel(channel) {
-        setObjectName("groupRenameDialog"); setWindowTitle(text("Group Settings")); setMinimumWidth(360);
+        setObjectName("groupRenameDialog"); setWindowTitle(text("Group name and clipboard permissions")); setMinimumWidth(460);
+        setStyleSheet(ChatStyle::settingsStyle());
         auto* layout = new QVBoxLayout(this);
+        layout->setSpacing(13); layout->setContentsMargins(24, 20, 24, 18);
+        auto* heading = new QLabel(windowTitle(), this); heading->setStyleSheet("font-weight: 600; font-size: 19px;");
+        layout->addWidget(heading);
         currentName = new QLabel(this); currentName->setTextFormat(Qt::PlainText); currentName->setWordWrap(true); layout->addWidget(currentName);
         name = new QLineEdit(this); name->setObjectName("groupName"); name->setMaxLength(127); name->setReadOnly(true); layout->addWidget(name);
         status = new QLabel(this); status->setWordWrap(true); status->setTextFormat(Qt::PlainText); layout->addWidget(status);
@@ -175,7 +184,7 @@ public:
         clipboard->setObjectName("allowMemberClipboard"); clipboard->setEnabled(false); layout->addWidget(clipboard);
         connect(clipboard, &QCheckBox::toggled, this, [this] { updateSave(); });
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Close, this);
-        save = buttons->button(QDialogButtonBox::Save); save->setEnabled(false); layout->addWidget(buttons);
+        save = buttons->button(QDialogButtonBox::Save); save->setProperty("primary", true); save->setEnabled(false); layout->addWidget(buttons);
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
         connect(save, &QPushButton::clicked, this, [this] { request(true); });
         connect(name, &QLineEdit::textChanged, this, [this] { updateSave(); });

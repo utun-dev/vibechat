@@ -6,8 +6,12 @@ import android.content.Context
 data class StreamCaptureMode(val screen: Boolean = false, val width: Int = 1280, val height: Int = 720, val videoCodec: Int = 1)
 object StreamCameraModes {
     fun screenModes(portrait: Boolean) = listOf(StreamCaptureMode(true, if (portrait) 720 else 1280, if (portrait) 1280 else 720))
+    fun fastScreenMode(portrait: Boolean) = screenModes(portrait).firstOrNull()
 }
-data class StreamCaptureConfig(val value: Int = 1, val mode: StreamCaptureMode = StreamCaptureMode()) { fun withMode(next: StreamCaptureMode) = copy(mode = next) }
+data class StreamCaptureConfig(val value: Int = 1, val mode: StreamCaptureMode = StreamCaptureMode(), val fastVideo: Boolean = false, val singleStripe: Boolean = false) {
+    val stripeCount get() = if (singleStripe) 1 else 0
+    fun withMode(next: StreamCaptureMode) = copy(mode = next)
+}
 class ScreenProjection(context: Context, grant: android.content.Intent, val stopped: () -> Unit) {
     var portrait = false
     var onOrientationChanged: (() -> Unit)? = null

@@ -178,6 +178,19 @@ void AudioRecorder::recoverCapture() {
         DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "recorder: capture loss or processing failure; recording rejected");
         stopRecording(); return;
     }
+#ifdef __linux__
+    if (m_capture.closing()) return;
+    if (m_capture.subscribed()) { m_capture.recover(); return; }
+    m_capture.open(m_captureId, m_meterOnly ? AudioCapture::Role::Meter : AudioCapture::Role::Recorder, m_channels, 0,
+        [this](int, int) { ++m_captureEpoch; m_durationTimer.start(); return true; },
+        [this] { m_durationTimer.stop(); },
+        [this](const AudioCapture::Frame& frame) {
+            if (frame.gapBefore) ++m_captureEpoch;
+            if (frame.pcm && !frame.missing) captureCallback(frame.pcm, frame.frames);
+        }, false, [this](bool ready) {
+            if (!ready) { m_captureFailed = true; stopRecording(); }
+        }, m_meterOnly ? m_testDirectCapture : std::nullopt);
+#else
     if (m_capture.needsRecovery()) { m_capture.close(); m_durationTimer.stop(); m_capture.retryLater(); }
     if (!m_capture.retryReady()) return;
     ma_context* context = SoundManager::instance()->context();
@@ -199,6 +212,7 @@ void AudioRecorder::recoverCapture() {
         ready = m_capture.init(context, config, "voice-recorder", 0, callback) && m_capture.start();
     }
     if (ready) m_durationTimer.start();
+#endif
 }
 
 void AudioRecorder::stopRecording() {

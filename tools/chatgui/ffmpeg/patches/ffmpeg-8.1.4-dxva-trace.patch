@@ -1,0 +1,13 @@
+--- a/libavcodec/dxva2.c
++++ b/libavcodec/dxva2.c
+@@ -264,7 +264,9 @@
+     FFDXVASharedContext *sctx = DXVA_SHARED_CONTEXT(avctx);
+     unsigned i, j;
+ 
+-    dxva_list_guids_debug(avctx, service, guid_count, guid_list);
++    /* Full format enumeration probes 200 formats per profile and decoder. */
++    if (av_log_get_level() >= AV_LOG_TRACE)
++        dxva_list_guids_debug(avctx, service, guid_count, guid_list);
+ 
+     *decoder_guid = ff_GUID_NULL;
+     for (i = 0; dxva_modes[i].guid; i++) {

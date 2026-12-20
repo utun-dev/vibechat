@@ -1,6 +1,6 @@
 /* Медийный live lag на настоящем транспорте: часы автора, узкая полоса и явный переход на полный KEY. */
 static etcp_recv_fn live_receive;
-static uint64_t live_epoch, live_head;
+static uint64_t live_epoch, live_head, live_history_flight_peak;
 static unsigned live_history_packets;
 
 /* Проверяем отдельно DATA старой истории: INFO сам по себе не доказывает перенос PTS в DATA. */
@@ -15,6 +15,15 @@ static void live_history_receive(struct ETCP_CONN *conn, struct ll_entry *entry)
         used += STREAM_DATA_HEAD_SIZE;
         CHECK(stream_frame_timing_read(message.payload + used, message.length - used, &timing) == STREAM_OK);
         if (timing.valid && timing.video && timing.last_pts < live_head) live_history_packets++;
+        // DATA уже получены, а отложенный ETCP ACK может быть ещё в пути к relay.
+        const struct stream_network_tx_status tx = stream_network_get_tx_status(nodes[3], &message.descriptor);
+        if (tx.inflight_bytes > live_history_flight_peak) {
+            struct ETCP_CONN *downstream = instance_find_conn(nodes[3], nodes[2]->node_id);
+            CHECK(downstream && tx.connections == 1 && tx.inflight_bytes == etcp_tx_inflight(downstream));
+            struct stream_descriptor unused = message.descriptor; unused.source_epoch++;
+            CHECK(!stream_network_get_tx_status(nodes[3], &unused).inflight_bytes);
+            live_history_flight_peak = tx.inflight_bytes;
+        }
     }
     live_receive(conn, entry);
 }
@@ -36,7 +45,19 @@ static void test_live_head(void) {
     struct stream_local source, local;
     CHECK(stream_local_get(nodes[0], &r.descriptor, &source) == STREAM_OK && source.live_head_us != UINT64_MAX);
     CHECK(stream_local_get(nodes[3], &r.descriptor, &local) == STREAM_OK && local.live_head_us == source.live_head_us);
-    live_epoch = r.descriptor.source_epoch; live_head = source.live_head_us; live_history_packets = 0;
+    struct stream_peer *tx_peer = peer_find(stream_network_get(nodes[0]), stream_address_read(nodes[3]->my_ed25519_pubkey));
+    CHECK(tx_peer);
+    struct ETCP_CONN *tx = node_conn_direct_get_conn(tx_peer->ncd); CHECK(tx);
+    uint64_t previous_retries = tx->diagnostic_retries;
+    tx->diagnostic_retries = 1007;
+    struct stream_network_tx_status transport = stream_network_get_tx_status(nodes[0], &r.descriptor);
+    CHECK(transport.retransmits == 1007 && transport.connections == 1 && transport.subscribers >= 1); // Восемь субпотоков, одно ETCP-подключение.
+    CHECK(transport.inflight_bytes == etcp_tx_inflight(tx) && transport.queued_bytes == etcp_tx_queued(tx));
+    struct stream_descriptor unused = r.descriptor; unused.source_epoch++;
+    transport = stream_network_get_tx_status(nodes[0], &unused);
+    CHECK(!transport.subscribers && !transport.retransmits && !transport.connections && !transport.inflight_bytes && !transport.queued_bytes);
+    tx->diagnostic_retries = previous_retries;
+    live_epoch = r.descriptor.source_epoch; live_head = source.live_head_us; live_history_packets = 0; live_history_flight_peak = 0;
     stream_local_head(nodes[3], &r.descriptor, 0); stream_local_head(nodes[3], &r.descriptor, UINT64_MAX);
     struct stream_descriptor wrong = r.descriptor; wrong.source_epoch++;
     stream_local_head(nodes[3], &wrong, live_head + 1000000);
@@ -48,13 +69,14 @@ static void test_live_head(void) {
     struct stream_receive_info received; CHECK(stream_receive_get_info(downstream, &received) == STREAM_OK);
     CHECK(received.live_head_us == live_head && received.media_pts_us == live_head && received.key_valid);
     CHECK(received.key_pts_us <= received.media_pts_us && live_history_packets > 10);
+    CHECK(live_history_flight_peak > 0);
     CHECK(stream_local_get(nodes[2], &r.descriptor, &local) == STREAM_OK && local.live_head_us == live_head);
     CHECK(etcp_bind(nodes[2], ETCP_ID_STREAM, live_receive) == 0);
     stream_receive_close(downstream); stream_close(reader);
     for (unsigned sub = 0; sub < 8; sub++) stream_receive_close(upstream[sub]);
     stream_close(relay); stream_close(r.publisher); test_clock_run_for(ua, 10000); simulated_cpu = previous_cpu;
-    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] live PTS through relay: DATA history=%u INFO head=%llu monotonic/epoch isolation",
-        live_history_packets, (unsigned long long)live_head);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] live PTS through relay: DATA history=%u INFO head=%llu monotonic/epoch isolation inflight_peak=%llu",
+        live_history_packets, (unsigned long long)live_head, (unsigned long long)live_history_flight_peak);
 }
 
 /* После двух переносов воспроизводим позднюю DATA/старый SEEK и повтор текущего SEEK через настоящий dispatch. */

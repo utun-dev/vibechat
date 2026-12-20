@@ -79,6 +79,7 @@ int eim_nat_validate_packet(const uint8_t* ip, size_t len, uint16_t* header_len)
  * ctx не должен владеть предыдущей таблицей: перед повторным init вызвать destroy_ctx.
  * 0 — успех (при !nat_enabled таблица не создаётся); -1 — ошибка, созданная таблица освобождена. */
 int  eim_nat_init_ctx(struct eim_nat_ctx* ctx, const struct global_config* g);
+
 /* Освободить таблицу и обнулить созданный ctx; NULL и повторное уничтожение допустимы. */
 void eim_nat_destroy_ctx(struct eim_nat_ctx* ctx);
 
@@ -89,6 +90,7 @@ void eim_nat_destroy_ctx(struct eim_nat_ctx* ctx);
  * Возврат EIM_NAT_OK / SKIP / ERROR. Проверяются версия, IHL, total_length и границы транспортного заголовка. */
 int  eim_nat_egress(struct eim_nat_ctx* ctx, uint8_t* ip_data, size_t ip_len,
                      const uint8_t ed[32], struct ETCP_CONN* src_conn);
+
 /* Для пакета на gateway_ip найти запись по внешнему порту/echo ID и протоколу, восстановить destination.
  * ctx/ip_data/checksum — как у egress. out_entry необязателен, перед обработкой обнуляется.
  * Указатель заимствован до remove/expiry/destroy; для ожидания сохранить Ed25519/преобразованный пакет или вызвать hold.
@@ -108,10 +110,12 @@ int  eim_nat_add_forward(struct eim_nat_ctx* ctx, uint8_t proto,
  * 1 — удалена, 0 — уже свободна, -1 — неверный ctx/порт, удержанная запись или нарушен индекс. Включая STATIC-записи.
  * Все ранее полученные указатели на эту запись теряют смысл: слот может быть переиспользован. */
 int eim_nat_remove(struct eim_nat_ctx* ctx, uint16_t external_port);
+
 /* Проверить не более budget слотов начиная с gc_cursor; now_tb — get_time_tb(), не календарное время.
  * Возврат — число удалённых ACTIVE-записей; STATIC не истекают. Очистка не выполняется из обработки пакета.
  * budget ограничивается 65535. NULL/неинициализированный ctx — 0. */
 size_t eim_nat_expire(struct eim_nat_ctx* ctx, uint64_t now_tb, size_t budget);
+
 /* Удержать существующий mapping на время асинхронной отправки; удаление/expiry запрещены до release.
  * release с refresh != 0 обновляет last_seen при фактической отправке; при отбрасывании refresh=0.
  * 0 — успех, -1 — неверная/свободная запись, переполнение holds или непарный release. */

@@ -13,6 +13,7 @@ static pthread_t loop_thread;
 static int forbid_loop_sql;
 static __thread int projection_fault;
 static __thread int fail_admin_parse;
+static __thread unsigned invitation_graph_loads;
 int __real_json_flat_parse(const char*, json_flat_cb, void*);
 int __wrap_json_flat_parse(const char* json, json_flat_cb cb, void* arg) {
     if (fail_admin_parse && json && strstr(json, "\"admin\"")) { fail_admin_parse = 0; return -1; }
@@ -30,6 +31,8 @@ static int author_fault(const char* sql, int point) {
 int __real_sqlite3_prepare_v2(sqlite3*, const char*, int, sqlite3_stmt**, const char**);
 int __wrap_sqlite3_prepare_v2(sqlite3* db, const char* sql, int length, sqlite3_stmt** st, const char** tail) {
     assert(!pthread_equal(loop_thread, pthread_self()) || !forbid_loop_sql);
+    const char graph_query[] = "SELECT node_id,x25519_pubkey,ed25519_pubkey,join_sig,join_ts,update_sig,update_ts,";
+    if (sql && !strncmp(sql, graph_query, sizeof(graph_query) - 1)) invitation_graph_loads++;
     int failure = author_fault(sql, 0); if (failure) { *st = NULL; return failure; }
     const char* target = projection_fault == 1 ? "UPDATE peers_" TEST_CHANNEL " SET admitted=" : projection_fault == 3 ?
         "SELECT node_id,x25519_pubkey,ed25519_pubkey,deleted,admitted,identity_verified,adm_tags" : "INSERT INTO archive_msg_" TEST_CHANNEL " SELECT *";
@@ -211,6 +214,11 @@ static void check_access_snapshot(struct UTUN_INSTANCE* inst) {
             assert(group_policy_member_access(inst, TEST_CHANNEL, people[i].id, 0) == allowed);
             assert(group_policy_member_access(inst, TEST_CHANNEL, people[i].id, 1) == transport);
             assert(group_policy_member_key_allowed(inst, TEST_CHANNEL, people[i].x, people[i].ed, 0) == allowed);
+            memcpy(actual_x, sentinel, 32);
+            assert(group_policy_member_ed_allowed(inst, TEST_CHANNEL, people[i].ed, actual_x) == allowed);
+            assert(!memcmp(actual_x, allowed ? people[i].x : sentinel, 32));
+            assert(group_policy_member_ed_allowed(inst, TEST_CHANNEL, people[i].ed, NULL) == allowed);
+            assert(!group_policy_member_ed_allowed(inst, TEST_CHANNEL, sentinel, NULL));
             assert(!group_policy_member_key_allowed(inst, TEST_CHANNEL, people[i].x, sentinel, 0));
             assert(!topo_node_sqlite_member_key_allowed(db, TEST_CHANNEL, people[i].x, sentinel, 0));
             assert(!group_policy_member_access(inst, "9999", people[i].id, 0));
@@ -221,7 +229,7 @@ static void check_access_snapshot(struct UTUN_INSTANCE* inst) {
 
 static void page(struct UTUN_INSTANCE* src, struct UTUN_INSTANCE* dst, void* pull, uint64_t prefix) {
     uint8_t data[8192]; size_t size = sizeof(data); int more; merkle_key_t after = {{0}}, next;
-    assert(!member_view_page(src->topo_sqlite_db, TEST_CHANNEL, prefix, 0, &after, data, &size, &next, &more,
+    assert(!member_view_page(src->topo_sqlite_db, TEST_CHANNEL, MT_MAX_LEVEL, prefix, 0, &after, data, &size, &next, &more,
         ((struct member_pull*)pull)->admin) && !more);
     assert(!member_stage_page(dst, pull, prefix, 0, &after, &next, more, data, size));
 }
@@ -556,7 +564,7 @@ static void member_wire_readonly(struct ETCP_CONN* conn, sqlite3* inspect) {
                 assert(type == MS_QUERY);
                 uint8_t level = body[0]; uint64_t prefix = ms_read64(body + 1);
                 uint32_t id = ms_read32(query->dgram + MS_REQUEST_OFF);
-                if (level < MT_MAX_LEVEL) {
+                if (level < MT_MAX_LEVEL && !(body[9] & MS_QUERY_RANGE)) {
                     uint8_t hashes[MT_BUCKETS][MT_HASH_SIZE];
                     assert(!merkle_tree_children(source.topo_sqlite_db, "0:" TEST_CHANNEL, level, prefix, hashes));
                     if (level == 1 && conflict == 1) hashes[0][0] ^= 1;
@@ -566,8 +574,8 @@ static void member_wire_readonly(struct ETCP_CONN* conn, sqlite3* inspect) {
                     uint8_t page[MT_PAGE_SIZE]; size_t size = MT_PAGE_SIZE - MS_HEADER - MS_PAGE_HEADER;
                     merkle_key_t after, next; int more;
                     memcpy(after.bytes, body + 10, 32);
-                    assert(!member_page_read(source.topo_sqlite_db, TEST_CHANNEL, prefix, body[9], &after, page, &size, &next, &more));
-                    if (conflict == 2 && prefix == member_sync_leaf_prefix(people[child].ed)) {
+                    assert(!member_view_page(source.topo_sqlite_db, TEST_CHANNEL, level, prefix, body[9] & 1, &after, page, &size, &next, &more, 0));
+                    if (conflict == 2 && prefix == merkle_sync_level_prefix(member_sync_leaf_prefix(people[child].ed), level)) {
                         size = MEMBER_PAGE_HEADER; page[1] = page[2] = 0; more = 0; memset(&next, 0, sizeof(next));
                     }
                     reply = member_wire_frame(s, MS_PAGE, id, MS_PAGE_HEADER + size);
@@ -648,7 +656,7 @@ static void member_wire_large(struct ETCP_CONN* conn, sqlite3* inspect) {
         uint8_t level = body[0]; uint64_t prefix = ms_read64(body + 1);
         uint32_t request = ms_read32(query->dgram + MS_REQUEST_OFF);
         struct ll_entry* answer;
-        if (level < MT_MAX_LEVEL) {
+        if (level < MT_MAX_LEVEL && !(body[9] & MS_QUERY_RANGE)) {
             uint8_t hashes[MT_BUCKETS][MT_HASH_SIZE];
             assert(!merkle_tree_children(db, "0:" TEST_CHANNEL, level, prefix, hashes));
             answer = member_wire_frame(s, MS_HASHES, request, sizeof(hashes));
@@ -657,7 +665,7 @@ static void member_wire_large(struct ETCP_CONN* conn, sqlite3* inspect) {
             uint8_t page[MT_PAGE_SIZE]; size_t size = MT_PAGE_SIZE - MS_HEADER - MS_PAGE_HEADER;
             merkle_key_t after, next; int more;
             memcpy(after.bytes, body + 10, 32);
-            assert(!member_page_read(db, TEST_CHANNEL, prefix, body[9], &after, page, &size, &next, &more));
+            assert(!member_view_page(db, TEST_CHANNEL, level, prefix, body[9] & 1, &after, page, &size, &next, &more, 0));
             received += size;
             answer = member_wire_frame(s, MS_PAGE, request, MS_PAGE_HEADER + size);
             uint8_t* payload = answer->dgram + MS_HEADER;
@@ -667,7 +675,7 @@ static void member_wire_large(struct ETCP_CONN* conn, sqlite3* inspect) {
         ms_receive(conn, answer);
     }
     uint8_t expected[32], actual[32];
-    assert(received > 4 * 1024 * 1024 && queries > 4096);
+    assert(received > 4 * 1024 * 1024 && queries < 1400);
     assert(!merkle_tree_get(db, "0:" TEST_CHANNEL, 0, 0, expected));
     assert(!merkle_tree_get(inspect, "0:" TEST_CHANNEL, 0, 0, actual) && !memcmp(expected, actual, 32));
     merkle_sync_cancel(inst, MT_DATA_MEMBERS, conn->peer_ed25519_pubkey, TEST_CHANNEL);
@@ -1063,7 +1071,16 @@ int main(void) {
         (long long)people[4].id);
     assert(sqlite3_exec(source.topo_sqlite_db, deletion, NULL, NULL, NULL) == SQLITE_OK);
     struct group_policy_update* pending_view = NULL;
+    invitation_graph_loads = 0;
     assert(!group_policy_project(source.topo_sqlite_db, source.node_id, TEST_CHANNEL, &pending_view) && pending_view);
+    assert(invitation_graph_loads == 1);
+    struct UTUN_INSTANCE projected = {.group_access=group_policy_update_take_snapshot(pending_view)}, fresh = {0};
+    assert(projected.group_access && !group_policy_snapshot_read(source.topo_sqlite_db, TEST_CHANNEL, &fresh.group_access));
+    assert(fresh.group_access && invitation_graph_loads == 2);
+    for (unsigned i = 0; i < 6; i++)
+        assert(group_policy_can_invite(&projected, TEST_CHANNEL, people[i].ed) == group_policy_can_invite(&fresh, TEST_CHANNEL, people[i].ed));
+    assert(!group_policy_can_invite(&projected, TEST_CHANNEL, people[4].ed));
+    group_policy_forget(&projected, NULL); group_policy_forget(&fresh, NULL);
     assert(source.group_access == saved_view && group_policy_member_access(&source, TEST_CHANNEL, people[4].id, 0));
     assert(sqlite3_exec(source.topo_sqlite_db, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK);
     group_policy_discard(pending_view); assert(source.group_access == saved_view); check_access_snapshot(&source);

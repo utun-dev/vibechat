@@ -197,6 +197,34 @@ static void test_render_readiness() {
     call_audio_release(id); opus_codec_encoder_destroy(enc);
 }
 
+static void test_opus_snapshot() {
+    for (int bitrate : {16000, 32000, 64000}) {
+        auto* enc = opus_codec_encoder_create(48000, 1);
+        auto* live = opus_codec_decoder_create(48000, 1);
+        auto* ref = opus_codec_decoder_create(48000, 1);
+        auto* plc = opus_codec_decoder_create(48000, 1);
+        CHECK(enc && live && ref && plc);
+        CHECK(!opus_codec_encoder_bitrate_set(enc, bitrate));
+        int16_t input[960], actual[960], expected[960], hidden[960];
+        uint8_t bytes[512]; int len = 0;
+        for (int frame = 0; frame < 20; ++frame) {
+            for (int i = 0; i < 960; ++i) input[i] = (int16_t)(8000 * std::sin((frame * 960 + i) * .023));
+            len = opus_codec_encode(enc, input, 960, bytes, sizeof(bytes));
+            CHECK(len > 0 && opus_codec_decode(live, bytes, len, actual, 960) == 960);
+            CHECK(opus_codec_decode(ref, bytes, len, expected, 960) == 960);
+        }
+        CHECK(!opus_codec_decoder_copy(plc, live));
+        for (int frame = 0; frame < 3; ++frame) CHECK(opus_codec_decode(plc, nullptr, 0, hidden, 960) == 960);
+        len = opus_codec_encode(enc, input, 960, bytes, sizeof(bytes)); CHECK(len > 0);
+        CHECK(opus_codec_decode(live, bytes, len, actual, 960) == 960 && opus_codec_decode(ref, bytes, len, expected, 960) == 960);
+        CHECK(!std::memcmp(actual, expected, sizeof(actual)));
+        opus_codec_decoder_destroy(plc);
+        opus_codec_decoder_destroy(ref);
+        opus_codec_decoder_destroy(live);
+        opus_codec_encoder_destroy(enc);
+    }
+}
+
 static unsigned buffer_logs;
 static void capture_buffer_log(int level, const char* category, const char* message) {
     if (std::strstr(message, "audio buffers call=")) {
@@ -323,6 +351,7 @@ static void test_audio_history() {
 }
 
 int main() {
+    test_opus_snapshot();
     test_audio_history();
     test_audio_headroom();
     test_startup_policy();
@@ -512,7 +541,7 @@ int main() {
         uint8_t encoded[512];
         int len = opus_codec_encode(encoder, voice, 960, encoded, sizeof(encoded));
         CHECK(len > 0);
-        // Подготовка микрофона дольше 500мс не вызывает ложный сигнал потери звука.
+        // Подготовка микрофона дольше 1200мс не вызывает ложный сигнал потери звука.
         for (int tick = 0; tick < 150; tick++) {
             CHECK(call_audio_pull_pcm(id, pcm, 480) == 480);
             for (auto value : pcm) CHECK(value == 0);
@@ -528,11 +557,15 @@ int main() {
         CHECK(audible);
         // После начала воспроизведения настоящий перебой по-прежнему включает тон.
         audible = false;
-        for (int tick = 0; tick < 120; tick++) {
-            CHECK(call_audio_pull_pcm(id, pcm, 480) == 480);
-            if (tick >= 60) for (auto value : pcm) if (std::abs((int)value) > 1000) audible = true;
+        bool tailAudible = false;
+        call_audio_render rendered{};
+        for (int tick = 0; tick < 170; tick++) {
+            CHECK(call_audio_render_pcm(id, pcm, 480, &rendered) == 480);
+            if (tick < 30) for (int k = rendered.speech_samples; k < 480; ++k)
+                tailAudible |= std::abs((int)pcm[k]) > 50;
+            if (tick >= 145) for (auto value : pcm) if (std::abs((int)value) > 1000) audible = true;
         }
-        CHECK(audible);
+        CHECK(audible && tailAudible);
         // Малого запаса недостаточно для восстановления: сигнал продолжает звучать.
         call_audio_on_media(&audio_owner, id, 11, 0, encoded, len, nullptr, 1);
         audible = false;
@@ -542,14 +575,17 @@ int main() {
         }
         CHECK(audible);
         for (int i = 12; i < 35; i++) call_audio_on_media(&audio_owner, id, i, 0, encoded, len, nullptr, 1);
-        CHECK(call_audio_pull_pcm(id, pcm, 480) == 480);
+        CHECK(call_audio_render_pcm(id, pcm, 480, &rendered) == 480);
+        CHECK(rendered.lead_samples == 480 && rendered.speech_samples == 0);
+        CHECK(call_audio_render_pcm(id, pcm, 480, &rendered) == 480);
+        CHECK(rendered.lead_samples == 240 && rendered.speech_samples == 240 && pcm[239] == pcm[240]);
         call_audio_begin_end(id); // явное завершение прекращает догон и включает финальный тон
         CHECK(call_audio_pull_pcm(id, pcm, 480) > 0);
         call_audio_release(id);
         opus_codec_encoder_destroy(encoder);
     }
     {
-        // После PCM порог 500мс работает и для блока, который не делит его нацело.
+        // После PCM порог 1200мс работает и для блока, который не делит его нацело.
         CHECK(call_audio_start(124) == 0);
         auto* encoder = opus_codec_encoder_create(48000, 1);
         CHECK(encoder);
@@ -565,8 +601,8 @@ int main() {
             CHECK(call_audio_get_stats(124, nullptr, nullptr, nullptr, &under, nullptr) == 0);
         }
         CHECK(under > 0);
-        // Первый недобор занимает не более 777 сэмплов; ещё 29 блоков не достигают 500мс.
-        for (int tick = 0; tick < 29; tick++) {
+        // Первый недобор занимает не более 777 сэмплов; ещё 73 блока не достигают 1200мс.
+        for (int tick = 0; tick < 73; tick++) {
             CHECK(call_audio_pull_pcm(124, output.data(), 777) == 777);
             for (auto value : output) CHECK(std::abs((int)value) <= 5);
         }

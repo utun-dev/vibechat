@@ -19,10 +19,13 @@ public:
         m_base = m_limit = base; m_target = target; m_adaptive = adaptive;
         m_at = now; m_bytes = m_bitrate = 0; m_sampled = false;
     }
+
     // Текущий потолок; -1 до reset либо при выборе настроек encoder.
     int limit() const { return m_limit; }
+
     // Сглаженный выходной битрейт в бит/с; 0 до первой выборки, считается и при отключённой адаптации.
     uint64_t bitrate() const { return m_bitrate; }
+
     // Накопить bytes (0 допустим); при истечении >=2с обновить среднее/потолок и вернуть текущий limit.
     // Объём должен помещаться в расчёт m_bytes*8000000 без переполнения uint64_t.
     int update(uint64_t bytes, int64_t now) {

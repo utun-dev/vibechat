@@ -3,10 +3,12 @@ noinst_LIBRARIES = libuasync.a
 libuasync_a_SOURCES = \
 	u_async.c \
 	u_async.h \
+	u_async_realtime.c \
 	ll_queue.h \
 	ll_queue.c \
 	db_async.c \
 	db_async.h \
+	chat_timing.h \
 	db_sql.c \
 	db_sql.h \
 	packet_link.c \

@@ -35,10 +35,10 @@ typedef void (*stcp_ping_cb)(int success, uint16_t rtt, void *arg);
 #define STCP_HS_TIMEOUT     50000   // 5s in 0.1ms timebase units
 #define STCP_CONNECT_TIMEOUT 100000  // 10s in 0.1ms timebase units
 
-#define STCP_HS_CLIENT_MIN  (SC_PUBKEY_ENC_SIZE + STCP_HS_ENC_CLIENT)  // 40+51=91
-#define STCP_HS_SERVER_MIN  (SC_PUBKEY_ENC_SIZE + STCP_HS_ENC_SERVER)  // 40+51=91
-#define STCP_HS_ENC_CLIENT  51  // ed25519_pubkey(32) + got_initial_pkt(1) + reset_id(8) + padding_size(2) + device_type(1) + keepalive(2) + flags(1) + CRC32(4)
-#define STCP_HS_ENC_SERVER  51  // ed25519_pubkey(32) + got_initial_pkt(1) + reset_id(8) + padding_size(2) + device_type(1) + keepalive(2) + flags(1) + CRC32(4)
+#define STCP_HS_CLIENT_MIN  (SC_PUBKEY_ENC_SIZE + STCP_HS_ENC_CLIENT)
+#define STCP_HS_SERVER_MIN  (SC_PUBKEY_ENC_SIZE + STCP_HS_ENC_SERVER)
+#define STCP_HS_ENC_CLIENT  (STCP_HS_PLAIN_SIZE + 4)
+#define STCP_HS_ENC_SERVER  (STCP_HS_PLAIN_SIZE + 4)
 
 // handshake plain layout (before CRC):
 //   [0..31]  ed25519_pubkey
@@ -48,7 +48,8 @@ typedef void (*stcp_ping_cb)(int success, uint16_t rtt, void *arg);
 //   [43]     device_type
 //   [44..45] keepalive_interval
 //   [46]     flags
-#define STCP_HS_PLAIN_SIZE  47  // без CRC32
+#define STCP_HS_PATH_OFFSET 47  // u64 BE: ID и поколение клиента; сервер отражает без изменений.
+#define STCP_HS_PLAIN_SIZE  (STCP_HS_PATH_OFFSET + 8) // без CRC32
 #define STCP_HS_PADDING_MAX ETCP_PADDING_MAX
 
 #define STCP_HANDSHAKE_FLAG_PING 0x01
@@ -109,6 +110,7 @@ struct stcp_conn {
     uint8_t peer_got_initial_pkt;  // remote, received from peer during handshake
     uint64_t reset_id;             // local, sent to peer during handshake (reset epoch)
     uint64_t peer_reset_id;        // remote, received from peer during handshake
+    uint64_t path_tag;             // Тег исходящего ETCP-линка, 0 для STCP без ETCP.
     uint8_t  device_type;          // CLIENT_TYPE_* sent to peer during handshake
     uint16_t keepalive_interval;   // keepalive interval sent to peer during handshake
     uint8_t  peer_device_type;      // CLIENT_TYPE_* from peer handshake
@@ -130,7 +132,8 @@ struct stcp_conn {
     void (*tx_cb)(struct ll_queue *q, void *arg);
 
     uint8_t *recv_buf;
-    size_t recv_buf_len;
+    size_t recv_buf_offset; // Начало непрочитанного диапазона, включая уже расшифрованный заголовок кадра.
+    size_t recv_buf_len;    // Число непрочитанных байтов от recv_buf_offset.
     size_t recv_buf_cap;
 
     uint8_t *send_buf;
@@ -168,10 +171,12 @@ struct stcp_conn {
 };
 
 void stcp_conn_free(struct stcp_conn *c);
+
 /* Адрес пира соединения для логов (статический буфер). "?" если недоступен. */
 const char* stcp_conn_peer_str(struct stcp_conn *c);
 struct stcp_log_context { char text[768]; };
 struct stcp_log_context stcp_conn_describe(const struct stcp_conn *c);
+
 /* Для логов: 1 для ожидаемой сетевой ошибки исходящей пробы c, 0 для остальных ошибок или соединений. */
 int stcp_expected_probe_failure(const struct stcp_conn *c, int error);
 void stcp_conn_set_tx_queue(struct stcp_conn *c, struct ll_queue *q);
@@ -180,6 +185,7 @@ void stcp_conn_set_on_close(struct stcp_conn *c, void (*cb)(struct stcp_conn *co
 
 // tx: encrypts frame, XOR covers len+data+CRC (continuous stream)
 int  stcp_frame_encrypt(struct stcp_conn *c, const uint8_t *data, size_t data_len, uint8_t *output, size_t *output_len);
+
 // decrypt: XOR-in-place data+CRC blob (handshake only; DATA uses stcp_recv_try stream mode)
 int  stcp_frame_decrypt(uint8_t *data, size_t len, struct sc_stream_state *stream, size_t *out_len);
 
@@ -195,17 +201,23 @@ void stcp_flush_pending(struct stcp_conn *c);
 // Читает TCP в recv_buf: 1 — новые байты, 0 — ждать, -1 — ошибка/закрыто. Разбор через stcp_recv_try вызывает владелец.
 int  stcp_conn_read(struct stcp_conn *c);
 
+/* Добавить len байтов из внешнего буфера. 0 — принято, ENOBUFS/ENOMEM — буфер не изменён. */
+int stcp_recv_append(struct stcp_conn *c, const uint8_t *data, size_t len);
+
 // set next expected chunk: need=0+streaming=1 enters DATA stream mode
 void stcp_recv_set(struct stcp_conn *c, size_t need, int streaming,
                     void (*on_chunk)(struct stcp_conn *c, uint8_t *data, size_t len));
+
 // try to process buffered data according to recv_need/streaming/on_chunk
 void stcp_recv_try(struct stcp_conn *c);
+
 /* После выхода из read/recv callbacks: передать установившийся сокет автономному транспорту, если workers включены. */
 void stcp_transport_attach(struct stcp_conn *c);
 
 /* Мягкое закрытие: запрещает RX, досылает накопленный TX и REALITY close_notify.
  * Завершение или таймаут 1 с вызывают do_close. Не освобождает внешние RX/TX очереди. */
 void stcp_conn_finish(struct stcp_conn *c);
+
 /* Немедленно закрывает сокет, отменяет таймеры, освобождает wire/recv/send буферы и потоки шифрования.
  * on_close вызывается один раз; повторное закрытие игнорируется. Внешние RX/TX очереди остаются у владельца.
  * Серверный allocated conn и free_on_close освобождаются отложенно; клиентский conn встроен в client handle. */
@@ -222,6 +234,7 @@ void stcp_tx_queue_cb(struct ll_queue *q, void *arg);
 
 // push decoded data to rx_queue; pauses reading if queue over threshold
 void stcp_rx_push(struct stcp_conn *c, uint8_t *data, size_t len);
+
 // call after consumer dequeues from rx_queue; resumes reading when below threshold
 void stcp_rx_resume_if_needed(struct stcp_conn *c);
 

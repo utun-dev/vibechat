@@ -3,6 +3,7 @@ package com.utun.chat.data
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
 import com.utun.chat.ChatApplication
@@ -23,6 +24,22 @@ object NetworkChangeMonitor {
     private const val DEBOUNCE_MS = 500L
     private val handler = Handler(Looper.getMainLooper())
     private val updateRunnable = Runnable { updateSockets() }
+
+    /** Снимок для одного запуска или обновления ядра. При переподключении тот же wlan0 получает новый Network. */
+    @Suppress("DEPRECATION") // Нужен также начальный снимок до первых событий NetworkCallback.
+    internal fun networkHandles(manager: ConnectivityManager): Map<String, Long> {
+        val handles = mutableMapOf<String, Long>()
+        for (network in manager.allNetworks) {
+            val name = manager.getLinkProperties(network)?.interfaceName
+            if (name.isNullOrBlank()) {
+                LogManager.addLog("DEBUG", "NET", "Network $network has no current interface")
+                continue
+            }
+            handles[name] = network.networkHandle
+        }
+        LogManager.addLog("INFO", "NET", "Socket networks by interface: $handles")
+        return handles
+    }
 
     private class Registration(val manager: ConnectivityManager) {
         val callback = object : ConnectivityManager.NetworkCallback() {
@@ -116,7 +133,8 @@ object NetworkChangeMonitor {
         if (cm == null) { LogManager.addLog("ERROR", "NET", "ConnectivityManager unavailable"); return false }
         val next = Registration(cm)
         try {
-            cm.registerDefaultNetworkCallback(next.callback)
+            // Wi-Fi без доступа в интернет может появиться и исчезнуть при постоянной мобильной сети по умолчанию.
+            cm.registerNetworkCallback(NetworkRequest.Builder().clearCapabilities().build(), next.callback)
         } catch (e: Exception) {
             LogManager.addLog("ERROR", "NET", "network listener registration failed: ${e.javaClass.simpleName}: ${e.message}")
             return false

@@ -5,7 +5,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 
-class AudioDeviceInfo(val id: Int, val type: Int = 15, val productName: String = "microphone-$id")
+class AudioDeviceInfo(val id: Int, val type: Int = 15, val productName: String = "microphone-$id") {
+    companion object { const val TYPE_BUILTIN_MIC = 15 }
+}
 object AudioFormat {
     const val CHANNEL_IN_MONO = 16; const val CHANNEL_IN_STEREO = 12; const val ENCODING_PCM_16BIT = 2
     const val CHANNEL_OUT_MONO = 4; const val CHANNEL_OUT_STEREO = 12
@@ -18,10 +20,15 @@ class AudioTimestamp {
     var nanoTime = 0L
     var framePosition = 0L
 }
-class AudioRecordingConfiguration(val isClientSilenced: Boolean)
+class AudioRecordingConfiguration(val isClientSilenced: Boolean) {
+    class Effect(val name: String)
+    val effects = emptyList<Effect>()
+    val clientEffects = emptyList<Effect>()
+}
 
 /** Android API model: NON_BLOCKING действительно возвращается без данных, timestamps/route/ошибки задаёт сценарий. */
 class AudioRecord(val source: Int, val rate: Int, val mask: Int, encoding: Int, val bufferBytes: Int) {
+    val audioSource: Int get() = source
     data class Chunk(val count: Int? = null, val value: Short = 12, val device: Int? = 7, val silenced: Boolean = false,
         val timeNs: Long? = null, val position: Long? = null, val measured: Boolean = true, val onRead: () -> Unit = {})
     class Plan {

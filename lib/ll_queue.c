@@ -143,6 +143,7 @@ static void queue_cancel_notifications(struct ll_queue* q) {
     
     uasync_cancel_work(&q->resume_work);
     uasync_cancel_work(&q->empty_work);
+    uasync_cancel_work(&q->waiter_continue);
     q->empty_callback = NULL;
     q->empty_callback_arg = NULL;
     q->on_get = NULL;
@@ -350,6 +351,14 @@ static void waiter_defer_cb(void* arg) {
     else DEBUG_ERROR(DEBUG_CATEGORY_SYS, "[%s] deferred waiter has no callback", q->name);
 }
 
+static void queue_continue_waiters(void* arg) {
+    struct ll_queue* q = arg;
+    if (!q->count && q->waiter_defer && q->waiter_head && !q->threshold_max_packets) {
+        DEBUG_TRACE(DEBUG_CATEGORY_SYS, "[%s] deferred waiter left queue empty, waking next sender", q->name);
+        check_waiters(q);
+    }
+}
+
 static void queue_waiter_call(struct ll_queue* q, queue_threshold_callback_fn cb, void* arg,
                                struct queue_waiter_handle* h) {
     if (q->waiter_defer) {
@@ -357,6 +366,12 @@ static void queue_waiter_call(struct ll_queue* q, queue_threshold_callback_fn cb
         h->defer_q = q; h->defer_cb = cb; h->defer_arg = arg;
         h->defer_next = q->deferred_waiters; q->deferred_waiters = h;
         h->call_soon_id = uasync_schedule_work(q->ua, &h->work, waiter_defer_cb, h);
+        // Callback может отмениться, отложить подготовку или освободить очередь.
+        // Ставим проверку после последнего уведомления. Её владелец — очередь, clear/free отменяют её.
+        if (q->waiter_head && !q->threshold_max_packets) {
+            uasync_cancel_work(&q->waiter_continue);
+            uasync_schedule_work(q->ua, &q->waiter_continue, queue_continue_waiters, q);
+        }
     } else {
         cb(q, arg);
     }

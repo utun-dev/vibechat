@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mp3_remote_speaker">Close-up</string>
+    <string name="mp3_remote_pin">Pin stream %1$d</string>
+    <string name="mp3_remote_unpin">Unpin stream %1$d and return to automatic selection</string>
+    <string name="mp3_remote_title">MP3 remote</string>
+    <string name="mp3_remote_unavailable">Player unavailable</string>
+    <string name="mp3_remote_idle">No track playing</string>
+    <string name="mp3_remote_mode_single">Playback mode: Play one track</string>
+    <string name="mp3_remote_mode_repeat_track">Playback mode: Repeat track</string>
+    <string name="mp3_remote_mode_repeat_list">Playback mode: Repeat playlist</string>
+    <string name="mp3_remote_mode_shuffle_list">Playback mode: Shuffle playlist on repeat</string>
+    <string name="mp3_remote_next">Next track</string>
+    <string name="mp3_remote_toggle">Play or pause</string>
+    <string name="mp3_remote_play">Play</string>
+    <string name="mp3_remote_pause">Pause</string>
+    <string name="mp3_remote_play_track">Play track</string>
+    <string name="mp3_remote_position">Playback position</string>
+    <string name="mp3_remote_volume">Volume</string>
+    <string name="mp3_remote_drag">Hold and drag to reorder</string>
+    <string name="mp3_remote_close">Close</string>
+    <string name="mp3_remote_move_too_large">Select fewer tracks to move them together</string>
+    <string name="mp3_remote_move_unavailable">Could not send the move to the player</string>
+    <string name="mp3_remote_speaker_unavailable">The player did not confirm the close-up selection</string>
+</resources>

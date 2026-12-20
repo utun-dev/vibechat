@@ -16,6 +16,7 @@
 #include "dm/dm_identity.h"
 #include "routing_layer/devgroup.h"
 #include "db_async.h"
+#include "db_schema.h"
 extern "C" {
 #include "mem.h"
 }
@@ -593,6 +594,23 @@ AccountRow DbReadView::getAccount(const QByteArray& ed) const {
 }
 
 /* ── ui_state ── */
+
+QVector<qint64> DbReadView::videoBookmarks(const QByteArray& hash) const {
+    if (!m_db || hash.size() != 32) {
+        GUI_ERROR("Video bookmarks: invalid database or hash length=%d", int(hash.size()));
+        recordError(SQLITE_MISUSE);
+        return {};
+    }
+    const int exists = db_schema_exists(m_db, "video_bookmarks");
+    if (exists < 0) { recordError(-exists); GUI_ERROR("Video bookmarks: schema check failed rc=%d", -exists); }
+    if (exists <= 0) return {};
+    auto* stmt = prepareOrNull("SELECT position_ms FROM video_bookmarks WHERE content_hash=? ORDER BY position_ms");
+    if (!stmt) return {};
+    QVector<qint64> result;
+    int rc = sqlite3_bind_blob(stmt, 1, hash.constData(), 32, SQLITE_STATIC);
+    if (rc == SQLITE_OK) while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) result.append(sqlite3_column_int64(stmt, 0));
+    return finishRead(stmt, rc) ? result : QVector<qint64>();
+}
 
 QString DbReadView::getUiState(const QString& key) const {
     sqlite3_stmt* stmt = prepareOrNull("SELECT value FROM ui_state WHERE key=?");

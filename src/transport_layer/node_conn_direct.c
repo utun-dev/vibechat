@@ -10,6 +10,8 @@
 #include "etcp_api.h"
 #include "etcp.h"
 #include "etcp_connections.h"
+#include "etcp_link_io.h"
+#include "stcp_link.h"
 #include "call_ring.h"
 #include "secure_channel.h"
 #include "utun_instance.h"
@@ -56,7 +58,7 @@ struct ncd_entry {
     unsigned                   active_calls;       /* удержание entry внутри операций и callback-рассылок */
     uint64_t                   event_generation;
     uint8_t                    closed;
-    struct TOPO_NODE*          node_ref;
+    struct TOPO_NODE*          node_ref;           /* Владеющая ссылка до закрытия NCD или удаления реестра топологии. */
     uint64_t                   node_timestamp;
     unsigned target_generation;
     struct ncd_target* targets;
@@ -68,6 +70,13 @@ struct ncd_entry {
     unsigned policy_mask, policy_index;
     uint8_t policy_started;
     uint8_t configured; /* Последняя применённая политика использовала явные link=. */
+    struct uasync_work promote_work; // Все операции с линками после завершения callback ETCP.
+    void *probe_timer;               // Отдельно от connect_timer: не переводит рабочую сессию в DOWN/TIMEOUT.
+    void *retire_timer;              // Повтор постановки LINK_CLOSE при занятой очереди ETCP.
+    uint64_t lan_routes_key;
+    uint8_t probe_rank;              // Индекс проверяемого протокола + 1; 0 — нет этапа.
+    uint8_t probe_next;              // Следующий индекс в рамках этого прохода.
+    uint8_t probe_active, probe_expired, probe_requested;
 
     int                         handle_count;
 
@@ -102,6 +111,20 @@ static void ncd_finish(struct ncd_entry* entry, int close_conn);
 static void ncd_collect(struct ncd_entry* entry);
 static void ncd_cancel_deliver_up(struct NODE_CONN_DIRECT* h, struct UASYNC* ua);
 static struct TOPO_NODE* ncd_copy_node(struct UTUN_INSTANCE* inst, struct TOPO_NODE* source);
+enum ncd_priority_event { NCD_PRIORITY_RECHECK, NCD_PRIORITY_CANDIDATE, NCD_PRIORITY_UP };
+static void ncd_promote_schedule(struct ncd_entry *entry, enum ncd_priority_event event);
+static void ncd_promote_cancel(struct ncd_entry *entry);
+static int ncd_send_path_control(struct ETCP_CONN *conn, uint8_t subcmd, uint64_t epoch, uint64_t tag);
+static void ncd_peer_path_close_work(void *arg);
+
+static int ncd_link_up(const struct ETCP_LINK *link) {
+    return link->initialized && link->link_status && !link->closing && !link->policy_retiring;
+}
+
+static unsigned ncd_link_protocol(struct ETCP_LINK *link) {
+    if (!link->is_tcp) return 2;
+    return (ncd_link_up(link) ? stcp_link_uses_reality(link->tcp_link) : link->reality_set) ? 4 : 1;
+}
 
 /* ═══════════ реестр ═══════════ */
 /*
@@ -135,6 +158,22 @@ int node_conn_direct_handle_count(const struct ETCP_CONN* conn) {
     return 0;
 }
 
+/* Эти события и отправки UDP используют одни монотонные часы. Короткий ID линка переиспользуется. */
+static void ncd_trace_path(struct ETCP_CONN* conn, const struct ETCP_LINK* link, const char* event) {
+    DEBUG_TRACE(DEBUG_CATEGORY_ETCP_DUMP,
+        "NCD_PATH t=%llu event=%s peer=%016llx conn=%llu epoch=%llu link=%llu id=%u sock=%llu dst=%s server=%u up=%u attempts=%u",
+        (unsigned long long)get_time_us(), event, (unsigned long long)conn->peer_node_id, (unsigned long long)conn->diagnostic_id,
+        (unsigned long long)conn->reset_id, (unsigned long long)link->diagnostic_id, link->local_link_id,
+        (unsigned long long)(link->conn ? link->conn->generation : 0), sockaddr_storage_to_str(&link->remote_addr).str,
+        link->is_server, link->link_status, link->init_retry_count);
+}
+
+static void ncd_trace_binding(struct ETCP_CONN* conn, const char* event) {
+    if (!debug_should_output(DEBUG_LEVEL_TRACE, DEBUG_CATEGORY_ETCP_DUMP)) return;
+    for (struct ETCP_LINK* link = conn->links; link; link = link->next)
+        if (!link->is_tcp && !link->is_server && !link->closing) ncd_trace_path(conn, link, event);
+}
+
 static int ncd_bind_conn(struct ncd_entry* entry, struct ETCP_CONN* conn) {
     if (entry->conn) {
         if (entry->conn == conn) return 0;
@@ -153,7 +192,9 @@ static int ncd_bind_conn(struct ncd_entry* entry, struct ETCP_CONN* conn) {
         etcp_conn_ref_free(conn); return -1;
     }
     memcpy(entry->x25519, conn->crypto_ctx.peer_public_key, SC_PUBKEY_SIZE);
-    entry->conn = conn; return 0;
+    entry->conn = conn;
+    ncd_trace_binding(conn, "attach");
+    return 0;
 }
 
 static int ncd_registry_add(struct UTUN_INSTANCE* inst, struct ncd_entry* entry) {
@@ -232,7 +273,7 @@ static struct TOPO_NODE* ncd_lookup_node(struct UTUN_INSTANCE* inst, uint64_t no
 
 /* Создаёт один UDP-линк на use_sock → sa, с вытеснением stale-линка и дедупом. */
 #define NCD_MAX_SOCKET_VIEWS 256 /* sock_id уникален среди живых сокетов и имеет тип uint8_t. */
-static int ncd_add_udp_link(struct ETCP_CONN* conn, struct ETCP_SOCKET* use_sock, struct sockaddr_storage* sa) {
+static int ncd_add_udp_link(struct ETCP_CONN* conn, struct ETCP_SOCKET* use_sock, struct sockaddr_storage* sa, int managed) {
     struct ETCP_LINK* stale = etcp_link_find_by_addr(use_sock, sa, 0);
     if (stale && stale->etcp == conn) {
         if (!stale->is_server && !stale->link_status && !stale->init_timer) {
@@ -257,8 +298,10 @@ static int ncd_add_udp_link(struct ETCP_CONN* conn, struct ETCP_SOCKET* use_sock
             if (conn->close_requested) return -1;
             stale = NULL;
         } else {
-            DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "[ncd] addr conflict: port already used by live conn 0x%016llx for node 0x%016llx",
-                        (unsigned long long)stale->etcp->peer_node_id, (unsigned long long)conn->peer_node_id);
+            DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "[ncd] addr conflict: dst=%s socket=%llu owner=%016llx peer=%016llx link=%llu",
+                        sockaddr_storage_to_str(sa).str, (unsigned long long)use_sock->generation,
+                        (unsigned long long)stale->etcp->peer_node_id, (unsigned long long)conn->peer_node_id,
+                        (unsigned long long)stale->diagnostic_id);
             return -1;
         }
     }
@@ -273,7 +316,8 @@ static int ncd_add_udp_link(struct ETCP_CONN* conn, struct ETCP_SOCKET* use_sock
             stale->etcp->initialized, stale->etcp->links_up);
         return -1;
     }
-    if (etcp_link_new(conn, use_sock, sa, 0)) return 1;
+    struct ETCP_LINK *link = etcp_link_new(conn, use_sock, sa, 0);
+    if (link) { link->policy_managed = managed; return 1; }
     DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[ncd] UDP link creation failed node=%016llx address=%s",
                 (unsigned long long)conn->peer_node_id, sockaddr_storage_to_str(sa).str);
     return -1;
@@ -295,14 +339,19 @@ static int ncd_same_address(const struct sockaddr_storage* a, const struct socka
     return 0;
 }
 
+static int ncd_ip_link(const struct ETCP_LINK* link) {
+    return link->remote_addr.ss_family == AF_INET || link->remote_addr.ss_family == AF_INET6;
+}
+
 static int ncd_outbound_ip(const struct ETCP_LINK* link) {
-    return !link->is_server && (link->remote_addr.ss_family == AF_INET || link->remote_addr.ss_family == AF_INET6);
+    return !link->is_server && ncd_ip_link(link);
 }
 
 static int ncd_add_tcp_link(struct ETCP_CONN* conn, struct ETCP_SOCKET* sock,
-                            struct sockaddr_storage* addr, const struct TOPO_REALITY_SOCK* reality) {
+                            struct sockaddr_storage* addr, const struct TOPO_REALITY_SOCK* reality, int managed) {
     for (struct ETCP_LINK* link = conn->links; link; link = link->next) {
         if (!link->is_tcp || link->is_server || link->conn != sock || !ncd_same_address(&link->remote_addr, addr)) continue;
+        if (managed && ncd_link_up(link) && (!!reality != (ncd_link_protocol(link) == 4))) return 0;
         link->active_users++;
         struct reality_client_config before; memcpy(&before, &link->reality, sizeof(before));
         int had_reality = link->reality_set;
@@ -324,6 +373,7 @@ static int ncd_add_tcp_link(struct ETCP_CONN* conn, struct ETCP_SOCKET* sock,
     }
     struct ETCP_LINK* link = etcp_link_new(conn, sock, addr, 0);
     if (!link) { DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[ncd] TCP link allocation failed"); return -1; }
+    link->policy_managed = managed;
     link->active_users++;
     topo_node_apply_reality(link, reality);
     etcp_tcp_link_start_connect(link, addr, 0);
@@ -381,7 +431,7 @@ static void ncd_lan_timer(void* arg) {
 
 /* LAN-кандидаты имеют свою подпись/TTL и не подменяют содержимое или timestamp NODEINFO. */
 static int ncd_create_lan_links(struct ncd_entry* entry, const struct TOPO_NODE* ni,
-                                struct ETCP_SOCKET* specific_sock, struct UTUN_INSTANCE* check_inst, unsigned allowed) {
+                                struct ETCP_SOCKET* specific_sock, struct UTUN_INSTANCE* check_inst, unsigned allowed, int managed) {
     struct UTUN_INSTANCE* inst = check_inst ? check_inst : entry->inst;
     if (!inst->local_transport) return 0;
     struct ETCP_CONN* conn = check_inst ? NULL : entry->conn;
@@ -413,8 +463,8 @@ static int ncd_create_lan_links(struct ncd_entry* entry, const struct TOPO_NODE*
                 entry->lan_timer = uasync_set_timeout(entry->ua, 10000, entry, ncd_lan_timer, "ncd_lan_probe");
                 if (!entry->lan_timer) { DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[ncd] LAN cleanup timer allocation failed"); return -1; }
             }
-            int added = sock->is_tcp ? ncd_add_tcp_link(conn, sock, &route.address, reality) :
-                                       ncd_add_udp_link(conn, sock, &route.address);
+            int added = sock->is_tcp ? ncd_add_tcp_link(conn, sock, &route.address, reality, managed) :
+                                       ncd_add_udp_link(conn, sock, &route.address, managed);
             if (added < 0 || entry->closed || conn->close_requested) return -1;
             for (struct ETCP_LINK* link = conn->links; link; link = link->next) {
                 if (link->conn != sock || !!link->is_tcp != !!sock->is_tcp || !ncd_same_address(&link->remote_addr, &route.address)) continue;
@@ -452,6 +502,7 @@ static int ncd_create_links_allowed(struct ncd_entry* entry, struct TOPO_NODE* n
     }
     if (!configured && !check_inst) entry->node_timestamp = ni->timestamp;
     int link_count = 0, v4_skip = 0, v6_skip = 0, v4_addrs = 0, v6_addrs = 0;
+    int managed = !configured && !force_socket;
     uint64_t nid = check_inst ? ni->node_id : entry->node_id;
 
     /* ---- IPv4 ---- */
@@ -487,13 +538,13 @@ static int ncd_create_links_allowed(struct ncd_entry* entry, struct TOPO_NODE* n
                 if ((specific_sock && v->sock != specific_sock) ||
                     (!force_socket && !sock_match(v, a->type, tcfg, profile, tip))) continue;
                 if (check_inst) return 1;
-                int added = ncd_add_tcp_link(conn, v->sock, &sa, topo_node_find_reality_sock(ni, a->socket_id));
+                int added = ncd_add_tcp_link(conn, v->sock, &sa, topo_node_find_reality_sock(ni, a->socket_id), managed);
                 if (added < 0 || entry->closed || conn->close_requested) return -1;
                 link_count += added;
             }
             if (!specific_sock && !tcp_sockets) {
                 if (check_inst) return 1;
-                int added = ncd_add_tcp_link(conn, NULL, &sa, topo_node_find_reality_sock(ni, a->socket_id));
+                int added = ncd_add_tcp_link(conn, NULL, &sa, topo_node_find_reality_sock(ni, a->socket_id), managed);
                 if (added < 0 || entry->closed || conn->close_requested) return -1;
                 link_count += added;
             }
@@ -504,7 +555,7 @@ static int ncd_create_links_allowed(struct ncd_entry* entry, struct TOPO_NODE* n
                 if (v->is_tcp || (specific_sock && v->sock != specific_sock) ||
                     (!force_socket && !sock_match(v, a->type, tcfg, profile, tip))) continue;
                 if (check_inst) return 1;
-                int added = ncd_add_udp_link(conn, v->sock, &sa);
+                int added = ncd_add_udp_link(conn, v->sock, &sa, managed);
                 if (added < 0 || entry->closed || conn->close_requested) return -1;
                 link_count += added;
             }
@@ -542,13 +593,13 @@ static int ncd_create_links_allowed(struct ncd_entry* entry, struct TOPO_NODE* n
                     (!force_socket && target_class != SOCK_TC_PRIV && s->type == CFG_SERVER_TYPE_LOCAL)) continue;
                 if (check_inst) return 1;
                 if (is_ll) { sin6.sin6_scope_id = s->netif_index; memcpy(&sa, &sin6, sizeof(sin6)); }
-                int added = ncd_add_tcp_link(conn, s, &sa, topo_node_find_reality_sock(ni, a->socket_id));
+                int added = ncd_add_tcp_link(conn, s, &sa, topo_node_find_reality_sock(ni, a->socket_id), managed);
                 if (added < 0 || entry->closed || conn->close_requested) return -1;
                 link_count += added;
             }
             if (!specific_sock && !tcp_sockets && !is_ll) {
                 if (check_inst) return 1;
-                int added = ncd_add_tcp_link(conn, NULL, &sa, topo_node_find_reality_sock(ni, a->socket_id));
+                int added = ncd_add_tcp_link(conn, NULL, &sa, topo_node_find_reality_sock(ni, a->socket_id), managed);
                 if (added < 0 || entry->closed || conn->close_requested) return -1;
                 link_count += added;
             }
@@ -561,14 +612,14 @@ static int ncd_create_links_allowed(struct ncd_entry* entry, struct TOPO_NODE* n
                 if (check_inst) return 1;
                 if (is_ll) sin6.sin6_scope_id = s->netif_index;
                 struct sockaddr_storage sa = {0}; memcpy(&sa, &sin6, sizeof(sin6));
-                int added = ncd_add_udp_link(conn, s, &sa);
+                int added = ncd_add_udp_link(conn, s, &sa, managed);
                 if (added < 0 || entry->closed || conn->close_requested) return -1;
                 link_count += added;
             }
         }
     }
 
-    int lan = configured ? 0 : ncd_create_lan_links(entry, ni, specific_sock, check_inst, allowed);
+    int lan = configured ? 0 : ncd_create_lan_links(entry, ni, specific_sock, check_inst, allowed, managed);
     if (lan < 0) return -1;
     if (check_inst && lan) return 1;
     link_count += lan;
@@ -710,6 +761,235 @@ static int ncd_target_links(struct ncd_entry* entry, unsigned mask, int check) {
     return count;
 }
 
+static unsigned ncd_protocol_rank(const struct connection_order *order, unsigned protocol) {
+    for (unsigned i = 0; i < order->count; i++) if (order->protocols[i] == protocol) return i;
+    return UINT_MAX;
+}
+
+static int ncd_policy_outbound(const struct ETCP_LINK *link) {
+    return link->policy_managed && ncd_outbound_ip(link) && !link->closing && !link->policy_retiring;
+}
+
+/* Уже пронумерованный DATA нельзя нарезать заново при переходе на меньший MTU. */
+static unsigned ncd_largest_fragment(const struct ETCP_CONN *conn) {
+    unsigned largest = conn->normalizer ? conn->normalizer->data_ptr : 0;
+    const struct ll_queue *queues[] = {conn->input_queue, conn->input_send_q, conn->input_wait_ack};
+    for (unsigned i = 0; i < sizeof(queues)/sizeof(*queues); i++)
+        for (const struct ll_entry *e = queues[i] ? queues[i]->head : NULL; e; e = e->next)
+            if (e->len > largest) largest = e->len;
+    return largest;
+}
+
+static int ncd_incoming_agrees(struct ncd_entry *entry, unsigned winner, unsigned fallback) {
+    struct connection_order local;
+    const char *text = entry->inst->config ? entry->inst->config->global.connection_order : NULL;
+    if (!text || !*text) text = CONNECTION_ORDER_DEFAULT;
+    if (!entry->policy_timestamp || connection_order_parse(text, &local) < 0 ||
+        local.mode == 3 || entry->next_policy.mode == 3) return 0;
+    return ncd_protocol_rank(&local, winner) < ncd_protocol_rank(&local, fallback) &&
+           ncd_protocol_rank(&entry->next_policy, winner) < ncd_protocol_rank(&entry->next_policy, fallback);
+}
+
+/* Выбираем рабочую замену. Встречный линк допустим только при согласованном порядке протоколов. */
+static struct ETCP_LINK *ncd_policy_winner(struct ncd_entry *entry, unsigned *rank) {
+    struct ETCP_LINK *winner = NULL;
+    *rank = UINT_MAX;
+    for (struct ETCP_LINK *link = entry->conn->links; link; link = link->next) {
+        if (!ncd_policy_outbound(link) || !ncd_link_up(link)) continue;
+        unsigned i = ncd_protocol_rank(&entry->policy, ncd_link_protocol(link));
+        if (i < *rank) { winner = link; *rank = i; }
+    }
+    unsigned fallback = *rank < entry->policy.count ? *rank : entry->policy_index;
+    if (fallback >= entry->policy.count) return winner;
+    for (struct ETCP_LINK *link = entry->conn->links; link; link = link->next) {
+        if (!link->is_server || !ncd_ip_link(link) || !ncd_link_up(link)) continue;
+        unsigned protocol = ncd_link_protocol(link), i = ncd_protocol_rank(&entry->policy, protocol);
+        if (i > fallback || i >= *rank) continue;
+        if (i < fallback && !ncd_incoming_agrees(entry, protocol, entry->policy.protocols[fallback])) {
+            DEBUG_DEBUG(DEBUG_CATEGORY_NCD, "[%s] keep both paths: conflicting protocol order winner=%u fallback=%u",
+                entry->conn->log_name, protocol, entry->policy.protocols[fallback]);
+            continue;
+        }
+        winner = link; *rank = i;
+    }
+    return winner;
+}
+
+static void ncd_path_close_timeout(void *arg) {
+    struct ETCP_LINK *link = arg;
+    struct ETCP_CONN *conn = link->etcp;
+    link->policy_close_timer = NULL;
+    DEBUG_WARN(DEBUG_CATEGORY_NCD, "[%s] LINK_CLOSE confirmation timeout path=%u tag=%llx",
+        conn->log_name, link->local_link_id, (unsigned long long)link->path_tag);
+    if (!link->link_status || conn->close_requested) { etcp_link_close(link); return; }
+    /* Пир ещё может досылать DATA старого MTU. Не обрываем рабочий сокет из-за задержавшегося подтверждения. */
+    link->policy_close_timer = uasync_set_timeout(conn->instance->ua, NCD_FIN_WAIT_TIMEOUT_TB, link, ncd_path_close_timeout, "ncd_path_close");
+    if (!link->policy_close_timer) DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[%s] cannot rearm LINK_CLOSE deadline", conn->log_name);
+    ncd_send_path_control(conn, NCD_SUBCMD_LINK_CLOSE, conn->reset_id, link->path_tag);
+}
+
+/* DATA переходит сразу; физический линк ждёт ACK, чтобы TCP FIN не обогнал новый UDP на пире. */
+static int ncd_retire_path(struct ETCP_LINK *link, const char *reason) {
+    struct ETCP_CONN *conn = link->etcp;
+    link->policy_close_timer = uasync_set_timeout(conn->instance->ua, NCD_FIN_WAIT_TIMEOUT_TB, link, ncd_path_close_timeout, "ncd_path_close");
+    if (!link->policy_close_timer) {
+        DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[%s] cannot schedule LINK_CLOSE deadline path=%u", conn->log_name, link->local_link_id);
+        return -1;
+    }
+    link->active_users++;
+    link->policy_retiring = 1;
+    int result = ncd_send_path_control(conn, NCD_SUBCMD_LINK_CLOSE, conn->reset_id, link->path_tag);
+    if (result < 0) {
+        if (link->policy_close_timer) {
+            uasync_cancel_timeout(conn->instance->ua, link->policy_close_timer); link->policy_close_timer = NULL;
+        }
+        link->policy_retiring = 0;
+    } else if (etcp_link_is_alive(conn, link)) {
+        link->policy_probe = 0;
+        DEBUG_INFO(DEBUG_CATEGORY_NCD, "[%s] retire outgoing path=%u tag=%llx reason=%s",
+            conn->log_name, link->local_link_id, (unsigned long long)link->path_tag, reason);
+        etcp_tx_link_requeue(link);
+    }
+    etcp_link_release(link);
+    return result;
+}
+
+static void ncd_probe_timeout(void *arg) {
+    struct ncd_entry *entry = arg;
+    entry->probe_timer = NULL; entry->probe_expired = 1;
+    ncd_promote_schedule(entry, NCD_PRIORITY_RECHECK);
+}
+
+static void ncd_retire_retry(void *arg) {
+    struct ncd_entry *entry = arg;
+    entry->retire_timer = NULL;
+    ncd_promote_schedule(entry, NCD_PRIORITY_RECHECK);
+}
+
+static void ncd_schedule_retire_retry(struct ncd_entry *entry) {
+    if (entry->closed || entry->conn->close_requested || entry->retire_timer) return;
+    entry->retire_timer = uasync_set_timeout(entry->ua, 1000, entry, ncd_retire_retry, "ncd_retire");
+    if (!entry->retire_timer) DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[%s] cannot retry queueing path close", entry->conn->log_name);
+}
+
+static void ncd_promote_work(void *arg) {
+    struct ncd_entry *entry = arg;
+    struct ETCP_CONN *conn = entry->conn;
+    if (entry->closed || !entry->handle_count || !entry->up || !entry->policy_started || entry->configured ||
+        entry->policy.mode != 2 || !conn || !conn->links_up || conn->fin_wait || !conn->initialized ||
+        conn->session_required || conn->reinit_pending || etcp_conn_ref_take(conn) < 0) return;
+    entry->active_calls++;
+    for (;;) {
+        if (entry->closed || conn->close_requested || !conn->links_up || conn->session_required) break;
+        unsigned rank;
+        struct ETCP_LINK *winner = ncd_policy_winner(entry, &rank);
+        if (winner && rank != entry->policy_index) {
+            DEBUG_INFO(DEBUG_CATEGORY_NCD, "[%s] active protocol stage=%u->%u winner=%u incoming=%u",
+                conn->log_name, entry->policy_index, rank, winner->local_link_id, winner->is_server);
+            entry->policy_index = rank; entry->policy_mask = entry->policy.protocols[rank];
+        }
+        struct ETCP_LINK *drop = NULL;
+        unsigned winner_protocol = winner ? ncd_link_protocol(winner) : 0;
+        for (struct ETCP_LINK *link = winner ? conn->links : NULL; link; link = link->next) {
+            if (!ncd_policy_outbound(link)) continue;
+            unsigned protocol = ncd_link_protocol(link), i = ncd_protocol_rank(&entry->policy, protocol);
+            if (i < entry->policy.count && i > rank && (!winner->is_server || ncd_incoming_agrees(entry, winner_protocol, protocol))) {
+                drop = link; break;
+            }
+        }
+        if (drop) {
+            unsigned pending_bytes = ncd_link_up(drop) ? ncd_largest_fragment(conn) : 0;
+            if (!etcp_link_data_fits(winner, pending_bytes)) {
+                DEBUG_DEBUG(DEBUG_CATEGORY_NCD, "[%s] waiting to retire path=%u: DATA=%u exceeds replacement MTU",
+                    conn->log_name, drop->local_link_id, pending_bytes);
+                ncd_schedule_retire_retry(entry); break;
+            }
+            if (ncd_retire_path(drop, "higher_path_up") < 0) { ncd_schedule_retire_retry(entry); break; }
+            continue; // После send/close список и победитель могли измениться.
+        }
+        if (entry->probe_rank) {
+            int pending = 0;
+            for (struct ETCP_LINK *link = conn->links; link; link = link->next) {
+                if (!link->policy_probe) continue;
+                if (!ncd_policy_outbound(link) || ncd_link_up(link)) { link->policy_probe = 0; continue; }
+                pending = 1;
+                if (entry->probe_expired) { drop = link; break; }
+            }
+            if (drop) {
+                if (ncd_retire_path(drop, "probe_timeout") < 0) { ncd_schedule_retire_retry(entry); break; }
+                continue;
+            }
+            if (pending) break;
+            if (entry->probe_timer) { uasync_cancel_timeout(entry->ua, entry->probe_timer); entry->probe_timer = NULL; }
+            DEBUG_INFO(DEBUG_CATEGORY_NCD, "[%s] priority check end stage=%u active=%u timeout=%u",
+                conn->log_name, entry->probe_rank - 1, rank, entry->probe_expired);
+            entry->probe_rank = entry->probe_expired = 0;
+        }
+        if (!winner) { entry->probe_active = 0; break; }
+        if (!entry->probe_active && entry->probe_requested) {
+            entry->probe_active = 1; entry->probe_next = 0; entry->probe_requested = 0;
+        }
+        if (!entry->probe_active) break;
+        if (entry->probe_next >= rank) {
+            entry->probe_active = 0;
+            if (entry->probe_requested) continue;
+            break;
+        }
+        unsigned index = entry->probe_next++, bit = entry->policy.protocols[index];
+        int compatible = ncd_target_links(entry, bit, 1);
+        if (compatible <= 0) {
+            DEBUG_DEBUG(DEBUG_CATEGORY_NCD, "[%s] priority check skipped stage=%u compatible=%d", conn->log_name, index, compatible);
+            continue;
+        }
+        /* Сначала дедлайн: без таймера не оставляем фоновых INIT или TCP-реконнектов. */
+        entry->probe_timer = uasync_set_timeout(entry->ua, entry->policy.seconds * 10000, entry, ncd_probe_timeout, "ncd_probe");
+        if (!entry->probe_timer) {
+            DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[%s] cannot schedule priority check stage=%u", conn->log_name, index);
+            entry->probe_active = entry->probe_requested = 0; break;
+        }
+        entry->probe_rank = index + 1;
+        int added = ncd_target_links(entry, bit, 0);
+        if (entry->closed || conn->close_requested) break;
+        for (struct ETCP_LINK *link = conn->links; link; link = link->next)
+            if (ncd_policy_outbound(link) && !ncd_link_up(link) && ncd_link_protocol(link) == bit) link->policy_probe = 1;
+        DEBUG_INFO(DEBUG_CATEGORY_NCD, "[%s] priority check begin stage=%u protocol=%u fallback=%u timeout_s=%u added=%d",
+            conn->log_name, index, bit, rank, entry->policy.seconds, added);
+    }
+    entry->active_calls--; ncd_collect(entry); etcp_conn_ref_free(conn);
+}
+
+static void ncd_promote_schedule(struct ncd_entry *entry, enum ncd_priority_event event) {
+    if (!entry || entry->closed || entry->configured || entry->policy.mode != 2) return;
+    if (event == NCD_PRIORITY_CANDIDATE || (event == NCD_PRIORITY_UP && !entry->probe_active)) entry->probe_requested = 1;
+    if (!entry->promote_work.ua && !uasync_schedule_work(entry->ua, &entry->promote_work, ncd_promote_work, entry))
+        DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[ncd] cannot schedule priority check node=%llx", (unsigned long long)entry->node_id);
+}
+
+static void ncd_promote_cancel(struct ncd_entry *entry) {
+    uasync_cancel_work(&entry->promote_work);
+    if (entry->probe_timer) { uasync_cancel_timeout(entry->ua, entry->probe_timer); entry->probe_timer = NULL; }
+    if (entry->retire_timer) { uasync_cancel_timeout(entry->ua, entry->retire_timer); entry->retire_timer = NULL; }
+    entry->probe_active = entry->probe_requested = entry->probe_rank = entry->probe_expired = 0;
+    for (struct ETCP_LINK *link = entry->conn ? entry->conn->links : NULL; link; link = link->next) link->policy_probe = 0;
+}
+
+void node_conn_direct_link_changed(struct ETCP_CONN *conn, struct ETCP_LINK *link, int old_state, int old_status) {
+    if (!link->is_tcp && ncd_ip_link(link) && (old_state == -1 || link->closing || old_status != link->link_status))
+        ncd_trace_path(conn, link, link->closing ? "close" : old_state == -1 ? "new" : link->link_status ? "up" : "down");
+    if (old_status && old_state == link->link_state && ncd_link_up(link)) return;
+    if (ncd_link_up(link)) {
+        struct ncd_entry *entry = ncd_registry_find(conn->instance, conn->peer_node_id, conn->crypto_ctx.peer_public_key);
+        if (entry && entry->conn == conn)
+            ncd_promote_schedule(entry, ncd_policy_outbound(link) ? NCD_PRIORITY_UP : NCD_PRIORITY_RECHECK);
+    } else if (!old_status) return;
+    for (struct ETCP_LINK *l = conn->links; l; l = l->next) if (l->peer_close_pending || l->policy_retiring) {
+        if (!conn->peer_path_close_work.ua &&
+            !uasync_schedule_work(conn->instance->ua, &conn->peer_path_close_work, ncd_peer_path_close_work, conn))
+            DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[%s] cannot schedule deferred peer path close", conn->log_name);
+        break;
+    }
+}
+
 /* Один этап принадлежит общему транспорту, а не отдельному владельцу handle. */
 static int ncd_apply_links(struct ncd_entry* entry, struct TOPO_NODE* ni,
                             struct ETCP_SOCKET* specific_sock, int force_socket, struct UTUN_INSTANCE* check_inst, int cache) {
@@ -725,8 +1005,15 @@ static int ncd_apply_links(struct ncd_entry* entry, struct TOPO_NODE* ni,
     if (configured && specific_sock && !force_socket && entry->policy_started)
         return ncd_config_links(entry->inst, entry->node_id, entry->x25519, entry, specific_sock, entry->policy_mask, NULL);
     if (configured) specific_sock = NULL;
-    if (specific_sock && !force_socket && entry->policy_started && entry->policy_mask)
+    if (specific_sock && !force_socket && entry->policy_started && entry->policy_mask) {
+        if (entry->up && entry->policy.mode == 2) {
+            unsigned higher = 0;
+            for (unsigned i = 0; i < entry->policy_index; i++) higher |= entry->policy.protocols[i];
+            if (higher && ncd_create_links_allowed(NULL, ni, specific_sock, 0, entry->inst, higher, 0) > 0)
+                ncd_promote_schedule(entry, NCD_PRIORITY_CANDIDATE);
+        }
         return ncd_create_links_allowed(entry, ni, specific_sock, 0, NULL, entry->policy_mask, 0);
+    }
     if (specific_sock && !force_socket && !entry->policy_mask) {
         entry->policy_started = 0; entry->policy_index = 0;
     }
@@ -737,6 +1024,9 @@ static int ncd_apply_links(struct ncd_entry* entry, struct TOPO_NODE* ni,
     }
     if (configured) entry->next_policy = policy;
     else if (!entry->policy_snapshot || ni->timestamp > entry->policy_timestamp) {
+        struct TOPO_NODE *old = entry->policy_snapshot ? ncd_decode_snapshot(entry, entry->policy_snapshot, entry->policy_size) : NULL;
+        int endpoints_changed = !topo_node_endpoints_equal(old, ni);
+        topo_node_destroy(entry->inst->topo_groups, old);
         uint8_t wire[TOPO_NODE_WIRE_MAX_SIZE];
         struct TOPO_GROUP_NODE nq = {0};
         int len = topo_node_serialize(ni, &nq, 0, wire, sizeof(wire), 0);
@@ -746,6 +1036,12 @@ static int ncd_apply_links(struct ncd_entry* entry, struct TOPO_NODE* ni,
         memcpy(copy, wire, (size_t)len);
         u_free(entry->policy_snapshot); entry->policy_snapshot = copy;
         entry->policy_size = (size_t)len; entry->policy_timestamp = ni->timestamp; entry->next_policy = policy;
+        if (entry->up && endpoints_changed) ncd_promote_schedule(entry, NCD_PRIORITY_CANDIDATE);
+    }
+    if (stored > 0 && !entry->up && entry->policy_started && !entry->policy_mask) {
+        DEBUG_INFO(DEBUG_CATEGORY_NCD, "[ncd] NODEINFO restarts idle protocol selection node=%016llx timestamp=%llu",
+                   (unsigned long long)entry->node_id, (unsigned long long)ni->timestamp);
+        entry->policy_started = 0; entry->policy_index = 0;
     }
     if (stored > 0 && !entry->up && entry->policy_started && entry->policy_index) {
         for (unsigned i = 0; i < entry->policy_index; i++) {
@@ -783,7 +1079,9 @@ static int ncd_apply_links(struct ncd_entry* entry, struct TOPO_NODE* ni,
             if (!entry->connect_timer) { DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[ncd] protocol timer failed"); return -1; }
         }
     }
-    return ncd_target_links(entry, entry->policy_mask, 0);
+    int added = ncd_target_links(entry, entry->policy_mask, 0);
+    if (entry->up && entry->policy.mode == 2 && !entry->closed) ncd_promote_schedule(entry, NCD_PRIORITY_RECHECK);
+    return added;
 }
 
 static int ncd_create_links(struct ncd_entry* entry, struct TOPO_NODE* ni,
@@ -883,6 +1181,21 @@ int node_conn_direct_update_node(struct UTUN_INSTANCE* inst, uint64_t node_id) {
     return node_conn_direct_update_node_key(inst, node_id, NULL);
 }
 
+/* Challenge-refresh того же LAN-набора не является новым кандидатом. */
+static uint64_t ncd_lan_routes_key(struct UTUN_INSTANCE *inst, const uint8_t x[32]) {
+    uint64_t key = 0;
+    struct local_route route;
+    for (size_t i = 0; local_transport_route_x(inst->local_transport, x, i, &route); i++) {
+        uint64_t h = (route.socket.generation ^ route.interface_index) * UINT64_C(1099511628211);
+        h = (h ^ route.socket.socket_id ^ ((uint64_t)route.socket.protocol << 32)) * UINT64_C(1099511628211);
+        const uint8_t *addr = (const uint8_t *)&route.address;
+        size_t len = route.address.ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+        for (size_t j = 0; j < len; j++) h = (h ^ addr[j]) * UINT64_C(1099511628211);
+        key ^= h;
+    }
+    return key;
+}
+
 /* Адрес получен отдельно от BGP; нет транспорта — сохраняем только discovery-кеш. */
 int node_conn_direct_update_local(struct UTUN_INSTANCE* inst, const uint8_t x[32]) {
     if (!inst || !x) { DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[ncd] invalid LAN update"); return -1; }
@@ -893,18 +1206,20 @@ int node_conn_direct_update_local(struct UTUN_INSTANCE* inst, const uint8_t x[32
     struct ETCP_CONN* conn = entry->conn;
     if (etcp_conn_ref_take(conn) < 0) return -1;
     entry->active_calls++;
-    struct local_route route;
-    int has_routes = local_transport_route_x(inst->local_transport, x, 0, &route);
+    uint64_t routes_key = ncd_lan_routes_key(inst, x);
+    int has_routes = routes_key != 0, new_routes = has_routes && entry->lan_routes_key != routes_key;
+    entry->lan_routes_key = routes_key;
     struct TOPO_NODE* known = has_routes ? ncd_lookup_node(inst, node_id, x) : NULL;
     struct TOPO_NODE* copy = known ? ncd_copy_node(inst, known) : NULL;
     if (known) topo_node_registry_release(inst->topo_groups, known);
     if (copy && !entry->up && entry->policy_started && !entry->policy_mask) {
-        DEBUG_DEBUG(DEBUG_CATEGORY_NCD, "[ncd] LAN candidate restarts idle protocol selection node=%016llx interface=%u socket=%u",
-                    (unsigned long long)node_id, route.interface_index, route.socket.socket_id);
+        DEBUG_DEBUG(DEBUG_CATEGORY_NCD, "[ncd] LAN candidate restarts idle protocol selection node=%016llx routes=%016llx",
+                    (unsigned long long)node_id, (unsigned long long)routes_key);
         entry->policy_started = 0;
         entry->policy_index = 0;
     }
     int result = copy ? ncd_create_links(entry, copy, NULL, 0, NULL) : has_routes ? -1 : 0;
+    if (new_routes && result >= 0 && !entry->closed && entry->up) ncd_promote_schedule(entry, NCD_PRIORITY_CANDIDATE);
     if (!copy) ncd_prune_lan(entry, 0);
     topo_node_destroy(inst->topo_groups, copy);
     entry->active_calls--; ncd_collect(entry); etcp_conn_ref_free(conn);
@@ -931,10 +1246,15 @@ static void ncd_event_dispatch(struct ncd_entry* entry, enum ncd_event event) {
         entry->timed_out = 0;
         if (entry->restart_timer) { uasync_cancel_timeout(entry->ua, entry->restart_timer); entry->restart_timer = NULL; }
         if (entry->connect_timer) { uasync_cancel_timeout(entry->ua, entry->connect_timer); entry->connect_timer = NULL; }
-        entry->up = 1; break;
+        entry->up = 1;
+        for (struct ETCP_LINK *link = entry->conn->links; link; link = link->next) {
+            if (!ncd_policy_outbound(link) || !ncd_link_up(link)) continue;
+            ncd_promote_schedule(entry, NCD_PRIORITY_UP); break;
+        }
+        break;
     case NCD_EVENT_DOWN:
         if (!entry->up) return;
-        entry->up = 0; break;
+        entry->up = 0; ncd_promote_cancel(entry); break;
     case NCD_EVENT_TIMEOUT:
         if (entry->timed_out) return;
         entry->timed_out = 1; entry->connect_timer = NULL; break;
@@ -987,7 +1307,7 @@ static void ncd_restart_cb(void* arg) {
     entry->active_calls++;
     for (;;) {
         struct ETCP_LINK* link = conn->links;
-        while (link && (link->closing || (entry->configured && !ncd_outbound_ip(link)))) link = link->next;
+        while (link && (link->closing || ((entry->configured || entry->policy.mode == 2) && !ncd_outbound_ip(link)))) link = link->next;
         if (!link || entry->closed || conn->close_requested) break;
         etcp_link_close(link);
     }
@@ -1035,12 +1355,35 @@ static void ncd_collect(struct ncd_entry* entry) {
     }
 }
 
+static void ncd_release_node_ref(struct ncd_entry* entry) {
+    if (!entry->node_ref) return;
+    struct TOPO_NODE* node = entry->node_ref;
+    entry->node_ref = NULL;
+    topo_node_registry_release(entry->inst->topo_groups, node);
+}
+
+void ncd_release_node_refs(struct UTUN_INSTANCE* inst) {
+    if (!inst || !inst->topo_groups) { DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[ncd] release node references without topology"); return; }
+    unsigned released = 0, fin_wait = 0;
+    for (struct ncd_entry* entry = inst->ncd_registry; entry; entry = entry->next) {
+        if (!entry->node_ref) continue;
+        int waiting = entry->conn && entry->conn->fin_wait;
+        DEBUG_DEBUG(DEBUG_CATEGORY_NCD, "[ncd] topology shutdown: release node=%016llx handles=%d up=%u fin_wait=%d",
+                    (unsigned long long)entry->node_id, entry->handle_count, entry->up, waiting);
+        ncd_release_node_ref(entry);
+        released++;
+        if (waiting) fin_wait++;
+    }
+    if (released) DEBUG_INFO(DEBUG_CATEGORY_NCD, "[ncd] topology shutdown: released %u node references, %u in FIN_WAIT", released, fin_wait);
+}
+
 // Сначала исключение из реестра и отсоединение транспорта, затем уведомление владельцев.
 static void ncd_finish(struct ncd_entry* entry, int close_conn) {
     if (entry->closed) return;
     entry->active_calls++;
     topo_node_load_cancel(entry->node_load); entry->node_load = NULL;
     entry->closed = 1;
+    ncd_promote_cancel(entry);
     if (entry->restart_timer) { uasync_cancel_timeout(entry->ua, entry->restart_timer); entry->restart_timer = NULL; }
     u_free(entry->policy_snapshot); entry->policy_snapshot = NULL;
     while (entry->targets) {
@@ -1048,9 +1391,7 @@ static void ncd_finish(struct ncd_entry* entry, int close_conn) {
         u_free(target->wire); u_free(target);
     }
     ncd_registry_remove(entry->inst, entry);
-    if (entry->node_ref) {
-        topo_node_registry_release(entry->inst->topo_groups, entry->node_ref); entry->node_ref = NULL;
-    }
+    ncd_release_node_ref(entry);
     if (entry->connect_timer) { uasync_cancel_timeout(entry->ua, entry->connect_timer); entry->connect_timer = NULL; }
     if (entry->fin_wait_timer) { uasync_cancel_timeout(entry->ua, entry->fin_wait_timer); entry->fin_wait_timer = NULL; }
     if (entry->lan_timer) { uasync_cancel_timeout(entry->ua, entry->lan_timer); entry->lan_timer = NULL; }
@@ -1059,6 +1400,7 @@ static void ncd_finish(struct ncd_entry* entry, int close_conn) {
         if (conn->fin_wait_clear_arg == entry) {
             conn->fin_wait = 0; conn->fin_wait_clear_cb = NULL; conn->fin_wait_clear_arg = NULL;
         }
+        ncd_trace_binding(conn, "detach");
         etcp_conn_remove_cbk(conn, ncd_conn_event, entry);
         if (close_conn) etcp_connection_close(conn); /* ETCP сам откладывает close из своих callbacks. */
         etcp_conn_ref_free(conn);
@@ -1085,7 +1427,7 @@ static void ncd_connect_timeout_cb(void* arg) {
         entry->active_calls++;
         for (;;) {
             struct ETCP_LINK* link = conn->links;
-            while (link && (link->closing || (entry->configured && !ncd_outbound_ip(link)))) link = link->next;
+            while (link && (link->closing || !ncd_outbound_ip(link))) link = link->next;
             if (!link || entry->closed || conn->close_requested) break;
             etcp_link_close(link);
         }
@@ -1199,6 +1541,119 @@ static void ncd_send_control(struct ETCP_CONN* conn, uint8_t subcmd) {
     }
 }
 
+static int ncd_send_path_control(struct ETCP_CONN *conn, uint8_t subcmd, uint64_t epoch, uint64_t tag) {
+    struct ll_entry *packet = ll_alloc_lldgram(sizeof(struct ncd_path_control_msg));
+    if (!packet) {
+        DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[%s] cannot allocate link control subcmd=%u tag=%llx",
+            conn->log_name, subcmd, (unsigned long long)tag); return -1;
+    }
+    struct ncd_path_control_msg *msg = (void *)packet->dgram;
+    msg->header.cmd = ETCP_ID_NCD_CONTROL; msg->header.subcmd = subcmd;
+    memcpy(msg->header.ed25519, conn->instance->my_ed25519_pubkey, sizeof(msg->header.ed25519));
+    uint64_t encoded = htobe64(epoch); memcpy(msg->epoch, &encoded, sizeof(encoded));
+    encoded = htobe64(tag); memcpy(msg->tag, &encoded, sizeof(encoded));
+    packet->len = sizeof(*msg);
+    if (etcp_send(conn, packet) != 0) {
+        DEBUG_WARN(DEBUG_CATEGORY_NCD, "[%s] cannot queue link control subcmd=%u tag=%llx",
+            conn->log_name, subcmd, (unsigned long long)tag);
+        queue_dgram_free(packet); queue_entry_free(packet); return -1;
+    }
+    DEBUG_INFO(DEBUG_CATEGORY_NCD, "[%s] %s TX tag=%llx", conn->log_name,
+        subcmd == NCD_SUBCMD_LINK_CLOSE ? "LINK_CLOSE" : "LINK_CLOSE_ACK", (unsigned long long)tag);
+    return 0;
+}
+
+/* Не закрываем последнюю рабочую копию на этой стороне, пока не поднялась замена. */
+static void ncd_peer_path_close_timer(void *arg) {
+    struct ETCP_CONN *conn = arg;
+    conn->peer_path_close_timer = NULL;
+    ncd_peer_path_close_work(conn);
+}
+
+static void ncd_peer_path_close_work(void *arg) {
+    struct ETCP_CONN *conn = arg;
+    if (etcp_conn_ref_take(conn) < 0) return;
+    while (!conn->close_requested && !conn->reinit_pending && !conn->session_required) {
+        unsigned working = 0;
+        for (struct ETCP_LINK *link = conn->links; link; link = link->next) working += ncd_link_up(link);
+        struct ETCP_LINK *target = NULL;
+        int draining = 0;
+        for (struct ETCP_LINK *link = conn->links; link; link = link->next) {
+            if (link->policy_retiring && !link->closing && (link->policy_close_acked || !working)) { target = link; break; }
+            if (!link->peer_close_pending || link->closing) continue;
+            if (link->peer_path_epoch != conn->peer_reset_id) { link->peer_close_pending = 0; continue; }
+            if (!ncd_link_up(link)) { target = link; break; }
+            if (working <= 1) continue;
+            unsigned pending_bytes = ncd_largest_fragment(conn);
+            for (struct ETCP_LINK *other = conn->links; other; other = other->next)
+                if (other != link && ncd_link_up(other) && etcp_link_data_fits(other, pending_bytes)) { target = link; break; }
+            if (target) break;
+            draining = 1;
+        }
+        if (!target && draining && !conn->peer_path_close_timer) {
+            conn->peer_path_close_timer = uasync_set_timeout(conn->instance->ua, 1000, conn, ncd_peer_path_close_timer, "ncd_peer_close");
+            if (!conn->peer_path_close_timer) DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[%s] cannot wait for peer path MTU drain", conn->log_name);
+        }
+        if (!target) break;
+        if (target->policy_retiring && !target->peer_close_pending) {
+            DEBUG_INFO(DEBUG_CATEGORY_NCD, "[%s] finish outgoing path=%u close_ack=%u alternative=%u",
+                conn->log_name, target->local_link_id, target->policy_close_acked, working);
+            etcp_link_close(target); continue;
+        }
+        uint64_t tag = target->peer_path_tag, epoch = target->peer_path_epoch;
+        DEBUG_INFO(DEBUG_CATEGORY_NCD, "[%s] LINK_CLOSE applied path=%u tag=%llx",
+            conn->log_name, target->local_link_id, (unsigned long long)tag);
+        etcp_link_close(target);
+        if (!conn->close_requested && conn->peer_reset_id == epoch && !conn->session_required)
+            ncd_send_path_control(conn, NCD_SUBCMD_LINK_CLOSE_ACK, epoch, tag);
+    }
+    etcp_conn_ref_free(conn);
+}
+
+static void ncd_recv_path_control(struct ETCP_CONN *conn, const struct ncd_path_control_msg *msg) {
+    uint64_t epoch, tag;
+    memcpy(&epoch, msg->epoch, sizeof(epoch)); epoch = be64toh(epoch);
+    memcpy(&tag, msg->tag, sizeof(tag)); tag = be64toh(tag);
+    int ack = msg->header.subcmd == NCD_SUBCMD_LINK_CLOSE_ACK;
+    if (!epoch || epoch != (ack ? conn->reset_id : conn->peer_reset_id) || !(uint8_t)tag || !(tag >> 8)) {
+        DEBUG_WARN(DEBUG_CATEGORY_NCD, "[%s] invalid/stale link control subcmd=%u epoch=%llx tag=%llx",
+            conn->log_name, msg->header.subcmd, (unsigned long long)epoch, (unsigned long long)tag); return;
+    }
+    if (ack) {
+        DEBUG_INFO(DEBUG_CATEGORY_NCD, "[%s] LINK_CLOSE_ACK RX tag=%llx", conn->log_name, (unsigned long long)tag);
+        for (struct ETCP_LINK *link = conn->links; link; link = link->next) {
+            if (!link->policy_retiring || link->path_tag != tag || link->closing) continue;
+            link->policy_close_acked = 1;
+            if (!conn->peer_path_close_work.ua &&
+                !uasync_schedule_work(conn->instance->ua, &conn->peer_path_close_work, ncd_peer_path_close_work, conn))
+                DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[%s] cannot schedule confirmed link close", conn->log_name);
+            break;
+        }
+        return;
+    }
+    if (!conn->retired_peer_paths) conn->retired_peer_paths = u_calloc(256, sizeof(*conn->retired_peer_paths));
+    if (!conn->retired_peer_paths) {
+        DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[%s] cannot remember retired peer path tag=%llx", conn->log_name, (unsigned long long)tag); return;
+    }
+    if (conn->retired_peer_epoch != epoch) {
+        memset(conn->retired_peer_paths, 0, 256 * sizeof(*conn->retired_peer_paths)); conn->retired_peer_epoch = epoch;
+    }
+    uint64_t *retired = &conn->retired_peer_paths[(uint8_t)tag];
+    if (tag >> 8 > *retired) *retired = tag >> 8;
+    for (struct ETCP_LINK *link = conn->links; link; link = link->next) {
+        if (link->closing || link->peer_path_tag != tag || link->peer_path_epoch != epoch) continue;
+        if (!link->peer_close_pending)
+            DEBUG_INFO(DEBUG_CATEGORY_NCD, "[%s] LINK_CLOSE RX path=%u tag=%llx", conn->log_name, link->local_link_id, (unsigned long long)tag);
+        link->peer_close_pending = 1;
+        if (!conn->peer_path_close_work.ua &&
+            !uasync_schedule_work(conn->instance->ua, &conn->peer_path_close_work, ncd_peer_path_close_work, conn))
+            DEBUG_ERROR(DEBUG_CATEGORY_NCD, "[%s] cannot schedule link close tag=%llx", conn->log_name, (unsigned long long)tag);
+        return;
+    }
+    DEBUG_DEBUG(DEBUG_CATEGORY_NCD, "[%s] LINK_CLOSE tag=%llx absent or already closed", conn->log_name, (unsigned long long)tag);
+    ncd_send_path_control(conn, NCD_SUBCMD_LINK_CLOSE_ACK, epoch, tag);
+}
+
 /*
  * Обрабатывает управляющие сообщения от пира по протоколу graceful shutdown.
  *
@@ -1212,12 +1667,17 @@ static void ncd_send_control(struct ETCP_CONN* conn, uint8_t subcmd) {
  */
 
 static void ncd_recv_control_handler(struct ETCP_CONN* conn, struct ll_entry* e) {
-    if (!conn || !e || !e->dgram || e->len != NCD_CONTROL_MSG_SIZE || e->dgram[0] != ETCP_ID_NCD_CONTROL) {
+    if (!conn || !e || !e->dgram || e->len < NCD_CONTROL_MSG_SIZE || e->dgram[0] != ETCP_ID_NCD_CONTROL) {
         DEBUG_WARN(DEBUG_CATEGORY_NCD, "[ncd] malformed control conn=%p size=%zu", (void*)conn, e ? (size_t)e->len : 0);
         if (e) { queue_dgram_free(e); queue_entry_free(e); }
         return;
     }
     const struct ncd_control_msg* msg = (const void*)e->dgram;
+    int path_control = msg->subcmd == NCD_SUBCMD_LINK_CLOSE || msg->subcmd == NCD_SUBCMD_LINK_CLOSE_ACK;
+    if (e->len != (path_control ? sizeof(struct ncd_path_control_msg) : NCD_CONTROL_MSG_SIZE)) {
+        DEBUG_WARN(DEBUG_CATEGORY_NCD, "[%s] malformed control subcmd=%u len=%u", conn->log_name, msg->subcmd, e->len);
+        queue_dgram_free(e); queue_entry_free(e); return;
+    }
     const uint8_t* peer = conn->peer_ed25519_pubkey;
     if (!memcmp(peer, (uint8_t[32]){0}, 32) || memcmp(peer, msg->ed25519, 32)) {
         DEBUG_WARN(DEBUG_CATEGORY_NCD, "[ncd] control sender=%s transport=%s",
@@ -1231,6 +1691,10 @@ static void ncd_recv_control_handler(struct ETCP_CONN* conn, struct ll_entry* e)
     }
 
     switch (msg->subcmd) {
+    case NCD_SUBCMD_LINK_CLOSE:
+    case NCD_SUBCMD_LINK_CLOSE_ACK:
+        ncd_recv_path_control(conn, (const void *)e->dgram);
+        break;
     case NCD_SUBCMD_CLOSE:
         DEBUG_INFO(DEBUG_CATEGORY_NCD, "[ncd] recv CLOSE from %s", sc_public_key_hex(peer, (char[65]){0}));
         if (!entry) {
@@ -1749,6 +2213,7 @@ static void ncd_handle_close(struct NODE_CONN_DIRECT* h, int force) {
     DEBUG_DEBUG(DEBUG_CATEGORY_NCD, "[ncd] handle close node=%016llx remaining=%d force=%d",
                 (unsigned long long)entry->node_id, entry->handle_count, force);
     if (entry->handle_count || entry->closed) goto done;
+    ncd_promote_cancel(entry);
     if (entry->restart_timer) { uasync_cancel_timeout(entry->ua, entry->restart_timer); entry->restart_timer = NULL; }
     if (force || !conn || conn->close_requested || conn->state == 2 || entry->timed_out || (!conn->state && !conn->links_up)) {
         ncd_finish(entry, 1); goto done;

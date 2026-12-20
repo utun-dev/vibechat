@@ -11,6 +11,7 @@ extern "C" {
 #endif
 void kanban_attachment_send(struct UTUN_INSTANCE* inst, const char* group, const char* card, const char* path,
     const struct attachment_info* info, const char* type, uint64_t request, void (*done)(void*, int), void* arg);
+
 /* После восстановления READY: без повторного индексирования, все входы копируются; те же правила done/commit. */
 void kanban_attachment_publish_ready(struct UTUN_INSTANCE* inst, const char* group, const char* card, const char* path,
     const char* type, const char* body, const uint8_t job[16], void (*done)(void*, int), void* arg);

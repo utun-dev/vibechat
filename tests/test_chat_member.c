@@ -200,10 +200,11 @@ static void snapshots(struct UTUN_INSTANCE* inst) {
     struct chat_member_radio_mute_req* mute_req = u_malloc(sizeof(*mute_req)); assert(mute_req);
     mute_req->inst = inst; memcpy(mute_req->ed, mute_ed, 32); memset(mute_req->ch_id, '1', sizeof(mute_req->ch_id));
     chat_core_toggle_member_radio_mute_trampoline(mute_req);
-    on_member_props_changed(mute_ed, channel, inst); finish_members(inst); unsigned before = member_events;
-    target = "SELECT p.ed25519_pubkey,COALESCE"; fault = F_FINALIZE; async_fault = 1; on_member_props_changed(mute_ed, channel, inst);
+    on_member_props_changed(mute_ed, channel, MEMBER_CHANGE_ROUTE, inst); finish_members(inst); unsigned before = member_events;
+    target = "SELECT p.ed25519_pubkey,COALESCE"; fault = F_FINALIZE; async_fault = 1;
+    on_member_props_changed(mute_ed, channel, MEMBER_CHANGE_COMMIT, inst);
     finish_members(inst); async_fault = 0;
-    assert(fault == F_NONE && before == member_events); on_member_props_changed(mute_ed, channel, inst); finish_members(inst);
+    assert(fault == F_NONE && before == member_events); on_member_props_changed(mute_ed, channel, MEMBER_CHANGE_COMMIT, inst); finish_members(inst);
     assert(member_events == before + 1);
     struct chat_member_display source; memset(&source, 0xa5, sizeof(source)); strcpy(source.name, "N"); strcpy(source.avatar_file, "F");
     source.protocol_state = 2; source.protocol_local = 0x1234; source.protocol_remote = 0x5678;
@@ -538,7 +539,21 @@ int main(void) {
         if (peers[i] == 7) memcpy(mute_ed, ed, 32);
     }
     snprintf(database, sizeof(database), "%s/chats.db", directory); assert(sqlite3_open_v2(database, &reader, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+    finish_members(inst);
+    chat_event_set_handler(inst, NULL);
+    assert(!chat_headless_control_init(ua, inst, "127.0.0.1", 0) && chat_headless_control_is_sole_handler(inst));
+    on_member_props_changed(mute_ed, channel, MEMBER_CHANGE_ROUTE, inst);
+    on_member_props_changed(mute_ed, channel, MEMBER_CHANGE_COMMIT, inst);
+    assert(!CC(inst)->member_reads);
+    chat_headless_control_destroy(inst);
     chat_event_set_handler(inst, event); radio_set_mute_cb(inst, mute, NULL);
+    assert(!chat_headless_control_init(ua, inst, "127.0.0.1", 0) && !chat_headless_control_is_sole_handler(inst));
+    unsigned previous_updates = member_events;
+    on_member_props_changed(mute_ed, channel, MEMBER_CHANGE_ROUTE, inst);
+    finish_members(inst);
+    assert(member_events == previous_updates + 1);
+    chat_headless_control_destroy(inst);
+    assert(inst->chat_event_handler == event);
     snapshots(inst); mutes(inst); details(inst); node_names(inst); diagnostics(inst); message_queries(inst); finish_members(inst);
     archive_lifecycle(inst); finish_members(inst); member_limit(inst);
     assert(!radio_set_member_muted(inst, group_id, mute_ed, 0)); unsigned display = member_events, audio = mute_events;

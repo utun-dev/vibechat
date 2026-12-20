@@ -1,0 +1,26 @@
+libyuv — настольные трансляции
+=============================
+
+Сборка VibeChat с FFmpeg статически линкует libyuv. CMake запускает
+tools/prepare_dependencies.py --only libyuv --if-needed, проверяет
+закреплённую SHA-256 и использует подготовленный локальный архив.
+Версия — точный коммит upstream; архив берётся из GitHub-зеркала.
+Версия, URL и хеш указаны в tools/prepare_dependencies.py.
+
+Для подготовки без сети:
+    python3 tools/prepare_dependencies.py --only libyuv --offline --if-needed
+
+При подготовке без сети архив уже должен лежать в .cache/dependencies/downloads.
+В Git архив не сохраняется. Лицензия и патентный грант — в THIRD_PARTY_NOTICES.
+
+LC3plus — звук трансляций с низкой задержкой
+===========================================
+
+Для ПК и Android используется один набор исходников с плавающей точкой ETSI LC3plus V1.9.2.
+URL архива ts_103634v010701p0.zip и его SHA-256 закреплены в tools/prepare_dependencies.py.
+Группа --only lc3plus собирает общую библиотеку для ПК. Группа --only android извлекает
+исходники в .cache/dependencies/lc3plus/1.9.2 и учитывает их в проверке --if-needed.
+CMake приложения собирает кодек статически в libutun.so отдельно для arm64-v8a и x86_64.
+
+Обычная подготовка Android выполняется через tools/chatgui-android/prepare_build.sh.
+Сведения о лицензии собраны в разделе 19 THIRD_PARTY_NOTICES.

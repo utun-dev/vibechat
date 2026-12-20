@@ -108,7 +108,7 @@ class StreamService : Service() {
             val n = provider.getInt("chat.stream_subblocks")
             val r = provider.getInt("chat.stream_rs_redundant")
             val regularLimit = provider.getInt("chat.stream_regular_limit")
-            if (!StreamFecParameters.valid(n, r, regularLimit)) {
+            if (!config.fastVideo && config.stripeCount == 0 && !StreamFecParameters.valid(n, r, regularLimit)) {
                 StreamController.failed(id, "settings rejected n=$n r=$r limit=$regularLimit", R.string.stream_capacity_exceeded)
                 shutdown(abort = true); return START_NOT_STICKY
             }
@@ -194,7 +194,7 @@ class StreamService : Service() {
         val mode = config.mode
         if (st.id != id || st.phase != StreamPhase.LIVE || st.pendingConfig != null || !mode.screen || (mode.height > mode.width) == portrait) return
         try {
-            val next = StreamCameraModes.screenModes(portrait).firstOrNull {
+            val next = if (config.fastVideo) StreamCameraModes.fastScreenMode(portrait) else StreamCameraModes.screenModes(portrait).firstOrNull {
                 it.width == mode.height && it.height == mode.width && it.videoCodec == mode.videoCodec
             }
             if (next != null) StreamController.change(config.withMode(next))

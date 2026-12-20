@@ -1,6 +1,9 @@
 #include "chat_local.h"
 #include "chat_event.h"
 #include "invite_link.h"
+#include "invite_build.h"
+#include "invite_lan.h"
+#include "chat_join.h"
 #include "chat_setting.h"
 #include "chat_core_priv.h"
 #include "group_policy.h"
@@ -103,30 +106,69 @@ int chat_local_address_decode(struct local_device_address* out, const uint8_t da
     return 0;
 }
 
+/* Глобальная достижимость узла и devgroup не определяют членство в приглашаемой группе. */
+static int recipient_online(struct TOPO_GROUP* group, const struct local_device_address* address) {
+    if (!group) return 0;
+    const uint8_t* x = address->ble_x;
+    struct TOPO_GROUP_NODE* peer = local_address_empty(x) ? topo_node_find_by_ed(group, address->ed)
+        : topo_node_find_by_transport(group, sc_derive_node_id_from_pubkey(x), x);
+    return topo_node_best_path(peer) != NULL;
+}
+
+static size_t nearby_peers(struct UTUN_INSTANCE* inst, int bluetooth, struct local_peer* peers) {
+    if (!bluetooth) return local_transport_peers(inst->local_transport, peers, LOCAL_TRANSPORT_PEERS_MAX);
+    const struct chat_local_provider* bt = inst->bluetooth_discovery;
+    return bt ? bt->peers(bt->ctx, peers, LOCAL_TRANSPORT_PEERS_MAX) : 0;
+}
+
+int chat_local_recipient_available(struct UTUN_INSTANCE* inst, uint64_t channel, const struct local_device_address* address) {
+    struct TOPO_GROUP* group = topo_groups_find(inst->topo_groups, channel);
+    if (!group || group->stopping || recipient_online(group, address)) return 0;
+    struct local_peer peers[LOCAL_TRANSPORT_PEERS_MAX];
+    size_t n = nearby_peers(inst, !local_address_empty(address->ble_x), peers);
+    for (size_t i = 0; i < n; i++) if (!memcmp(&peers[i].address, address, sizeof(*address))) return 1;
+    return 0;
+}
+
 void chat_local_peers_trampoline(void* arg) {
     struct UTUN_INSTANCE* inst = arg;
     if (!inst) { DEBUG_ERROR(DEBUG_CATEGORY_DISCOVERY, "device list request without instance"); return; }
+    struct chat_invite_build_req* window = inst->invite_gui_request;
+    struct TOPO_GROUP* group = window ? topo_groups_find_channel(inst->topo_groups, window->ch_id) : NULL;
+    if (window && (!group || group->stopping)) return;
+    uint64_t request = window ? window->request_id : 0;
     struct local_peer peers[LOCAL_TRANSPORT_PEERS_MAX];
-    size_t count = local_transport_peers(inst->local_transport, peers, LOCAL_TRANSPORT_PEERS_MAX), offset = 2;
-    if (inst->bluetooth_discovery) {
-        const struct chat_local_provider* bt = inst->bluetooth_discovery;
-        struct local_peer bluetooth[LOCAL_TRANSPORT_PEERS_MAX];
-        size_t n = bt->peers(bt->ctx, bluetooth, LOCAL_TRANSPORT_PEERS_MAX);
-        for (size_t i = 0; i < n && count < LOCAL_TRANSPORT_PEERS_MAX; i++) peers[count++] = bluetooth[i];
+    uint8_t data[10 + LOCAL_TRANSPORT_PEERS_MAX * (CHAT_LOCAL_ADDRESS_SIZE + LOCAL_TRANSPORT_NAME_MAX)];
+    size_t offset = 10, count = 0, hidden = 0;
+    int found = 0;
+    for (int bt = 0; bt <= 1; bt++) {
+        size_t n = nearby_peers(inst, bt, peers);
+        for (size_t i = 0; i < n; i++) {
+            if (recipient_online(group, &peers[i].address)) { hidden++; continue; }
+            if (window && !memcmp(&peers[i].address, &window->recipient, sizeof(window->recipient))) found = 1;
+            if (count == LOCAL_TRANSPORT_PEERS_MAX) continue;
+            size_t len = strlen(peers[i].name);
+            local_address_encode(data + offset, &peers[i].address); offset += CHAT_LOCAL_ADDRESS_SIZE;
+            data[offset++] = (uint8_t)len; memcpy(data + offset, peers[i].name, len); offset += len;
+            count++;
+        }
     }
-    uint8_t data[2 + LOCAL_TRANSPORT_PEERS_MAX * (CHAT_LOCAL_ADDRESS_SIZE + LOCAL_TRANSPORT_NAME_MAX)];
-    data[0] = (uint8_t)(count >> 8); data[1] = (uint8_t)count;
-    for (size_t i = 0; i < count; i++) {
-        size_t len = strlen(peers[i].name);
-        local_address_encode(data + offset, &peers[i].address); offset += CHAT_LOCAL_ADDRESS_SIZE;
-        data[offset++] = (uint8_t)len; memcpy(data + offset, peers[i].name, len); offset += len;
+    DEBUG_DEBUG(DEBUG_CATEGORY_DISCOVERY, "invite devices request=%llu visible=%zu hidden_bgp=%zu",
+        (unsigned long long)request, count, hidden);
+    local_put64(data, request);
+    data[8] = (uint8_t)(count >> 8); data[9] = (uint8_t)count;
+    if (window && window->pending && !found &&
+        (!local_address_empty(window->recipient.ed) || !local_address_empty(window->recipient.ble_x))) {
+        DEBUG_WARN(DEBUG_CATEGORY_DISCOVERY, "cancel local invite: recipient disappeared or online request=%llu", (unsigned long long)request);
+        chat_invite_build_cancel(window->pending);
+        return; /* gui_invite_ready уже отправил снимок после отмены. */
     }
     chat_event_post(inst, CHAT_EVT_LOCAL_DEVICES, data, (int)offset);
 }
 
 static void peers_changed(void* arg) { chat_local_peers_trampoline(arg); }
 
-int chat_local_valid_link(const char* link, size_t len) {
+static int local_decode(const char* link, size_t len, struct InviteData* decoded) {
     struct InviteData invite = {0};
     char error[128];
     if (!len || len > LOCAL_TRANSPORT_DATA_MAX || memchr(link, 0, len) || len < 7 || memcmp(link, "utun://", 7)) {
@@ -139,7 +181,12 @@ int chat_local_valid_link(const char* link, size_t len) {
     if (!invite.join_key || !invite.addrCount || !memcmp(invite.pubkey, empty_key, sizeof(empty_key))) {
         DEBUG_WARN(DEBUG_CATEGORY_DISCOVERY, "invalid local invitation: missing join key or entry node"); return 0;
     }
+    if (decoded) *decoded = invite;
     return 1;
+}
+
+int chat_local_valid_link(const char* link, size_t len) {
+    return local_decode(link, len, NULL);
 }
 
 int chat_local_receive(struct UTUN_INSTANCE* inst, const struct local_peer* peer, const uint8_t* link, size_t len, int bluetooth) {
@@ -291,7 +338,7 @@ static void routes_changed(void* arg, const uint8_t ed[32]) {
     }
 }
 
-int chat_local_start(struct UTUN_INSTANCE* inst) {
+static int local_start(struct UTUN_INSTANCE* inst, int deferred) {
     if (inst->local_transport || inst->client_type == CLIENT_TYPE_SERVER) return 0;
     struct local_transport_callbacks callbacks = { .peers_changed = peers_changed, .received = received, .delivery = delivery,
         .activity_changed = activity_changed, .route_sockets = route_sockets, .route_sign = route_sign,
@@ -300,9 +347,15 @@ int chat_local_start(struct UTUN_INSTANCE* inst) {
     if (!inst->local_transport) return -1;
     if (chat_local_apply_settings(inst) < 0) { chat_local_stop(inst); return -1; }
     utun_add_activity_cbk(inst, activity, inst);
-    activity(inst, inst->client_activity == CLIENT_ACTIVITY_ACTIVE, inst);
+    int active = inst->client_activity == CLIENT_ACTIVITY_ACTIVE;
+    if (deferred) {
+        if (inst->client_type != CLIENT_TYPE_MOBILE || active) local_transport_start_soon(inst->local_transport);
+    } else activity(inst, active, inst);
     return 0;
 }
+
+int chat_local_start(struct UTUN_INSTANCE* inst) { return local_start(inst, 0); }
+int chat_local_start_deferred(struct UTUN_INSTANCE* inst) { return local_start(inst, 1); }
 
 int chat_local_apply_settings(struct UTUN_INSTANCE* inst) {
     if (!inst || !inst->local_transport) return 0;
@@ -326,20 +379,58 @@ void chat_local_stop(struct UTUN_INSTANCE* inst) {
     local_transport_destroy(inst->local_transport); inst->local_transport = NULL;
 }
 
+static int local_send_allowed(const struct chat_local_send_request* req, size_t len) {
+    struct InviteData invite;
+    if (!local_decode(req->link, len, &invite)) return 0;
+    struct UTUN_INSTANCE* inst = req->inst;
+    if (!req->window_request && !inst->invite_gui_request) return 1; /* Прямая отправка без GUI. */
+    const struct chat_invite_build_req* window = inst->invite_gui_request;
+    if (!window || window->request_id != req->window_request || window->pending ||
+        chat_join_window_key(inst, req->window_request, 0) != invite.join_key) {
+        DEBUG_WARN(DEBUG_CATEGORY_DISCOVERY, "stale local invitation request=%llu", (unsigned long long)req->window_request);
+        return 0;
+    }
+    uint64_t channel = chat_join_key_group(inst, invite.join_key);
+    struct TOPO_GROUP* group = channel ? topo_groups_find(inst->topo_groups, channel) : NULL;
+    const char* reason = NULL;
+    int targeted = !local_address_empty(window->recipient.ed) || !local_address_empty(window->recipient.ble_x);
+    if (!group || group->stopping || strcmp(group->channel_id, window->ch_id)) reason = "group unavailable";
+    else if (targeted && memcmp(&window->recipient, &req->address, sizeof(req->address))) reason = "recipient changed";
+    else if (recipient_online(group, &req->address)) reason = "recipient online via BGP";
+    else if (!chat_local_recipient_available(inst, channel, &req->address)) reason = "recipient disappeared";
+    else if (window->lan_ifindex && !invite_lan_present(inst, req->address.ed, window->lan_ifindex, invite.addrs))
+        reason = "LAN interface changed";
+    else if (group_policy_can_invite(inst, window->ch_id, inst->my_ed25519_pubkey) != 1) reason = "permission revoked";
+    else if (!topo_group_chat_key_allowed(inst, channel, window->target)) reason = "entry node no longer admitted";
+    else if (memcmp(window->target, inst->my_ed25519_pubkey, 32) && !topo_node_best_path(topo_node_find_by_ed(group, window->target)))
+        reason = "entry node offline";
+    if (reason) {
+        DEBUG_WARN(DEBUG_CATEGORY_DISCOVERY, "local invitation cancelled ch=%s request=%llu reason=%s",
+            window->ch_id, (unsigned long long)req->window_request, reason);
+        return 0;
+    }
+    return 1;
+}
+
 void chat_local_send_trampoline(void* arg) {
     struct chat_local_send_request* req = arg;
     if (!req) return;
     size_t len = strnlen(req->link, sizeof(req->link));
     if (!req->inst) { DEBUG_ERROR(DEBUG_CATEGORY_DISCOVERY, "invitation send without instance"); u_free(req); return; }
     int result = -1;
-    if (chat_local_valid_link(req->link, len)) {
+    if (local_send_allowed(req, len)) {
         if (!local_address_empty(req->address.ed)) {
-            result = local_transport_send(req->inst->local_transport, req->address.ed, req->request_id, req->link, len);
+            uint32_t index = req->inst->invite_gui_request ? req->inst->invite_gui_request->lan_ifindex : 0;
+            result = local_transport_send_on_interface(req->inst->local_transport, req->address.ed, req->request_id, req->link, len, index);
         } else if (!local_address_empty(req->address.ble_x) && req->inst->bluetooth_discovery) {
             const struct chat_local_provider* bt = req->inst->bluetooth_discovery;
             result = bt->send(bt->ctx, req->address.ble_x, req->request_id, req->link, len);
         }
     }
-    if (result < 0) chat_local_delivered(req->inst, req->request_id, &req->address, LOCAL_DELIVERY_FAILED);
+    if (result < 0) {
+        DEBUG_WARN(DEBUG_CATEGORY_DISCOVERY, "local invite rejected request=%llu", (unsigned long long)req->request_id);
+        chat_local_delivered(req->inst, req->request_id, &req->address, LOCAL_DELIVERY_FAILED);
+    } else DEBUG_INFO(DEBUG_CATEGORY_DISCOVERY, "local invite queued transport=%s request=%llu",
+        local_address_empty(req->address.ed) ? "Bluetooth" : "LAN", (unsigned long long)req->request_id);
     u_free(req);
 }

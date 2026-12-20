@@ -28,6 +28,7 @@ struct Pruned {
 class Cache {
 public:
     explicit Cache(const QString& directory); // Только сохраняет directory; каталог создаётся в worker.
+
     // Проверяет path/size/mtime/kind; читает RAM/диск либо создаёт превью. now=0 — текущее UTC; другое значение удобно для теста TTL.
     Result load(const QString& path, Kind kind, qint64 now = 0);
     Pruned prune(qint64 now = 0); // Чистит записи строго старше LifetimeMs, включая просроченные элементы RAM.

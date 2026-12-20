@@ -15,6 +15,7 @@ struct MessageLink {
 
 // Возвращает непересекающиеся диапазоны в порядке текста; пустой список, если подходящих ссылок нет.
 QVector<MessageLink> messageLinks(const QString& text);
+
 // Собрать постоянную ссылку: пустой card означает chat; пустой message при заданном card означает карточку.
 QString makeObjectLink(const QByteArray& groupKey, const QString& groupLabel, const QString& card, const QString& cardLabel,
     const QString& message, const QString& messageLabel);

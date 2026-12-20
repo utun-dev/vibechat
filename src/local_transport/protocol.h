@@ -64,6 +64,7 @@ static inline int local_address_empty(const uint8_t ed[LOCAL_ADDRESS_KEY_SIZE]) 
 static inline void local_put64(uint8_t* p, uint64_t value) {
     for (int i = 7; i >= 0; i--) { p[i] = (uint8_t)value; value >>= 8; }
 }
+
 /* Прочитать uint64 BE из доступных 8 байтов p, без требований выравнивания и проверок границ. */
 static inline uint64_t local_get64(const uint8_t* p) {
     uint64_t value = 0;

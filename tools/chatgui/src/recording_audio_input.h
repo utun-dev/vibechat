@@ -14,6 +14,7 @@ struct RecordingAudioInput {
     double previousInput[2]{}, previousOutput[2]{}; // Независимая история DC-фильтра левого/правого каналов.
 
     void reset() { *this = {}; } // Новый независимый источник, включая восстановление после пропуска.
+
     void process(int16_t* pcm, unsigned frames) { // Собственный interleaved буфер frames*2; можно передавать произвольные порции.
         for (unsigned i = 0; i < frames; ++i) {
             if (!initialized) {

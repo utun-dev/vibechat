@@ -79,7 +79,9 @@ static void event(struct UTUN_INSTANCE* inst, int type, const uint8_t* data, int
     (void)inst;
     REQUIRE(data && len > 0);
     if (type == CHAT_EVT_LOCAL_DEVICES) {
-        REQUIRE(len >= 2 && len <= 2 + LOCAL_TRANSPORT_PEERS_MAX * (DEVICE_HEADER + LOCAL_TRANSPORT_NAME_MAX - 1));
+        REQUIRE(len >= 10 && !local_get64(data));
+        data += 8; len -= 8;
+        REQUIRE(len <= 2 + LOCAL_TRANSPORT_PEERS_MAX * (DEVICE_HEADER + LOCAL_TRANSPORT_NAME_MAX - 1));
         size_t count = (size_t)data[0] << 8 | data[1], offset = 2;
         REQUIRE(count <= LOCAL_TRANSPORT_PEERS_MAX);
         for (size_t i = 0; i < count; i++) {
@@ -173,7 +175,13 @@ int main(void) {
     struct UASYNC* ua = uasync_create(); REQUIRE(ua);
     struct UTUN_INSTANCE inst = { .ua = ua, .node_id = 1, .my_ed25519_pubkey = {1}, .name = "", .client_type = CLIENT_TYPE_DESKTOP,
         .chat_event_handler = event };
-    REQUIRE(!chat_local_start(&inst) && socket_count == 3 && own_epoch);
+    REQUIRE(!chat_local_start_deferred(&inst) && !socket_count && !own_epoch);
+    chat_local_stop(&inst);
+    uasync_drain_immediate(ua);
+    REQUIRE(!socket_count && !own_epoch);
+    REQUIRE(!chat_local_start_deferred(&inst) && !socket_count);
+    uasync_drain_immediate(ua);
+    REQUIRE(socket_count == 3 && own_epoch);
     struct test_socket *unicast = NULL, *discovery = NULL;
     for (int i = 0; i < socket_count; i++) {
         struct sockaddr_storage bound; socklen_t size = sizeof(bound);
@@ -220,7 +228,7 @@ int main(void) {
     next_window(ua); REQUIRE(changes == changes_before + 1 && log_lines - logs_before <= 10);
     packet(LOCAL_MESSAGE, 2, 999, link, strlen(link)); REQUIRE(inject(unicast)); REQUIRE(invitations == before + 9);
 
-    /* Исчерпание таблиц узлов и endpoints остаётся внутри предвыделенной памяти. */
+    /* Таблицы узлов и endpoints перестают расти после достижения лимитов. */
     next_window(ua);
     for (unsigned i = 0; i < 160; i++) {
         packet(LOCAL_ANNOUNCE, i + 2, 0, "Peer", 4); REQUIRE(inject(discovery));

@@ -13,7 +13,9 @@ public:
     enum class Mode { Shared, Exclusive, Radio, Phone };
     /* Задаёт режим без захвата; acquire нужно вызвать отдельно. */
     explicit AudioCaptureLease(Mode mode = Mode::Shared) : m_mode(mode) {}
+
     ~AudioCaptureLease() { release(); }
+
     AudioCaptureLease(const AudioCaptureLease&) = delete;
     AudioCaptureLease& operator=(const AudioCaptureLease&) = delete;
     /* Неблокирующая попытка допуска: true при успехе/повторном вызове уже взятого lease, false при несовместимом режиме.
@@ -35,6 +37,21 @@ public:
         else DEBUG_WARN(DEBUG_CATEGORY_CALL, "microphone lease refused mode=%s owners=%d", modeName(), expected);
         return m_held;
     }
+
+    // Атомарно заменить единственный Shared превью на Exclusive эфира без окна для захвата другим модулем.
+    bool acquireFrom(AudioCaptureLease& preview) {
+        if (!preview.held()) return acquire();
+        int expected = 1;
+        if (m_held || m_mode != Mode::Exclusive || preview.m_mode != Mode::Shared || phoneReserved.load()
+            || !owners.compare_exchange_strong(expected, -1)) {
+            DEBUG_WARN(DEBUG_CATEGORY_CALL, "microphone preview promotion refused owners=%d phone_reserved=%d", owners.load(), phoneReserved.load());
+            return false;
+        }
+        preview.m_held = false; m_held = true;
+        DEBUG_DEBUG(DEBUG_CATEGORY_CALL, "microphone lease transferred from preview to stream");
+        return true;
+    }
+
     /* Снимает допуск своего режима, повтор безопасен. Не закрывает backend/worker — это обязанность владельца до release. */
     void release() {
         if (!m_held) return;
@@ -43,6 +60,7 @@ public:
         m_held = false;
         DEBUG_DEBUG(DEBUG_CATEGORY_CALL, "microphone lease released mode=%s owners=%d", modeName(), owners.load());
     }
+
     bool held() const { return m_held; } // Локальное состояние объекта, читать в его управляющем потоке.
 private:
     const char* modeName() const {

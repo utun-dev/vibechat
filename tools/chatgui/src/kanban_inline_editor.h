@@ -73,30 +73,40 @@ public:
         });
         qApp->installEventFilter(this);
     }
+
     ~KanbanInlineEditor() override { qApp->removeEventFilter(this); disconnect(qApp, nullptr, this, nullptr); }
+
     QString text() const { return m_text->toPlainText(); }
+
     QString color() const { return m_color; }
+
     QTextEdit* textEdit() const { return m_text; }
+
     void focusAt(QPoint point) {
         m_started = true; m_finishing = false; layout()->activate();
         m_text->setFocus(Qt::MouseFocusReason); m_text->setTextCursor(m_text->cursorForPosition(m_text->viewport()->mapFrom(this, point)));
     }
+
     void restore(const QString& text, const QString& color) {
         m_text->setPlainText(text); m_color = color;
         for (auto* button : m_buttons) button->setChecked(button->property("color").toString() == color);
         fit(); update();
     }
+
     void setBusy(bool busy) {
         m_busy = busy; m_finishing = busy; m_text->setReadOnly(busy); m_palette->setEnabled(!busy);
         m_error->setText(busy ? trc("Saving…") : QString()); m_error->setVisible(busy); fit();
     }
+
     void showError(const QString& text) { setBusy(false); m_error->setText(text); m_error->show(); fit(); }
+
     void finish() {
         if (!m_started || m_busy || m_finishing) return;
         m_finishing = true; auto callback = finished; if (callback) callback();
     }
 protected:
     void resizeEvent(QResizeEvent* event) override { QWidget::resizeEvent(event); fit(); }
+
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this); painter.setRenderHint(QPainter::Antialiasing);
         auto bubble = kanbanBubble(m_bubble->geometry()); QColor color(m_color);
@@ -104,7 +114,9 @@ protected:
         painter.drawPath(kanbanRounded(bubble));
         kanbanDrawDash(painter, kanbanSelection(kanbanBubble(rect())), palette().highlight().color());
     }
+
     void mousePressEvent(QMouseEvent* event) override { focusAt(event->pos()); event->accept(); }
+
     bool eventFilter(QObject* watched, QEvent* event) override {
         auto* widget = qobject_cast<QWidget*>(watched);
         if (event->type() == QEvent::KeyPress && contains(widget) && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape && !m_busy) {
@@ -120,7 +132,9 @@ protected:
     }
 private:
     static QString trc(const char* text) { return QCoreApplication::translate("ChatGui", text); }
+
     bool contains(QWidget* widget) const { return widget && (widget == this || isAncestorOf(widget)); }
+
     void fit() {
         if (m_sizing) return; m_sizing = true;
         int columns = width() - 32 >= 225 ? 12 : 6;

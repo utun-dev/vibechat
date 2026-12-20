@@ -20,6 +20,7 @@ class NodesPage : public QWidget {
 public:
     /* db заимствован через QPointer, nullptr допустим. Создание не читает список узлов. */
     explicit NodesPage(DbManager* db, QWidget* parent = nullptr);
+
     /* GUI: заменить таблицу/подробности полным результатом либо явным состоянием ошибки; этапы/причины логируются в CONFIG. */
     void refreshNodes();
 

@@ -4,6 +4,7 @@
 #include <QFileInfo>
 #include <QSignalSpy>
 #include <QPushButton>
+#include <QMessageBox>
 #include <cmath>
 #include <mutex>
 #include <chrono>
@@ -24,7 +25,13 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include "opus_codec.h"
+#include "audio_compressor.h"
 #include "media_async/attachment_send.h"
+}
+static std::atomic<int> recordingCompressor{0};
+static bool readMicSettings(stream_mic_compressor_settings& settings) {
+    settings = {recordingCompressor.load(), 20, 2};
+    return true;
 }
 #ifdef TEST_NULL_AUDIO
 static ma_device_data_proc recordingCaptureCallback;
@@ -62,6 +69,11 @@ extern "C" int __wrap_audio_stream_capture_missing(ma_device* device) {
 }
 extern "C" ma_result __real_ma_context_init(const ma_backend*,ma_uint32,const ma_context_config*,ma_context*);
 extern "C" ma_result __real_ma_device_init(ma_context*,const ma_device_config*,ma_device*);
+extern "C" int __real_audio_linux_system_capture_available(const ma_context*);
+extern "C" int __wrap_audio_linux_system_capture_available(const ma_context* context) {
+    return qEnvironmentVariableIsSet("UTUN_RECORDING_REAL_MIC") ? __real_audio_linux_system_capture_available(context) :
+        context && context->backend == ma_backend_null;
+}
 extern "C" ma_result __wrap_ma_context_init(const ma_backend* backends,ma_uint32 count,const ma_context_config* config,ma_context* context) {
     if (qEnvironmentVariableIsSet("UTUN_RECORDING_REAL_MIC")) return __real_ma_context_init(backends,count,config,context);
     ma_backend backend = ma_backend_null; return __real_ma_context_init(&backend,1,nullptr,context);
@@ -218,11 +230,11 @@ private slots:
     void pauseAndChangeSource() {
 #ifdef HAVE_STREAM_CAPTURE
         qputenv("UTUN_STREAM_CAPTURE_FIXTURE","camera");
-        QTemporaryDir dir; VideoRecordingEngine engine;
+        QTemporaryDir dir; VideoRecordingEngine engine(readMicSettings);
         QSignalSpy done(&engine,&VideoRecordingEngine::finished), errors(&engine,&VideoRecordingEngine::errorOccurred);
         connect(&engine,&VideoRecordingEngine::softwareEncodingRequested,&engine,[&](quint64 generation) { engine.answerSoftwareEncoding(generation,true); });
         QTRY_VERIFY_WITH_TIMEOUT(!engine.sources().isEmpty(),4000);
-        StreamPublishConfig config; config.audio = false; config.source = engine.sources().first();
+        StreamPublishConfig config; config.audioInput = StreamAudioInput::None; config.source = engine.sources().first();
         config.video.width = 320; config.video.height = 180; config.video.fps = 15; config.video.bitrate = 500000;
         QVERIFY(engine.start(dir.filePath("pause.mkv"),config));
         QTRY_VERIFY_WITH_TIMEOUT(engine.durationMs() >= 400,10000);
@@ -252,11 +264,11 @@ private slots:
         auto restore = qScopeGuard([] { inspectRecordingPcm = false; perturbRecordingClock = false; dropRecordingPcm = false; });
         recordingMeasured = measured; perturbRecordingClock = true; inspectRecordingPcm = true; dropRecordingPcm = missing;
         { std::lock_guard<std::mutex> guard(recordingPcmLock); recordingPcm.clear(); }
-        QTemporaryDir dir; VideoRecordingEngine engine; QSignalSpy done(&engine,&VideoRecordingEngine::finished);
+        QTemporaryDir dir; VideoRecordingEngine engine(readMicSettings); QSignalSpy done(&engine,&VideoRecordingEngine::finished);
         connect(&engine,&VideoRecordingEngine::softwareEncodingRequested,&engine,
             [&](quint64 generation) { engine.answerSoftwareEncoding(generation,true); });
         QTRY_VERIFY_WITH_TIMEOUT(!engine.sources().isEmpty(),4000);
-        StreamPublishConfig c; c.source = engine.sources().first(); c.audio = true;
+        StreamPublishConfig c; c.source = engine.sources().first(); c.audioInput = StreamAudioInput::Microphone;
         c.video.width = 320; c.video.height = 180; c.video.fps = 15; c.video.bitrate = 500000;
         QVERIFY(engine.start(dir.filePath("continuous.mkv"),c)); QTRY_VERIFY_WITH_TIMEOUT(engine.durationMs() >= 1500,10000);
         engine.stop(); QTRY_COMPARE_WITH_TIMEOUT(done.count(),1,6000); QTRY_VERIFY_WITH_TIMEOUT(engine.released(),4000);
@@ -328,11 +340,11 @@ private slots:
 #if defined(HAVE_STREAM_CAPTURE) && defined(TEST_NULL_AUDIO)
         QVERIFY(SoundManager::instance()->init()); recordingDcOffset = true;
         auto restore = qScopeGuard([] { recordingDcOffset = false; });
-        QTemporaryDir dir; VideoRecordingEngine engine; QSignalSpy done(&engine,&VideoRecordingEngine::finished);
+        QTemporaryDir dir; VideoRecordingEngine engine(readMicSettings); QSignalSpy done(&engine,&VideoRecordingEngine::finished);
         connect(&engine,&VideoRecordingEngine::softwareEncodingRequested,&engine,
             [&](quint64 generation) { engine.answerSoftwareEncoding(generation,true); });
         QTRY_VERIFY_WITH_TIMEOUT(!engine.sources().isEmpty(),4000);
-        StreamPublishConfig c; c.source = engine.sources().first(); c.audio = true;
+        StreamPublishConfig c; c.source = engine.sources().first(); c.audioInput = StreamAudioInput::Microphone;
         c.video.width = 320; c.video.height = 180; c.video.fps = 15; c.video.bitrate = 500000;
         QVERIFY(engine.start(dir.filePath("dc-startup.mkv"),c)); QTRY_VERIFY_WITH_TIMEOUT(engine.durationMs() >= 700,10000);
         engine.stop(); QTRY_COMPARE_WITH_TIMEOUT(done.count(),1,6000); QTRY_VERIFY_WITH_TIMEOUT(engine.released(),4000);
@@ -345,17 +357,39 @@ private slots:
         QSKIP("Null audio capture unavailable");
 #endif
     }
+    void microphoneCompressor() {
+#if defined(HAVE_STREAM_CAPTURE) && defined(TEST_NULL_AUDIO)
+        QVERIFY(SoundManager::instance()->init());
+        recordingCompressor = 1; inspectRecordingPcm = true;
+        auto restore = qScopeGuard([] { recordingCompressor = 0; inspectRecordingPcm = false; });
+        { std::lock_guard<std::mutex> guard(recordingPcmLock); recordingPcm.clear(); }
+        QTemporaryDir dir; VideoRecordingEngine engine(readMicSettings); QSignalSpy done(&engine, &VideoRecordingEngine::finished);
+        connect(&engine, &VideoRecordingEngine::softwareEncodingRequested, &engine,
+            [&](quint64 generation) { engine.answerSoftwareEncoding(generation, true); });
+        QTRY_VERIFY_WITH_TIMEOUT(!engine.sources().isEmpty(), 4000);
+        StreamPublishConfig c; c.source = engine.sources().first(); c.audioInput = StreamAudioInput::Microphone;
+        c.video.width = 320; c.video.height = 180; c.video.fps = 15; c.video.bitrate = 500000;
+        QVERIFY(engine.start(dir.filePath("compressor.mkv"), c)); QTRY_VERIFY_WITH_TIMEOUT(engine.durationMs() >= 700, 10000);
+        engine.stop(); QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, 6000);
+        QVERIFY(!done[0][0].toString().isEmpty());
+        std::lock_guard<std::mutex> guard(recordingPcmLock);
+        int peak = 0; for (int16_t sample : recordingPcm) peak = std::max(peak, std::abs(int(sample)));
+        QVERIFY2(peak > 3000 && peak < 32767, qPrintable(QString("compressed peak %1 for 2000 PCM input").arg(peak)));
+#else
+        QSKIP("Null audio capture unavailable");
+#endif
+    }
     void realMicrophoneStartup() {
 #if defined(HAVE_STREAM_CAPTURE) && defined(TEST_NULL_AUDIO)
         if (!qEnvironmentVariableIsSet("UTUN_RECORDING_REAL_MIC")) QSKIP("Explicit local microphone diagnostic");
         QVERIFY(SoundManager::instance()->init());
         auto restore = qScopeGuard([] { inspectRecordingPcm = false; }); inspectRecordingPcm = true;
         { std::lock_guard<std::mutex> guard(recordingPcmLock); recordingPcm.clear(); }
-        QTemporaryDir dir; VideoRecordingEngine engine; QSignalSpy done(&engine,&VideoRecordingEngine::finished);
+        QTemporaryDir dir; VideoRecordingEngine engine(readMicSettings); QSignalSpy done(&engine,&VideoRecordingEngine::finished);
         connect(&engine,&VideoRecordingEngine::softwareEncodingRequested,&engine,
             [&](quint64 generation) { engine.answerSoftwareEncoding(generation,true); });
         QTRY_VERIFY_WITH_TIMEOUT(!engine.sources().isEmpty(),4000);
-        StreamPublishConfig c; c.source = engine.sources().first(); c.audio = true;
+        StreamPublishConfig c; c.source = engine.sources().first(); c.audioInput = StreamAudioInput::Microphone;
         c.video.width = 320; c.video.height = 180; c.video.fps = 15; c.video.bitrate = 500000;
         QVERIFY(engine.start(dir.filePath("startup.mkv"),c)); QTRY_VERIFY_WITH_TIMEOUT(engine.durationMs() >= 1500,10000);
         engine.stop(); QTRY_COMPARE_WITH_TIMEOUT(done.count(),1,6000); QTRY_VERIFY_WITH_TIMEOUT(engine.released(),4000);
@@ -374,16 +408,30 @@ private slots:
     }
     void microphoneAndPause() {
 #if defined(HAVE_STREAM_CAPTURE) && defined(TEST_NULL_AUDIO)
-        QVERIFY(SoundManager::instance()->init());
-        QTemporaryDir dir; VideoRecordingEngine engine; QSignalSpy done(&engine,&VideoRecordingEngine::finished);
+        auto* sound = SoundManager::instance();
+        QVERIFY(sound->init());
+        sound->setDirectAlsa(true);
+        auto restore = qScopeGuard([sound] { sound->setDirectAlsa(false); });
+        QTemporaryDir dir; VideoRecordingEngine engine(readMicSettings); QSignalSpy done(&engine,&VideoRecordingEngine::finished);
         connect(&engine,&VideoRecordingEngine::softwareEncodingRequested,&engine,[&](quint64 generation) { engine.answerSoftwareEncoding(generation,true); });
         QTRY_VERIFY_WITH_TIMEOUT(!engine.sources().isEmpty(),4000);
-        StreamPublishConfig c; c.source = engine.sources().first(); c.audio = true;
+        StreamPublishConfig c; c.source = engine.sources().first(); c.audioInput = StreamAudioInput::Microphone;
         c.video.width = 320; c.video.height = 180; c.video.fps = 15; c.video.bitrate = 500000;
-        QVERIFY(engine.start(dir.filePath("microphone.mkv"),c)); QTRY_VERIFY_WITH_TIMEOUT(engine.durationMs() >= 600,10000);
+        QVERIFY(engine.start(dir.filePath("microphone.mkv"),c));
+        auto warning = []() -> QMessageBox* {
+            for (auto* widget : QApplication::topLevelWidgets())
+                if (widget->objectName() == "linuxDirectCaptureUnavailable" && widget->isVisible()) return qobject_cast<QMessageBox*>(widget);
+            return nullptr;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(warning(), 6000);
+        QCOMPARE(engine.state(), VideoRecordingEngine::Starting);
+        auto* box = warning();
+        for (auto* button : box->buttons()) if (box->buttonRole(button) == QMessageBox::ActionRole) { button->click(); break; }
+        QTRY_VERIFY_WITH_TIMEOUT(engine.durationMs() >= 600,10000);
+        QVERIFY(sound->directAlsa());
         engine.pause(); QTRY_COMPARE_WITH_TIMEOUT(engine.state(),VideoRecordingEngine::Paused,6000);
         qint64 before = engine.durationMs(); QTest::qWait(300); QCOMPARE(before,engine.durationMs());
-        c.audio = false; QVERIFY(engine.resume(c)); QTRY_VERIFY_WITH_TIMEOUT(engine.durationMs() >= before + 500,10000);
+        c.audioInput = StreamAudioInput::None; QVERIFY(engine.resume(c)); QTRY_VERIFY_WITH_TIMEOUT(engine.durationMs() >= before + 500,10000);
         engine.stop(); QTRY_COMPARE_WITH_TIMEOUT(done.count(),1,6000);
         QVERIFY(!done[0][0].toString().isEmpty()); int decoded = decode(done[0][0].toString(),1,true,1900);
         QVERIFY2(decoded > 10, qPrintable(QString("Decoded video frames/error: %1").arg(decoded)));
@@ -394,11 +442,11 @@ private slots:
     }
     void failedSourceOnResume() {
 #ifdef HAVE_STREAM_CAPTURE
-        QTemporaryDir dir; VideoRecordingEngine engine;
+        QTemporaryDir dir; VideoRecordingEngine engine(readMicSettings);
         QSignalSpy done(&engine,&VideoRecordingEngine::finished), errors(&engine,&VideoRecordingEngine::errorOccurred);
         connect(&engine,&VideoRecordingEngine::softwareEncodingRequested,&engine,[&](quint64 generation) { engine.answerSoftwareEncoding(generation,true); });
         QTRY_VERIFY_WITH_TIMEOUT(engine.sources().size() >= 3,4000);
-        StreamPublishConfig c; c.audio = false; c.source = engine.sources().first();
+        StreamPublishConfig c; c.audioInput = StreamAudioInput::None; c.source = engine.sources().first();
         c.video.width = 320; c.video.height = 180; c.video.fps = 15; c.video.bitrate = 500000;
         QVERIFY(engine.start(dir.filePath("recover.mkv"),c)); QTRY_VERIFY_WITH_TIMEOUT(engine.durationMs() > 250,10000);
         engine.pause(); QTRY_COMPARE_WITH_TIMEOUT(engine.state(),VideoRecordingEngine::Paused,4000);
@@ -410,10 +458,10 @@ private slots:
     }
     void stopBeforeFirstFrame() {
 #ifdef HAVE_STREAM_CAPTURE
-        QTemporaryDir dir; VideoRecordingEngine engine; QSignalSpy done(&engine,&VideoRecordingEngine::finished);
+        QTemporaryDir dir; VideoRecordingEngine engine(readMicSettings); QSignalSpy done(&engine,&VideoRecordingEngine::finished);
         connect(&engine,&VideoRecordingEngine::softwareEncodingRequested,&engine,[&](quint64 generation) { engine.answerSoftwareEncoding(generation,true); });
         QTRY_VERIFY_WITH_TIMEOUT(engine.sources().size() >= 3,4000);
-        StreamPublishConfig c; c.audio = false; c.source = engine.sources()[2];
+        StreamPublishConfig c; c.audioInput = StreamAudioInput::None; c.source = engine.sources()[2];
         c.video.width = 320; c.video.height = 180; c.video.fps = 15;
         QVERIFY(engine.start(dir.filePath("empty.mkv"),c));
         QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,10000); QVERIFY(done[0][0].toString().isEmpty());
@@ -427,7 +475,7 @@ private slots:
     void panelPreviewAndRetry() {
 #ifdef HAVE_STREAM_CAPTURE
         QFETCH(QString,card);
-        auto* window = new VideoRecordingWindow("original-channel", "Original recipient", 0, {}, "{\"audio\":false}",card);
+        auto* window = new VideoRecordingWindow("original-channel", "Original recipient", 0, {}, "{\"audio\":false}",readMicSettings,card);
         QPointer<VideoRecordingWindow> alive(window); window->show();
         auto* engine = window->findChild<VideoRecordingEngine*>(); QVERIFY(engine);
         connect(engine,&VideoRecordingEngine::softwareEncodingRequested,engine,[engine](quint64 generation) { engine->answerSoftwareEncoding(generation,true); });
@@ -462,7 +510,7 @@ private slots:
 #endif
     }
     void deletedDmGeneration() {
-        auto window = std::make_unique<VideoRecordingWindow>("dm:123", "Peer", 42, QByteArray(), QString());
+        auto window = std::make_unique<VideoRecordingWindow>("dm:123", "Peer", 42, QByteArray(), QString(), readMicSettings);
         window->invalidate("dm:123",41);
         window->invalidate("dm:123",42);
         QVERIFY(!window->findChild<QPushButton*>("recordingSend")->isEnabled());
@@ -481,7 +529,8 @@ int main(int argc,char** argv) {
 #ifdef HAVE_STREAM_CAPTURE
     if (argc >= 4 && QByteArray(argv[1]) == "--video-capture-worker") {
         QGuiApplication app(argc,argv); debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN);
-        return video_capture_worker_run(QString::fromLocal8Bit(argv[2]),std::make_unique<StreamCaptureFixture>("camera"),true);
+        return video_capture_worker_run(QString::fromLocal8Bit(argv[2]), std::make_unique<StreamCaptureFixture>("camera"),
+            VideoCapture::Usage::Recording);
     }
 #endif
     QApplication app(argc,argv); RecordingTest test; return QTest::qExec(&test,argc,argv);

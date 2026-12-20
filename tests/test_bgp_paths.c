@@ -86,7 +86,16 @@ static int step(void) {
 static void settle(void) {
     unsigned before = delivered;
     int idle = 0;
-    for (int i = 0; i < 4000 && idle < 16; i++) idle = step() ? 0 : idle + 1;
+    for (int i = 0; i < 4000 && idle < 16; i++) {
+        int work = step();
+        for (int node = 0; node < N; ++node) {
+            if (!etcp_router_crypto_pending(nodes[node])) continue;
+            uasync_poll(ua, 2);
+            work = 1;
+            break;
+        }
+        idle = work ? 0 : idle + 1;
+    }
     assert(idle == 16);
     DEBUG_INFO(DEBUG_CATEGORY_BGP, "model settled graph=%02x packets=%u", graph, delivered - before);
 }
@@ -127,6 +136,14 @@ static void verify(void) {
         struct TOPO_GROUP_NODE* node = topo_node_find_by_id(groups[a], nodes[b]->node_id);
         uint8_t count; const struct topo_hop* hops = topo_node_best_hop_list(node, &count, NULL);
         assert(count == distance[a][b]);
+        const struct TOPO_NODEPATH* pair = topo_node_pair_path(node, nodes[a]->node_id);
+        assert(pair && pair->hop_count == count);
+        if (count != 2) assert(pair->conn == conn);
+        if (count == 2) {
+            struct TOPO_GROUP_NODE* reverse = topo_node_find_by_id(groups[b], nodes[a]->node_id);
+            const struct TOPO_NODEPATH* back = topo_node_pair_path(reverse, nodes[b]->node_id);
+            assert(back && back->conn->peer_node_id == pair->conn->peer_node_id);
+        }
         const uint8_t* best_neighbor = NULL;
         for (int n = 0; n < N; n++)
             if ((graph & edge(a, n)) && distance[n][b] + 1 == distance[a][b] && (!best_neighbor || memcmp(nodes[n]->my_ed25519_pubkey, best_neighbor, 32) < 0))
@@ -169,6 +186,36 @@ static void create(void) {
         etcp_conn_ready(c);
         assert(node_conn_direct_open(nodes[a], c->peer_node_id, NULL, NULL, &owners[a][b], NULL) >= 0);
     }
+}
+
+static void media_pair_paths(void) {
+    change(edge(0, 1) | edge(0, 2) | edge(1, 3) | edge(2, 3));
+    settle(); verify();
+    struct TOPO_GROUP_NODE* target = topo_node_find_by_id(groups[0], nodes[3]->node_id);
+    struct TOPO_NODEPATH* chosen = topo_node_pair_path(target, nodes[0]->node_id);
+    assert(chosen && chosen->hop_count == 2);
+    struct ETCP_CONN* first = chosen->conn;
+    struct ETCP_CONN* second = first == conns[0][1] ? conns[0][2] : conns[0][1];
+    struct ETCP_ROUTER_PATH media = etcp_router_get_path_key(nodes[0], GROUP, target->ed25519, ETCP_RT_ID_MEDIA_DELIVERY);
+    struct ETCP_ROUTER_PATH audio = etcp_router_get_path_key(nodes[0], GROUP, target->ed25519, ETCP_RT_ID_CALL_AUDIO);
+    assert(media.next_hop_node_id == first->peer_node_id);
+    assert(audio.next_hop_node_id == topo_node_best_path(target)->conn->peer_node_id);
+    uint16_t old_rtt = first->rtt_last, old_chain = chosen->cumulative_rtt;
+    first->rtt_last = 42;
+    chosen->cumulative_rtt = 70;
+    assert(topo_path_rtt(chosen) == 112);
+    chosen->cumulative_rtt = UINT16_MAX;
+    assert(topo_path_rtt(chosen) == UINT16_MAX);
+    chosen->cumulative_rtt = old_chain;
+    first->rtt_last = old_rtt;
+    first->close_requested = 1;
+    assert(topo_node_pair_path(target, nodes[0]->node_id)->conn == second);
+    first->close_requested = 0;
+    assert(topo_node_pair_path(target, nodes[0]->node_id) == chosen);
+    unsigned same = 0;
+    for (uint64_t id = 1; id <= 256; id++) same += topo_node_pair_path(target, id)->conn == first;
+    assert(same && same < 256);
+    DEBUG_INFO(DEBUG_CATEGORY_BGP, "MEDIA two-hop pairs via first=%u second=%u, fallback and recovery passed", same, 256-same);
 }
 
 static void metric_jitter(void) {
@@ -238,7 +285,7 @@ static void write_test_address(uint8_t* out, uint64_t id) {
 
 #define TEST_COUNT_OFF (ROUTER_FIXED_FIELDS + 2 * ROUTER_FULL_ADDRESS_SIZE)
 static struct ll_entry* route_packet(uint8_t flags, const uint64_t* ids, unsigned count) {
-    size_t size = TEST_COUNT_OFF + 1 + count * ROUTER_FULL_ADDRESS_SIZE + (flags ? 0 : 4);
+    size_t size = TEST_COUNT_OFF + 1 + count * ROUTER_FULL_ADDRESS_SIZE + (flags == ROUTER_FLAG_RST ? 8 : flags ? 0 : 4);
     struct ll_entry* e = ll_alloc_lldgram(size); assert(e);
     struct SVC_ROUTE_HDR h = { .cmd = ETCP_ID_SVC_ROUTE, .group_id = GROUP, .svc_id = 0x41, .flags = flags, .reset_id = 1 };
     topo_group_utun_wire_id(h.group_key, h.group_id);
@@ -247,6 +294,7 @@ static struct ll_entry* route_packet(uint8_t flags, const uint64_t* ids, unsigne
     write_test_address(e->dgram + ROUTER_FIXED_FIELDS + ROUTER_FULL_ADDRESS_SIZE, nodes[3]->node_id);
     e->dgram[TEST_COUNT_OFF] = count;
     for (unsigned i = 0; i < count; i++) write_test_address(e->dgram + TEST_COUNT_OFF + 1 + i * ROUTER_FULL_ADDRESS_SIZE, ids[i]);
+    if (flags == ROUTER_FLAG_RST) memset(e->dgram + size - 8, 0, 8);
     if (!flags) memcpy(e->dgram + size - 4, "loop", 4);
     e->len = size; return e;
 }
@@ -260,8 +308,46 @@ static void blocked_ready(struct ll_queue* q, void* arg) {
     assert(0 && "busy transport must not release a waiter");
 }
 
+/* Без искусственных путей. Обе стороны потеряли D до обработки встречных WITHDRAW. */
+static void simultaneous_withdraw(void) {
+    unsigned shared = edge(0, 1) | edge(1, 2);
+    change(shared | edge(1, 3) | edge(2, 3)); settle(); verify();
+    change(shared);
+    assert(topo_group_find_conn_for_node(groups[1], nodes[3]->node_id) == conns[1][2]);
+    assert(topo_group_find_conn_for_node(groups[2], nodes[3]->node_id) == conns[2][1]);
+    uint64_t src = nodes[0]->node_id, before = nodes[2]->router_loop_prevented;
+    inject_router(route_packet(ROUTER_FLAG_START, &src, 1));
+    struct ll_entry* packet = queue_data_get(conns[1][2]->send_input_q);
+    assert(packet && packet->dgram[0] == ETCP_ID_SVC_ROUTE);
+    nodes[2]->api_bindings.callbacks[ETCP_ID_SVC_ROUTE](conns[2][1], packet);
+    assert(nodes[2]->router_loop_prevented == before + 1 && !nodes[2]->router_unsafe_tx);
+    queue_resume_callback(conns[1][2]->send_input_q);
+    settle(); verify();
+}
+
+/* Оба соседа B объявили D. Пришедший от лучшего соседа пакет уходит к другому.
+ * Если второй тоже встречается раньше в пути, копия останавливается на B. */
+static void unvisited_exit(void) {
+    change(edge(0, 1) | edge(1, 2) | edge(0, 3) | edge(2, 3)); settle(); verify();
+    int from = topo_group_find_conn_for_node(groups[1], nodes[3]->node_id) == conns[1][0] ? 0 : 2;
+    int via = 2 - from;
+    uint64_t ids[] = {nodes[via]->node_id, nodes[from]->node_id};
+    uint64_t detours = nodes[1]->router_loop_detours, prevented = nodes[1]->router_loop_prevented;
+    nodes[1]->api_bindings.callbacks[ETCP_ID_SVC_ROUTE](conns[1][from], route_packet(ROUTER_FLAG_START, ids + 1, 1));
+    struct ll_entry* packet = queue_data_get(conns[1][via]->send_input_q);
+    assert(packet && packet->dgram[0] == ETCP_ID_SVC_ROUTE);
+    assert(nodes[1]->router_loop_detours == detours + 1);
+    release(packet);
+    queue_resume_callback(conns[1][via]->send_input_q);
+    nodes[1]->api_bindings.callbacks[ETCP_ID_SVC_ROUTE](conns[1][from], route_packet(ROUTER_FLAG_START, ids, 2));
+    assert(nodes[1]->router_loop_prevented == prevented + 1 && !nodes[1]->router_unsafe_tx);
+    settle();
+}
+
 static void router_paths(void) {
     router_test = 1;
+    simultaneous_withdraw();
+    unvisited_exit();
     unsigned chain = edge(0, 1) | edge(1, 2) | edge(2, 3);
     change(chain); settle(); verify();
     assert(etcp_router_bind(nodes[3], 0xF0, service_receive) == 0);
@@ -289,8 +375,7 @@ static void router_paths(void) {
     DEBUG_INFO(DEBUG_CATEGORY_CALL, "audio/video E2E: two transit nodes cannot decrypt, destination receives exact payload checks=%u",
                relay_crypto_checks);
 
-    /* Actual transient two-hop loop B -> C -> B. Each hop must append once,
-     * for DATA, ACK and every control flag, before B rejects its second visit. */
+    /* Встречные устаревшие анонсы B и C. Ни один тип пакета не должен вернуться в B. */
     struct TOPO_GROUP_NODE* target = topo_node_find_by_id(groups[2], nodes[3]->node_id);
     assert(topo_group_remove_path(target, conns[2][3]) == 1);
     struct topo_hop cycle[] = {{.id=nodes[3]->node_id}, {.id=nodes[1]->node_id}};
@@ -303,7 +388,15 @@ static void router_paths(void) {
         if (i == 1) { /* Header-only ACK. */
             e->len -= 4;
         }
+        uint64_t stopped = nodes[2]->router_loop_prevented;
         inject_router(e); settle();
+        assert(nodes[2]->router_loop_prevented == stopped + 1);
+        assert(nodes[1]->router_loop_drops == before && !nodes[2]->router_unsafe_tx);
+        /* Отдельно проверяем защиту на входе от соседа, уже вернувшего пакет. */
+        uint64_t visited[] = {id, nodes[1]->node_id, nodes[2]->node_id};
+        e = route_packet(flags[i], visited, 3);
+        if (i == 1) e->len -= 4;
+        nodes[1]->api_bindings.callbacks[ETCP_ID_SVC_ROUTE](conns[1][2], e);
         assert(nodes[1]->router_loop_drops == before + 1);
     }
     assert(topo_group_remove_path(target, conns[2][1]) == 1);
@@ -333,6 +426,9 @@ static void router_paths(void) {
     change(chain | edge(1, 3)); settle(); verify();
     blocked_from = 1; blocked_to = 3;
     struct ll_entry* blocker = queue_entry_new(0); assert(blocker); queue_data_put(conns[1][3]->send_input_q, blocker);
+    uint64_t queued_path[] = {nodes[0]->node_id, nodes[2]->node_id};
+    uint64_t prevented = nodes[1]->router_loop_prevented;
+    nodes[1]->api_bindings.callbacks[ETCP_ID_SVC_ROUTE](conns[1][2], route_packet(ROUTER_FLAG_START, queued_path, 2));
     assert(etcp_router_conn_send(c, (const uint8_t*)"test", 4, ROUTE_CRYPTO_SIGN | ROUTE_CRYPTO_ENCRYPT) == 0);
     settle();
     assert(received == 1 && conns[1][3]->transit_queues && queue_entry_count(conns[1][3]->transit_queues) == 1);
@@ -349,6 +445,7 @@ static void router_paths(void) {
     deadline = get_time_tb() + 20000;
     while ((received != 2 || c->tx_acked != c->tx_seq) && get_time_tb() < deadline) { step(); uasync_poll(ua, 1); }
     assert(received == 2 && c->tx_acked == c->tx_seq);
+    assert(nodes[1]->router_loop_prevented == prevented + 1 && !nodes[1]->router_unsafe_tx);
     assert(queue_entry_count(conns[1][3]->transit_queues) == 0 && !conns[1][3]->send_input_q->waiter_head);
     assert(queue_data_get(conns[1][3]->send_input_q) == blocker); release(blocker);
     blocked_from = blocked_to = -1;
@@ -397,6 +494,7 @@ int main(void) {
         for (unsigned n = next_random() % 5; n; n--) step();
     }
     settle(); verify();
+    media_pair_paths();
     router_paths();
     change(0); settle(); verify();
     for (int a = 0; a < N; a++) for (int b = 0; b < N; b++) if (a != b) node_conn_direct_close(owners[a][b]);

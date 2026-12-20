@@ -85,10 +85,11 @@ static void client_send_handshake(struct stcp_conn *c, const uint8_t *server_pub
     plain[43] = c->device_type;
     *(uint16_t*)(plain + 44) = htobe16(c->keepalive_interval);
     plain[46] = c->hs_flags;
+    { uint64_t tag = htobe64(c->path_tag); memcpy(plain + STCP_HS_PATH_OFFSET, &tag, sizeof(tag)); }
     uint32_t crc = crc32_calc(plain, STCP_HS_PLAIN_SIZE);
     uint8_t *enc_dst = hs + SC_PUBKEY_ENC_SIZE;
     memcpy(enc_dst, plain, STCP_HS_PLAIN_SIZE);
-    enc_dst[47] = (uint8_t)(crc >> 0); enc_dst[48] = (uint8_t)(crc >> 8); enc_dst[49] = (uint8_t)(crc >> 16); enc_dst[50] = (uint8_t)(crc >> 24);
+    for (unsigned i = 0; i < 4; i++) enc_dst[STCP_HS_PLAIN_SIZE + i] = (uint8_t)(crc >> (8 * i));
     if (sc_stream_xor(&c->stream_send, enc_dst, STCP_HS_ENC_CLIENT) != SC_OK) { u_free(hs); stcp_conn_do_close(c, 2); return; }
     uint8_t* pad = hs + SC_PUBKEY_ENC_SIZE + STCP_HS_ENC_CLIENT;
     memset(pad, 0, padding);
@@ -143,6 +144,10 @@ static void client_hs_cb(struct stcp_conn *c, uint8_t *data, size_t len) {
     c->peer_device_type = enc_hs[43];
     c->peer_keepalive_interval = ((uint16_t)enc_hs[44] << 8) | enc_hs[45];
     c->peer_flags = enc_hs[46];
+    uint64_t tag; memcpy(&tag, enc_hs + STCP_HS_PATH_OFFSET, sizeof(tag));
+    if (be64toh(tag) != c->path_tag) {
+        DEBUG_WARN(DEBUG_CATEGORY_ETCP, "STCP server echoed a different path tag"); stcp_conn_do_close(c, 4); return;
+    }
     DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "stcp_client: server response OK gop=%d rid=%016llx padding=%u dev=%d ka=%u flags=%02x",
                c->peer_got_initial_pkt, (unsigned long long)c->peer_reset_id, padding_size, c->peer_device_type, c->peer_keepalive_interval, c->peer_flags);
     if (padding_size) stcp_recv_set(c, padding_size, 0, client_hs_padding_cb);
@@ -255,7 +260,7 @@ struct stcp_client *stcp_client_connect(struct UASYNC *ua, const char *addr, uin
                                          struct SC_MYKEYS *keys, const uint8_t *peer_pubkey,
                                          const uint8_t *my_ed25519_pubkey,
                                          uint8_t got_initial_pkt,
-                                         struct ETCP_CONN *etcp_conn,
+                                         struct ETCP_LINK *etcp_link,
                                          uint8_t device_type, uint16_t keepalive_interval,
                                          uint8_t hs_flags,
                                          stcp_ready_cb ready_cb, void *arg,
@@ -280,6 +285,7 @@ struct stcp_client *stcp_client_connect(struct UASYNC *ua, const char *addr, uin
         const struct ETCP_PADDING *profile = etcp_padding_for_peer(inst, peer_pubkey);
         if (profile) { cli->outer_padding.min = profile->min; cli->outer_padding.max = profile->max; }
     }
+    struct ETCP_CONN *etcp_conn = etcp_link ? etcp_link->etcp : NULL;
     if (!etcp_conn) {
         int padding = etcp_padding_size(etcp_padding_for_peer(inst, peer_pubkey), STCP_HS_PADDING_MAX);
         if (padding < 0) { u_free(cli); return NULL; }
@@ -295,6 +301,7 @@ struct stcp_client *stcp_client_connect(struct UASYNC *ua, const char *addr, uin
     c->tx_cb = stcp_tx_queue_cb;
     c->got_initial_pkt = got_initial_pkt;
     c->etcp_conn = etcp_conn;
+    c->path_tag = etcp_link ? etcp_link->path_tag : 0;
     c->device_type = device_type;
     c->keepalive_interval = keepalive_interval;
     c->hs_flags = hs_flags;
@@ -321,11 +328,23 @@ struct stcp_client *stcp_client_connect(struct UASYNC *ua, const char *addr, uin
     }
     c->sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (c->sock == SOCKET_INVALID) { freeaddrinfo(res); u_free(cli); return NULL; }
+#ifdef __ANDROID__
+    if (etcp_link && etcp_link->conn && etcp_android_bind_network(etcp_link->conn, c->sock)) {
+        freeaddrinfo(res);
+        socket_close_wrapper(c->sock);
+        u_free(cli);
+        return NULL;
+    }
+#endif
     socket_set_nonblocking(c->sock);
     if (local_addr && local_addr->ss_family) {
-        if (bind(c->sock, (const struct sockaddr*)local_addr, local_addr->ss_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in)) < 0)
-            DEBUG_WARN(DEBUG_CATEGORY_ETCP, "stcp_client bind to %s port=0 failed err=%d(%s), continuing to %s:%u",
-                       sockaddr_storage_to_str(local_addr).str, socket_get_error(), socket_strerror(socket_get_error()), addr, port);
+        socklen_t size = local_addr->ss_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+        if (bind(c->sock, (const struct sockaddr*)local_addr, size) < 0) {
+            int error = socket_get_error();
+            DEBUG_WARN(DEBUG_CATEGORY_ETCP, "stcp_client bind to %s failed err=%d(%s) target=%s:%u action=%s",
+                sockaddr_storage_to_str(local_addr).str, error, socket_strerror(error), addr, port, ping_cb ? "skip probe" : "continue");
+            if (ping_cb) { freeaddrinfo(res); socket_close_wrapper(c->sock); u_free(cli); return NULL; }
+        }
     }
     int conn_ret = connect(c->sock, res->ai_addr, res->ai_addrlen);
     int sock_err = conn_ret < 0 ? socket_get_error() : 0;
@@ -393,11 +412,13 @@ struct stcp_client *stcp_ping_send(struct UASYNC *ua, const char *addr, uint16_t
                                     uint8_t device_type, uint16_t keepalive_interval,
                                     int timeout_ms, stcp_ping_cb cb, void *arg,
                                     const struct socks_cfg *socks,
-                                    struct UTUN_INSTANCE *inst, const struct reality_client_config *reality) {
+                                    struct UTUN_INSTANCE *inst, const struct reality_client_config *reality,
+                                    const struct sockaddr_storage *local_addr) {
+    if (local_addr && socks) { DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "bound STCP probe cannot use SOCKS"); return NULL; }
     struct stcp_client *cli = stcp_client_connect(ua, addr, port, keys, peer_pubkey, my_ed25519_pubkey,
                                                    0, NULL, device_type, keepalive_interval,
                                                    STCP_HANDSHAKE_FLAG_PING,
-                                                   NULL, NULL, cb, arg, ping_close_cb, NULL, NULL, timeout_ms, reality, socks, inst);
+                                                   NULL, NULL, cb, arg, ping_close_cb, NULL, local_addr, timeout_ms, reality, socks, inst);
     if (cli) cli->conn.free_on_close = cli;
     return cli;
 }

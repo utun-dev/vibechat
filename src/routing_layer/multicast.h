@@ -217,6 +217,7 @@ void multicast_destroy(struct UTUN_INSTANCE* inst);
 
 // Запланировать пересмотр ожидающих DATA после изменения маршрутов; повторные вызовы объединяются.
 void multicast_routes_changed(struct UTUN_INSTANCE* inst);
+
 /* Возобновляет обработку FIFO этого соединения после смены sleep/политики.
  * Объявленный режим применяется ко всей ветке, включая транзит, перед отдачей пакета в ETCP. */
 void multicast_peer_sleep_changed(struct ETCP_CONN* conn);

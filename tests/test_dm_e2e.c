@@ -200,6 +200,15 @@ static int dm_mail_count(struct UTUN_INSTANCE* inst) {
     return n;
 }
 
+/* Ждём и локальный CLOSED, и освобождение квитанций на S. */
+static int mailbox_empty(struct UTUN_INSTANCE* inst) {
+    sqlite3_stmt* st = NULL;
+    if (sqlite3_prepare_v2(inst->topo_sqlite_db, "SELECT NOT EXISTS(SELECT 1 FROM dm_mail_assignments)"
+        " AND NOT EXISTS(SELECT 1 FROM dm_mail_receipts) AND NOT EXISTS(SELECT 1 FROM dm_pending_messages)", -1, &st, NULL)) return 0;
+    int empty = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0);
+    return !sqlite3_finalize(st) && empty;
+}
+
 /* Точная проверка durable исходящей очереди; ошибка SQL не маскируется нулём. */
 static int outbox_count(struct UTUN_INSTANCE* inst) {
     sqlite3_stmt* st = NULL;
@@ -308,14 +317,23 @@ static int protocol_checks(struct UTUN_INSTANCE* A, struct UTUN_INSTANCE* B, str
     /* Суперузел хранит только проверенные тела и удаляет только точный подтверждённый экземпляр. */
     len = test_body(A, 97, "mailbox-exact-receipt", body);
     if (!len) return -1;
-    uint8_t put[MB_RECIPIENT_SIZE + 512];
-    memcpy(put, B->my_ed25519_pubkey, MB_RECIPIENT_SIZE);
-    memcpy(put + MB_RECIPIENT_SIZE, body, len);
-    if (mailbox_packet(A, A->node_id, 1, put, len + MB_RECIPIENT_SIZE) != 0 || dm_mail_count(A) != 0) return -1; /* A без роли. */
-    put[MB_RECIPIENT_SIZE + len - 1] ^= 1;
-    if (mailbox_packet(C, A->node_id, 1, put, len + MB_RECIPIENT_SIZE) != 0 || dm_mail_count(C) != 0) return -1;
-    put[MB_RECIPIENT_SIZE + len - 1] ^= 1;
-    if (mailbox_packet(C, A->node_id, 1, put, len + MB_RECIPIENT_SIZE) != 0 || dm_mail_count(C) != 1) return -1;
+    uint8_t put[MB_TOKEN_SIZE + MB_RECIPIENT_SIZE + 512] = {0};
+    size_t put_size = MB_TOKEN_SIZE + MB_RECIPIENT_SIZE + len;
+    memcpy(put + MB_TOKEN_SIZE, B->my_ed25519_pubkey, MB_RECIPIENT_SIZE);
+    memcpy(put + MB_TOKEN_SIZE + MB_RECIPIENT_SIZE, body, len);
+    if (mailbox_packet(A, A->node_id, MB_PUT, put, put_size) != 0 || dm_mail_count(A) != 0) return -1; /* A без роли. */
+    put[put_size - 1] ^= 1;
+    if (mailbox_packet(C, A->node_id, MB_PUT, put, put_size) != 0 || dm_mail_count(C) != 0) return -1;
+    put[put_size - 1] ^= 1;
+    if (mailbox_packet(C, A->node_id, MB_PUT, put, put_size) != 0 || dm_mail_count(C) != 0) return -1;
+    /* Даже правильно подписанное тело без GRANT не создаёт строку. Отдельно проверяем точный ACK уже принятого задания. */
+    if (sqlite3_prepare_v2(C->topo_sqlite_db, "INSERT INTO dm_pending_messages(recipient,sender,seq,msg) VALUES(?,?,97,?)",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_blob(st, 1, B->my_ed25519_pubkey, 32, SQLITE_STATIC);
+    sqlite3_bind_blob(st, 2, A->my_ed25519_pubkey, 32, SQLITE_STATIC);
+    sqlite3_bind_blob(st, 3, body, (int)len, SQLITE_STATIC);
+    int seeded = sqlite3_step(st) == SQLITE_DONE; sqlite3_finalize(st);
+    if (!seeded || dm_mail_count(C) != 1) return -1;
     if (dm_accept_message(B, body, len, receipt) != 0) return -1;
     memcpy(again, receipt, sizeof(again));
     again[40] ^= 1;
@@ -323,7 +341,8 @@ static int protocol_checks(struct UTUN_INSTANCE* A, struct UTUN_INSTANCE* B, str
     if (mailbox_packet(C, B->node_id, 3, again, sizeof(again)) != 0 || dm_mail_count(C) != 1) return -1;
     if (mailbox_packet(C, C->node_id, 3, receipt, sizeof(receipt)) != 0 || dm_mail_count(C) != 1) return -1;
     if (mailbox_packet(C, B->node_id, 3, receipt, sizeof(receipt)) != 0 || dm_mail_count(C) != 0) return -1;
-    if (mailbox_packet(C, A->node_id, 1, put, len + MB_RECIPIENT_SIZE) != 0 || dm_mail_count(C) != 0) return -1; /* Поздний PUT. */
+    if (mailbox_packet(C, A->node_id, MB_FINAL, receipt, sizeof(receipt))) return -1;
+    if (mailbox_packet(C, A->node_id, MB_PUT, put, put_size) != 0 || dm_mail_count(C) != 0) return -1; /* Поздний PUT. */
     /* STORED относится к конкретному принятому транспортом PUT и точному телу, а не только conv/seq. */
     if (sqlite3_prepare_v2(A->topo_sqlite_db, "SELECT body FROM dm_outbox", -1, &st, NULL) != SQLITE_OK) return -1;
     if (sqlite3_step(st) != SQLITE_ROW || sqlite3_column_bytes(st, 0) > (int)sizeof(body)) { sqlite3_finalize(st); return -1; }
@@ -332,15 +351,18 @@ static int protocol_checks(struct UTUN_INSTANCE* A, struct UTUN_INSTANCE* B, str
     memcpy(stored + MB_STORED_RECIPIENT_OFF, B->my_ed25519_pubkey, MB_RECIPIENT_SIZE);
     SHA256(body, len, stored + MB_STORED_HASH_OFF);
     if (mailbox_packet(A, C->node_id, 4, stored, sizeof(stored))) return -1;
-    if (sqlite3_prepare_v2(A->topo_sqlite_db, "SELECT supernode FROM dm_delivery WHERE receipt IS NULL", -1, &st, NULL) != SQLITE_OK) return -1;
+    const char* confirmed_node = "SELECT (SELECT node FROM dm_mail_assignments WHERE seq=1 AND stored=1)";
+    if (sqlite3_prepare_v2(A->topo_sqlite_db, confirmed_node, -1, &st, NULL) != SQLITE_OK) return -1;
     int untouched = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_type(st, 0) == SQLITE_NULL; sqlite3_finalize(st);
     if (!untouched || dm_mailbox_put(A, B->my_ed25519_pubkey, body, len)) return -1;
+    uint8_t grant[MB_TICKET_SIZE] = {0}; memcpy(grant, stored, sizeof(stored)); grant[MB_STORED_SIZE] = 17;
+    if (mailbox_packet(A, C->node_id, MB_GRANT, grant, sizeof(grant))) return -1;
     stored[MB_STORED_HASH_OFF] ^= 1; if (mailbox_packet(A, C->node_id, 4, stored, sizeof(stored))) return -1;
-    if (sqlite3_prepare_v2(A->topo_sqlite_db, "SELECT supernode FROM dm_delivery WHERE receipt IS NULL", -1, &st, NULL) != SQLITE_OK) return -1;
+    if (sqlite3_prepare_v2(A->topo_sqlite_db, confirmed_node, -1, &st, NULL) != SQLITE_OK) return -1;
     untouched = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_type(st, 0) == SQLITE_NULL; sqlite3_finalize(st);
     if (!untouched) return -1;
     stored[MB_STORED_HASH_OFF] ^= 1; if (mailbox_packet(A, C->node_id, 4, stored, sizeof(stored))) return -1;
-    if (sqlite3_prepare_v2(A->topo_sqlite_db, "SELECT supernode FROM dm_delivery WHERE receipt IS NULL", -1, &st, NULL) != SQLITE_OK) return -1;
+    if (sqlite3_prepare_v2(A->topo_sqlite_db, confirmed_node, -1, &st, NULL) != SQLITE_OK) return -1;
     int confirmed = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_bytes(st, 0) == 32 &&
         !memcmp(sqlite3_column_blob(st, 0), C->my_ed25519_pubkey, 32); sqlite3_finalize(st);
     if (!confirmed || outbox_count(A) != 1) return -1;
@@ -501,7 +523,7 @@ static void dm_tick(void* arg) {
         break;
     }
     case P_WAIT_B2:
-        if (offline_batch_received(B) && dm_mail_count(C) == 0 && outbox_count(A) == 0) t->phase = P_DONE;
+        if (offline_batch_received(B) && mailbox_empty(C) && mailbox_empty(A) && outbox_count(A) == 0) t->phase = P_DONE;
         break;
     case P_DONE:
         t->result = 1;
@@ -536,6 +558,7 @@ enum dm2_phase {
     S2_WAIT_MAIL,     /* C: блоб в dm_mail */
     S2_RECONNECT,     /* create B2 (та же БД B, но без беседы) */
     S2_WAIT_B2,       /* B2: получил "first" */
+    S2_WAIT_FINAL,    /* B отключён. A и C после перезапуска завершают доставку без нового контакта с B. */
     S2_DONE,
 };
 
@@ -619,8 +642,25 @@ static void dm2_tick(void* arg) {
         t->phase = S2_WAIT_B2;
         break;
     }
-    case S2_WAIT_B2:
-        if (dm_msg_has(B, "first") && dm_mail_count(C) == 0) t->phase = S2_DONE;
+    case S2_WAIT_B2: {
+        if (!dm_msg_has(B, "first") || dm_mail_count(C) != 0) break;
+        if (mailbox_empty(C)) { DEBUG_ERROR(DEBUG_CATEGORY_DM, "s2: missing receipt while A offline"); t->result = 2; break; }
+        utun_instance_destroy(B); t->inst[IDX_B] = NULL;
+        utun_instance_destroy(C); t->inst[IDX_C] = NULL;
+        char cfg[512];
+        snprintf(cfg, sizeof(cfg), "%s/a.conf", getenv("UTUN_TEST_DIR"));
+        t->inst[IDX_A] = utun_instance_create(t->ua, cfg);
+        snprintf(cfg, sizeof(cfg), "%s/c.conf", getenv("UTUN_TEST_DIR"));
+        t->inst[IDX_C] = utun_instance_create(t->ua, cfg);
+        if (!t->inst[IDX_A] || !t->inst[IDX_C] || utun_instance_init(t->inst[IDX_A]) || utun_instance_init(t->inst[IDX_C]) ||
+            outbox_count(t->inst[IDX_A]) != 1 || mailbox_empty(t->inst[IDX_C])) {
+            DEBUG_ERROR(DEBUG_CATEGORY_DM, "s2: author or receipt recovery failed"); t->result = 2; break;
+        }
+        t->ticks = 0; t->phase = S2_WAIT_FINAL;
+        break;
+    }
+    case S2_WAIT_FINAL:
+        if (outbox_count(A) == 0 && mailbox_empty(A) && mailbox_empty(C)) t->phase = S2_DONE;
         break;
     case S2_DONE:
         t->result = 1;

@@ -1,6 +1,6 @@
 /* Режимы трансляции: экран масштабируется пропорционально, камера сохраняет аппаратные размеры.
  * Пустой размер экрана означает ожидание первого кадра системного выбора Wayland.
- * FPS — предел частоты трансляции; Qt захватывает с максимальной частотой выбранного формата.
+ * FPS — выбор частоты камеры или предел экрана; Qt захватывает с максимальной частотой выбранного формата.
  * Функции работают только с переданными значениями/списками; сами не опрашивают устройства и не меняют захват.
  * Для звонка VideoCaptureProtocol::validSize дополнительно ограничивает камеру до Full HD. */
 #pragma once
@@ -8,10 +8,11 @@
 #include <QSize>
 #include <algorithm>
 #include <cmath>
+#include "video_capture_rate.h"
 
 struct StreamVideoMode {
     QSize size;  /* Размер выходного кадра; пустой допустим для ещё не выбранного системного экрана. */
-    int fps = 30; /* Предел выдачи 1..60; конструктор структуры сам его не проверяет. */
+    int fps = 30; /* Частота режима 1..480; конструктор структуры сам её не проверяет. */
     /* Совпадают оба поля; используется для дедупликации и сохранения ручного выбора. */
     bool operator==(const StreamVideoMode&) const = default;
 };
@@ -45,26 +46,39 @@ inline QList<StreamVideoMode> stream_video_screen_modes(QSize source) {
     return modes;
 }
 
-/* FPS режима — предел передачи, не команда драйверу. Быстрый capture ограничивается до encode.
- * Проверяет точный size, чётные стороны 16..4096, корректный диапазон minimum..maximum и FPS 1..60 <=maximum+0.1.
- * FPS может быть ниже minimum, поскольку лишние кадры отбрасываются. 29.97/59.94 допускают пределы 30/60. */
-inline bool stream_video_camera_supports(QSize size, double minimum, double maximum, const StreamVideoMode& mode) {
+/* Для трансляции проверяем номинальную частоту захвата (119.88/479.52 как 120/480).
+ * Для звонков и записи FPS может быть ниже minimum, поскольку лишние кадры отбрасываются. */
+inline bool stream_video_camera_supports(QSize size, double minimum, double maximum, const StreamVideoMode& mode,
+                                         int limit = VideoCaptureRate::Standard) {
     return size == mode.size && size.width() >= 16 && size.height() >= 16 && size.width() <= 4096 && size.height() <= 4096
         && !(size.width() % 2) && !(size.height() % 2) && std::isfinite(minimum) && std::isfinite(maximum)
-        && minimum >= 0 && maximum > 0 && minimum <= maximum && mode.fps >= 1 && mode.fps <= 60
-        && mode.fps <= maximum + 0.1;
+        && minimum >= 0 && maximum > 0 && minimum <= maximum && mode.fps >= 1 && mode.fps <= limit
+        && (limit > VideoCaptureRate::Standard ? mode.fps >= std::round(minimum) && mode.fps <= std::round(maximum)
+                                               : mode.fps <= maximum + 0.1);
 }
 
-/* Добавляет в modes допустимые FPS из 15/24/25/30/50/60 и округлённых с допуском 0.1 границ minimum/maximum.
+/* Добавляет доступные типовые частоты и номинальные границы аппаратного режима.
  * Объединяет дубли разных pixel format; сортирует весь modes по убыванию площади/ширины, затем возрастанию FPS.
  * Невалидный аппаратный формат ничего не добавляет; сама функция не ограничивает камеры до Full HD. */
-inline void stream_video_add_camera_modes(QList<StreamVideoMode>& modes, QSize size, double minimum, double maximum) {
-    QList<int> rates{15, 24, 25, 30, 50, 60};
-    if (std::isfinite(minimum) && minimum >= 1 && minimum <= 60.1) rates.append(int(std::ceil(minimum - 0.1)));
-    if (std::isfinite(maximum) && maximum >= 0.9 && maximum <= 60.1) rates.append(int(std::floor(maximum + 0.1)));
+inline void stream_video_add_camera_modes(QList<StreamVideoMode>& modes, QSize size, double minimum, double maximum,
+                                          int limit = VideoCaptureRate::Standard) {
+    QList<int> rates;
+    if (limit > VideoCaptureRate::Standard) {
+        // Qt открывает обычный формат на maxFrameRate. Выходные FPS добавит меню трансляции.
+        if (!std::isfinite(maximum) || maximum <= 0) return;
+        rates.append(int(std::lround(std::min(maximum, double(limit)))));
+        if (maximum > VideoCaptureRate::Standard) {
+            for (int fps : VideoCaptureRate::HighModes) rates.append(fps);
+            if (minimum >= VideoCaptureRate::Standard + 0.5 && minimum <= limit) rates.append(int(std::lround(minimum)));
+        }
+    } else {
+        for (int fps : VideoCaptureRate::StreamModes) rates.append(fps);
+        if (std::isfinite(minimum) && minimum >= 1 && minimum <= VideoCaptureRate::Standard + 0.1) rates.append(int(std::ceil(minimum - 0.1)));
+        if (std::isfinite(maximum) && maximum >= 0.9 && maximum <= VideoCaptureRate::Standard + 0.1) rates.append(int(std::floor(maximum + 0.1)));
+    }
     for (int fps : rates) {
         StreamVideoMode mode{size, fps};
-        if (stream_video_camera_supports(size, minimum, maximum, mode) && !modes.contains(mode)) modes.append(mode);
+        if (stream_video_camera_supports(size, minimum, maximum, mode, limit) && !modes.contains(mode)) modes.append(mode);
     }
     std::sort(modes.begin(), modes.end(), [](const auto& left, const auto& right) {
         if (left.size != right.size) {
@@ -73,6 +87,28 @@ inline void stream_video_add_camera_modes(QList<StreamVideoMode>& modes, QSize s
         }
         return left.fps < right.fps;
     });
+}
+
+/* Возвращает минимальную частоту камеры нужного размера, достаточную для выбранного FPS.
+ * Явный скоростной режим открываем только в точности. Ноль означает отсутствие подходящего режима. */
+inline int stream_video_camera_input(const QList<StreamVideoMode>& modes, QSize size, int requested) {
+    int best = 0;
+    for (const auto& mode : modes) {
+        if (mode.size != size || mode.fps < requested) continue;
+        if (mode.fps == requested) return requested;
+        if (requested <= VideoCaptureRate::Standard && (!best || mode.fps < best)) best = mode.fps;
+    }
+    return best;
+}
+
+/* Добавляет к режимам камеры стандартные выходные FPS без изменения аппаратного каталога или порядка размеров. */
+inline QList<StreamVideoMode> stream_video_publish_modes(const QList<StreamVideoMode>& modes) {
+    auto choices = modes;
+    for (const auto& mode : modes) for (int fps : VideoCaptureRate::StreamModes) {
+        if (fps >= mode.fps) break;
+        if (!choices.contains({mode.size, fps})) choices.append({mode.size, fps});
+    }
+    return choices;
 }
 
 /* Возвращает индекс режима или -1 для пустого списка, сам список не меняет.

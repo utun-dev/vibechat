@@ -1,6 +1,7 @@
 /* Цикл событий одного потока: сокеты (epoll/poll/select), таймеры и FIFO call_soon.
  * create → регистрация callbacks → poll/mainloop → destroy вне callbacks после остановки владельцев.
- * Таймауты задаются в timebase 0.1мс, положительный абсолютный срок округляется вверх до миллисекунды.
+ * Обычные таймауты в единицах 0,1 мс округляются вверх до миллисекунды при постановке.
+ * Для точного срока передать абсолютное время в мкс в uasync_set_timeout_at_us().
  * arg принадлежит вызывающему, освобождает его callback/владелец; отмена и destroy arg не освобождают.
  * API сокетов/таймеров используется в потоке loop. Из другого потока — post/post_reserved, wakeup и stop;
  * публикация не продлевает время жизни ua/arg, их освобождение нужно согласовать с остановкой producers. */
@@ -79,7 +80,7 @@ struct UASYNC {
     struct uasync_work* immediate_queue_head;  // FIFO queue for immediate execution
     struct uasync_work* immediate_queue_tail;
     uint64_t immediate_sequence;       // Номер последнего вызова в FIFO.
-    TimeoutHeap* timeout_heap;  // Heap for timeout management
+    TimeoutHeap* timeout_heap;  // Дедлайны в get_time_us(), UINT64_MAX для неактивных резервов.
     struct socket_array* sockets; // Array-based socket management
     // Debug counters for memory allocation tracking
     size_t timer_alloc_count;
@@ -97,6 +98,7 @@ struct UASYNC {
     // Epoll support (Linux only)
     int epoll_fd;                 // epoll file descriptor (-1 if not using epoll)
     int use_epoll;                // 1 = epoll; 0 = poll на POSIX или select на Windows
+    int epoll_ms_only;            // В этом цикле epoll_pwait2 недоступен, продолжаем через epoll_wait.
     struct posted_task* posted_tasks_head;
     struct posted_task* posted_tasks_tail;
     struct uasync_post_batch* posted_batches; // Ожидающие задачи вложенных dispatch; только поток loop
@@ -109,6 +111,7 @@ struct UASYNC {
     volatile sig_atomic_t stop;      // Флаг выхода из mainloop; stop устанавливает, автоматически не сбрасывается
     volatile sig_atomic_t running;   // Статус, выставляемый владельцем через mark_*; API его не проверяет
     uint64_t last_poll_exit_us;
+    unsigned int slow_callback_us; // 0 отключает замер, задаётся UTUN_UASYNC_SLOW_MS при создании.
     struct uasync_load load;
     struct uasync_load_interval load_history[12]; // 10 периодов + граничные интервалы при задержках
     uint64_t load_previous_us, load_previous_cpu_ns, load_next_us, load_log_us;
@@ -128,18 +131,24 @@ static inline int uasync_is_running(struct UASYNC* ua) {
 
 // Создаёт готовый к регистрации и poll экземпляр с running=0, stop=0; NULL при ошибке инициализации.
 struct UASYNC* uasync_create(void);
+
 // Уничтожение вне callbacks после возврата из poll/mainloop и завершения всех producers; NULL допустим.
 // close_fds != 0 закрывает оставшиеся зарегистрированные fd; внутренние wakeup/epoll закрываются всегда.
 // Ожидающие таймеры и задачи удаляются без вызова callbacks; user_arg остаётся владельцу.
 void uasync_destroy(struct UASYNC* ua, int close_fds);
+
 // Атомарно выставляют running=1/0. Не меняют stop, не запускают/останавливают цикл и не запрещают API.
 void uasync_mark_running(struct UASYNC* ua);
 void uasync_mark_stopped(struct UASYNC* ua);
 
 // Время в единицах 0.1мс: Linux CLOCK_BOOTTIME (включает suspend), прочие POSIX CLOCK_MONOTONIC, Windows QPC.
 uint64_t get_time_tb(void);
+
 // Время в микросекундах в той же шкале; календарные часы ОС на неё не влияют.
 uint64_t get_time_us(void);
+
+// Записать в value затраченное текущим потоком CPU-время в нс. Возврат 0 при успехе, -1 при ошибке часов.
+int uasync_thread_cpu_ns(uint64_t* value);
 
 // Timeouts, timebase = 0.1 mS
 // Как работать с таймаутами если таймаут может быть использован несколько раз:
@@ -153,6 +162,11 @@ uint64_t get_time_us(void);
 // name сохраняется по указателю без ограничения в 15 символов; строка должна жить до освобождения узла.
 // Возвращает handle или NULL при неверных аргументах/ошибке выделения ресурсов.
 void* uasync_set_timeout(struct UASYNC* ua, int timeout_tb, void* user_arg, timeout_callback_t callback, const char* name);
+
+// Однократный таймер без округления дедлайна. deadline_us — абсолютный срок в шкале get_time_us(), UINT64_MAX недопустим.
+// Прошедший срок готов к обработке, callback не вызывается синхронно. Остальные аргументы, результат и отмена как у set_timeout.
+void* uasync_set_timeout_at_us(struct UASYNC* ua, uint64_t deadline_us, void* user_arg, timeout_callback_t callback, const char* name);
+
 // Только для ещё живого таймера этого ua: ERR_OK при отмене, ERR_FAIL при неверных аргументах/отсутствии в heap.
 // Освобождение узла отложено до очистки heap/destroy. После освобождения старый handle использовать нельзя.
 err_t uasync_cancel_timeout(struct UASYNC* ua, void* t_id);
@@ -160,14 +174,17 @@ err_t uasync_cancel_timeout(struct UASYNC* ua, void* t_id);
 // Зарезервировать неактивный таймер вместе с местом в heap. Возвращает NULL при отказе.
 // Перед callback таймер снова неактивен. Окончательное освобождение через uasync_cancel_timeout.
 struct timeout_node* uasync_reserve_timer(struct UASYNC* ua, void* arg, timeout_callback_t callback, const char* name);
+
 // Изменить срок живого резерва без аллокаций. Положительное время в 0.1 мс, -1 снимает до следующей постановки.
 void uasync_timer_set(struct timeout_node* timer, int timeout_tb);
+
 // Есть ли назначенный срок у резерва. NULL допустим, возвращает 0.
 int uasync_timer_armed(const struct timeout_node* timer);
 
 // Запланировать callback(arg) в потоке ua без аллокаций. Повторная постановка ожидающего work объединяется с первой.
 // Возвращает work. К моменту вызова он уже снят, callback может перепоставить его или освободить владельца.
 struct uasync_work* uasync_schedule_work(struct UASYNC* ua, struct uasync_work* work, timeout_callback_t callback, void* arg);
+
 // Снять встроенный вызов из FIFO. Для неактивного work ничего не делает.
 void uasync_cancel_work(struct uasync_work* work);
 
@@ -175,13 +192,17 @@ void uasync_cancel_work(struct uasync_work* work);
 // Один проход берёт исходную порцию; poll обрабатывает очередь в начале и после ожидания, перед heap.
 // Поэтому callback может выполниться в текущем poll. Синхронно из call_soon он не вызывается.
 void* uasync_call_soon(struct UASYNC* ua, void* user_arg, timeout_callback_t callback);
+
 // Зарезервировать вызов callback(user_arg) в потоке ua. До постановки callback не исполняется.
 // NULL при ошибке. Каждый успешный резерв владелец обязан поставить в очередь или вернуть через uasync_release_soon до уничтожения ua.
 struct timeout_node* uasync_reserve_soon(struct UASYNC* ua, void* user_arg, timeout_callback_t callback);
+
 // Передать ненулевой резерв в FIFO его ua ровно один раз. Постановка не требует памяти.
 void uasync_call_soon_reserved(struct timeout_node* node);
+
 // Возвращает неиспользованный резерв в пул. Допустимо только до первой постановки node в очередь.
 void uasync_release_soon(struct timeout_node* node);
+
 // Только для ещё живого узла call_soon этого ua: зануляет callback, освобождение — при обработке/destroy.
 // ERR_OK при отмене (включая повторную до обработки узла), ERR_FAIL при NULL/чужом ua.
 // После успешной отмены обнулить handle; после исполнения/освобождения обращаться к нему нельзя.
@@ -192,11 +213,14 @@ err_t uasync_call_soon_cancel(struct UASYNC* ua, void* t_id);
 // Возвращает handle или NULL при неверном fd, дублирующей регистрации или ошибке ресурсов/backend.
 // Handle кодирует индекс без поколения, устойчив к расширению массива, но недействителен после удаления.
 void* uasync_add_socket(struct UASYNC* ua, int fd, socket_callback_t read_cbk, socket_callback_t write_cbk, socket_callback_t except_cbk, const char* name, void* user_arg);
+
 // То же для socket_t; callbacks получают значение sock. Возврат и владение как у uasync_add_socket.
 void* uasync_add_socket_t(struct UASYNC* ua, socket_t sock, socket_t_callback_t read_cbk, socket_t_callback_t write_cbk, socket_t_callback_t except_cbk, const char* name, void* user_arg);
+
 // Удаляет регистрацию по актуальному handle, не закрывает fd и не освобождает user_arg; ERR_OK / ERR_FAIL.
 // Слот и значение handle могут быть переиспользованы новой регистрацией; старый handle нужно обнулить.
 err_t uasync_remove_socket(struct UASYNC* ua, void* s_id);
+
 // Удаляет регистрацию типа SOCK по значению sock; fd остаётся открыт. ERR_OK / ERR_FAIL.
 err_t uasync_remove_socket_t(struct UASYNC* ua, socket_t sock);
 
@@ -208,13 +232,39 @@ err_t uasync_set_socket_write(struct UASYNC* ua, void* s_id, int enable);
 // Один проход в потоке владельца: call_soon, ожидание/I/O/posted tasks, call_soon и готовые таймеры.
 // timeout_tb < 0 — без пользовательского предела ожидания; 0 — без блокирующего ожидания;
 // > 0 — предел системного ожидания в 0.1мс с округлением вверх до миллисекунд, сокращаемый таймерами.
-// После stop ожидание неблокирующее. Время callbacks не ограничено timeout_tb; ошибка ожидания может прервать проход.
+// Linux с epoll_pwait2 ждёт ближайший таймер без повторного округления, Windows делает это для точного таймера.
+// У epoll_wait и poll шаг ожидания 1 мс. Готовность сокета может прервать любое ожидание раньше срока.
+// После stop ожидание неблокирующее. timeout_tb не ограничивает callbacks и не отменяет защитную паузу RT.
 void uasync_poll(struct UASYNC* ua, int timeout_tb);
+
 // Синхронно опустошает только call_soon, включая новые порции из callbacks; постоянный самоперезапуск мешает возврату.
 void uasync_drain_immediate(struct UASYNC* ua);
 
 // Повторяет poll(ua, -1), пока stop == 0; уже установленный stop не сбрасывает и сразу возвращается.
 void uasync_mainloop(struct UASYNC* ua);
+
+/* Linux: запросить SCHED_RR только для текущего потока. Вызывать перед основным poll, вне callbacks.
+ * Отказ логируется, цикл продолжает работать с прежней политикой. На других ОС без действия. */
+void uasync_request_realtime(void);
+
+/* Выделенный worker Linux: один раз в начале потока запросить SCHED_RR с заданным приоритетом.
+ * role — постоянная NUL-строка диагностики. При отказе продолжаем с обычным приоритетом.
+ * Между порциями работы без удержания блокировок вызывать uasync_realtime_checkpoint(). */
+#ifdef __linux__
+void uasync_request_realtime_worker(const char* role, int priority);
+#endif
+
+/* Проверить непрерывный бюджет SCHED_RR и при исчерпании реально заблокироваться на 1 мс.
+ * Встроено в poll и dispatch. Длинные циклы callbacks вызывают между порциями, не удерживая блокировки.
+ * Без RT-приоритета uasync и на других ОС ничего не делает. */
+#ifdef __linux__
+void uasync_realtime_checkpoint(void);
+
+// Для платформенной настройки RT: установить проверку для текущего потока; NULL отключает её.
+void uasync_realtime_set_checkpoint(void (*callback)(void));
+#else
+static inline void uasync_realtime_checkpoint(void) {}
+#endif
 // Атомарно устанавливает stop=1 и пытается разбудить ожидание; допустим из другого потока при живом ua.
 // Не прерывает текущий poll/callback и оставшуюся обработку событий. running не изменяет.
 void uasync_stop(struct UASYNC* ua);
@@ -236,6 +286,7 @@ void uasync_print_resources(struct UASYNC* ua, const char* prefix);
 // Пробуждение: POSIX пишет uint64_t(1) в eventfd/pipe, Windows посылает байт в UDP-сокет; 0 / -1.
 // Допустим из другого потока; ua и внутренний endpoint должны оставаться живы.
 int uasync_wakeup(struct UASYNC* ua);
+
 // Заимствованный endpoint записи или -1 при NULL/неинициализированном wakeup. Не закрывать самостоятельно.
 // Linux: eventfd (тот же fd для чтения/записи; писать uint64_t), прочие POSIX: pipe, Windows: UDP-сокет.
 socket_t uasync_get_wakeup_fd(struct UASYNC* ua);
@@ -250,6 +301,7 @@ void uasync_post(struct UASYNC* ua, uasync_post_callback_t callback, void* user_
  * uasync освобождает task после callback, успешной отмены или при destroy без callback; arg не освобождает.
  * Публикация не проверяет running/stop. Ошибка wakeup не удаляет уже поставленную задачу и не возвращается. */
 void uasync_post_reserved(struct UASYNC* ua, struct posted_task* task);
+
 // Отмена в потоке loop после завершения производителя; допустима из callback, ua/task не NULL.
 // ERR_OK — ожидающий task удалён и освобождён, в том числе из исполняемой пачки; arg остаётся владельцу.
 // ERR_FAIL — task отсутствует или его callback уже начат; исполняющийся task отменить нельзя.

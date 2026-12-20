@@ -30,36 +30,46 @@ struct group_info_profile {
 };
 /* Построить исходный JSON chat-группы с ver=1, экранируя name;0/-1, out не меняется при отказе. */
 int group_info_initial(const char* name, char out[GROUP_INFO_MAX + 1]);
+
 /* Начальное описание выбранного протокола (chat/kanban); 0/-1, out не меняется при отказе. */
 int group_info_initial_typed(const char* name, const char* type, char out[GROUP_INFO_MAX + 1]);
+
 /* Проверить неизменяемость типа относительно сохранённого описания; 0/-1.
  * Новая группа и отсутствие типа разрешены; известный тип менять/удалять нельзя.
  * Вызывать в транзакции записи перед сравнением версий; проверку подписи выполняет caller. */
 int group_info_check_type(struct sqlite3* db, const char* channel, const char* json);
+
 /* SQL/worker: та же неизменность типа с точной положительной SQLite-причиной.
  * SQLITE_CONSTRAINT=попытка сменить уже принятый тип,0=разрешено; транзакция caller. */
 /* Проверить тип импортируемой группы и определить победителя среди двух описаний. */
 int group_info_import_order(struct sqlite3* db, const char* channel, const char* json, const uint8_t* signature, int* newer);
 int group_info_check_type_ex(struct sqlite3* db, const char* channel, const char* json);
+
 /* Проверить строгий JSON, уникальность ключей, типы известных полей и UTF-8.
  * 0 либо отрицательный код SQLite, out меняется только при успехе; первая SQL/validation-ошибка сохраняется для worker. */
 int group_info_parse(struct sqlite3* db, const char* json, struct group_info_profile* out);
+
 /* Прочитать разрешение из подписанного описания в SQL-снимке caller. Отсутствие ключей или неверная подпись дают allowed=0.
  * Возврат SQLITE_OK либо положительный код SQLite. При ошибке чтения или проверки значение allowed сохраняется. */
 /* ed[32] необязателен; подтверждённый ключ подписанта описания, нули при отсутствии проверки. */
 int group_info_access_read(struct sqlite3* db, const char* channel, int* allowed, uint8_t ed[32]);
+
 /* Прямая проверка доступа для RAM: 1 — подписанное описание разрешает clipboard, 0 — выключено/нет группы/ошибка с логом. */
 int group_info_clipboard_allowed(struct sqlite3* db, const char* channel);
+
 /* Подписываются домен "utun.group.info.v3" с NUL, Ed25519 владельца, X25519 и Ed25519 группы и исходный JSON без NUL.
  * Без обращения к БД;длина/-1, out не меняется при отказе. JSON проверяет caller. */
 /* Каноническое подписанное описание, независимо от локальной регистрации группы. */
 int group_info_signature_body(const char* json, const uint8_t owner[32], const uint8_t x[32], const uint8_t ed[32],
     uint8_t* out, size_t capacity);
+
 int group_info_message(const char* channel, const char* json, const uint8_t owner[32], const uint8_t x[32], const uint8_t ed[32],
     uint8_t* out, size_t capacity);
+
 /* SQL/worker: прочитать JSON/подпись и проверить формат;0/отрицательная SQLite-причина.
  * out сохраняется при отказе prepare/bind/step/finalize/формата/JSON. */
 int group_info_get(struct sqlite3* db, const char* channel, struct group_info_record* out);
+
 /* Порядок проверенных описаний по большей версии, меньшей подписи, затем меньшим байтам JSON. */
 int group_info_order(uint64_t a_version, const struct group_info_record* a, uint64_t b_version, const struct group_info_record* b);
 enum group_info_decision { GROUP_INFO_REJECTED, GROUP_INFO_UNCHANGED, GROUP_INFO_NEWER };
@@ -68,22 +78,29 @@ enum group_info_decision { GROUP_INFO_REJECTED, GROUP_INFO_UNCHANGED, GROUP_INFO
  * version (если запрошена) заполняется для принятой записи. При локальном отказе возвращается код SQLite. */
 int group_info_check(struct sqlite3* db, const char* channel, const struct group_info_record* record,
     enum group_info_decision* decision, uint64_t* version);
+
 /* В WRITE caller повторить проверку и сохранить более новое описание вместе с MEMBERS-хешем. Тот же контракт результата. */
 int group_info_apply_checked(struct sqlite3* db, const char* channel, const struct group_info_record* record, enum group_info_decision* decision);
+
 /* Проверить подпись по сохранённой идентичности группы;0/-1. */
 int group_info_verify(struct sqlite3* db, const char* channel, const struct group_info_record* record);
+
 /* SQL/worker в транзакции caller: проверить и применить более новое описание.
  * 1=записано,0=старое/no-op,отрицательный код SQLite=ошибка.
  * Пересчитывает MEMBERS Merkle атомарно с JSON, runtime/регистрация модели не нужны.
  * Caller откатывает ошибку; событий до commit нет. */
 int group_info_apply(struct sqlite3* db, const char* channel, const struct group_info_record* record);
+
 /* После commit уведомить Merkle и интерфейсы; callback может удалить группу. */
 void group_info_publish(struct UTUN_INSTANCE* inst, const char* channel);
+
 /* notify_sync=0 передаёт уведомление MEMBERS вызывающему batch publisher. */
 void group_info_publish_changes(struct UTUN_INSTANCE* inst, const char* channel, int notify_sync);
+
 /* Wire: длина JSON:u16BE, JSON, подпись64; encode — длина/-1, decode0/-1 с точной проверкой границ. */
 int group_info_encode(const struct group_info_record* record, uint8_t* out, size_t capacity);
 int group_info_decode(struct group_info_record* out, const uint8_t* data, size_t size);
+
 /* Команда ядра: name!=NULL — rename с сохранением опций; json!=NULL — полная замена JSON с большей ver.
  * clipboard_members:-1 не менять,0/1 изменить с новой ver; совместим с name, исключает json.
  * name/json NULL и clipboard_members=-1 — снимок. expected — SHA256 прежнего JSON (64 lowercase hex) либо NULL.

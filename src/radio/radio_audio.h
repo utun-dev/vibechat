@@ -56,11 +56,13 @@ struct radio_audio_input_status radio_audio_get_input_status(void);
  * capture_stop отправляет FIN активной передачи и освобождает TX, сохраняя RX. */
 int  radio_audio_capture_start(uint64_t group_id, int capture_channels, int auto_mode);
 void radio_audio_capture_stop(void);
+
 /* Единственный TX-writer: завершить старый PCM-хвост, сбросить детектор после потери захвата. */
 void radio_audio_capture_discontinuity(uint64_t group_id);
 
 /* GUI-поток: прекратить прослушивание (освободить всё). */
 void radio_audio_stop(void);
+
 /* Playback остановлен: удалить устаревшие источники, сохранив TX и подписку. */
 void radio_audio_reset_playback(uint64_t group_id);
 
@@ -75,11 +77,13 @@ void radio_audio_talk_end(uint64_t group_id);
  * При включённой автоматике до BEGIN хранится до 600мс непереданного PCM и отправляется перед live.
  * Один автомат manual/auto; хвост каждой серии дополняется тишиной до FIN. */
 int  radio_audio_feed_pcm(uint64_t group_id, const int16_t* pcm, int count);
+
 /* Захват без платформенных AEC/NS: ровно 960*channels int16, AEC → NS → уровень/VAD/TX.
  * radio_aec_enabled читается при capture_start; отдельный AEC получает stereo reference из pull_pcm.
  * Его линия задержки 4x20 мс, эхо-хвост 300 мс; подготовленный feed_pcm AEC/NS повторно не применяет.
  * Вход заимствован и не меняется. Возвращает 0/-1 с логом; PTT и feed выполняет один TX-writer. */
 int radio_audio_feed_capture_pcm(uint64_t group_id, const int16_t* pcm, int count);
+
 /* Только raw capture: сила -40..-1 dB, 0 полностью обходит NS. Под TX mutex между кадрами.
  * Для очищенного feed_pcm фильтр не создаётся. Возвращает 0/-1 с логом. */
 int radio_audio_set_noise_suppression(int suppress_db);

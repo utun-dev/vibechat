@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Очереди на пути пакета</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#182d42;font:14px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1280px;margin:auto;padding:20px}h1{font-size:25px;margin:0}h2{font-size:17px;margin:0 0 8px}a{color:#145c92}
+nav,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}nav{justify-content:space-between}
+article,section{margin:12px 0;padding:14px 18px;background:white;border-radius:10px;border:1px solid #dfe6ee}
+p{margin:5px 0}.note,small{color:#526a80}input,select,button{padding:7px;border:1px solid #bacbd8;background:white;border-radius:6px;color:inherit}
+input[type=range]{accent-color:#036c78;flex:1;min-width:120px}input[type=search]{width:200px}select{max-width:100%}#packet{flex:1;min-width:200px}
+button{cursor:pointer}button:hover{background:#edf5fa}output{color:#075b67;font-size:19px;font-weight:650;min-width:88px}
+table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{text-align:right;padding:6px 9px;border-bottom:1px solid #e8edf2}
+th{font-size:12px;font-weight:600;color:#526a80;background:#f7f9fb}td:first-child,th:first-child{text-align:left}
+.hot{background:#ffdfd5;color:#8f2605}.full{background:#fff0c7;color:#714f0d}.dim{color:#738698}
+b{color:#075b67}.scroll{overflow:auto}#events{margin-top:8px;display:flex;gap:6px;flex-wrap:wrap}#events button{font-size:12px}
+#events .past{background:#e2f4f1;border-color:#adcfca}#status{margin-top:6px}#controls{position:sticky;top:0;z-index:1;box-shadow:0 3px 6px #223a5010}
+@media(max-width:720px){main{padding:6px}article,section{padding:10px}#controls{position:static}}
+</style>
+<main>
+<nav><h1>Очереди на пути пакета</h1><a id="copy">Ссылка на срез</a><a href="timeline.html">Карта загрузки узлов</a></nav>
+<div id="status">Загружаю срезы…</div>
+<article id="controls" hidden>
+<div class="row"><input type="search" id="query" placeholder="Узел, пара или эпоха">
+<select id="filter"><option value="multi">Через посредника · ≥ 4 КиБ</option><option value="big">Все ≥ 4 КиБ</option>
+<option value="transit">Через посредника · любые</option><option value="all">Все зафиксированные</option></select>
+<select id="packet"></select></div>
+<p class="note" id="info"></p>
+<div class="row"><button id="back">−100 мс</button><input id="time" type="range" min="0" step="1"><button id="next">+100 мс</button><output id="sec"></output></div>
+<div id="events"></div></article>
+<div id="cards"></div>
+<p class="note">Значения в байтах. Жёлтый фон означает занято от 90% окна, красный означает превышение.
+Время отсчитывается от первого запроса файла. Срезы независимы, показан ближайший в пределах 75 мс.
+Прочерк означает отсутствие замера. Пустые каналы роутера пропущены.</p>
+<p class="note">Окна разных уровней учитывают одни и те же данные на разных стадиях. Складывать их нельзя.
+Транзитная очередь включает все сервисы пары. Вход и выход tc общие для узла.
+Метки TX и RX показывают передачу в ETCP и выход из него. Все повторы одного seq видны отдельно в хронологии.</p>
+</main>
+<script id="data" type="application/octet-stream">__TRACE__</script>
+<script>
+const $=id=>document.getElementById(id), fmt=n=>n==null?'—':Number(n).toLocaleString('ru-RU')
+const ms=n=>(n/1000).toFixed(1), sec=n=>(n/1e6).toFixed(3)+' с'
+const rate=(a,b)=>a==null?'—':'<span class="'+(a>b?'hot':a && a>=.9*b?'full':'')+'">'+fmt(a)+' / '+fmt(b)+'</span>'
+const table=(fields,rows)=>'<div class="scroll"><table><thead><tr>'+fields.map(x=>'<th>'+x+'</th>').join('')+
+  '</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
+const id=r=>r.epoch+':'+r.seq
+const params=new URLSearchParams(location.search)
+let packets=[], current, rows={}, times={}, edges=[], events=[]
+function pick(list,t){
+  let a=0,b=list.length
+  while(a<b){const m=(a+b)>>1;if(list[m].t<t)a=m+1;else b=m}
+  const v=!a || (list[a] && list[a].t-t<t-list[a-1].t)?list[a]:list[a-1]
+  return v && Math.abs(v.t-t)<=75000?v:null
+}
+function index(kind,fn,source=kind){
+  const map=new Map()
+  for(const item of rows[source]||[]){
+    const k=fn(item)
+    if(!map.has(k))map.set(k,[])
+    map.get(k).push(item)
+  }
+  for(const series of map.values())series.sort((a,b)=>a.t-b.t)
+  times[kind]=k=>map.get(k)||[]
+}
+function at(kind,key,t){
+  const list=times[kind](key),v=pick(list,t)
+  return v?list.filter(r=>r.t===v.t):[]
+}
+function jump(t){$('time').value=Math.round(t/1000);draw()}
+function draw(){
+  const p=current,t=1000*$('time').valueAsNumber
+  $('sec').textContent=sec(t)
+  if(!p)return
+  $('copy').href='?id='+id(p)+'&t='+t/1e6
+  for(const b of $('events').children)b.className=Number(b.dataset.t)<=t?'past':''
+  const r=pick(times.route(p.epoch),t)
+  let h='<section><h2>Сквозной router_conn · '+p.node+' → '+p.dst+'</h2>'
+  h+=r?table(['Срез','Первый seq в очереди','В очереди','Из них в подготовке','Возраст головы','Место ожидания','Inflight канала','Пакеты / лимит','Пара / окно','От посредников'],
+    [[sec(r.t),r.queued_n?r.seq:'—',fmt(r.queued),fmt(r.preparing),ms(r.wait_us)+' мс',r.pos|| (r.deferred?'вызван':'—'),fmt(r.used),
+    rate(r.packets,r.packet_limit),rate(r.pair,r.limit),fmt(r.reported)]])+
+    '<p class="note">'+[r.no_route?'нет пути':'',r.busy?'получатель занят':'',!r.ready?'сессия открывается':'',r.blocked?'окно блокирует отправку':'',
+    r.crypto?'ожидает криптографию':'',r.waiter!=='0'?'ожидает выход ETCP '+r.waiter:''].filter(Boolean).join(' · ')+'</p>':'<p>Нет активной очереди в этом срезе</p>'
+  const receiver=pick(times.recipient(p.epoch),t)
+  if(receiver)h+='<p>На приёме у '+p.dst+' · ожидают расшифровки или обрабатываются '+fmt(receiver.decoding)+
+    ' пак. · входная очередь '+fmt(receiver.incoming)+' Б · переупорядочение роутера '+fmt(receiver.rx)+' Б</p>'
+  h+='</section>'
+  for(const edge of edges){
+    const c=pick(times.conn(edge.node+':'+edge.conn+':'+edge.gen),t)
+    const rx=edge.rx && pick(times.conn(edge.peer+':'+edge.rx.conn+':'+edge.rx.gen),t)
+    const up=pick(times.qdisc(edge.node+'up'),t), down=pick(times.qdisc(edge.peer+'down'),t)
+    const backUp=pick(times.qdisc(edge.peer+'up'),t), backDown=pick(times.qdisc(edge.node+'down'),t)
+    const name=edge.node+' → '+edge.peer
+    h+='<section><h2>Переход '+edge.depth+' · '+name+' <small>ETCP '+edge.conn+' / '+edge.gen+'</small></h2>'
+    if(!c){h+='<p>Нет среза этого соединения</p></section>';continue}
+    const k=c.node+':'+c.conn+':'+c.gen
+    const links=at('link',k,c.t), q=at('transit',k,c.t)
+    const pair=q.find(x=>x.src===p.node && x.dst===p.dst)
+    h+=table(['Срез','Транзит пары¹','Все пары¹','Ждут входа','Вход ETCP','В сборке TX','Фрагменты²','Готовы к TX','Ждут ACK','Занято / бюджет'],
+      [[sec(c.t),edge.depth===1?'—':fmt(pair?.payload||0)+' · '+(pair?.packets||0)+' пак.',fmt(c.transit)+' · '+c.transit_n+' пак.',
+       c.waiters,fmt(c.input),fmt(c.packed),fmt(c.fragments),fmt(c.send),fmt(c.ack),rate(c.used,c.limit)]])
+    h+='<p class="note">¹ Полезные байты, служебные пакеты тоже занимают места. ² Фрагменты до допуска в окно. '
+      +'Первый фрагмент '+fmt(c.next)+' Б. В окне доступны '+fmt(Math.max(0,c.limit-c.used))+' Б.</p>'
+    if(q.length)h+='<details><summary>Транзитные очереди по отправителям ('+q.length+')</summary>'+
+      table(['Пара','Сервис головы','seq','Пакетов','Полезных Б','В памяти с заголовками','Голова, мс'],
+      q.map(x=>[x.src+' → '+x.dst,x.svc,x.seq,x.packets,fmt(x.payload),fmt(x.stored),x.head_ms]))+'</details>'
+    h+=table(['Линк','Состояние','Физический inflight / окно','Пакеты','Старейший, мс','RTT, мс','Темп, Б/с','Повторы в очереди','ACK к отправке'],
+      links.map(l=>[l.link,!l.up?'DOWN':l.retiring?'выводится':!l.init?'запуск':'UP',rate(l.used,l.limit),
+      l.packets,l.oldest_ms,l.rtt_tb/10,fmt(l.pacing),l.retries,l.pending_ack]))
+    h+='<p>Сумма окон активных линков <b>'+fmt(c.up_limit)+'</b> Б · Вклад DOWN <b>'+fmt(c.down_limit)+'</b> Б</p>'
+    const decisions=times.bbr(k).filter(x=>x.t<=c.t).slice(-6)
+    if(decisions.length){
+      h+='<p>Последние решения BBR по ACK · время в мс, скорости в Б/с, окно в байтах</p>'
+      h+=table(['Время','Линк','Решение','Окно до → после','Базовый RTT до → после','Джиттер','Удержание ACK','Темп опоры','TX','RX'],
+        decisions.map(x=>[sec(x.t),x.link,x.action,fmt(x.before)+' → '+fmt(x.limit),ms(x.base_before)+' → '+ms(x.base),
+          ms(x.jitter),ms(x.hold),fmt(x.rate),x.action==='ack'?'—':fmt(x.tx),x.action==='ack'?'—':fmt(x.rx)]))
+    }
+    h+=table(['Участок','Очередь на выходе tc','На входе tc','Переупорядочение RX','Выход фрагментов','В сборке RX','Собранные'],
+      [[name,fmt(up?.backlog),fmt(down?.backlog),fmt(rx?.reorder),fmt(rx?.output),fmt(rx?.partial),fmt(rx?.unpacked)]])
+    h+='<p class="note">Обратное направление для ACK · '+edge.peer+' → '+edge.node+
+       ' · общая очередь tc на выходе '+fmt(backUp?.backlog)+' Б · на входе '+fmt(backDown?.backlog)+' Б</p>'
+    const cuts=times.cut(k).filter(x=>x.t<=t && x.t>t-300000)
+    for(const x of cuts)h+='<p class="hot">'+sec(x.t)+' · окно линка '+x.link+' уменьшилось с '+fmt(x.before)+' до '+fmt(x.limit)+' Б при занятых '+fmt(x.used)+' Б</p>'
+    h+='</section>'
+  }
+  $('cards').innerHTML=h
+}
+function choose(initial=false){
+  const p=current=packets.find(x=>id(x)===$('packet').value)
+  $('cards').replaceChildren();$('events').replaceChildren()
+  if(!p){$('info').textContent='Нет подходящих пакетов';return}
+  events=times.hop(id(p))
+  const unique=new Map()
+  const marks=[[p.t-p.wait_us,'В очередь']]
+  for(const e of events){
+    const tx=e.dir==='tx'
+    marks.push([e.t,(tx?'TX ':'RX ')+e.node+(tx?' → ':' ← ')+e.peer])
+    if(tx)unique.set([e.depth,e.node,e.conn,e.gen].join(':'),{...e,rx:events.find(x=>x.dir==='rx'&&x.depth===e.depth&&x.node===e.peer&&x.peer===e.node&&x.t>=e.t)})
+  }
+  edges=[...unique.values()].sort((a,b)=>a.depth-b.depth)
+  $('info').textContent='Эпоха '+p.epoch+' · seq '+p.seq+' · '+fmt(p.bytes)+' Б · в очереди роутера '+ms(p.wait_us)+' мс · при отправке пара '+fmt(p.pair)+' / '+fmt(p.limit)+' Б'
+  for(const [t,s] of marks){
+    const b=document.createElement('button');b.textContent=s+' · '+sec(t);b.dataset.t=t;b.onclick=()=>jump(t);$('events').append(b)
+  }
+  jump(initial&&params.has('t')?Number(params.get('t'))*1e6:p.t-p.wait_us/2)
+}
+function select(initial=false){
+  const f=$('filter').value,s=$('query').value.trim().toLowerCase()
+  const options=packets.filter(p=>(f==='all'||(f==='big'?p.bytes>=4096:p.multi&&(f==='transit'||p.bytes>=4096)))&&
+    (p.node+' '+p.dst+' '+id(p)+' '+p.nodes).includes(s))
+  $('packet').replaceChildren(...options.map(p=>new Option(p.node+' → '+p.dst+' · seq '+p.seq+' · '+sec(p.t)+' · '+fmt(p.bytes)+' Б',id(p))))
+  if(initial&&params.has('id'))$('packet').value=params.get('id')
+  choose(initial)
+}
+async function load(){
+  const input=Uint8Array.from(atob($('data').textContent),c=>c.charCodeAt(0))
+  const stream=new Blob([input]).stream().pipeThrough(new DecompressionStream('gzip'))
+  const [headers,values,stats]=await new Response(stream).json()
+  for(const [key,data] of Object.entries(values)){
+    const fields=headers[key]
+    rows[key]=data.map(row=>{let r={};fields.forEach((f,i)=>r[f]=row[i]);return r})
+  }
+  index('route',x=>x.epoch);index('recipient',x=>x.remote,'route');index('hop',id);index('qdisc',x=>x.node+x.side)
+  for(const kind of ['conn','link','transit','cut','bbr'])index(kind,x=>x.node+':'+x.conn+':'+x.gen)
+  packets=rows.admit.filter(r=>r.svc===7)
+  for(const p of packets){
+    const events=times.hop(id(p))
+    p.nodes=[...new Set(events.map(e=>e.node))].join(' ')
+    p.multi=events.some(x=>x.depth>1)
+    p.duration=(events.find(x=>x.dir==='rx'&&x.node===p.dst)?.t??stats.duration_us)-p.t+p.wait_us
+  }
+  packets.sort((a,b)=>b.duration-a.duration)
+  $('status').textContent=fmt(stats.tick)+' срезов узлов · '+fmt(packets.length)+' сообщений медиа · '+fmt(stats.media_multihop)+' через посредников · '+fmt(stats.pair_over)+' отправок сверх окна пары · '+fmt(stats.over||0)+' новых превышений ETCP при допуске'
+  $('time').max=Math.ceil(stats.duration_us/1000)
+  $('time').oninput=draw;$('back').onclick=()=>jump($('time').valueAsNumber*1000-100000);$('next').onclick=()=>jump($('time').valueAsNumber*1000+100000)
+  $('packet').onchange=()=>choose();$('filter').onchange=()=>select();$('query').oninput=()=>select()
+  if(!stats.bulk_multihop || params.has('id'))$('filter').value='all'
+  $('controls').hidden=false;select(true)
+}
+load().catch(error=>{$('status').textContent='Ошибка загрузки '+error;console.error(error)})
+</script></html>

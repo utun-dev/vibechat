@@ -57,3 +57,37 @@ internal fun ViewerFullscreenWindow(identity: String) {
         }
     }
 }
+
+/** Временный запрос окна. Выбираем максимальную частоту, не меняя разрешение дисплея. */
+@Composable
+internal fun VideoRefreshRate() {
+    val context = LocalContext.current
+    DisposableEffect(context) {
+        val activity = generateSequence(context) { (it as? ContextWrapper)?.baseContext }.filterIsInstance<Activity>().firstOrNull()
+        val window = activity?.window ?: return@DisposableEffect onDispose {}
+        val display = activity.windowManager.defaultDisplay
+        val current = display.mode
+        val mode = display.supportedModes.filter {
+            it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
+        }.maxByOrNull { it.refreshRate } ?: return@DisposableEffect onDispose {}
+        val attrs = window.attributes
+        val previousId = attrs.preferredDisplayModeId
+        val previousRate = attrs.preferredRefreshRate
+        attrs.preferredDisplayModeId = mode.modeId
+        attrs.preferredRefreshRate = mode.refreshRate
+        window.attributes = attrs
+        LogManager.addLog("INFO", "video", "display requestedHz=${mode.refreshRate} beforeHz=${current.refreshRate} mode=${mode.modeId}")
+        val report = Runnable { LogManager.addLog("INFO", "video", "display activeHz=${display.mode.refreshRate} renderHz=${display.refreshRate}") }
+        window.decorView.postDelayed(report, 1500)
+        onDispose {
+            window.decorView.removeCallbacks(report)
+            val restore = window.attributes
+            if (restore.preferredDisplayModeId == mode.modeId && restore.preferredRefreshRate == mode.refreshRate) {
+                restore.preferredDisplayModeId = previousId
+                restore.preferredRefreshRate = previousRate
+                window.attributes = restore
+                LogManager.addLog("DEBUG", "video", "display restored mode=$previousId requestedHz=$previousRate")
+            }
+        }
+    }
+}

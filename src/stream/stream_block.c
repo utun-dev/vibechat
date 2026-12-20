@@ -19,7 +19,7 @@ struct stream_encoder {
 /* Проверить ключ трансляции и параметры до расчёта размеров/выделения памяти. */
 int stream_descriptor_validate(const struct stream_descriptor *d) {
     if (!d || !d->group_id || !stream_address_set(d->source) || !d->source_epoch || !d->n || d->r >= d->n
-        || d->block_size <= RS_HEADER_SIZE || d->block_size > RS_MAX_BLOCK_SIZE
+        || d->block_size <= RS_HEADER_SIZE || d->block_size > (stream_direct(d) ? STREAM_DIRECT_SIZE : RS_MAX_BLOCK_SIZE)
         || (size_t)(d->n - d->r) * (d->block_size - RS_HEADER_SIZE) <= STREAM_BATCH_OVERHEAD) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "descriptor invalid: present=%d group=%llx source=%s epoch=%llx n=%u r=%u size=%u",
                     d != NULL, d ? (unsigned long long)d->group_id : 0, d ? sc_public_key_hex(d->source.ed, (char[65]){0}) : "-",
@@ -62,12 +62,12 @@ int stream_encoder_create(struct stream_encoder **out, const struct stream_descr
         stream_encoder_destroy(encoder);
         return STREAM_ERR_CRYPTO;
     }
-    if (rs_init(&encoder->rs, d->n, d->r, d->block_size) != RS_OK) {
+    if (!stream_direct(d) && rs_init(&encoder->rs, d->n, d->r, d->block_size) != RS_OK) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "encoder RS initialization failed n=%u r=%u size=%u", d->n, d->r, d->block_size);
         stream_encoder_destroy(encoder);
         return STREAM_ERR_FEC;
     }
-    encoder->input = u_malloc((uint32_t)rs_input_capacity(encoder->rs));
+    encoder->input = u_malloc((uint32_t)(stream_input_size(d) + STREAM_BATCH_OVERHEAD));
     encoder->wire = u_malloc((uint32_t)(d->n * stream_block_capacity(d)));
     if (!encoder->input || !encoder->wire) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "encoder working memory allocation failed n=%u size=%u", d->n, d->block_size);
@@ -87,7 +87,7 @@ void stream_encoder_destroy(struct stream_encoder *encoder) {
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "encoder destroy source=%s epoch=%llx",
                sc_public_key_hex(encoder->descriptor.source.ed, (char[65]){0}), (unsigned long long)encoder->descriptor.source_epoch);
     OPENSSL_cleanse(encoder->private_key, sizeof(encoder->private_key));
-    if (encoder->input) OPENSSL_cleanse(encoder->input, rs_input_capacity(encoder->rs));
+    if (encoder->input) OPENSSL_cleanse(encoder->input, stream_input_size(&encoder->descriptor) + STREAM_BATCH_OVERHEAD);
     u_free(encoder->input);
     u_free(encoder->wire);
     rs_free(encoder->rs);
@@ -136,7 +136,11 @@ int stream_encoder_encode(struct stream_encoder *encoder, uint64_t seq, uint16_t
         rs_blocks[i] = wire + STREAM_BLOCK_RS_OFF;
     }
     size_t encoded_size = 0;
-    if (rs_encode(encoder->rs, seq, batch, batch_size, rs_blocks, &encoded_size) != RS_OK || encoded_size != rs_size) {
+    if (stream_direct(d)) {
+        stream_write_be(rs_blocks[0], seq, 8);
+        rs_blocks[0][8] = 0;
+        memcpy(rs_blocks[0] + RS_HEADER_SIZE, batch, batch_size);
+    } else if (rs_encode(encoder->rs, seq, batch, batch_size, rs_blocks, &encoded_size) != RS_OK || encoded_size != rs_size) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "encode RS failed seq=%llu", (unsigned long long)seq);
         return STREAM_ERR_FEC;
     }

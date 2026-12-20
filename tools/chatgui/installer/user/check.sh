@@ -43,7 +43,8 @@ if (( ${#missing[@]} )); then
     printf '\n'
     exit 1
 fi
-objects=("$ROOT/bin/vibechat")
+objects=("$ROOT/bin/vibechat" "$ROOT/bin/vibechat-motion")
+if [[ -d "$ROOT/bin/pose-data" ]]; then objects+=("$ROOT/bin/vibechat-pose"); fi
 while IFS= read -r plugin; do
     [[ $plugin = /usr/lib/* && -f $plugin ]] || fail "Required Qt plugin missing: $plugin; reinstall its package listed in dependencies.txt"
     objects+=("$plugin")

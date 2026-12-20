@@ -2,7 +2,7 @@
  * Движок сверяет хеши и передаёт страницы изменившихся листьев; модель данных
  * через data_ops читает записи, проверяет подписи/права и сохраняет изменения.
  * Сессия относится к (пир, dataset, namespace, направление), отправка учитывает backpressure.
- * Wire v5 привязывает запросы к свежим round_id и accept_id обеих сторон;
+ * Wire v7 привязывает запросы к свежим round_id и accept_id обеих сторон;
  * отменённая сессия не может подтвердить новый запрос прежними пакетами.
  * Модель с keep_transport удерживает NCD на время активного раунда, до публикации результата.
  * Завершённая подписка транспорт не удерживает; cancel/destroy освобождают только своё владение.
@@ -33,13 +33,17 @@ void merkle_sync_time_ready(struct UTUN_INSTANCE* inst);
  * а для моделей с внешней доставкой ждёт resume_pull. */
 #define MT_APPLY_PENDING 2147483647
 #define MT_PAGE_SIZE 16384
-#define MT_DEPENDENCY_MAX 112
+#define MT_DEPENDENCY_MAX 1536
 
 /* Небольшой запрос модели, зафиксированный до отправки и до приёма ответа. */
 struct merkle_sync_dependency {
     size_t length;
     uint8_t data[MT_DEPENDENCY_MAX];
 };
+
+/* Типы кадров Merkle без флагов режима обмена. */
+enum { MS_WAKE = 0x10, MS_BEGIN, MS_READY, MS_QUERY, MS_HASHES, MS_PAGE, MS_TURN, MS_CHECK, MS_DONE, MS_ERROR,
+    MS_DEP_QUERY, MS_DEP_REPLY, MS_SOURCE_CHECK, MS_SOURCE_OK };
 
 /* Смещения общего сетевого заголовка, от начала кодограммы. */
 enum {
@@ -71,15 +75,17 @@ struct merkle_sync_sql_request {
     char ns[70]; /* Собственный канонический namespace. */
     uint8_t peer[32]; /* Ed25519 источника, копия для SQL worker. */
     uint64_t round, prefix;
+    uint8_t range_levels; /* 0 — один лист, 1..MT_MAX_LEVEL — поддерево высотой range_levels. */
     int after_valid, more;
     merkle_key_t after, next;
     uint8_t data[MT_PAGE_SIZE]; /* PAGE/SERVE: выход, APPLY/STAGE: вход. */
     size_t length, capacity; /* PAGE/SERVE возвращают length<=capacity; APPLY/STAGE используют length. */
     void* pull; /* BEGIN создаёт собственный контекст; остальные заимствуют его до done. */
     int verify_source; /* Страница MEMBERS, привязанная к корню текущего прохода. */
-    uint8_t source_hash[MT_HASH_SIZE]; /* Ожидаемый хеш листа. */
+    uint8_t source_hash[MT_HASH_SIZE]; /* Ожидаемый хеш всего запрошенного поддерева. */
     struct merkle_sync_dependency fetch; /* Запрос модели; data — буфер ответа. */
     int changes; /* Публикуемые после commit изменения зависимости, определяет модель. */
+    int detached; /* На момент publish сессия уже отменена. Данные сохранены, ожидания новой сессии трогать нельзя. */
     int result; /* MT_OK/MT_ERR_* либо MT_APPLY_PENDING для внешних зависимостей. */
 };
 struct merkle_sync_sql_ops {
@@ -117,6 +123,10 @@ struct merkle_sync_data_ops {
      * Пустой результат разрешён только с more=0. Курсор проверен движком; любой отказ выдачи локальный (MT_ERR_IO). */
     int (*get_page)(void* ctx, const char* ns, uint64_t prefix, int after_valid, const merkle_key_t* after,
             uint8_t* buf, size_t* len, merkle_key_t* next, int* more);
+    /* Читает ключи поддерева по порядку для JOIN, пустой локальной ветви или уровня range_level.
+     * RAM использует get_range, FILE/RW — MT_SQL_PAGE. Проверку границ выполняет stage_page_request
+     * либо MT_SQL_STAGE_PAGE. Параметры запроса как у MT_SQL_PAGE, результат 0 или <0. */
+    int (*get_range)(void* ctx, struct merkle_sync_sql_request* request);
     /* Проверить весь формат, применить записи и обновить дерево в одной DB-транзакции.
      * <0 — ошибка. Никаких broadcast/send-back из этого callback. */
     int (*apply_items)(void* ctx, const char* ns, const uint8_t from_peer[32], const uint8_t* data, size_t len);
@@ -161,11 +171,13 @@ struct merkle_sync_data_ops {
     /* Постраничный приём с проверкой источника. RAM вызывает callback, FILE/RW использует sql->work. */
     int (*stage_page_request)(void* ctx, struct merkle_sync_sql_request* request);
     /* Опциональные запросы модели после MT_APPLY_PENDING, в том же двустороннем раунде.
-     * dependency копирует следующий запрос из committed pull. RAM dependency_work использует
+     * dependency возвращает неизменный запрос из pull до его следующего commit или отмены.
+     * Движок копирует его в исходящий кадр и в SQL-задание при получении ответа. RAM dependency_work использует
      * тот же I/O что SQL worker, с собственной короткой транзакцией. Публикация только после commit. */
-    int (*dependency)(const void* pull, struct merkle_sync_dependency* request);
+    const struct merkle_sync_dependency* (*dependency)(const void* pull);
     int (*dependency_work)(void* ctx, struct merkle_sync_sql_request* request);
     void (*dependency_committed)(void* ctx, const struct merkle_sync_sql_request* request);
+    uint8_t range_level; /* Приёмник читает различия с этого уровня страницами. 0 — до листьев, 1..4 требуют get_range. */
     uint8_t cursor_zero_tail; /* Число нулевых байтов в конце ключа (до MT_KEY_SIZE-8). Ноль разрешает полный ключ. */
     uint8_t group_scoped; /* Модель CHAT: разрешать сетевой обмен только по полному ключу группы. */
     uint8_t keep_transport; /* 1 — удерживать готовый ETCP отдельным NCD handle; нужно MEMBERS до группового допуска. */
@@ -180,19 +192,24 @@ typedef void (*merkle_sync_done_cb)(const uint8_t peer[32], const char* ns, int 
  * ops заимствован и обязателен, data_ctx передаётся без изменения; живут до destroy. 0/-1. */
 int merkle_sync_init(struct UTUN_INSTANCE* inst, uint8_t svc_id,
         const struct merkle_sync_data_ops* ops, void* data_ctx);
+
 /* Uasync: создать только runtime/router, без SQL. Производный индекс и модель уже подготовлены
  * worker и committed.0/-1; ops/data_ctx заимствуются до destroy. */
 int merkle_sync_activate(struct UTUN_INSTANCE* inst, uint8_t svc_id,
     const struct merkle_sync_data_ops* ops, void* data_ctx);
+
 /* Init регистрирует MEMBERS. Добавить другой набор до запуска его сессий; 0/-1.
  * ops/data_ctx живут до уничтожения движка. Каждый набор имеет свой Merkle-корень. */
 int merkle_sync_register(struct UTUN_INSTANCE* inst, uint8_t dataset,
         const struct merkle_sync_data_ops* ops, void* data_ctx);
+
 /* 1 — модель зарегистрирована, 0 — движок/модель ещё не созданы либо уже освобождены. */
 int merkle_sync_registered(struct UTUN_INSTANCE* inst, uint8_t dataset);
+
 /* Остановить модель и все её сессии без callbacks; MEMBERS снимается только destroy.
  * Вызывать вне callbacks снимаемой модели. Данные SQLite и остальные модели сохраняются. */
 void merkle_sync_unregister(struct UTUN_INSTANCE* inst, uint8_t dataset);
+
 /* Отменить сессии без done callbacks, снять обработчики и освободить движок. */
 void merkle_sync_destroy(struct UTUN_INSTANCE* inst);
 
@@ -212,24 +229,32 @@ void merkle_sync_destroy(struct UTUN_INSTANCE* inst);
  * Callback может отменить сессию; уничтожение всего экземпляра должно быть отложенным. */
 int merkle_sync_start(struct UTUN_INSTANCE* inst, uint8_t dataset, struct ETCP_CONN* conn, const char* ns,
         merkle_sync_done_cb cb, void* arg);
+
 /* Запросить только входящий проход, в том числе с уже допущенным пиром. Аргументы и результат как у start. */
 int merkle_sync_pull(struct UTUN_INSTANCE* inst, uint8_t dataset, struct ETCP_CONN* conn, const char* ns,
         merkle_sync_done_cb cb, void* arg);
+
 /* Первый MEMBERS через сквозной JOIN. Pull копирует path; receive заимствует расшифрованный кадр. */
 int merkle_sync_join_pull(struct UTUN_INSTANCE* inst, const struct chat_join_path* path, const char* ns,
     merkle_sync_done_cb cb, void* arg);
+
 void merkle_sync_join_receive(struct UTUN_INSTANCE* inst, const struct chat_join_path* path, const uint8_t* data, size_t size);
+
 /* Снять входящий JOIN MEMBERS по всей идентичности маршрута и каналу без callback. */
 void merkle_sync_join_cancel(struct UTUN_INSTANCE* inst, const struct chat_join_path* path, const char* ns);
 void merkle_sync_cancel(struct UTUN_INSTANCE* inst, uint8_t dataset, const uint8_t peer[32], const char* ns);
+
 /* Отменить входящий запрос указанного набора, пира и канала без callback. */
 void merkle_sync_cancel_pull(struct UTUN_INSTANCE* inst, uint8_t dataset, const uint8_t peer[32], const char* ns);
+
 /* Отменить все сессии namespace / пира без callbacks. */
 void merkle_sync_cancel_ns(struct UTUN_INSTANCE* inst, const char* ns);
 void merkle_sync_cancel_peer(struct UTUN_INSTANCE* inst, const uint8_t peer[32]);
+
 /* Отменить только указанный dataset; остальные модели namespace/пира продолжают работу. */
 void merkle_sync_cancel_dataset_ns(struct UTUN_INSTANCE* inst, uint8_t dataset, const char* ns);
 void merkle_sync_cancel_dataset_peer(struct UTUN_INSTANCE* inst, uint8_t dataset, const uint8_t peer[32]);
+
 /* После изменения sleep/sound завершить запрещённые попытки, сохраняя подписки для повтора. */
 void merkle_sync_recheck_peer(struct ETCP_CONN* conn);
 
@@ -239,15 +264,19 @@ void merkle_sync_recheck_peer(struct ETCP_CONN* conn);
  * Без внешней транзакции пересчёт сам создаёт savepoint и уведомляет после commit.
  * Возвращает 1=изменилось, 0=no-op, <0=ошибка. */
 int merkle_sync_recompute_path(struct UTUN_INSTANCE* inst, uint8_t dataset, const char* ns, uint64_t key);
+
 /* После commit уведомить сессии namespace о локальном изменении дерева. */
 void merkle_sync_changed(struct UTUN_INSTANCE* inst, uint8_t dataset, const char* ns);
+
 /* Отложенно повторить commit ожидающих pull этого набора/namespace. Не вызывается
  * из самого commit_pull; повторные сигналы объединяются. Не начинает новый раунд. */
 void merkle_sync_resume_pull(struct UTUN_INSTANCE* inst, uint8_t dataset, const char* ns);
+
 /* После изменения допуска завершить запросы недопущенных пиров MT_ERR_DATA.
  * Подписки остаются в FAILED: changed после восстановления запускает новый раунд.
  * Вызывать после commit и changed; done callbacks могут отменять сессии. */
 void merkle_sync_revalidate_peers(struct UTUN_INSTANCE* inst, uint8_t dataset, const char* ns);
+
 /* Прочитать хеш узла дерева в hash. 0=успех, <0=ошибка. */
 int merkle_sync_read_hash(struct UTUN_INSTANCE* inst, uint8_t dataset, const char* ns,
         uint8_t level, uint64_t prefix, uint8_t hash[MT_HASH_SIZE]);

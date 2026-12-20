@@ -45,6 +45,20 @@ private slots:
         QVERIFY(!parsed->global.hide_my_sockets);
     }
 
+    void newProfileAllowsLocalMonitoring() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const QString path = directory.filePath("monitoring.cfg");
+        NodeConfig config(path); QVERIFY(config.create("Local monitoring"));
+        QCOMPARE(config.controlAddr(), QString("127.0.0.1:9999"));
+        Config parsed(parse_config(qPrintable(path)), free_config); QVERIFY(parsed);
+        QCOMPARE(parsed->global.control_allow_count, 1);
+        QCOMPARE(parsed->global.control_allows[0].network, uint32_t(0x7f000001));
+        QCOMPARE(parsed->global.control_allows[0].netmask, UINT32_MAX);
+        QVERIFY(config.prepare()); QVERIFY(config.save());
+        parsed.reset(parse_config(qPrintable(path))); QVERIFY(parsed);
+        QCOMPARE(parsed->global.control_allow_count, 1);
+    }
+
     void newLinuxProfileStoresAbsolutePathsAndKeepsIdentity() {
 #ifdef Q_OS_LINUX
         QTemporaryDir directory; QVERIFY(directory.isValid());

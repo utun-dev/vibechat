@@ -42,26 +42,38 @@ struct ETCP_CONN;
  * 0=проверка запланирована, -1=неверная группа/ошибка выделения контекста.
  * Текущие запросы сохраняются; ошибка отложенного запуска логируется отдельно. */
 int  topo_group_connect_init(struct TOPO_GROUP* group);
+
 /* Отменить запросы, таймеры, standby-wait и отложенные вызовы; освободить group->connect.
  * Если группа не stopping, её UP-пиры закрепляются до освобождения запросов. NULL допустим. */
 void topo_group_connect_destroy(struct TOPO_GROUP* group);
+
 /* Запланировать проверку изменившихся сессий. */
 void topo_group_connect_changed(struct TOPO_GROUP* group);
-/* 1 — исходящий JOIN должен ждать retry_at этого пира; 0 — задержки нет/ручная попытка.
- * Общая проверка для всех инициаторов; входящий JOIN задержкой не ограничивается. Только uasync. */
+
+/* 1 — новый запрос подключения к x должен ждать retry_at, 0 — можно начать. Только uasync. */
 int topo_group_connect_defer_join(struct TOPO_GROUP* group, const uint8_t x[32]);
+
+/* Для уже поднятого и допущенного транспорта x. Возвращает 1 при задержке JOIN,
+ * 0 при разрешённом восстановлении ранее готовой сессии или отсутствии задержки. */
+int topo_group_connect_defer_live_join(struct TOPO_GROUP* group, const uint8_t x[32]);
+
 /* После публикации допуска снять только backoff ожидания локального членства у живого conn.
  * Проверяет допуск обоих участников; сохраняет remote REJECT. JOIN затем запускает caller.
  * group/conn заимствованы; NULL допустим. Только uasync. */
 void topo_group_connect_admitted(struct TOPO_GROUP* group, struct ETCP_CONN* conn);
+
 /* Учесть появление пира; для UP записать connected в БД. */
 void topo_group_connect_on_up(struct TOPO_GROUP* group, struct ETCP_CONN* conn);
+
 /* После удаления/пометки сессии DOWN: connected=0 в БД, закрыть запрос планировщика
  * и назначить повтор по reason (TRANSPORT_DOWN/REJECTED), даже если запрос уже завершён при UP.
- * Остальные причины удаления не назначают задержку. Только uasync; group/conn заимствованы. */
-void topo_group_connect_on_down(struct TOPO_GROUP* group, struct ETCP_CONN* conn, enum topo_group_remove_reason reason);
+ * was_ready — группа была READY до потери транспорта. Остальные причины не назначают задержку. Только uasync; group/conn заимствованы. */
+void topo_group_connect_on_down(struct TOPO_GROUP* group, struct ETCP_CONN* conn,
+                                enum topo_group_remove_reason reason, int was_ready);
+
 /* Число текущих UP-пиров группы, независимо от READY. */
 int  topo_group_connect_active_count(struct TOPO_GROUP* group);
+
 /* Сбросить транспортный backoff и standby-wait после изменения сети;
  * сохранить историю/задержку REJECT, tested, UP и незавершённые запросы. Ручной режим не меняется. */
 void topo_group_connect_restart(struct TOPO_GROUP* group);

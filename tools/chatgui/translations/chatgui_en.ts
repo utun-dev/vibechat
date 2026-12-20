@@ -3,10 +3,252 @@
 <TS version="2.1" language="en_US" sourcelanguage="en_US">
 <context>
     <name>ChatGui</name>
+    <message><source>Order</source><translation>Order</translation></message>
+    <message><source>IPv6 is link-local only. Available on this network segment.</source><translation>IPv6 is link-local only. Available on this network segment.</translation></message>
+    <message><source>No listening sockets</source><translation>No listening sockets</translation></message>
+    <message><source>Interfaces</source><translation>Interfaces</translation></message>
+    <message><source>Step %1 s</source><translation>Step %1 s</translation></message>
+    <message><source>unknown</source><translation>unknown</translation></message>
+    <message><source>NAT not determined</source><translation>NAT not determined</translation></message>
+    <message><source>; inbound open</source><translation>; inbound open</translation></message>
+    <message><source>; inbound filtered</source><translation>; inbound filtered</translation></message>
+    <message><source>; inbound untested</source><translation>; inbound untested</translation></message>
+    <message><source>Connection order</source><translation>Connection order</translation></message>
+    <message><source>IP addresses</source><translation>IP addresses</translation></message>
+    <message><source>Listening sockets</source><translation>Listening sockets</translation></message>
+    <message><source>↓ From the node     ↑ To the node</source><translation>↓ From the node     ↑ To the node</translation></message>
+    <message><source>Local network</source><translation>Local network</translation></message>
+    <message><source>Both IPs are local. The neighbor IP matches its advertised interface.</source><translation>Both IPs are local. The neighbor IP matches its advertised interface.</translation></message>
+    <message><source>Direct IP. Incoming connections have not been tested.</source><translation>Direct IP. Incoming connections have not been tested.</translation></message>
+    <message><source>NAT detected. Its type is unknown. Strict NAT is assumed.</source><translation>NAT detected. Its type is unknown. Strict NAT is assumed.</translation></message>
+    <message><source>Not enough data. Strict NAT is assumed.</source><translation>Not enough data. Strict NAT is assumed.</translation></message>
+    <message><source>Strict NAT</source><translation>Strict NAT</translation></message>
+    <message><source>Only this node can initiate a direct connection.</source><translation>Only this node can initiate a direct connection.</translation></message>
+    <message><source>EIM punch</source><translation>EIM punch</translation></message>
+    <message><source>Both nodes must send packets to each other first (hole punching).</source><translation>Both nodes must send packets to each other first (hole punching).</translation></message>
+    <message><source>Open EIM</source><translation>Open EIM</translation></message>
+    <message><source>NAT accepts incoming packets without hole punching.</source><translation>NAT accepts incoming packets without hole punching.</translation></message>
+    <message><source>Direct IP</source><translation>Direct IP</translation></message>
+    <message><source>The node accepts incoming connections on its own IP address without NAT.</source><translation>The node accepts incoming connections on its own IP address without NAT.</translation></message>
+    <message><source>No NAT. Incoming packets require prior contact.</source><translation>No NAT. Incoming packets require prior contact.</translation></message>
+    <message><source>EIM detected. Incoming connections have not been tested.</source><translation>EIM detected. Incoming connections have not been tested.</translation></message>
+    <message><source>Local links to %1 · %2</source><translation>Local links to %1 · %2</translation></message>
+    <message><source>Direct connection</source><translation>Direct connection</translation></message>
+    <message><source>Selected link</source><translation>Selected link</translation></message>
+    <message><source>Addresses and connections</source><translation>Addresses and connections</translation></message>
+    <message><source>No NAT</source><translation>No NAT</translation></message>
+    <message><source>Route RTT</source><translation>Route RTT</translation></message>
+    <message><source>Loss</source><translation>Loss</translation></message>
+    <message><source>Show full route</source><translation>Show full route</translation></message>
+    <message><source>Via nodes: %1</source><translation>Via nodes: %1</translation></message>
+    <message><source>This device</source><translation>This device</translation></message>
+    <message><source>Route unavailable</source><translation>Route unavailable</translation></message>
+    <message><source>Local links to %1</source><translation>Local links to %1</translation></message>
+    <message><source>RTT %1 · Jitter %2 · Loss %3</source><translation>RTT %1 · Jitter %2 · Loss %3</translation></message>
+    <message><source>BGP route</source><translation>BGP route</translation></message>
+    <message><source>NAT types</source><translation>NAT types</translation></message>
+    <message><source>Speed</source><translation>Speed</translation></message>
+    <message><source>Normal speed</source><translation>Normal speed</translation></message>
+    <message><source>In player</source><translation>In player</translation></message>
+    <message><source>Previous video</source><translation>Previous video</translation></message>
+    <message><source>Next video</source><translation>Next video</translation></message>
+    <message><source>No previous video</source><translation>No previous video</translation></message>
+    <message><source>No next video</source><translation>No next video</translation></message>
+    <message><source>Downloading video…</source><translation>Downloading video…</translation></message>
+    <message><source>Downloading video · %1%</source><translation>Downloading video · %1%</translation></message>
+    <message><source>Skip</source><translation>Skip</translation></message>
+    <message><source>Searching for video…</source><translation>Searching for video…</translation></message>
+    <message><source>Waiting for source…</source><translation>Waiting for source…</translation></message>
+    <message><source>Waiting for key…</source><translation>Waiting for key…</translation></message>
+    <message><source>Verifying file…</source><translation>Verifying file…</translation></message>
+    <message><source>Decrypting file…</source><translation>Decrypting file…</translation></message>
+    <message><source>Download failed</source><translation>Download failed</translation></message>
+    <message><source>Access denied</source><translation>Access denied</translation></message>
+    <message><source>Message unavailable</source><translation>Message unavailable</translation></message>
+    <message><source>Chat archived</source><translation>Chat archived</translation></message>
+    <message><source>File verification failed</source><translation>File verification failed</translation></message>
+    <message><source>Cannot read history</source><translation>Cannot read history</translation></message>
+    <message><source>Chat stopped</source><translation>Chat stopped</translation></message>
+    <message><source>Video unavailable</source><translation>Video unavailable</translation></message>
+    <message><source>Previous frame</source><translation>Previous frame</translation></message>
+    <message><source>Next frame</source><translation>Next frame</translation></message>
+    <message numerus="yes"><source>%1 · %n frames · ≈%2 s</source><translation>
+        <numerusform>%1 · %n frame · ≈%2 s</numerusform>
+        <numerusform>%1 · %n frames · ≈%2 s</numerusform>
+    </translation></message>
+    <message><source>%1 GB</source><translation>%1 GB</translation></message>
+    <message><source>Repeat fragment</source><translation>Repeat fragment</translation></message>
+    <message><source>Video smoothing (RIFE)</source><translation>Video smoothing (RIFE)</translation></message>
+    <message><source>Frame cache</source><translation>Frame cache</translation></message>
+    <message><source>Audio compressor · %1</source><translation>Audio compressor · %1</translation></message>
+    <message><source>Maximum gain</source><translation>Maximum gain</translation></message>
+    <message><source>Off</source><translation>Off</translation></message>
+    <message><source>%1 dB</source><translation>%1 dB</translation></message>
+    <message><source>Playback speed</source><translation>Playback speed</translation></message>
+    <message><source>Show video above controls</source><translation>Show video above controls</translation></message>
+    <message><source>Overlay controls on video</source><translation>Overlay controls on video</translation></message>
+    <message><source>Mini player</source><translation>Mini player</translation></message>
+    <message><source>Space</source><translation>Space</translation></message>
+    <message><source>Seek</source><translation>Seek</translation></message>
+    <message><source>North</source><translation>North</translation></message>
+    <message><source>Graphite</source><translation>Graphite</translation></message>
+    <message><source>Clouds</source><translation>Clouds</translation></message>
+    <message><source>Advanced settings</source><translation>Advanced settings</translation></message>
+    <message><source>Back</source><translation>Back</translation></message>
+    <message><source>Search settings</source><translation>Search settings</translation></message>
+    <message><source>Other chat members see this name.</source><translation>Other chat members see this name.</translation></message>
+    <message><source>No matches</source><translation>No matches</translation></message>
+    <message><source>In the group header</source><translation>In the group header</translation></message>
+    <message><source>On each device</source><translation>On each device</translation></message>
+    <message><source>Device call buttons</source><translation>Device call buttons</translation></message>
+    <message><source>Failed to save device call buttons.</source><translation>Failed to save device call buttons.</translation></message>
+    <message><source>Press the shortcut twice to keep talking. Press it again to stop.</source><translation>Press the shortcut twice to keep talking. Press it again to stop.</translation></message>
+    <message><source>PTT shortcut</source><translation>PTT shortcut</translation></message>
+    <message><source>Could not save the PTT shortcut.</source><translation>Could not save the PTT shortcut.</translation></message>
+    <message><source>Press the keys together and release them. Esc cancels recording.</source><translation>Press the keys together and release them. Esc cancels recording.</translation></message>
+    <message><source>Hold PTT</source><translation>Hold PTT</translation></message>
+    <message><source>Listening</source><translation>Listening</translation></message>
+    <message><source>Stop listening</source><translation>Stop listening</translation></message>
+    <message><source>Right-click to set the PTT shortcut.</source><translation>Right-click to set the PTT shortcut.</translation></message>
+    <message><source>My profile</source><translation>My profile</translation></message>
+    <message><source>Radio echo cancellation</source><translation>Radio echo cancellation</translation></message>
+    <message numerus="yes"><source>%n member(s)</source><translation><numerusform>%n member</numerusform><numerusform>%n members</numerusform></translation></message>
+    <message><source> · %1 online</source><translation> · %1 online</translation></message>
+    <message><source>Sound, calls, radio, network and storage</source><translation>Sound, calls, radio, network and storage</translation></message>
+    <message><source>Online · %1     Offline · %2</source><translation>Online · %1     Offline · %2</translation></message>
+    <message><source>Today</source><translation>Today</translation></message>
+    <message><source>Yesterday</source><translation>Yesterday</translation></message>
+    <message><source>On air</source><translation>On air</translation></message>
+    <message numerus="yes"><source>%n device(s)</source><translation><numerusform>%n device</numerusform><numerusform>%n devices</numerusform></translation></message>
+    <message><source>Member files</source><translation>Member files</translation></message>
+    <message><source>Minimize</source><translation>Minimize</translation></message>
+    <message><source>Maximize</source><translation>Maximize</translation></message>
+    <message><source>Restore</source><translation>Restore</translation></message>
+    <message><source>Quick filter</source><translation>Quick filter</translation></message>
+    <message><source>Groups and boards</source><translation>Groups and boards</translation></message>
+    <message><source>Management</source><translation>Management</translation></message>
+    <message><source>On this device</source><translation>On this device</translation></message>
+    <message><source>Delete from device</source><translation>Delete from device</translation></message>
+    <message><source>All devices</source><translation>All devices</translation></message>
+    <message><source>You</source><translation>You</translation></message>
+    <message><source>Copy text</source><translation>Copy text</translation></message>
+    <message><source>Unable to start playback</source><translation>Unable to start playback</translation></message>
+    <message><source>The video decoder cannot keep up with the live stream. Close other apps that use the GPU or ask the broadcaster to lower the resolution or frame rate.</source><translation>The video decoder cannot keep up with the live stream. Close other apps that use the GPU or ask the broadcaster to lower the resolution or frame rate.</translation></message>
+    <message><source>Tiles</source><translation>Tiles</translation></message>
+    <message><source>Speaker</source><translation>Speaker</translation></message>
+    <message><source>Waiting for speech…</source><translation>Waiting for speech…</translation></message>
+    <message><source>Pinned #%1</source><translation>Pinned #%1</translation></message>
+    <message><source>Auto</source><translation>Auto</translation></message>
+    <message><source>#%1 · %2</source><translation>#%1 · %2</translation></message>
+    <message><source>Shared playback settings</source><translation>Shared playback settings</translation></message>
+    <message><source>%1 B in %2</source><translation>%1 B in %2</translation></message>
+    <message><source>%1 s</source><translation>%1 s</translation></message>
+    <message><source>2 samples: %1 B in %2</source><translation>2 samples: %1 B in %2</translation></message>
+    <message><source>Additional graphs</source><translation>Additional graphs</translation></message>
+    <message><source>Assembled %1 · %2</source><translation>Assembled %1 · %2</translation></message>
+    <message><source>Audio buffers</source><translation>Audio buffers</translation></message>
+    <message><source>Audio device</source><translation>Audio device</translation></message>
+    <message><source>Before decode</source><translation>Before decode</translation></message>
+    <message><source>Clock reserve</source><translation>Clock reserve</translation></message>
+    <message><source>Clock reserve %1 · Target %2 · Before decode %3 · Until DXGI submit %4</source><translation>Clock reserve %1 · Target %2 · Before decode %3 · Until DXGI submit %4</translation></message>
+    <message><source>Clock reserve %1 · Target %2 · Before decode %3 · Until EGL swap %4</source><translation>Clock reserve %1 · Target %2 · Before decode %3 · Until EGL swap %4</translation></message>
+    <message><source>Clock reserve %1 · Target %2 · Before decode %3 · Until paint %4</source><translation>Clock reserve %1 · Target %2 · Before decode %3 · Until paint %4</translation></message>
+    <message><source>Complete frame</source><translation>Complete frame</translation></message>
+    <message><source>Could not start receiver sampling</source><translation>Could not start receiver sampling</translation></message>
+    <message><source>DXGI submit</source><translation>DXGI submit</translation></message>
+    <message><source>Deadline late %1 · GPU wait %2</source><translation>Deadline late %1 · GPU wait %2</translation></message>
+    <message><source>Decoded RGB</source><translation>Decoded RGB</translation></message>
+    <message><source>Decoded frame interval</source><translation>Decoded frame interval</translation></message>
+    <message><source>Dotted markers — gap (red), mode change (purple), lost measurements (orange). * Upper scale compressed.</source><translation>Dotted markers — gap (red), mode change (purple), lost measurements (orange). * Upper scale compressed.</translation></message>
+    <message><source>EGL swap</source><translation>EGL swap</translation></message>
+    <message><source>Frame assembly interval</source><translation>Frame assembly interval</translation></message>
+    <message><source>Full KEY</source><translation>Full KEY</translation></message>
+    <message><source>Graph time range</source><translation>Graph time range</translation></message>
+    <message><source>Move the pointer over the graphs to inspect a sample.</source><translation>Move the pointer over the graphs to inspect a sample.</translation></message>
+    <message><source>No KEY</source><translation>No KEY</translation></message>
+    <message><source>PCM</source><translation>PCM</translation></message>
+    <message><source>Painted %1 · %2</source><translation>Painted %1 · %2</translation></message>
+    <message><source>Partial KEY</source><translation>Partial KEY</translation></message>
+    <message><source>Pause graph</source><translation>Pause graph</translation></message>
+    <message><source>Provisional rate</source><translation>Provisional rate</translation></message>
+    <message><source>Qt paint</source><translation>Qt paint</translation></message>
+    <message><source>RGB ready</source><translation>RGB ready</translation></message>
+    <message><source>RGB ready %1 · PCM %2 · Device %3</source><translation>RGB ready %1 · PCM %2 · Device %3</translation></message>
+    <message><source>RX %1 · Sample %2 · Deviation %3 ms</source><translation>RX %1 · Sample %2 · Deviation %3 ms</translation></message>
+    <message><source>RX losses · No measurement</source><translation>RX losses · No measurement</translation></message>
+    <message><source>RX losses · RS recovered %1 · Not recovered %2 · %3 · Connections %4/%5</source><translation>RX losses · RS recovered %1 · Not recovered %2 · %3 · Connections %4/%5</translation></message>
+    <message><source>Receiver graphs</source><translation>Receiver graphs</translation></message>
+    <message><source>Receiver graphs — %1</source><translation>Receiver graphs — %1</translation></message>
+    <message><source>Receiver sampling ended</source><translation>Receiver sampling ended</translation></message>
+    <message><source>Resume graph</source><translation>Resume graph</translation></message>
+    <message><source>Sample at cursor</source><translation>Sample at cursor</translation></message>
+    <message><source>Skipped frame (upper mark)</source><translation>Skipped frame (upper mark)</translation></message>
+    <message><source>Source PTS</source><translation>Source PTS</translation></message>
+    <message><source>Source PTS interval</source><translation>Source PTS interval</translation></message>
+    <message><source>Stream DATA received per sample</source><translation>Stream DATA received per sample</translation></message>
+    <message><source>Submitted to DXGI %1 · %2</source><translation>Submitted to DXGI %1 · %2</translation></message>
+    <message><source>Swapped in EGL %1 · %2</source><translation>Swapped in EGL %1 · %2</translation></message>
+    <message><source>Target %1 samples/s · %2 ms per sample</source><translation>Target %1 samples/s · %2 ms per sample</translation></message>
+    <message><source>Time since output</source><translation>Time since output</translation></message>
+    <message><source>Time since previous sample</source><translation>Time since previous sample</translation></message>
+    <message><source>Until video output</source><translation>Until video output</translation></message>
+    <message><source>Video buffers</source><translation>Video buffers</translation></message>
+    <message><source>Video output interval</source><translation>Video output interval</translation></message>
+    <message><source>Video target</source><translation>Video target</translation></message>
+    <message><source>Waiting for receiver samples…</source><translation>Waiting for receiver samples…</translation></message>
+    <message><source>Waiting for stream RX</source><translation>Waiting for stream RX</translation></message>
+    <message><source>ms*</source><translation>ms*</translation></message>
+    <message><source>pkts</source><translation>pkts</translation></message>
+    <message><source>System audio</source><translation>System audio</translation></message>
+    <message><source>Direct ALSA output, shared microphone</source><translation>Direct ALSA output, shared microphone</translation></message>
+    <message><source>Direct ALSA output and microphone</source><translation>Direct ALSA output and microphone</translation></message>
+    <message><source>Applies the next time a microphone or Low latency stream audio output opens.</source><translation>Applies the next time a microphone or Low latency stream audio output opens.</translation></message>
+    <message><source>Linux audio mode</source><translation>Linux audio mode</translation></message>
+    <message><source>Test audio latency</source><translation>Test audio latency</translation></message>
+    <message><source>Finish</source><translation>Finish</translation></message>
+    <message><source>Last measurement interrupted by an audio glitch.</source><translation>Last measurement interrupted by an audio glitch.</translation></message>
+    <message><source>Save the WaveRT setting before testing.</source><translation>Save the WaveRT setting before testing.</translation></message>
+    <message><source>Remove your headphones and place the microphone near the speaker. Short tones will repeat until you press Finish. This test measures local audio input and output. No audio is saved or sent. Start the test?</source><translation>Remove your headphones and place the microphone near the speaker. Short tones will repeat until you press Finish. This test measures local audio input and output. No audio is saved or sent. Start the test?</translation></message>
+    <message><source>Opening audio devices…</source><translation>Opening audio devices…</translation></message>
+    <message><source>%1 s · Measurements %2 · No response %3 · Interrupted %4</source><translation>%1 s · Measurements %2 · No response %3 · Interrupted %4</translation></message>
+    <message><source>Last probe · %1 ms</source><translation>Last probe · %1 ms</translation></message>
+    <message><source>No reliable signal. Check the microphone position and volume.</source><translation>No reliable signal. Check the microphone position and volume.</translation></message>
+    <message><source>Waiting for the first signal…</source><translation>Waiting for the first signal…</translation></message>
+    <message><source>Last %1 measurements · Median %2 ms · P95 %3 ms · Range %4–%5 ms</source><translation>Last %1 measurements · Median %2 ms · P95 %3 ms · Range %4–%5 ms</translation></message>
+    <message><source>Input gaps %1 · Device XRUNs %2 · Analysis windows lost %3</source><translation>Input gaps %1 · Device XRUNs %2 · Analysis windows lost %3</translation></message>
+    <message><source>Glitches · Input gaps %1 · Mixer underruns %2 (%3 ms) · Device XRUNs %4</source><translation>Glitches · Input gaps %1 · Mixer underruns %2 (%3 ms) · Device XRUNs %4</translation></message>
+    <message><source>Queue %1 ms · Overflow %2 ms · Skipped %3 ms · Analysis windows lost %4</source><translation>Queue %1 ms · Overflow %2 ms · Skipped %3 ms · Analysis windows lost %4</translation></message>
+    <message><source>Test finished.</source><translation>Test finished.</translation></message>
+    <message><source>Stop playback and microphone use before testing.</source><translation>Stop playback and microphone use before testing.</translation></message>
+    <message><source>Audio devices are unavailable.</source><translation>Audio devices are unavailable.</translation></message>
+    <message><source>Selected audio device is unavailable.</source><translation>Selected audio device is unavailable.</translation></message>
+    <message><source>Select a microphone instead of a playback monitor.</source><translation>Select a microphone instead of a playback monitor.</translation></message>
+    <message><source>Could not start the audio mixer.</source><translation>Could not start the audio mixer.</translation></message>
+    <message><source>Could not start the microphone.</source><translation>Could not start the microphone.</translation></message>
+    <message><source>Selected audio route is unavailable.</source><translation>Selected audio route is unavailable.</translation></message>
+    <message><source>Could not open the selected audio devices.</source><translation>Could not open the selected audio devices.</translation></message>
+    <message><source>Audio route changed. Restart the test.</source><translation>Audio route changed. Restart the test.</translation></message>
+    <message><source>Audio device stopped responding.</source><translation>Audio device stopped responding.</translation></message>
+    <message><source>Last direct capture attempt: %1</source><translation>Last direct capture attempt: %1</translation></message>
+    <message><source>Direct microphone capture unavailable</source><translation>Direct microphone capture unavailable</translation></message>
+    <message><source>The microphone is busy.</source><translation>The microphone is busy.</translation></message>
+    <message><source>This input has no direct ALSA device.</source><translation>This input has no direct ALSA device.</translation></message>
+    <message><source>Access to the ALSA device was denied.</source><translation>Access to the ALSA device was denied.</translation></message>
+    <message><source>Could not start direct ALSA capture (error %1).</source><translation>Could not start direct ALSA capture (error %1).</translation></message>
+    <message><source>Try again</source><translation>Try again</translation></message>
+    <message><source>Switch to system capture</source><translation>Switch to system capture</translation></message>
+    <message><source>System capture is active for this session.</source><translation>System capture is active for this session.</translation></message>
+    <message><source>System capture could not be started.</source><translation>System capture could not be started.</translation></message>
+    <message><source>Microphone capture was not started.</source><translation>Microphone capture was not started.</translation></message>
     <message><source>Only verified members can post.</source><translation>Only verified members can post.</translation></message>
     <message><source>You are not a member of this group.</source><translation>You are not a member of this group.</translation></message>
     <message><source>Waiting for membership confirmation…</source><translation>Waiting for membership confirmation…</translation></message>
     <message><source>Confirm your recovered actions to post.</source><translation>Confirm your recovered actions to post.</translation></message>
+    <message><source>Waiting for your signed history…</source><translation>Waiting for your signed history…</translation></message>
+    <message><source>A conflict in your signed history prevents posting.</source><translation>A conflict in your signed history prevents posting.</translation></message>
+    <message><source>Signed history conflict</source><translation>Signed history conflict</translation></message>
+    <message><source>Your signed history in %1 conflicts at block %2. Posting here is blocked. Block this key on this device for all groups?</source><translation>Your signed history in %1 conflicts at block %2. Posting here is blocked. Block this key on this device for all groups?</translation></message>
+    <message><source>Keep key for other groups</source><translation>Keep key for other groups</translation></message>
     <message><source>You do not have permission to post in this group.</source><translation>You do not have permission to post in this group.</translation></message>
     <message><source>Write permission is unavailable.</source><translation>Write permission is unavailable.</translation></message>
     <message><source>Checking write permission…</source><translation>Checking write permission…</translation></message>
@@ -414,13 +656,14 @@ Group: %2</translation></message>
     <message><source>The audio device was disconnected. Select a microphone and start again.</source><translation>The audio device was disconnected. Select a microphone and start again.</translation></message>
     <message><source>Could not start the microphone. Select another microphone or disable stream audio.</source><translation>Could not start the microphone. Select another microphone or disable stream audio.</translation></message>
     <message><source>The microphone is not delivering audio. Select another microphone or disable stream audio.</source><translation>The microphone is not delivering audio. Select another microphone or disable stream audio.</translation></message>
-    <message><source>Hardware encoding is unavailable. CPU encoding was declined.</source><translation>Hardware encoding is unavailable. CPU encoding was declined.</translation></message>
+    <message><source>Hardware encoding failed to start in this video mode. CPU encoding was declined.</source><translation>Hardware encoding failed to start in this video mode. CPU encoding was declined.</translation></message>
     <message><source>Waiting for permission to encode on the CPU…</source><translation>Waiting for permission to encode on the CPU…</translation></message>
     <message><source>Could not start video encoding for %1. Choose another codec or video mode.</source><translation>Could not start video encoding for %1. Choose another codec or video mode.</translation></message>
     <message><source>Hardware encoding is unavailable</source><translation>Hardware encoding is unavailable</translation></message>
-    <message><source>Hardware encoding for %1 is unavailable in the selected video mode. Check the graphics driver or choose another codec.
+    <message><source>Hardware encoder check failed</source><translation>Hardware encoder check failed</translation></message>
+    <message><source>Could not start hardware encoding for %1 in the selected video mode.
 
-Use CPU encoding instead? This may cause high CPU usage and slow down the computer.</source><translation>Hardware encoding for %1 is unavailable in the selected video mode. Check the graphics driver or choose another codec.
+Use CPU encoding instead? This may cause high CPU usage and slow down the computer.</source><translation>Could not start hardware encoding for %1 in the selected video mode.
 
 Use CPU encoding instead? This may cause high CPU usage and slow down the computer.</translation></message>
     <message><source>Welcome to vibechat</source><translation>Welcome to vibechat</translation></message>
@@ -453,10 +696,40 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Diagnostics</source><translation>Diagnostics</translation></message>
     <message><source>Audio graphs</source><translation>Audio graphs</translation></message>
     <message><source>Network Traffic</source><translation>Network Traffic</translation></message>
+    <message><source>Packet sizes · All connections</source><translation>Packet sizes · All connections</translation></message>
+    <message><source>Waiting for packet size samples</source><translation>Waiting for packet size samples</translation></message>
+    <message><source>Packets in the last second</source><translation>Packets in the last second</translation></message>
+    <message><source>Over %1 B · TX %2 · RX %3</source><translation>Over %1 B · TX %2 · RX %3</translation></message>
+    <message><source>%1–%2 B · TX %3 · RX %4</source><translation>%1–%2 B · TX %3 · RX %4</translation></message>
     <message><source>Connecting</source><translation>Connecting</translation></message>
-    <message><source>Last 30 seconds · TX / RX averaged over 1 second · Click legend to show or hide a series</source><translation>Last 30 seconds · TX / RX averaged over 1 second · Click legend to show or hide a series</translation></message>
-    <message><source>All links: inflight / TX / RX</source><translation>All links: inflight / TX / RX</translation></message>
+    <message><source>Last 30 seconds · TX solid, RX dashed (1 s average) · Loss bars count packets per tick</source><translation>Last 30 seconds · TX solid, RX dashed (1 s average) · Loss bars count packets per tick</translation></message>
+    <message><source>All links. Hide CONN to show the losses of enabled links only.</source><translation>All links. Hide CONN to show the losses of enabled links only.</translation></message>
+    <message><source>RX packet losses</source><translation>RX packet losses</translation></message>
+    <message><source>packets per tick</source><translation>packets per tick</translation></message>
+    <message><source>RS recovered</source><translation>RS recovered</translation></message>
+    <message><source>Not recovered</source><translation>Not recovered</translation></message>
     <message><source>Inflight</source><translation>Inflight</translation></message>
+    <message><source>BBR · cwnd dashed · inflight_hi dotted</source><translation>BBR · cwnd dashed · inflight_hi dotted</translation></message>
+    <message><source>Loss during probe</source><translation>Loss during probe</translation></message>
+    <message><source>Delivery rate stopped growing</source><translation>Delivery rate stopped growing</translation></message>
+    <message><source>Previous congestion bound reached</source><translation>Previous congestion bound reached</translation></message>
+    <message><source>RTT measurement</source><translation>RTT measurement</translation></message>
+    <message><source>Bounds updated after loss</source><translation>Bounds updated after loss</translation></message>
+    <message><source>Loss during startup</source><translation>Loss during startup</translation></message>
+    <message><source>Queue delay during startup</source><translation>Queue delay during startup</translation></message>
+    <message><source>Model reset</source><translation>Model reset</translation></message>
+    <message><source>Forward queue detected</source><translation>Forward queue detected</translation></message>
+    <message><source>Forward loss above baseline</source><translation>Forward loss above baseline</translation></message>
+    <message><source>Probe feedback expired</source><translation>Probe feedback expired</translation></message>
+    <message><source>Probe step confirmed</source><translation>Probe step confirmed</translation></message>
+    <message><source>No queued data</source><translation>No queued data</translation></message>
+    <message><source>Forward queue drained</source><translation>Forward queue drained</translation></message>
+    <message><source>&#10;Forward delay +%1 ms · Jitter %2 ms · Missing %3 / p95 %4</source><translation>&#10;Forward delay +%1 ms · Jitter %2 ms · Missing %3 / p95 %4</translation></message>
+    <message><source>&#10;cwnd %1 → %2 B · Inflight %3 B · Window limited %4</source><translation>&#10;cwnd %1 → %2 B · Inflight %3 B · Window limited %4</translation></message>
+    <message><source>&#10;RTT %1 ms · Delivery sample %2 B/s&#10;Loss sample %3 B / threshold %4 B · %5</source><translation>&#10;RTT %1 ms · Delivery sample %2 B/s&#10;Loss sample %3 B / threshold %4 B · %5</translation></message>
+    <message><source>&#10;Probe %1 ms · %2 ACK rounds · hi %3 → %4 B&#10;ACK bytes %5 · Window limited %6 · At hi %7&#10;Probe losses %8 B · %9</source><translation>&#10;Probe %1 ms · %2 ACK rounds · hi %3 → %4 B&#10;ACK bytes %5 · Window limited %6 · At hi %7&#10;Probe losses %8 B · %9</translation></message>
+    <message><source>Yes</source><translation>Yes</translation></message>
+    <message><source>No</source><translation>No</translation></message>
     <message><source>Waiting for network statistics</source><translation>Waiting for network statistics</translation></message>
     <message><source>Network core unavailable</source><translation>Network core unavailable</translation></message>
     <message><source>Unable to collect network statistics</source><translation>Unable to collect network statistics</translation></message>
@@ -493,6 +766,7 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Call video: maximum bitrate</source><translation>Call video: maximum bitrate</translation></message>
     <message><source>Video bitrate adapts to the connection within this range. Default: 300–4000 kbit/s.</source><translation>Video bitrate adapts to the connection within this range. Default: 300–4000 kbit/s.</translation></message>
     <message><source>Could not save the call video bitrate range.</source><translation>Could not save the call video bitrate range.</translation></message>
+    <message><source>Could not save audio settings.</source><translation>Could not save audio settings.</translation></message>
     <message><source>Broadcast stream</source><translation>Broadcast stream</translation></message>
     <message><source>Manage stream</source><translation>Manage stream</translation></message>
     <message><source>Select a screen in the system dialog</source><translation>Select a screen in the system dialog</translation></message>
@@ -506,7 +780,51 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Frame rate</source><translation>Frame rate</translation></message>
     <message><source>Original resolution</source><translation>Original resolution</translation></message>
     <message><source>%1 fps</source><translation>%1 fps</translation></message>
+    <message><source>%1 fps (from %2 fps)</source><translation>%1 fps (from %2 fps)</translation></message>
     <message><source>Audio source</source><translation>Audio source</translation></message>
+    <message><source>Enable RTLA</source><translation>Enable RTLA</translation></message>
+    <message><source>RTLA enabled</source><translation>RTLA enabled</translation></message>
+    <message><source>Mute also affects RTLA</source><translation>Mute also affects RTLA</translation></message>
+    <message><source>When unchecked, Mute only silences the microphone.</source><translation>When unchecked, Mute only silences the microphone.</translation></message>
+    <message><source>Mute microphone only</source><translation>Mute microphone only</translation></message>
+    <message><source>RTLA settings · enabled</source><translation>RTLA settings · enabled</translation></message>
+    <message><source>RTLA settings · disabled</source><translation>RTLA settings · disabled</translation></message>
+    <message><source>No microphone</source><translation>No microphone</translation></message>
+    <message><source>RTLA settings</source><translation>RTLA settings</translation></message>
+    <message><source>Listener name</source><translation>Listener name</translation></message>
+    <message><source>Port</source><translation>Port</translation></message>
+    <message><source>Listen address</source><translation>Listen address</translation></message>
+    <message><source>Minimum reserve</source><translation>Minimum reserve</translation></message>
+    <message><source>Maximum delay</source><translation>Maximum delay</translation></message>
+    <message><source>Clear counters</source><translation>Clear counters</translation></message>
+    <message><source>Source</source><translation>Source</translation></message>
+    <message><source>State</source><translation>State</translation></message>
+    <message><source>Buffer depth (ms)</source><translation>Buffer depth (ms)</translation></message>
+    <message><source>Incoming sources</source><translation>Incoming sources</translation></message>
+    <message><source>No incoming sources</source><translation>No incoming sources</translation></message>
+    <message><source>Jit ms</source><translation>Jit ms</translation></message>
+    <message><source>Recov.</source><translation>Recov.</translation></message>
+    <message><source>Minimum reserve: %1 ms · Maximum delay: %2 ms</source><translation>Minimum reserve: %1 ms · Maximum delay: %2 ms</translation></message>
+    <message><source>Use Left/Right for minimum reserve, Shift+Left/Right for maximum delay.</source><translation>Use Left/Right for minimum reserve, Shift+Left/Right for maximum delay.</translation></message>
+    <message><source>Jitter (ms)</source><translation>Jitter (ms)</translation></message>
+    <message><source>Underrun</source><translation>Underrun</translation></message>
+    <message><source>Recovered</source><translation>Recovered</translation></message>
+    <message><source>Lost</source><translation>Lost</translation></message>
+    <message><source>Enter a valid IPv4 address and UDP port.</source><translation>Enter a valid IPv4 address and UDP port.</translation></message>
+    <message><source>Enter a single-line name of up to 32 UTF-8 bytes.</source><translation>Enter a single-line name of up to 32 UTF-8 bytes.</translation></message>
+    <message><source>Could not start the RTLA receiver.</source><translation>Could not start the RTLA receiver.</translation></message>
+    <message><source>RTLA listener is off</source><translation>RTLA listener is off</translation></message>
+    <message><source>Opening %1…</source><translation>Opening %1…</translation></message>
+    <message><source>Could not listen on %1 (OS error %2)</source><translation>Could not listen on %1 (OS error %2)</translation></message>
+    <message><source>Listening on %1</source><translation>Listening on %1</translation></message>
+    <message><source>Listening on %1 · Waiting for UDP audio</source><translation>Listening on %1 · Waiting for UDP audio</translation></message>
+    <message><source>RTLA discovery unavailable (OS error %1)</source><translation>RTLA discovery unavailable (OS error %1)</translation></message>
+    <message><source>Maximum delay is shorter than one audio block.</source><translation>Maximum delay is shorter than one audio block.</translation></message>
+    <message><source>Starved</source><translation>Starved</translation></message>
+    <message><source>Playing</source><translation>Playing</translation></message>
+    <message><source>Buffering</source><translation>Buffering</translation></message>
+    <message><source>%1–%2 ms · %3 ms average</source><translation>%1–%2 ms · %3 ms average</translation></message>
+    <message><source>%1 dBFS</source><translation>%1 dBFS</translation></message>
     <message><source>No audio</source><translation>No audio</translation></message>
     <message><source>Turn stream audio on</source><translation>Turn stream audio on</translation></message>
     <message><source>Turn stream audio off</source><translation>Turn stream audio off</translation></message>
@@ -515,7 +833,16 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Screen capture failed: %1</source><translation>Screen capture failed: %1</translation></message>
     <message><source>Could not capture the mouse cursor</source><translation>Could not capture the mouse cursor</translation></message>
     <message><source>Video mode</source><translation>Video mode</translation></message>
+    <message><source>Normal</source><translation>Normal</translation></message>
+    <message><source>Stream latency</source><translation>Stream latency</translation></message>
+    <message><source>Low latency · whole frame</source><translation>Low latency · whole frame</translation></message>
+    <message><source>Low latency · 4 stripes</source><translation>Low latency · 4 stripes</translation></message>
+    <message><source>Low</source><translation>Low</translation></message>
     <message><source>Video codec</source><translation>Video codec</translation></message>
+    <message><source>Invalid low latency video settings</source><translation>Invalid low latency video settings</translation></message>
+    <message><source>LC3plus is required for low latency audio.</source><translation>LC3plus is required for low latency audio.</translation></message>
+    <message><source>Stop the stream before changing the low latency codec.</source><translation>Stop the stream before changing the low latency codec.</translation></message>
+    <message><source>Could not start low latency encoding with %1: %2</source><translation>Could not start low latency encoding with %1: %2</translation></message>
     <message><source>Video bitrate</source><translation>Video bitrate</translation></message>
     <message><source>Automatic</source><translation>Automatic</translation></message>
     <message><source>Camera</source><translation>Camera</translation></message>
@@ -552,6 +879,18 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Video capture requires Qt Multimedia and FFmpeg</source><translation>Video capture requires Qt Multimedia and FFmpeg</translation></message>
     <message><source>Current video bitrate: %1 Mbit/s</source><translation>Current video bitrate: %1 Mbit/s</translation></message>
     <message><source>CPU overloaded: publication is losing frames. Use Auto bitrate or lower video quality.</source><translation>CPU overloaded: publication is losing frames. Use Auto bitrate or lower video quality.</translation></message>
+    <message><source>Video is not keeping up with the selected frame rate. Try lowering the frame rate or video quality.</source><translation>Video is not keeping up with the selected frame rate. Try lowering the frame rate or video quality.</translation></message>
+    <message><source>Stream error</source><translation>Stream error</translation></message>
+    <message><source>CPU overloaded</source><translation>CPU overloaded</translation></message>
+    <message><source>Frames dropping</source><translation>Frames dropping</translation></message>
+    <message><source>Frames lost in USB capture</source><translation>Frames lost in USB capture</translation></message>
+    <message><source>Other dropped frames</source><translation>Other dropped frames</translation></message>
+    <message><source>ETCP retransmissions</source><translation>ETCP retransmissions</translation></message>
+    <message><source>Encoding latency: %1</source><translation>Encoding latency: %1</translation></message>
+    <message><source>Time from the camera frame start until all encoded strips are ready, excluding network transmission.</source><translation>Time from the camera frame start until all encoded strips are ready, excluding network transmission.</translation></message>
+    <message><source>Video: %1 · Audio: %2 · RS: %3
+ETCP queue: %4 · Inflight: %5</source><translation>Video: %1 · Audio: %2 · RS: %3
+ETCP queue: %4 · Inflight: %5</translation></message>
     <message><source>Video queue: %1 · Inflight: %2 · Send buffer: %3
 ACK, all connections, last second: %4</source><translation>Video queue: %1 · Inflight: %2 · Send buffer: %3
 ACK, all connections, last second: %4</translation></message>
@@ -561,8 +900,17 @@ ACK, all connections, last second: %4</translation></message>
     <message><source>Stream volume</source><translation>Stream volume</translation></message>
     <message><source>Volume</source><translation>Volume</translation></message>
     <message><source>Low latency</source><translation>Low latency</translation></message>
+    <message><source>Additional playback reserve</source><translation>Additional playback reserve</translation></message>
+    <message><source>%1 ms</source><translation>%1 ms</translation></message>
+    <message><source>Maximum delay · %1</source><translation>Maximum delay · %1</translation></message>
+    <message><source>Current delay · %1</source><translation>Current delay · %1</translation></message>
+    <message><source>Show statistics</source><translation>Show statistics</translation></message>
+    <message><source>Hide statistics</source><translation>Hide statistics</translation></message>
+    <message><source>✓ in order · ↕ reordered · — unavailable</source><translation>✓ in order · ↕ reordered · — unavailable</translation></message>
     <message><source>Off: Low glitches (+0.5 s, 30 s history). Applies to all viewers.</source><translation>Off: Low glitches (+0.5 s, 30 s history). Applies to all viewers.</translation></message>
     <message><source>Fullscreen</source><translation>Fullscreen</translation></message>
+    <message><source>Mirror</source><translation>Mirror</translation></message>
+    <message><source>Mirror video in this window only</source><translation>Mirror video in this window only</translation></message>
     <message><source>Close player</source><translation>Close player</translation></message>
     <message><source>Live</source><translation>Live</translation></message>
     <message><source>Stream ended</source><translation>Stream ended</translation></message>
@@ -576,6 +924,7 @@ ACK, all connections, last second: %4</translation></message>
     <message><source>The source is no longer a group member</source><translation>The source is no longer a group member</translation></message>
     <message><source>The group is closed</source><translation>The group is closed</translation></message>
     <message><source>Could not continue the stream</source><translation>Could not continue the stream</translation></message>
+    <message><source>Incompatible stream version. Update the broadcaster and player.</source><translation>Incompatible stream version. Update the broadcaster and player.</translation></message>
     <message><source>Invalid stream timestamp</source><translation>Invalid stream timestamp</translation></message>
     <message><source>Stream audio decoder failed</source><translation>Stream audio decoder failed</translation></message>
     <message><source>Stream video decoder failed</source><translation>Stream video decoder failed</translation></message>
@@ -1515,6 +1864,8 @@ Buffer drops: %7 · Underruns: %8</translation>
         <source>Failed to apply radio settings. Check that the core and configuration file are available; see the radio log for details.</source>
         <translation>Failed to apply radio settings. Check that the core and configuration file are available; see the radio log for details.</translation>
     </message>
+    <message><source>To connect through this device, the recipient needs its IP address and port. Turn off “Hide my sockets” in Network settings? This publishes your socket addresses to group members and allows incoming connections. The network will restart and the invitation will continue.</source><translation>To connect through this device, the recipient needs its IP address and port. Turn off “Hide my sockets” in Network settings? This publishes your socket addresses to group members and allows incoming connections. The network will restart and the invitation will continue.</translation></message>
+    <message><source>Failed to save network settings.</source><translation>Failed to save network settings.</translation></message>
     <message><source>Could not create a link through this node. “Hide my sockets” is enabled in Network settings.</source><translation>Could not create a link through this node. “Hide my sockets” is enabled in Network settings.</translation></message>
     <message>
         <location filename="../src/invitedialog.cpp" line="+157"/>
@@ -2106,6 +2457,12 @@ with per-link BBR statistics</translation>
         <source>Port:</source>
         <translation>Port:</translation>
     </message>
+    <message><source>Copying attachment…</source><translation>Copying attachment…</translation></message>
+    <message><source>Preparing video…</source><translation>Preparing video…</translation></message>
+    <message><source>Encoding audio…</source><translation>Encoding audio…</translation></message>
+    <message><source>Encrypting attachment…</source><translation>Encrypting attachment…</translation></message>
+    <message><source>Calculating checksum…</source><translation>Calculating checksum…</translation></message>
+    <message><source>Signing blocks…</source><translation>Signing blocks…</translation></message>
     <message>
         <location filename="../src/inputbar.cpp" line="-1"/>
         <source>Preparing media…</source>
@@ -3488,8 +3845,8 @@ See log:
         <translation>Your key is blocked. Restart the app to create a new key.</translation>
     </message>
     <message>
-        <source>Actions from your key were recovered in %1. This can happen after restoring an older copy of the database. Are these your actions?</source>
-        <translation>Actions from your key were recovered in %1. This can happen after restoring an older copy of the database. Are these your actions?</translation>
+        <source>Are these your actions in %1? Once all recovered actions are confirmed, pending actions will be added to the end of this history.</source>
+        <translation>Are these your actions in %1? Once all recovered actions are confirmed, pending actions will be added to the end of this history.</translation>
     </message>
     <message>
         <source>Sent a message</source>
@@ -3578,6 +3935,9 @@ See log:
     <message><source>Accepting will end stream playback and open the radio channel.</source><translation>Accepting will end stream playback and open the radio channel.</translation></message>
     <message><source>Your broadcast will continue.</source><translation>Your broadcast will continue.</translation></message>
     <message><source>At least %1 s behind live. Waiting to catch up.</source><translation>At least %1 s behind live. Waiting to catch up.</translation></message>
+    <message><source>Stripes: %1</source><translation>Stripes: %1</translation></message>
+    <message><source>Hardware decoding is unavailable. The CPU is decoding the video.</source><translation>Hardware decoding is unavailable. The CPU is decoding the video.</translation></message>
+    <message><source>The GPU could not decode all stripes. The CPU is decoding %1 of %2.</source><translation>The GPU could not decode all stripes. The CPU is decoding %1 of %2.</translation></message>
 </context>
 <context>
     <name>BlockchainWindow</name>
@@ -3653,5 +4013,156 @@ See log:
     <message><source>Refresh to continue.</source><translation>Refresh to continue.</translation></message>
     <message><source>Blockchain changed. Refresh to continue.</source><translation>Blockchain changed. Refresh to continue.</translation></message>
     <message><source>Could not read the blockchain.</source><translation>Could not read the blockchain.</translation></message>
+</context>
+<context>
+    <name>MemberRouteWidget</name>
+    <message><source>You</source><translation>You</translation></message>
+</context>
+<context>
+    <name>AudioPath</name>
+    <message><source>Latest</source><translation>Latest</translation></message>
+    <message><source>Last probe</source><translation>Last probe</translation></message>
+    <message><source>Before reading microphone</source><translation>Before reading microphone</translation></message>
+    <message><source>After writing to output</source><translation>After writing to output</translation></message>
+    <message><source> over 2 s · %1–%2 frames (%3–%4)</source><translation> over 2 s · %1–%2 frames (%3–%4)</translation></message>
+    <message><source> over %1 · %2…%3 dBFS</source><translation> over %1 · %2…%3 dBFS</translation></message>
+    <message><source>Jitter</source><translation>Jitter</translation></message>
+    <message><source>Stream</source><translation>Stream</translation></message>
+    <message><source>RT · low latency</source><translation>RT · low latency</translation></message>
+    <message><source>Stereo · 20 ms frame</source><translation>Stereo · 20 ms frame</translation></message>
+    <message><source>20 ms frame</source><translation>20 ms frame</translation></message>
+    <message><source>Show microphone levels without recording or playback</source><translation>Show microphone levels without recording or playback</translation></message>
+    <message><source>Microphone history position</source><translation>Microphone history position</translation></message>
+    <message><source>Enable compressor and microphone graph</source><translation>Enable compressor and microphone graph</translation></message>
+    <message><source>Microphone unavailable</source><translation>Microphone unavailable</translation></message>
+    <message><source>Could not read the microphone signal</source><translation>Could not read the microphone signal</translation></message>
+    <message><source>Latency test in progress</source><translation>Latency test in progress</translation></message>
+    <message><source>Waiting for microphone…</source><translation>Waiting for microphone…</translation></message>
+    <message><source>Press Microphone to see the signal</source><translation>Press Microphone to see the signal</translation></message>
+    <message><source>Poll</source><translation>Poll</translation></message>
+    <message><source>Queued %1</source><translation>Queued %1</translation></message>
+    <message><source>Minimum %1</source><translation>Minimum %1</translation></message>
+    <message><source>Minimum %1 · current target %2</source><translation>Minimum %1 · current target %2</translation></message>
+    <message><source>Capture</source><translation>Capture</translation></message>
+    <message><source> ms</source><translation> ms</translation></message>
+    <message><source>Microphone</source><translation>Microphone</translation></message>
+    <message><source>Speakers</source><translation>Speakers</translation></message>
+    <message><source>Auto</source><translation>Auto</translation></message>
+    <message><source>Broadcast</source><translation>Broadcast</translation></message>
+    <message><source>Calls</source><translation>Calls</translation></message>
+    <message><source>Voice notes</source><translation>Voice notes</translation></message>
+    <message><source>Audio driver</source><translation>Audio driver</translation></message>
+    <message><source>Shared input and output</source><translation>Shared input and output</translation></message>
+    <message><source>ALSA · output, shared input</source><translation>ALSA · output, shared input</translation></message>
+    <message><source>ALSA · direct input and output</source><translation>ALSA · direct input and output</translation></message>
+    <message><source>WASAPI · system output</source><translation>WASAPI · system output</translation></message>
+    <message><source>WaveRT · direct access</source><translation>WaveRT · direct access</translation></message>
+    <message><source>System audio</source><translation>System audio</translation></message>
+    <message><source>Recording device</source><translation>Recording device</translation></message>
+    <message><source>Playback device</source><translation>Playback device</translation></message>
+    <message><source>Results and device checks</source><translation>Results and device checks</translation></message>
+    <message><source>Mute output</source><translation>Mute output</translation></message>
+    <message><source>Collapse or expand compressor</source><translation>Collapse or expand compressor</translation></message>
+    <message><source>More options</source><translation>More options</translation></message>
+    <message><source>Test signal</source><translation>Test signal</translation></message>
+    <message><source>Radio</source><translation>Radio</translation></message>
+    <message><source>Master volume</source><translation>Master volume</translation></message>
+    <message><source>Minimum decoded PCM reserve</source><translation>Minimum decoded PCM reserve</translation></message>
+    <message><source>Minimum DMA output reserve</source><translation>Minimum DMA output reserve</translation></message>
+    <message><source>Max gain</source><translation>Max gain</translation></message>
+    <message><source>Rise rate</source><translation>Rise rate</translation></message>
+    <message><source>Target level</source><translation>Target level</translation></message>
+    <message><source>Lookback</source><translation>Lookback</translation></message>
+    <message><source>Lookahead</source><translation>Lookahead</translation></message>
+    <message><source>Grow only on speech</source><translation>Grow only on speech</translation></message>
+    <message><source>Echo cancellation</source><translation>Echo cancellation</translation></message>
+    <message><source>Postfilter</source><translation>Postfilter</translation></message>
+    <message><source>HF peaks</source><translation>HF peaks</translation></message>
+    <message>
+        <source>Speex reduces background noise in the microphone signal by up to 30 dB.&#10;When AEC is on, it also reduces residual echo.&#10;It waits for the next audio block, adding 10 ms of latency.</source>
+        <translation>Speex reduces background noise in the microphone signal by up to 30 dB.&#10;When AEC is on, it also reduces residual echo.&#10;It waits for the next audio block, adding 10 ms of latency.</translation>
+    </message>
+    <message>
+        <source>When speaker audio spikes at 4 kHz or above, the filter briefly&#10;reduces high frequencies in the microphone signal by up to 25 dB.&#10;This reduces echo without waiting for the next audio block.</source>
+        <translation>When speaker audio spikes at 4 kHz or above, the filter briefly&#10;reduces high frequencies in the microphone signal by up to 25 dB.&#10;This reduces echo without waiting for the next audio block.</translation>
+    </message>
+    <message><source>Gain before VAD</source><translation>Gain before VAD</translation></message>
+    <message><source>Compressor</source><translation>Compressor</translation></message>
+    <message><source>Noise filter</source><translation>Noise filter</translation></message>
+    <message><source> dB</source><translation> dB</translation></message>
+    <message><source>Bitrate</source><translation>Bitrate</translation></message>
+    <message><source> kbps</source><translation> kbps</translation></message>
+    <message><source>filled</source><translation>filled</translation></message>
+    <message><source>chunk</source><translation>chunk</translation></message>
+    <message><source> fr · </source><translation> fr · </translation></message>
+    <message><source>Ring</source><translation>Ring</translation></message>
+    <message><source>Access</source><translation>Access</translation></message>
+    <message><source>Shared</source><translation>Shared</translation></message>
+    <message><source>Period</source><translation>Period</translation></message>
+    <message><source>Read</source><translation>Read</translation></message>
+    <message><source>Write</source><translation>Write</translation></message>
+    <message><source>Sound and microphone</source><translation>Sound and microphone</translation></message>
+    <message><source>48 kHz</source><translation>48 kHz</translation></message>
+    <message><source> · active</source><translation> · active</translation></message>
+    <message><source> · idle</source><translation> · idle</translation></message>
+    <message><source>Latency test</source><translation>Latency test</translation></message>
+    <message><source>Results</source><translation>Results</translation></message>
+    <message><source>Detected</source><translation>Detected</translation></message>
+    <message><source>Median</source><translation>Median</translation></message>
+    <message><source>Disrupted</source><translation>Disrupted</translation></message>
+    <message><source>Output</source><translation>Output</translation></message>
+    <message><source>Buffer motion · ×0.001</source><translation>Buffer motion · ×0.001</translation></message>
+    <message><source>Filled</source><translation>Filled</translation></message>
+    <message><source>Input</source><translation>Input</translation></message>
+    <message><source>No DSP block</source><translation>No DSP block</translation></message>
+    <message><source>10 ms block¹</source><translation>10 ms block¹</translation></message>
+    <message><source>AEC reference · output</source><translation>AEC reference · output</translation></message>
+    <message><source>AEC disabled</source><translation>AEC disabled</translation></message>
+    <message><source>Decoder</source><translation>Decoder</translation></message>
+    <message><source>Queue</source><translation>Queue</translation></message>
+    <message><source>Stereo</source><translation>Stereo</translation></message>
+    <message><source>Stream reserve</source><translation>Stream reserve</translation></message>
+    <message><source>Direct marker</source><translation>Direct marker</translation></message>
+    <message><source>Block %1</source><translation>Block %1</translation></message>
+    <message><source>Mixer</source><translation>Mixer</translation></message>
+    <message><source>Probe</source><translation>Probe</translation></message>
+    <message><source>≥40 ms</source><translation>≥40 ms</translation></message>
+    <message><source>Test · PCM</source><translation>Test · PCM</translation></message>
+    <message><source>Min · stream</source><translation>Min · stream</translation></message>
+    <message><source>Prebuffer</source><translation>Prebuffer</translation></message>
+    <message><source>System</source><translation>System</translation></message>
+    <message><source>Reserve</source><translation>Reserve</translation></message>
+    <message><source>System output</source><translation>System output</translation></message>
+    <message><source>Echo · AEC</source><translation>Echo · AEC</translation></message>
+    <message><source>Off</source><translation>Off</translation></message>
+    <message><source>+10 ms</source><translation>+10 ms</translation></message>
+    <message><source>Up to −25 dB</source><translation>Up to −25 dB</translation></message>
+    <message><source>From output</source><translation>From output</translation></message>
+    <message><source>Encoder · </source><translation>Encoder · </translation></message>
+    <message><source>1.25 ms frame · %1 bytes</source><translation>1.25 ms frame · %1 bytes</translation></message>
+    <message><source>Call</source><translation>Call</translation></message>
+    <message><source>Voice message</source><translation>Voice message</translation></message>
+    <message><source>Processing applies to the next recording.</source><translation>Processing applies to the next recording.</translation></message>
+    <message><source>Direct PCM chunks when voice activation permits.</source><translation>Direct PCM chunks when voice activation permits.</translation></message>
+    <message><source>¹ Block assembly takes up to 10 ms.</source><translation>¹ Block assembly takes up to 10 ms.</translation></message>
+    <message><source> Postfilter adds 10 ms.</source><translation> Postfilter adds 10 ms.</translation></message>
+    <message><source>Bypass</source><translation>Bypass</translation></message>
+    <message><source>No lookahead</source><translation>No lookahead</translation></message>
+    <message><source>Pause</source><translation>Pause</translation></message>
+    <message><source> dBFS</source><translation> dBFS</translation></message>
+    <message><source>Gain</source><translation>Gain</translation></message>
+    <message><source>6 s</source><translation>6 s</translation></message>
+    <message><source>Out</source><translation>Out</translation></message>
+    <message><source>In</source><translation>In</translation></message>
+    <message><source>×/s</source><translation>×/s</translation></message>
+    <message><source>Analysis window</source><translation>Analysis window</translation></message>
+    <message><source>Speech detector · VAD</source><translation>Speech detector · VAD</translation></message>
+    <message><source>Gain limit</source><translation>Gain limit</translation></message>
+    <message><source>Gating gain growth does not mute the microphone.</source><translation>Gating gain growth does not mute the microphone.</translation></message>
+    <message><source>Latency, ms</source><translation>Latency, ms</translation></message>
+    <message><source>Sample</source><translation>Sample</translation></message>
+    <message><source>Glitch</source><translation>Glitch</translation></message>
+    <message><source>No response</source><translation>No response</translation></message>
+    <message><source>Probe %1 · %2</source><translation>Probe %1 · %2</translation></message>
 </context>
 </TS>

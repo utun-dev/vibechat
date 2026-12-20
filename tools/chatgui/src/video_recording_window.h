@@ -20,10 +20,15 @@ class VideoRecordingWindow : public QWidget {
     Q_OBJECT
 public:
     VideoRecordingWindow(const QString& target, const QString& recipient, quint64 generation, const QByteArray& reply,
-                         const QString& settings, const QString& card = {}, QWidget* parent = nullptr, const QByteArray& quote = {});
+                         const QString& settings, VideoRecordingEngine::MicSettingsReader readMic,
+                         const QString& card = {}, QWidget* parent = nullptr, const QByteArray& quote = {});
+
     ~VideoRecordingWindow() override;
+
     void stopForPhone() { m_engine->stopForPhone(); } // Закрыть capture перед входом в телефон.
+
     bool released() const { return m_engine->released(); }
+
     void submissionResult(quint64 request, bool success, bool tooLarge = false); // Только свой request; отказ сохраняет черновик.
     void invalidate(const QString& target, quint64 generation); // Удалённое поколение DM: остановить, запретить отправку.
 signals:

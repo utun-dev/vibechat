@@ -169,9 +169,9 @@ static struct jl_pull* stage_heads(struct UTUN_INSTANCE* from, struct UTUN_INSTA
         do {
             uint8_t page[MT_PAGE_SIZE];
             size_t size = sizeof(page);
-            assert(!jl_page_read(a, TEST_CHANNEL, prefix, av, &after, page, &size, &next, &more));
+            assert(!jl_page_read(a, TEST_CHANNEL, MT_MAX_LEVEL, prefix, av, &after, page, &size, &next, &more));
             sql(b, "BEGIN IMMEDIATE");
-            int result; assert(!jl_stage_write(b, state, prefix, av, &after, &next, more, page, size, &result) && result == MT_OK);
+            int result; assert(!jl_stage_write(b, state, MT_MAX_LEVEL, prefix, av, &after, &next, more, page, size, &result) && result == MT_OK);
             sql(b, "COMMIT");
             after = next;
             av = 1;
@@ -259,6 +259,85 @@ static void dependency_range(struct UASYNC* ua) {
     dispose(&source); dispose(&receiver);
     puts("PASS CHAT tail range: wrong first sequence rolls back; appended blocks preserve the requested prefix");
 }
+/* Две цепочки, две страницы инвентаря и один запрос. Повреждение второго блока
+ * откатывает первый. При нехватке места ответ содержит только целый префикс. */
+static void batch_ranges(struct UASYNC* ua) {
+    struct UTUN_INSTANCE a, b, receiver;
+    setup(&a, ua); setup(&b, ua); setup(&receiver, ua);
+    seed(&a, &a); seed(&a, &b); seed(&b, &b);
+    seed(&receiver, &a); seed(&receiver, &b);
+    struct db_sync_record one = {0}, two = {0};
+    message(&a, &one, "one", CL_CREATE); append_message(&a, &one);
+    message(&b, &two, "two", CL_CREATE); append_message(&b, &two);
+    transfer(&b, &a);
+
+    sqlite3* db = receiver.topo_sqlite_db;
+    struct merkle_sync_sql_request page = {.range_levels=MT_MAX_LEVEL, .capacity=CL_HEAD_SIZE + 2};
+    strcpy(page.ns, TEST_CHANNEL);
+    assert(!jl_begin_write(db, TEST_CHANNEL, &page.pull));
+    assert(!jl_get_range(&a, &page) && page.more && page.length == page.capacity);
+    page.range_levels--;
+    page.prefix = merkle_sync_level_prefix(cl_read64(page.next.bytes), 1) ^ (UINT64_C(1) << 63);
+    assert(stage(&receiver, &page) == MT_ERR_DATA);
+    page.range_levels++; page.prefix = 0;
+    assert(!stage(&receiver, &page));
+    page.after_valid = 1; page.after = page.next;
+    assert(stage(&receiver, &page) == MT_ERR_DATA);
+    assert(!jl_get_range(&a, &page) && !page.more && page.length == page.capacity);
+    assert(!stage(&receiver, &page) && commit(&receiver, page.pull) == MT_APPLY_PENDING);
+    struct merkle_sync_sql_request r = {.action=MT_SQL_SERVE_DEPENDENCY, .capacity=MT_PAGE_SIZE - MS_HEADER};
+    strcpy(r.ns, TEST_CHANNEL);
+    r.fetch = *jl_dependency(page.pull);
+    assert(r.fetch.length == 1 + 2 * CL_TAIL_RANGE_SIZE);
+    /* Даже целое число диапазонов за границей буфера нужно отклонить до чтения полей. */
+    r.fetch.length = 1 + (JL_MAX_RANGES + 1) * CL_TAIL_RANGE_SIZE;
+    assert(jl_dependency_work(&a, &r) && r.result == MT_ERR_PROTOCOL);
+    r.fetch = *jl_dependency(page.pull);
+    r.fetch.length--;
+    assert(jl_dependency_work(&a, &r) && r.result == MT_ERR_PROTOCOL);
+    r.fetch.length++;
+    uint8_t* second = r.fetch.data + 1 + CL_TAIL_RANGE_SIZE;
+    cl_write64(second + JL_UPTO, 2);
+    assert(jl_dependency_work(&a, &r) && r.result == MT_ERR_PROTOCOL);
+    cl_write64(second + JL_ANCHOR, UINT64_MAX);
+    assert(jl_dependency_work(&a, &r) && r.result == MT_ERR_PROTOCOL);
+    cl_write64(second + JL_UPTO, 1);
+    cl_write64(second + JL_ANCHOR, 1);
+    second[JL_HASH] ^= 1;
+    assert(jl_dependency_work(&a, &r) && r.result == MT_ERR_STALE);
+    second[JL_HASH] ^= 1;
+    assert(!jl_dependency_work(&a, &r));
+    size_t first_end = 3 + r.data[1] * 256u + r.data[2];
+    assert(first_end < r.length);
+    r.action = MT_SQL_APPLY_DEPENDENCY; r.pull = page.pull;
+    size_t full = r.length;
+    r.length = first_end + 1; /* Оборвали длину первого блока следующего автора. */
+    assert(jl_dependency_work(&receiver, &r) && r.result == MT_ERR_DATA);
+    assert(!number(db, "SELECT count(*) FROM member_log"));
+    r.length = full + 1; /* Лишние данные после всех диапазонов. */
+    assert(jl_dependency_work(&receiver, &r) && r.result == MT_ERR_DATA);
+    assert(!number(db, "SELECT count(*) FROM member_log"));
+    r.length = full;
+    r.data[first_end + 2 + MEMBER_LOG_MEMBER_OFFSET] ^= 1;
+    assert(jl_dependency_work(&receiver, &r) && r.result == MT_ERR_DATA);
+    assert(!number(db, "SELECT count(*) FROM member_log") && !number(db, "SELECT count(*) FROM chat_heads"));
+    r.action = MT_SQL_SERVE_DEPENDENCY; r.capacity = first_end; r.changes = 0;
+    assert(!jl_dependency_work(&a, &r) && r.length == first_end);
+    r.action = MT_SQL_APPLY_DEPENDENCY;
+    assert(!jl_dependency_work(&receiver, &r) && number(db, "SELECT count(*) FROM member_log") == 1);
+    assert(commit(&receiver, page.pull) == MT_APPLY_PENDING);
+    r.fetch = *jl_dependency(page.pull);
+    assert(r.fetch.length == 1 + CL_TAIL_RANGE_SIZE);
+    r.action = MT_SQL_SERVE_DEPENDENCY; r.capacity = MT_PAGE_SIZE - MS_HEADER;
+    assert(!jl_dependency_work(&a, &r));
+    r.action = MT_SQL_APPLY_DEPENDENCY;
+    assert(!jl_dependency_work(&receiver, &r) && !commit(&receiver, page.pull));
+    assert(number(db, "SELECT count(*) FROM chat_messages") == 2);
+    abort_pull(&receiver, page.pull);
+    dispose(&a); dispose(&b); dispose(&receiver);
+    puts("PASS CHAT ranges: two pages, cursor and prefix, stale anchor, rollback, bounded reply and resume");
+}
+
 static void feedback(struct UTUN_INSTANCE* inst, const uint8_t message[32], const char* emoji, uint64_t expected) {
     struct member_sync_write_context ctx = {.self = inst->node_id, .now = 300000};
     memcpy(ctx.private_key, inst->my_ed25519_privkey, 32);
@@ -548,6 +627,92 @@ static void fork_variants(struct UTUN_INSTANCE* a, struct fork_variant* variants
         memcpy(variants[i].hash, block.hash, 32);
     }
     qsort(variants, count, sizeof(*variants), variant_cmp);
+}
+
+static char own_notice[2048];
+static void own_event(struct UTUN_INSTANCE* inst, int type, const uint8_t* bytes, int size) {
+    (void)inst;
+    if (type != CHAT_EVT_OWN_REVIEW) return;
+    assert(size > 0 && (size_t)size < sizeof(own_notice));
+    memcpy(own_notice, bytes, size);
+    own_notice[size] = '\0';
+}
+
+static void own_decision(struct UTUN_INSTANCE* inst, int action) {
+    struct chat_review_request* request = u_calloc(1, sizeof(*request));
+    assert(request);
+    request->inst = inst;
+    request->action = action;
+    strcpy(request->channel, TEST_CHANNEL);
+    request->first = request->last = 2;
+    chat_recovery_trampoline(request);
+}
+
+/* У источника может быть только префикс, верное продолжение или другая подписанная ветвь. */
+static void own_checkpoint(struct UASYNC* ua) {
+    struct UTUN_INSTANCE a;
+    setup(&a, ua);
+    seed(&a, &a);
+    sqlite3* db = a.topo_sqlite_db;
+    const uint8_t* key = a.my_ed25519_pubkey;
+    struct fork_variant first, branches[2], third;
+    int changes, status;
+    sql(db, "BEGIN IMMEDIATE");
+    fork_variants(&a, &first, 1, 1);
+    assert(!cl_accept(db, TEST_CHANNEL, first.wire, first.size, 1, &changes));
+    fork_variants(&a, branches, 2, 2);
+    char* fixture = sqlite3_mprintf("INSERT INTO local_identity(id,name,x25519_pubkey,ed25519_pubkey) VALUES(1,'self',zeroblob(32),x'%s');"
+        "INSERT INTO chat_own_checkpoint(member_id,group_id,seq,hash,confirmed) SELECT member_id,group_id,2,x'%s',2 FROM member_chains",
+        sc_public_key_hex(key, (char[65]){0}), sc_public_key_hex(branches[0].hash, (char[65]){0}));
+    sql(db, fixture);
+    sqlite3_free(fixture);
+    assert(!chat_recovery_checkpoint(db, TEST_CHANNEL, 0));
+    assert(number(db, "SELECT seq FROM chat_own_checkpoint") == 2);
+    assert(!chat_recovery_checked(db, TEST_CHANNEL, &status) && status == SQLITE_BUSY_RECOVERY);
+    sql(db, "COMMIT");
+    char path[768];
+    snprintf(path, sizeof(path), "%s", sqlite3_db_filename(db, "main"));
+    assert(!sqlite3_close(db) && !sqlite3_open(path, &a.topo_sqlite_db));
+    db = a.topo_sqlite_db;
+    assert(chat_recovery_write_allowed(db, TEST_CHANNEL, key) == SQLITE_BUSY_RECOVERY);
+    a.running = a.chat_content_started = 1;
+    chat_event_set_handler(&a, own_event);
+
+    sql(db, "BEGIN IMMEDIATE");
+    assert(!cl_accept(db, TEST_CHANNEL, branches[0].wire, branches[0].size, 1, &changes));
+    assert(!(changes & CL_CHANGE_REVIEW));
+    assert(!chat_recovery_checked(db, TEST_CHANNEL, &status) && !status);
+    assert(!chat_recovery_write_allowed(db, TEST_CHANNEL, key));
+    assert(!cl_accept(db, TEST_CHANNEL, branches[1].wire, branches[1].size, 1, &changes));
+    assert((changes & CL_CHANGE_PROOF) && (changes & CL_CHANGE_REVIEW));
+    assert(fork_proof_matches(db, key, 2, branches[0].hash, branches[1].hash));
+    assert(!chat_recovery_checked(db, TEST_CHANNEL, &status) && status == SQLITE_AUTH);
+    sql(db, "ROLLBACK");
+    assert(chat_recovery_write_allowed(db, TEST_CHANNEL, key) == SQLITE_BUSY_RECOVERY);
+
+    sql(db, "BEGIN IMMEDIATE");
+    assert(!cl_accept(db, TEST_CHANNEL, branches[1].wire, branches[1].size, 1, &changes));
+    fork_variants(&a, &third, 1, 3);
+    assert(!cl_accept(db, TEST_CHANNEL, third.wire, third.size, 1, &changes));
+    assert(!chat_recovery_checkpoint(db, TEST_CHANNEL, 0));
+    assert(number(db, "SELECT seq FROM chat_own_checkpoint") == 2);
+    assert(chat_recovery_checked(db, TEST_CHANNEL, &status) == 1 && status == SQLITE_AUTH);
+    sql(db, "COMMIT");
+    chat_recovery_publish(&a);
+    assert(strstr(own_notice, "\"conflict\":true") && strstr(own_notice, "\"first\":\"2\"") && strstr(own_notice, "\"actions\":[]"));
+    own_decision(&a, CHAT_REVIEW_CONFIRM);
+    assert(strstr(own_notice, "\"state\":\"error\""));
+    own_decision(&a, CHAT_REVIEW_KEEP_KEY);
+    assert(strstr(own_notice, "\"state\":\"idle\""));
+    assert(!chat_recovery_check_key(db, key) && chat_recovery_write_allowed(db, TEST_CHANNEL, key) == SQLITE_AUTH);
+    sql(db, "BEGIN IMMEDIATE");
+    assert(!chat_recovery_checkpoint(db, TEST_CHANNEL, 1));
+    assert(!chat_recovery_checked(db, TEST_CHANNEL, &status) && status == SQLITE_AUTH);
+    sql(db, "COMMIT");
+    assert(number(db, "SELECT acknowledged FROM chat_own_checkpoint") == 1);
+    a.running = a.chat_content_started = 0;
+    dispose(&a);
+    puts("PASS CHAT own checkpoint: partial, restart, exact hash, rollback, proof, longer divergent branch, persistent group ban");
 }
 
 static int keep_test_block(void* context, const struct member_log_record* block) {
@@ -885,6 +1050,7 @@ int main(void) {
     struct UASYNC* ua = uasync_create();
     assert(ua);
     ack_framing();
+    own_checkpoint(ua);
     invitation_audit(ua);
     canonical_history_scope(ua);
     struct UTUN_INSTANCE a, b, c;
@@ -958,6 +1124,7 @@ int main(void) {
     time_proof_merkle(ua, 1);
     long_fork(ua);
     dependency_range(ua);
+    batch_ranges(ua);
     incremental_updates(ua);
     message_and_feedback_checks(ua);
     deleted_attachment_history(ua);

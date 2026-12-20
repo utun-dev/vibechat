@@ -1,5 +1,6 @@
 /* Общая AES-256-CCM криптография сообщений и потоковых файлов; без БД и сети. */
 #include "media_crypto.h"
+#include "media_async.h"
 #include "../transport_layer/secure_channel.h"
 #include "../../lib/debug_config.h"
 #include <openssl/evp.h>
@@ -78,7 +79,8 @@ int media_ccm_decrypt(const uint8_t key[MEDIA_CIPHER_KEY_SIZE], const uint8_t no
 
 /* Каждая порция имеет собственный nonce, ciphertext неизменен для всех сетевых повторов. */
 int media_encrypt_stream(const uint8_t key[MEDIA_CIPHER_KEY_SIZE], const uint8_t author[32], const uint8_t media_id[16],
-                            FILE* src, FILE* dst, uint64_t* plain_size, uint8_t ciphertext_hash[32]) {
+                         FILE* src, FILE* dst, uint64_t* plain_size, uint8_t ciphertext_hash[32],
+                         struct ma_progress* progress, int64_t expected) {
     if (!key || !author || !media_id || !src || !dst || src == dst || !plain_size || !ciphertext_hash) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "%s: invalid media encryption arguments", MEDIA_CRYPTO_ID);
         return -1;
@@ -105,6 +107,7 @@ int media_encrypt_stream(const uint8_t key[MEDIA_CIPHER_KEY_SIZE], const uint8_t
         }
         SHA256_Update(&hash, cipher, clen);
         total += n;
+        ma_progress_set(progress, MA_ENCRYPT, total, expected);
         part++;
         if (n < sizeof(plain)) break;
     }

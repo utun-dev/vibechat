@@ -14,8 +14,10 @@ class UserActivityMonitor : public QObject {
 public:
     explicit UserActivityMonitor(QObject* parent = nullptr);
     ~UserActivityMonitor() override;
+
     // Начать новое наблюдение с нуля, отменив прежнее; нужен существующий QApplication и его event loop.
     void start();
+
     // Остановить без activity; запоздалые D-Bus ответы игнорируются по generation. Повтор допустим.
     void stop();
 

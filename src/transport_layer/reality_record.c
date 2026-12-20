@@ -4,26 +4,26 @@
 #include <string.h>
 #include <limits.h>
 #include <openssl/evp.h>
-#include <openssl/kdf.h>
 #include <openssl/crypto.h>
+#include <sodium.h>
 
 int reality_kdf(const uint8_t *ikm, size_t ikm_len, const uint8_t *salt, size_t salt_len,
                 const char *label, uint8_t *out, size_t out_len) {
+    size_t label_len = label ? strlen(label) : 0;
     if ((!ikm && ikm_len) || (!salt && salt_len) || !label || !out || !out_len || ikm_len > INT_MAX || salt_len > INT_MAX ||
-        (label && strlen(label) > INT_MAX)) {
+        label_len > INT_MAX) {
         DEBUG_ERROR(DEBUG_CATEGORY_REALITY, "invalid KDF arguments");
         return -1;
     }
-    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
-    size_t n = out_len;
-    int ok = ctx && EVP_PKEY_derive_init(ctx) > 0 && EVP_PKEY_CTX_set_hkdf_md(ctx, EVP_sha256()) > 0 &&
-        (!salt_len || EVP_PKEY_CTX_set1_hkdf_salt(ctx, salt, (int)salt_len) > 0) &&
-        EVP_PKEY_CTX_set1_hkdf_key(ctx, ikm, (int)ikm_len) > 0 &&
-        EVP_PKEY_CTX_add1_hkdf_info(ctx, (const uint8_t *)label, (int)strlen(label)) > 0 &&
-        EVP_PKEY_derive(ctx, out, &n) > 0 && n == out_len;
-    EVP_PKEY_CTX_free(ctx);
-    if (!ok) DEBUG_ERROR(DEBUG_CATEGORY_REALITY, "record KDF failed: label=%s", label);
-    return ok ? 0 : -1;
+    if (sodium_init() < 0) { DEBUG_ERROR(DEBUG_CATEGORY_REALITY, "record KDF initialization failed: label=%s", label); return -1; }
+    /* HKDF Extract/Expand по RFC 5869, с теми же salt и info для каждого вызова. */
+    const uint8_t empty = 0;
+    uint8_t prk[crypto_kdf_hkdf_sha256_KEYBYTES];
+    int rc = crypto_kdf_hkdf_sha256_extract(prk, salt ? salt : &empty, salt_len, ikm ? ikm : &empty, ikm_len);
+    if (!rc) rc = crypto_kdf_hkdf_sha256_expand(out, out_len, label, label_len, prk);
+    sodium_memzero(prk, sizeof(prk));
+    if (rc) DEBUG_ERROR(DEBUG_CATEGORY_REALITY, "record KDF failed: label=%s out_len=%zu", label, out_len);
+    return rc;
 }
 
 int reality_traffic_init(struct reality_traffic *t, const uint8_t secret[32]) {

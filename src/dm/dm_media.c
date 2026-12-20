@@ -7,6 +7,7 @@
 #include <openssl/sha.h>
 #include <openssl/rand.h>
 
+#include "../chat/chat_media_priv.h"
 #include "../../lib/mem.h"
 #include "../../lib/platform_compat.h"
 #include "../../lib/debug_config.h"
@@ -18,6 +19,7 @@
 #include "dm_crypto.h"
 #include "dm_store.h"
 #include "dm_mailbox.h"
+#include "dm_mailbox_store.h"
 #include "dm_mailbox_media.h"
 #include "../utun_instance.h"
 #include "../db_schema.h"
@@ -89,6 +91,7 @@ struct dm_source_job {
 struct dm_custody_target { uint8_t peer[32], assignment[16]; };
 
 struct dm_file_job {
+    struct chat_preparation preparation; /* Копирование и шифрование исходящего файла. */
     struct dm_file_job* next;
     struct dm_media_state* media;
     struct UTUN_INSTANCE* inst; /* Ядро живёт до DB drain; media отсоединяется при stop в SQL-фазе. */
@@ -648,6 +651,7 @@ void dm_media_close_committed(struct UTUN_INSTANCE* inst) {
 void dm_media_notify(struct UTUN_INSTANCE* inst, uint64_t conv) {
     char id[64];
     int n = snprintf(id, sizeof(id), "%llu", (unsigned long long)conv);
+    chat_media_changed(inst, id, NULL, 0, CHAT_MEDIA_OK);
     uint8_t evt[1 + 64 + 32];
     evt[0] = (uint8_t)n;
     memcpy(evt + 1, id, (size_t)n);
@@ -1034,6 +1038,14 @@ static struct dm_file_job* dm_job_find(struct dm_media_state* media, const uint8
     return NULL;
 }
 
+int dm_media_progress(struct UTUN_INSTANCE* inst, const uint8_t id[16], uint64_t* received) {
+    struct dm_file_job* job = inst->dm_media ? dm_job_find(inst->dm_media, id, 0) : NULL;
+    if (!job || job->work != DM_FILE_RECEIVE) return 0;
+    if (job->transfer) { *received = file_transfer_received(job->transfer); return 1; }
+    if (job->phase == DM_FILE_IO || job->phase == DM_FILE_COMMIT) { *received = dm_media_cipher_size(job->size); return 2; }
+    return 0;
+}
+
 static int dm_job_paths(struct dm_file_job* job, const char** paths) {
     if (job->work != DM_FILE_PREPARE && job->work != DM_FILE_RECEIVE) return 0;
     paths[0] = job->cipher; paths[1] = job->temp;
@@ -1192,6 +1204,7 @@ static void dm_job_released(void* arg, const struct db_async_result* result) {
         if (retry && dm_job_current(job)) { job->phase = DM_FILE_RETRY; return; }
         DEBUG_WARN(DEBUG_CATEGORY_DM, "DM prepare holds retained until history startup recovery conv=%s holds=%u", job->conv, job->held);
     }
+    if (job->reset_download && dm_job_current(job)) chat_media_changed(job->inst, job->conv, NULL, 0, CHAT_MEDIA_OK);
     dm_job_discard(job);
 }
 static void dm_job_free(struct dm_file_job* job) {
@@ -1211,6 +1224,7 @@ static void dm_job_retry(struct dm_media_state* media) {
 
 /* Файлы committed сообщения сохраняются после stop; success=-1 подавляет attachment-событие устаревшего запроса до шифрования. */
 static void dm_prepare_finish(struct dm_file_job* job, int preserve, int success) {
+    chat_preparation_stop(&job->preparation, -1);
     if (dm_job_current(job)) {
         if (success >= 0) chat_event_attachment(job->inst, 1, job->conv, job->id, success ? 1 : 2);
         if (dm_job_current(job)) chat_event_submitted(job->inst, job->request_id, success > 0);
@@ -1240,14 +1254,15 @@ static void dm_prepare_ready(void* arg, const struct db_async_result* result) {
     }
     DEBUG_INFO(DEBUG_CATEGORY_DM, "DM preparation held conv=%s generation=%llu paths=%u name=%s", job->conv,
         (unsigned long long)job->generation, job->held, job->info.name);
-    chat_event_attachment(job->inst, 1, job->conv, job->id, 0);
+    chat_preparation_watch(&job->preparation, job->inst, 1, job->conv, job->id, dm_job_current, job, 0);
     if (!dm_job_current(job)) { dm_prepare_finish(job, 0, 0); return; }
     job->phase = DM_FILE_IO;
     media_async_submit(job->inst->media_async, job->inst->ua, dm_file_work, job, dm_file_done, job);
 }
 
 /* Копирование своего source фиксирует один снимок до шифрования. */
-static int dm_file_copy(const char* source, const char* dest, uint64_t limit) {
+static int dm_file_copy(const char* source, const char* dest, uint64_t limit, struct ma_progress* progress) {
+    int64_t expected = progress ? ma_file_size(source) : 0;
     FILE* in = fopen(source, "rb");
     FILE* out = in ? fopen(dest, "wb") : NULL;
     int error = -1;
@@ -1261,6 +1276,7 @@ static int dm_file_copy(const char* source, const char* dest, uint64_t limit) {
             DEBUG_ERROR(DEBUG_CATEGORY_DM, "dm_media: copy size/write failed bytes=%llu", (unsigned long long)size);
             goto done;
         }
+        ma_progress_set(progress, MA_COPY, size, expected);
     }
     if (ferror(in)) { DEBUG_ERROR(DEBUG_CATEGORY_DM, "dm_media: source read failed: %s", strerror(errno)); goto done; }
     error = dm_file_sync(out);
@@ -1279,10 +1295,10 @@ static void dm_file_work(void* arg) {
         return;
     }
     if (job->work == DM_FILE_PREPARE) {
-        int copied = dm_file_copy(job->input, job->plain, DM_MEDIA_MAX_SIZE);
+        int copied = dm_file_copy(job->input, job->plain, DM_MEDIA_MAX_SIZE, &job->preparation.progress);
         if (job->remove_source && dm_file_remove(job->input)) return;
         if (copied) return;
-    } else if (job->input[0] && dm_file_copy(job->input, job->cipher, dm_media_cipher_size(job->size))) {
+    } else if (job->input[0] && dm_file_copy(job->input, job->cipher, dm_media_cipher_size(job->size), NULL)) {
         return;
     }
     FILE* in = fopen(job->work == DM_FILE_PREPARE ? job->plain : job->cipher, "rb");
@@ -1292,7 +1308,8 @@ static void dm_file_work(void* arg) {
         goto done;
     }
     if (job->work == DM_FILE_PREPARE) {
-        job->error = media_encrypt_stream(job->key, job->author_ed, job->id, in, out, &job->size, job->hash);
+        job->error = media_encrypt_stream(job->key, job->author_ed, job->id, in, out, &job->size, job->hash,
+                                          &job->preparation.progress, ma_file_size(job->plain));
     } else if (job->work == DM_FILE_RECEIVE) {
         job->error = media_decrypt_stream(job->key, job->author_ed, job->id, job->size, job->hash, in, out);
         if (!job->error) {
@@ -1628,6 +1645,7 @@ static void dm_download_ready(void* arg, const struct db_async_result* result) {
         dm_job_free(job); return;
     }
     job->phase = DM_FILE_IO;
+    if (job->work == DM_FILE_RECEIVE) chat_media_changed(job->inst, job->conv, NULL, 0, CHAT_MEDIA_OK);
     DEBUG_INFO(DEBUG_CATEGORY_DM, "DM download started custody=%d peer=%s bytes=%llu generation=%llu holds=%u",
         job->work == DM_FILE_CUSTODY, sc_public_key_hex(job->peer_ed, (char[65]){0}), (unsigned long long)job->size,
         (unsigned long long)job->generation, job->held);
@@ -2303,6 +2321,8 @@ snapshot:
 }
 static int dm_action_done(struct dm_sql_job* job, const struct db_async_result* result) {
     struct dm_action_sql* data = (void*)(job + 1);
+    if (result->status && !data->opened)
+        chat_media_changed(job->inst, data->conv, data->author, data->seq, result->sqlite_code == SQLITE_AUTH ? CHAT_MEDIA_DENIED : CHAT_MEDIA_DATABASE);
     if (!result->status && data->changed) {
         DEBUG_INFO(DEBUG_CATEGORY_DM, "DM file action committed conv=%s author=%s seq=%llu opened=%d", data->conv,
             sc_public_key_hex(data->author, (char[65]){0}), (unsigned long long)data->seq, data->opened);
@@ -2364,12 +2384,18 @@ int dm_media_user_action(struct UTUN_INSTANCE* inst, const char* conv, const uin
     dm_media_notify(inst, strtoull(conv, NULL, 10)); return 0;
 }
 
+int dm_media_action(struct UTUN_INSTANCE* inst, const char* conv, const uint8_t author[32], uint64_t seq, int opened, uint64_t generation) {
+    if (!inst || !inst->dm_media || inst->dm_media->closing || !generation) {
+        DEBUG_WARN(DEBUG_CATEGORY_DM, "DM file action: unavailable session"); return -1;
+    }
+    if (db_async_can_write(inst->db_worker)) return dm_action_start(inst, conv, author, seq, opened, generation);
+    return dm_history_current(inst, conv, generation) ? dm_media_user_action(inst, conv, author, seq, opened) : -1;
+}
+
 void dm_media_action_trampoline(void* arg) {
     struct dm_media_action_req* req = arg;
     if (!req) return;
-    int rc = req->inst && db_async_can_write(req->inst->db_worker) ?
-        dm_action_start(req->inst, req->conv, req->author, req->seq, req->opened, req->generation) :
-        !dm_history_current(req->inst, req->conv, req->generation) || dm_media_user_action(req->inst, req->conv, req->author, req->seq, req->opened);
+    int rc = dm_media_action(req->inst, req->conv, req->author, req->seq, req->opened, req->generation);
     if (rc)
         DEBUG_WARN(DEBUG_CATEGORY_DM, "DM file action: rejected conv=%s author=%s seq=%llu opened=%d", req->conv,
             sc_public_key_hex(req->author, (char[65]){0}), (unsigned long long)req->seq, req->opened);
@@ -2377,6 +2403,7 @@ void dm_media_action_trampoline(void* arg) {
 }
 
 struct dm_store_file_sql {
+    struct dm_mail_limits metadata; /* Отдельный бюджет M для назначений, отказов и завершённых копий. */
     uint8_t assignment[16], id[16], hash[32], body[DM_FILE_BODY_MAX];
     uint8_t recipient_ed[32], source_ed[32];
     size_t len;
@@ -2385,6 +2412,31 @@ struct dm_store_file_sql {
     uint8_t status[41], facts[2 * DM_TARGET_MAX][DM_MEDIA_RECEIPT_SIZE];
     unsigned fact_count;
 };
+/* Новое назначение M проверяем в той же WRITE, включая отказы. Существующее назначение проходит
+ * раньше этой проверки. Вместо активной копии всегда помещается её завершающая запись. */
+static int dm_custody_metadata_check(sqlite3* db, struct dm_mail_limits* limit) {
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "WITH copies(id,n) AS (SELECT id,512+length(body) FROM dm_custody UNION ALL SELECT id,512 FROM dm_custody_done)"
+        " SELECT (SELECT count(*) FROM dm_custody_requests),"
+        " coalesce(sum(n+512*(SELECT count(*) FROM dm_file_targets WHERE id=copies.id)),0) FROM copies", -1, &st, NULL);
+    if (!rc) rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        int64_t requests = sqlite3_column_int64(st, 0), bytes = sqlite3_column_int64(st, 1);
+        if (requests > limit->jobs || bytes > limit->bytes || requests > (limit->bytes - bytes) / 192) {
+            DEBUG_WARN(DEBUG_CATEGORY_DM, "DM storage metadata full: requests=%lld/%lld copy_bytes=%lld budget=%lld; retry without ACK",
+                (long long)requests, (long long)limit->jobs, (long long)bytes, (long long)limit->bytes);
+            rc = SQLITE_CONSTRAINT;
+        } else {
+            DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM storage metadata reserved requests=%lld bytes=%lld/%lld",
+                (long long)requests, (long long)(bytes + 192 * requests), (long long)limit->bytes);
+            rc = SQLITE_OK;
+        }
+    }
+    int final = sqlite3_finalize(st); if (!rc) rc = final;
+    if (rc && rc != SQLITE_CONSTRAINT) DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM storage metadata lookup failed rc=%d: %s", rc, sqlite3_errmsg(db));
+    return rc ? rc : dm_mail_disk_room(db, limit);
+}
 /* Ответ на STORE относится к durable assignment, а не к текущей роли M/S. Повтор не меняет expiry. */
 static int dm_store_file_status(sqlite3* db, struct dm_store_file_sql* data) {
     data->cmd = 0; data->fact_count = 0; sqlite3_stmt* st = NULL;
@@ -2481,6 +2533,7 @@ static int dm_store_file_write(sqlite3* db, void* arg) {
     if (!rc) rc = sqlite3_bind_int(st, 5, rejected);
     if (!rc) rc = sqlite3_step(st);
     rc = dm_sql_result(db, st, rc, "STORE assignment insert");
+    if (!rc) rc = dm_custody_metadata_check(db, &data->metadata);
     return rc ? rc : dm_store_file_status(db, data);
 }
 static int dm_store_file_admitted(struct dm_sql_job* job) {
@@ -2530,6 +2583,7 @@ static void dm_store_file_start(struct UTUN_INSTANCE* inst, uint64_t group, cons
         dm_store_file_write, dm_store_file_done);
     if (!job) return;
     struct dm_store_file_sql* data = (void*)(job + 1); data->group = group; memcpy(data->source_ed, source_ed, 32);
+    data->metadata = dm_mail_limits_read(inst);
     data->len = len - DM_MEDIA_STORE_HEADER;
     memcpy(data->body, packet + DM_MEDIA_STORE_HEADER, data->len); memcpy(data->assignment, packet, 16);
     memcpy(data->recipient_ed, recipient_ed, 32); data->recipient = recipient; data->author = view.author; memcpy(&data->size, desc + 16, 8);
@@ -2637,7 +2691,8 @@ static void dm_custody_store(struct UTUN_INSTANCE* inst, uint64_t group, const u
     if (rc != SQLITE_OK) {
         DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM custody: assignment bind failed rc=%d", rc); sqlite3_finalize(st); goto rollback;
     }
-    if (dm_media_step(inst, st) || dm_media_exec(inst, "COMMIT")) goto rollback;
+    struct dm_mail_limits metadata = dm_mail_limits_read(inst);
+    if (dm_media_step(inst, st) || dm_custody_metadata_check(inst->topo_sqlite_db, &metadata) || dm_media_exec(inst, "COMMIT")) goto rollback;
     uint64_t token[2], file[2]; memcpy(token, assignment, 16); memcpy(file, desc, 16);
     DEBUG_INFO(DEBUG_CATEGORY_DM, "DM custody: assignment=%016llx%016llx file=%016llx%016llx S=%s existing_copy=%d rejected=%d",
         (unsigned long long)token[0], (unsigned long long)token[1], (unsigned long long)file[0], (unsigned long long)file[1],
@@ -2856,7 +2911,7 @@ static void dm_source_offered(void* arg, const struct dm_receive_result* result)
     if (!result->status && dm_source_current(job)) {
         DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM file OFFER committed issuer=%s holder=%s deleted=%d",
             sc_public_key_hex(job->sql.issuer, (char[65]){0}), sc_public_key_hex(job->sql.holder, (char[65]){0}), result->deleted);
-        dm_mailbox_receipt(job->inst, result->receipt);
+        dm_mailbox_offer_receipt(job->inst, job->sql.issuer, result->receipt);
         if (dm_source_current(job) && result->deleted && dm_media_receipt_kind(result->media_receipt) == 0) {
             dm_media_send_key(job->inst, job->group, job->author_ed, DM_MEDIA_RECEIPT, result->media_receipt, DM_MEDIA_RECEIPT_SIZE);
             if (dm_source_current(job)) dm_mailbox_media_receipt(job->inst, result->media_receipt);
@@ -3118,7 +3173,7 @@ static void dm_custody_tick_legacy(struct dm_media_state* media, uint64_t now) {
     }
 }
 
-/* За один commit готовятся максимум8 файлов. SQL не удерживается во время маршрутизации или файлового I/O. */
+/* За один commit готовятся максимум 8 файлов. SQL не удерживается во время маршрутизации или файлового I/O. */
 struct dm_cycle_row {
     uint8_t id[16], body[DM_MEDIA_BODY_MAX];
     size_t len;
@@ -3128,7 +3183,19 @@ struct dm_cycle_row {
     uint8_t author_ed[32], target_ed[DM_TARGET_MAX][32];
     uint8_t facts[2 * DM_TARGET_MAX][DM_MEDIA_RECEIPT_SIZE];
 };
-struct dm_cycle_sql { uint8_t self[32]; uint64_t now; unsigned count; int custody; struct dm_cycle_row rows[8]; };
+struct dm_cycle_sql {
+    uint8_t self[32];
+    uint64_t now;
+    unsigned count;
+    int custody;
+    struct dm_cycle_row* rows[8]; /* SQL выделяет только найденные строки; job владеет ими до cleanup или повтора. */
+};
+
+static void dm_cycle_clear(void* arg) {
+    struct dm_cycle_sql* data = arg;
+    for (unsigned i = 0; i < data->count; i++) u_free(data->rows[i]);
+    data->count = 0;
+}
 
 static int dm_cycle_targets(sqlite3* db, struct dm_cycle_row* row, const uint8_t self[32]) {
     sqlite3_stmt* st = NULL; row->node_count = row->fact_count = 0;
@@ -3176,7 +3243,8 @@ static int dm_cycle_update(sqlite3* db, struct dm_cycle_sql* data, struct dm_cyc
 }
 
 static int dm_cycle_write(sqlite3* db, void* arg) {
-    struct dm_cycle_sql* data = arg; sqlite3_stmt* st = NULL; data->count = 0;
+    struct dm_cycle_sql* data = arg; sqlite3_stmt* st = NULL;
+    dm_cycle_clear(data);
     int rc = sqlite3_prepare_v2(db, data->custody ?
         "SELECT id,body,author,expires,ready,delete_on_open,EXISTS(SELECT 1 FROM dm_files f WHERE f.id=dm_custody.id AND f.ready=1)"
         " FROM dm_custody WHERE retry_at<=? ORDER BY retry_at,id LIMIT 8" :
@@ -3184,14 +3252,23 @@ static int dm_cycle_write(sqlite3* db, void* arg) {
         " (SELECT conv_id FROM dm_conversations WHERE closed=0) ORDER BY retry_at,seq,id LIMIT 8", -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_int64(st, 1, (sqlite3_int64)data->now);
     if (!rc) while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-        struct dm_cycle_row* row = &data->rows[data->count]; memset(row, 0, sizeof(*row));
         int bytes = sqlite3_column_bytes(st, 1);
-        if (data->count == 8 || sqlite3_column_bytes(st, 0) != 16 || bytes <= 0 || (size_t)bytes > sizeof(row->body)) {
-            rc = SQLITE_CORRUPT; break;
-        }
-        row->len = (size_t)bytes; memcpy(row->id, sqlite3_column_blob(st, 0), 16); memcpy(row->body, sqlite3_column_blob(st, 1), row->len);
+        const uint8_t* id = sqlite3_column_blob(st, 0);
+        const uint8_t* body = sqlite3_column_blob(st, 1);
         const uint8_t* author = sqlite3_column_blob(st, 2);
-        if (!author || sqlite3_column_bytes(st, 2) != 32) { rc = SQLITE_CORRUPT; break; }
+        if (data->count == sizeof(data->rows) / sizeof(data->rows[0]) ||
+            !id || sqlite3_column_bytes(st, 0) != 16 || !body || bytes <= 0 || bytes > DM_MEDIA_BODY_MAX ||
+            !author || sqlite3_column_bytes(st, 2) != 32) {
+            rc = sqlite3_errcode(db) == SQLITE_NOMEM ? SQLITE_NOMEM : SQLITE_CORRUPT;
+            break;
+        }
+        struct dm_cycle_row* row = u_malloc(sizeof(*row));
+        if (!row) {
+            DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM %s cycle row allocation failed row=%u", data->custody ? "custody" : "files", data->count);
+            rc = SQLITE_NOMEM; break;
+        }
+        data->rows[data->count++] = row;
+        row->len = (size_t)bytes; memcpy(row->id, id, sizeof(row->id)); memcpy(row->body, body, row->len);
         row->ready = sqlite3_column_int(st, 4);
         if (data->custody) {
             row->expires = (uint64_t)sqlite3_column_int64(st, 3); row->policy = sqlite3_column_int(st, 5); row->local = sqlite3_column_int(st, 6);
@@ -3204,10 +3281,9 @@ static int dm_cycle_write(sqlite3* db, void* arg) {
             memcmp(view.author_ed, author, 32)) { rc = SQLITE_CORRUPT; break; }
         row->author = view.author;
         memcpy(row->author_ed, author, 32);
-        data->count++;
     }
     rc = dm_sql_result(db, st, rc, "file/custody cycle snapshot"); if (rc) return rc;
-    for (unsigned i = 0; i < data->count; i++) if ((rc = dm_cycle_update(db, data, data->rows + i))) return rc;
+    for (unsigned i = 0; i < data->count; i++) if ((rc = dm_cycle_update(db, data, data->rows[i]))) return rc;
     DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM %s cycle prepared rows=%u", data->custody ? "custody" : "files", data->count);
     return SQLITE_OK;
 }
@@ -3216,7 +3292,7 @@ static int dm_cycle_done(struct dm_sql_job* job, const struct db_async_result* r
     if (result->status) return 0;
     struct dm_cycle_sql* data = (void*)(job + 1); struct UTUN_INSTANCE* inst = job->inst;
     for (unsigned i = 0; i < data->count && dm_sql_current(job); i++) {
-        struct dm_cycle_row* row = data->rows + i; const uint8_t* desc = dm_message_media(row->body, row->len);
+        struct dm_cycle_row* row = data->rows[i]; const uint8_t* desc = dm_message_media(row->body, row->len);
         if (data->custody) {
             if (row->ready < 0) dm_custody_remove(job->owner, row->id);
             else if (!row->ready) {
@@ -3259,6 +3335,7 @@ static void dm_cycle_start(struct dm_media_state* media, uint64_t now, int custo
         DB_ASYNC_WRITE, dm_cycle_write, dm_cycle_done);
     if (!job) return;
     struct dm_cycle_sql* data = (void*)(job + 1); memcpy(data->self, media->inst->my_ed25519_pubkey, 32); data->now = now; data->custody = custody;
+    job->cleanup = dm_cycle_clear;
     dm_sql_dispatch(job);
 }
 static void dm_files_tick(struct dm_media_state* media, uint64_t now) {

@@ -1,7 +1,7 @@
-/* Одна Ed25519-подпись пачки до RS, части переменного размера без отдельных подписей.
+/* Одна Ed25519-подпись пачки. При n=1 и r=0 пачка передаётся сразу; для n>1 работает RS.
  * Контексты одного uasync-потока; descriptor и ключ источника уже проверены членством группы.
  * encode возвращает заимствованные блоки до следующего encode/destroy; ошибочные результаты не публикуют.
- * parse проверяет только формат части; подпись источника проверяется после RS в batch_verify.
+ * parse проверяет только формат DATA; подпись источника проверяется в batch_verify.
  * Ключи здесь Ed25519 (32-байтный seed/public key); ID источника с ключом codec сам не связывает. */
 #ifndef STREAM_BLOCK_H
 #define STREAM_BLOCK_H
@@ -28,11 +28,13 @@ struct stream_block_view {
     const uint8_t *rs; /* Заимствованный диапазон batch.block_size байт. */
 };
 
-/* Проверить ненулевой ключ, n/r, RS-size 10..4096 и место хотя бы для байта содержимого.
+/* Проверить ненулевой ключ, n/r и допустимый размер DATA с местом для содержимого.
  * STREAM_OK/STREAM_ERR_ARGUMENT; descriptor не меняется. */
 int stream_descriptor_validate(const struct stream_descriptor *descriptor);
-/* Максимальная полная часть: descriptor.block_size + 47; 0 при неверном descriptor. */
+
+/* Максимальная полная часть: descriptor.block_size + STREAM_BLOCK_OVERHEAD; 0 при неверном descriptor. */
 size_t stream_block_capacity(const struct stream_descriptor *descriptor);
+
 /* Максимальная длина содержимого без подписанных метаданных/подписи; 0 при неверном descriptor. */
 size_t stream_input_size(const struct stream_descriptor *descriptor);
 
@@ -40,8 +42,10 @@ size_t stream_input_size(const struct stream_descriptor *descriptor);
  * STREAM_OK либо отрицательная ошибка, при отказе *out остаётся NULL. */
 int stream_encoder_create(struct stream_encoder **out, const struct stream_descriptor *descriptor,
                           const uint8_t private_key[SC_PRIVKEY_SIZE]);
+
 /* Освободить encoder и рабочие буферы; NULL допустим. */
 void stream_encoder_destroy(struct stream_encoder *encoder);
+
 /* Заимствованный публичный ключ до destroy, полученный из seed этого encoder; NULL для NULL encoder. */
 const uint8_t *stream_encoder_public_key(const struct stream_encoder *encoder);
 
@@ -54,7 +58,8 @@ int stream_encoder_encode(struct stream_encoder *encoder, uint64_t seq, uint16_t
 
 /* Формат, дескриптор и канонический размер; криптографической проверки части нет. view не меняется при отказе. */
 int stream_block_parse(const struct stream_descriptor *descriptor, const uint8_t *wire, size_t length, struct stream_block_view *view);
-/* После RS сверить подписанные поля с ожидаемой пачкой, нулевой хвост и одну подпись источника.
+
+/* Для прямой или восстановленной пачки сверить подписанные поля с ожидаемой пачкой, нулевой хвост и одну подпись источника.
  * decoded_length — полный восстановленный размер с padding; содержимое начинается с STREAM_BATCH_HEADER.
  * STREAM_OK либо ERR_ARGUMENT/FORMAT/SIGNATURE. Входы не меняются; decode RS выполняет caller. */
 int stream_batch_verify(const struct stream_descriptor *descriptor, const uint8_t public_key[SC_PUBKEY_SIZE],

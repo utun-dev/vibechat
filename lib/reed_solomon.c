@@ -247,3 +247,62 @@ int rs_decode(struct rs_codec *ctx, const uint8_t *const blocks[], size_t block_
                 (unsigned long long)seq, count, missing, ctx->k * payload_size);
     return RS_OK;
 }
+
+static void rs_add_symbol(struct rs_codec *ctx, uint8_t *target, const uint8_t *source, size_t length, uint8_t factor) {
+    if (!factor) return;
+    if (factor == 1) {
+        for (size_t i = 0; i < length; i++) target[i] ^= source[i];
+    } else {
+        const uint8_t *exp = ctx->gf_exp + ctx->gf_log[factor];
+        for (size_t i = 0; i < length; i++) if (source[i]) target[i] ^= exp[ctx->gf_log[source[i]]];
+    }
+}
+
+int rs_accumulate_symbol(struct rs_codec *ctx, unsigned index, const uint8_t *data, size_t length,
+                         uint8_t *const parity[], size_t symbol_size) {
+    if (!ctx || !data || !parity || index >= ctx->k || !symbol_size || length > symbol_size ||
+        symbol_size > ctx->max_block_size - RS_HEADER_SIZE) {
+        DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "reed_solomon: invalid incremental symbol index=%u length=%zu size=%zu",
+            index, length, symbol_size);
+        return RS_ERR_INVALID_ARG;
+    }
+    for (unsigned i = ctx->k; i < ctx->n; i++) if (!parity[i - ctx->k]) {
+        DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "reed_solomon: missing parity buffer index=%u", i);
+        return RS_ERR_INVALID_ARG;
+    }
+    for (unsigned i = ctx->k; i < ctx->n; i++)
+        rs_add_symbol(ctx, parity[i - ctx->k], data, length, ctx->generator[i * ctx->k + index]);
+    return RS_OK;
+}
+
+int rs_recover_symbols(struct rs_codec *ctx, const uint8_t *const symbols[], uint8_t *const output[], size_t size) {
+    if (!ctx || !symbols || !output || !size || size > ctx->max_block_size - RS_HEADER_SIZE) {
+        DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "reed_solomon: invalid recovery symbol size=%zu", size);
+        return RS_ERR_INVALID_ARG;
+    }
+    const uint8_t *rows[RS_MAX_BLOCKS], *sources[RS_MAX_BLOCKS];
+    unsigned count = 0, missing = 0;
+    for (unsigned i = 0; i < ctx->k; i++) if (!symbols[i]) {
+        if (!output[i]) {
+            DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "reed_solomon: missing recovery buffer index=%u", i);
+            return RS_ERR_INVALID_ARG;
+        }
+        missing++;
+    }
+    if (!missing) return RS_OK;
+    for (unsigned i = 0; i < ctx->n && count < ctx->k; i++) if (symbols[i]) {
+        rows[count] = ctx->generator + i * ctx->k; sources[count++] = symbols[i];
+    }
+    if (count < ctx->k) {
+        DEBUG_WARN(DEBUG_CATEGORY_GENERAL, "reed_solomon: recovery symbols=%u required=%u", count, ctx->k);
+        return RS_ERR_INSUFFICIENT;
+    }
+    int rc = rs_invert(ctx, rows);
+    if (rc != RS_OK) return rc;
+    for (unsigned i = 0; i < ctx->k; i++) if (!symbols[i]) {
+        memset(output[i], 0, size);
+        for (unsigned j = 0; j < ctx->k; j++)
+            rs_add_symbol(ctx, output[i], sources[j], size, ctx->work[i * 2 * ctx->k + ctx->k + j]);
+    }
+    return RS_OK;
+}

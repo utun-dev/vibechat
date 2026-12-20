@@ -41,9 +41,11 @@ struct chat_join_path {
 /* Отправить кадр второго участника: type и data шифруются, связанные ключи и attempt проверяются на приёме. */
 int chat_join_send(struct UTUN_INSTANCE* inst, const struct chat_join_path* path, uint8_t type,
     const uint8_t* data, size_t size);
+
 /* Разобрать заголовок от аутентифицированного ETCP/BLE и принять либо переслать кадр. */
 void chat_join_receive_direct(struct UTUN_INSTANCE* inst, const struct chat_join_route* route,
     const uint8_t* frame, size_t size);
+
 /* Удалить обратные маршруты указанного транспорта; NULL и 0 снимают все BLE-маршруты. */
 void chat_join_relay_closed(struct UTUN_INSTANCE* inst, const uint8_t* x, uint64_t handle);
 #define JOIN_MEMBER_FIXED_SIZE (32 + 32 + 64 + 8 + 64 + 8 + 2) /* Поля member до байтов userinfo. */
@@ -87,13 +89,19 @@ void chat_join_revalidate_members(struct UTUN_INSTANCE* inst, uint64_t group);
 
 /* Сохранить ключ A в локальной памяти. Возврат 0/-1. */
 int chat_join_store_local_key(struct UTUN_INSTANCE* inst, uint64_t channel_id, uint64_t join_key);
+
 /* Uasync: опубликовать единственный ключ окна, принадлежащий ненулевому request. 0/-1. */
 int chat_join_store_window_key(struct UTUN_INSTANCE* inst, uint64_t channel, uint64_t key, uint64_t request);
+
 /* Uasync: отозвать ключ окна с указанным request; 0 означает любой ключ окна. */
 void chat_join_revoke_window_key(struct UTUN_INSTANCE* inst, uint64_t request);
 
+/* Uasync: ключ текущего окна либо 0. При next != 0 передать владение новому запросу того же окна. */
+uint64_t chat_join_window_key(struct UTUN_INSTANCE* inst, uint64_t request, uint64_t next);
+
 /* Вернуть локальный Ed25519 для действующего ключа в указанном канале либо NULL. Буфер принадлежит inst. */
 const uint8_t* chat_join_lookup_inviter(struct UTUN_INSTANCE* inst, uint64_t channel_id, uint64_t join_key);
+
 /* Найти локальный namespace по действующему уникальному ключу приглашения. 0 при отсутствии. */
 uint64_t chat_join_key_group(struct UTUN_INSTANCE* inst, uint64_t join_key);
 
@@ -117,6 +125,7 @@ typedef void (*chat_join_done_fn)(void* arg, const struct chat_join_request_resu
  * inst/arg живут до done и drain, ключи очищаются в cleanup, stop/destroy вне callbacks. */
 void chat_join_process_submit(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t guest[32], uint64_t key,
     const struct admin_join_consent* consent, const uint8_t* request, size_t size, chat_join_done_fn done, void* arg);
+
 /* SQL WRITE после сквозного подтверждения: опубликовать профиль для проверенного текущего user_join. */
 struct group_policy_update;
 int chat_join_publish_write(sqlite3* db, struct member_sync_write_context* context, const char* channel, const uint8_t guest[32],

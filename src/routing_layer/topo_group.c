@@ -38,6 +38,7 @@
 #include "../stream/stream.h"
 #include "../chat/chat_setting.h"
 #include "../chat/chat_core.h"
+#include "../chat/chat_mp3.h"
 #include "../chat/chat_member.h"
 #include "../chat/chat_devgroup.h"
 #include "../chat/group_avatar.h"
@@ -75,7 +76,7 @@ static int topo_control_wait(struct ETCP_CONN* conn, const void* data, size_t si
 static int topo_group_routes_changed(struct TOPO_GROUP* group, struct TOPO_GROUP_NODE* node, int event);
 static void topo_group_prune_paths(struct TOPO_GROUP_CONN_ITEM* peer, int all);
 static void topo_exchange_watch(void* arg);
-static void topo_tx_fail(struct TOPO_GROUP_CONN_ITEM* peer);
+static void topo_tx_fail(struct TOPO_GROUP_CONN_ITEM* peer, const char* cause);
 static void topo_group_destroy(struct TOPO_GROUP* group);
 static void topo_group_receive_packet(struct ETCP_CONN* from_conn, struct ll_entry* entry);
 
@@ -164,7 +165,7 @@ static struct TOPO_GROUP_CONN_ITEM* topo_peer_for_conn(const struct TOPO_GROUP* 
 static void topo_rx_loaded(void* data, struct TOPO_NODE* node, const struct db_async_result* result) {
     (void)node;
     struct TOPO_GROUP_CONN_ITEM* peer = data; peer->rx_load = NULL;
-    if (result->status) { topo_tx_fail(peer); return; }
+    if (result->status) { topo_tx_fail(peer, "identity load"); return; }
     struct UTUN_INSTANCE* inst = peer->group->instance;
     uint64_t group_id = peer->group->group_id, generation = peer->group->generation;
     uint64_t local = peer->local_epoch, remote = peer->peer_epoch;
@@ -632,11 +633,9 @@ int topo_group_chat_connection_allowed(const struct TOPO_GROUP* group, struct ET
 
 int topo_group_chat_key_allowed(struct UTUN_INSTANCE* inst, uint64_t group_id, const uint8_t ed[32]) {
     struct TOPO_GROUP* group = inst && inst->topo_groups ? topo_groups_find(inst->topo_groups, group_id) : NULL;
-    uint8_t x[32];
     return group && !group->stopping && group->group_type == TOPO_GROUP_TYPE_CHAT && ed &&
-        sc_identity_public_x("CHAT member", ed, x) == SC_OK &&
         group_policy_member_key_allowed(inst, group->channel_id, inst->my_keys.public_key, inst->my_ed25519_pubkey, 0) &&
-        group_policy_member_key_allowed(inst, group->channel_id, x, ed, 0);
+        group_policy_member_ed_allowed(inst, group->channel_id, ed, NULL);
 }
 
 int topo_group_chat_allowed(struct UTUN_INSTANCE* inst, uint64_t group_id, uint64_t peer) {
@@ -813,12 +812,12 @@ static void topo_group_receive_packet(struct ETCP_CONN* from_conn, struct ll_ent
                 (unsigned long long)peer->local_epoch, (unsigned long long)peer->peer_epoch, entry->len);
     if (peer->tx_failed) goto done;
     if (peer->rx_load) {
-        if (topo_rx_append(peer, data, entry->len, 0)) topo_tx_fail(peer);
+        if (topo_rx_append(peer, data, entry->len, 0)) topo_tx_fail(peer, "receive queue");
         goto done;
     }
     if (subcmd == TOPO_SUBCMD_NODEINFO) {
         nodeinfo_dump_log(data, entry->len);
-        if (topo_group_process_nodeinfo(group, from_conn, data, entry->len) < 0) topo_tx_fail(peer);
+        if (topo_group_process_nodeinfo(group, from_conn, data, entry->len) < 0) topo_tx_fail(peer, "NODEINFO");
     }
     else if (subcmd == TOPO_SUBCMD_WITHDRAW) topo_group_process_withdraw(group, from_conn, data, entry->len);
     else if (subcmd == TOPO_SUBCMD_REQUEST_TABLE) topo_group_handle_request_table(group, from_conn);
@@ -922,7 +921,7 @@ static struct TOPO_GROUP* topo_group_create(struct UTUN_INSTANCE* instance, uint
     if (!group->conn_mgr) goto fail;
 
     if (broadcast_init(group) < 0 || radio_init(group) < 0) goto fail;
-    if (group_type == TOPO_GROUP_TYPE_CHAT && media_delivery_group_init(group) < 0) goto fail;
+    if (group_type == TOPO_GROUP_TYPE_CHAT && (media_delivery_group_init(group) < 0 || chat_mp3_group_init(group) < 0)) goto fail;
 
     DEBUG_INFO(DEBUG_CATEGORY_BGP, "TOPO group created: group_id=%016llx", (unsigned long long)group_id);
     return group;
@@ -1061,9 +1060,8 @@ static struct TOPO_GROUPS* topo_groups_build(struct UTUN_INSTANCE* instance, int
     }
 
     if (database) {
-        char db_file[512] = ":memory:";
-        if (instance->config && instance->config->global.db_path[0])
-            snprintf(db_file, sizeof(db_file), "%s/chats.db", instance->config->global.db_path);
+        char db_file[512];
+        config_db_filename(instance->config, db_file);
         int rc = sqlite3_open_v2(db_file, &instance->topo_sqlite_db,
                                  SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL);
         if (rc == SQLITE_OK && instance->topo_sqlite_db) {
@@ -1164,6 +1162,8 @@ void topo_groups_destroy(struct UTUN_INSTANCE* instance) {
     queue_free(g->group_list);
     DEBUG_INFO(DEBUG_CATEGORY_SYS, "[TOPO_DESTROY] 5 groups destroyed (%d)", gcount);
 
+    /* Транспорты NCD могут пережить группы и получить DOWN только при закрытии сокетов. */
+    ncd_release_node_refs(instance);
     if (g->node_registry) {
         int ncount = 0;
         struct ll_entry* re;
@@ -1394,7 +1394,7 @@ static int topo_group_begin_conn(struct TOPO_GROUP* group, struct ETCP_CONN* con
         return !incoming && topo_peer_for_conn(group, conn) ? 0 : -1;
     }
     struct TOPO_GROUP_CONN_ITEM* peer = topo_peer_for_conn(group, conn);
-    if (!incoming && (!peer || !peer->conn) && topo_group_connect_defer_join(group, conn->crypto_ctx.peer_public_key)) return 0;
+    if (!incoming && (!peer || !peer->conn) && topo_group_connect_defer_live_join(group, conn->crypto_ctx.peer_public_key)) return 0;
     if (peer && retain) peer->retained = 1;
 
     /* дедуп: тот же conn стреляет ETCP_CONN_STATUS_UP дважды (UDP-линк, затем TCP-линк).
@@ -1439,6 +1439,14 @@ int topo_group_new_conn(struct TOPO_GROUP* group, struct ETCP_CONN* conn) {
     return topo_group_begin_conn(group, conn, 1, 0);
 }
 
+/* Смена посредника не меняет эпоху конечного адресата. Потеря последнего
+ * пути из-за DOWN, WITHDRAW и сверки таблицы обрабатывается в одном месте. */
+static void topo_group_path_removed(struct TOPO_GROUP* group, struct TOPO_GROUP_NODE* node, int keep_session) {
+    if (!node->paths && !keep_session && !group->stopping && group->group_type == TOPO_GROUP_TYPE_CHAT)
+        etcp_router_chat_route_lost(group, node->ed25519);
+    topo_group_routes_changed(group, node, TOPO_NODE_EVENT_UPDATE);
+}
+
 /* Обрабатывает DOWN пира: чистит пути, каскадно удаляет узлы, шлёт withdraw. */
 void topo_group_remove_conn(struct TOPO_GROUP* group, struct ETCP_CONN* conn, enum topo_group_remove_reason reason) {
     if (!group || !conn) { DEBUG_ERROR(DEBUG_CATEGORY_BGP, "invalid args"); return; }
@@ -1476,6 +1484,7 @@ void topo_group_remove_conn(struct TOPO_GROUP* group, struct ETCP_CONN* conn, en
                reason_text, conn->links_up, conn->close_requested, conn->reinit_pending);
 
     /* Больше не публикуем в закрываемую сессию, даже если общий транспорт ещё UP. */
+    int was_ready = pending->ready_notified;
     pending->transport_down = 1;
     topo_group_notify_ready(pending, 0);
     int nodes_removed = 0;
@@ -1504,6 +1513,7 @@ void topo_group_remove_conn(struct TOPO_GROUP* group, struct ETCP_CONN* conn, en
             }
             int removed = topo_group_remove_path(nq, conn);
             if (!removed) { node_entry = next; continue; }
+            int keep_session = conn->reinit_pending;
             if (!nq->paths) {
                 uint64_t key = nq->node_id;
                 if (reason == TOPO_REMOVE_TRANSPORT_DOWN && memcmp(nq->ed25519, conn->peer_ed25519_pubkey, 32)) {
@@ -1514,10 +1524,15 @@ void topo_group_remove_conn(struct TOPO_GROUP* group, struct ETCP_CONN* conn, en
                            "lost_peer=%016llx reason=%s",
                            (unsigned long long)key, (unsigned long long)group->group_id,
                            (unsigned long long)conn->peer_node_id, reason_text);
-                // REINIT временно убирает путь, но end-to-end данные роутера остаются неподтверждёнными.
-                if (!conn->reinit_pending) etcp_router_conn_close_all_for_node(group->instance, group->group_id, nq->ed25519);
+                /* Уход посредника не равнозначен уходу всех адресатов за ним. */
+                int terminal = reason == TOPO_REMOVE_LOCAL_LEAVE ||
+                    (reason != TOPO_REMOVE_TRANSPORT_DOWN && !memcmp(nq->ed25519, conn->peer_ed25519_pubkey, 32));
+                if (terminal || (!keep_session && group->group_type != TOPO_GROUP_TYPE_CHAT)) {
+                    etcp_router_conn_close_all_for_node(group->instance, group->group_id, nq->ed25519);
+                    keep_session = 1;
+                }
             }
-            topo_group_routes_changed(group, nq, TOPO_NODE_EVENT_UPDATE);
+            topo_group_path_removed(group, nq, keep_session);
         }
         node_entry = next;
     }
@@ -1546,7 +1561,7 @@ void topo_group_remove_conn(struct TOPO_GROUP* group, struct ETCP_CONN* conn, en
 
     if (cascaded > 0) topo_recovery_start(group);
 
-    topo_group_connect_on_down(group, conn, reason);
+    topo_group_connect_on_down(group, conn, reason, was_ready);
 
     DEBUG_INFO(DEBUG_CATEGORY_BGP, "BGP peer removal complete: peer=%016llx group=%016llx reason=%s "
                "destinations_without_paths=%d recovery_targets=%d",
@@ -1663,7 +1678,7 @@ static void topo_group_prune_paths(struct TOPO_GROUP_CONN_ITEM* peer, int all) {
                        (unsigned long long)group->group_id, (unsigned long long)node->node_id,
                        (unsigned long long)peer->node_id, all ? "exchange_timeout" : "not_in_snapshot");
             topo_group_remove_path(node, peer->conn);
-            topo_group_routes_changed(group, node, TOPO_NODE_EVENT_UPDATE);
+            topo_group_path_removed(group, node, 0);
         }
         e = next;
     }
@@ -1979,7 +1994,7 @@ int topo_group_process_withdraw(struct TOPO_GROUP* group, struct ETCP_CONN* send
                "source=%016llx removed=%d remaining_stored_paths=%d",
                (unsigned long long)group->group_id, (unsigned long long)node_id,
                (unsigned long long)sender->peer_node_id, removed, remaining);
-    if (removed) topo_group_routes_changed(group, nq, TOPO_NODE_EVENT_UPDATE);
+    if (removed) topo_group_path_removed(group, nq, 0);
     return 0;
 }
 
@@ -2091,9 +2106,11 @@ static void topo_tx_clear(struct TOPO_GROUP_CONN_ITEM* peer) {
     peer->tx_tail = NULL;
 }
 
-static void topo_tx_fail(struct TOPO_GROUP_CONN_ITEM* peer) {
-    DEBUG_ERROR(DEBUG_CATEGORY_BGP, "group sender failed: group=%016llx peer=%016llx epoch=%016llx",
-                (unsigned long long)peer->group->group_id, (unsigned long long)peer->node_id, (unsigned long long)peer->local_epoch);
+static void topo_tx_fail(struct TOPO_GROUP_CONN_ITEM* peer, const char* cause) {
+    /* После отказа сосед ждёт нового обмена. Публикации других узлов не должны снова запускать recovery. */
+    if (peer->tx_failed) return;
+    DEBUG_ERROR(DEBUG_CATEGORY_BGP, "group sender failed: group=%016llx peer=%016llx epoch=%016llx cause=%s",
+                (unsigned long long)peer->group->group_id, (unsigned long long)peer->node_id, (unsigned long long)peer->local_epoch, cause);
     topo_rx_clear(peer); topo_tx_clear(peer); peer->tx_failed = 1; peer->table_sent = 0;
     topo_group_notify_ready(peer, 0);
     topo_exchange_arm(peer);
@@ -2105,11 +2122,11 @@ static void topo_tx_wait(void* arg);
 static void topo_tx_schedule(struct TOPO_GROUP_CONN_ITEM* peer) {
     if (!peer->tx_head || peer->tx_failed || peer->tx_wake || peer->tx_waiter.internal || peer->tx_waiter.call_soon_id) return;
     peer->tx_wake = uasync_call_soon(peer->group->instance->ua, peer, topo_tx_wait);
-    if (!peer->tx_wake) topo_tx_fail(peer);
+    if (!peer->tx_wake) topo_tx_fail(peer, "schedule");
 }
 
 static int topo_tx_append(struct TOPO_GROUP_CONN_ITEM* peer, struct topo_tx_item* item) {
-    if (!item || peer->tx_failed) { if (item) topo_tx_item_free(item); topo_tx_fail(peer); return -1; }
+    if (peer->tx_failed) { topo_tx_item_free(item); return -1; }
     if (peer->tx_tail) peer->tx_tail->next = item; else peer->tx_head = item;
     peer->tx_tail = item; topo_tx_schedule(peer);
     return peer->tx_failed ? -1 : 0;
@@ -2117,9 +2134,9 @@ static int topo_tx_append(struct TOPO_GROUP_CONN_ITEM* peer, struct topo_tx_item
 
 static int topo_tx_control(struct TOPO_GROUP_CONN_ITEM* peer, const void* data, size_t size) {
     struct topo_tx_item* item = u_calloc(1, sizeof(*item));
-    if (!item) { topo_tx_fail(peer); return -1; }
+    if (!item) { topo_tx_fail(peer, "control allocation"); return -1; }
     item->packet = ll_alloc_lldgram(size);
-    if (!item->packet) { u_free(item); topo_tx_fail(peer); return -1; }
+    if (!item->packet) { u_free(item); topo_tx_fail(peer, "control packet"); return -1; }
     memcpy(item->packet->dgram, data, size); item->packet->len = size;
     item->kind = TOPO_TX_CONTROL;
     return topo_tx_append(peer, item);
@@ -2140,7 +2157,7 @@ static int topo_tx_node(struct TOPO_GROUP_CONN_ITEM* peer, const uint8_t ed[SC_P
         prev = *link; link = &(*link)->next;
     }
     if (!item) item = u_calloc(1, sizeof(*item));
-    if (!item) { topo_tx_fail(peer); return -1; }
+    if (!item) { topo_tx_fail(peer, "NODEINFO allocation"); return -1; }
     item->kind = TOPO_TX_NODE; memcpy(item->ed, ed, sizeof(item->ed));
     return topo_tx_append(peer, item);
 }
@@ -2150,11 +2167,11 @@ static int topo_tx_table(struct TOPO_GROUP_CONN_ITEM* peer) {
         if (item->kind == TOPO_TX_TABLE) return 0;
     struct TOPO_GROUP* group = peer->group;
     struct topo_tx_item* item = u_calloc(1, sizeof(*item));
-    if (!item) { topo_tx_fail(peer); return -1; }
+    if (!item) { topo_tx_fail(peer, "table allocation"); return -1; }
     item->kind = TOPO_TX_TABLE;
     size_t capacity = (size_t)queue_entry_count(group->nodes) + 1;
     item->nodes = u_malloc(capacity * sizeof(*item->nodes));
-    if (!item->nodes) { u_free(item); topo_tx_fail(peer); return -1; }
+    if (!item->nodes) { u_free(item); topo_tx_fail(peer, "table snapshot"); return -1; }
     memcpy(item->nodes[item->count++], group->local_node->ed25519, SC_PUBKEY_SIZE);
     for (struct ll_entry* e = group->nodes->head; e; e = e->next) {
         struct TOPO_GROUP_NODE* node = (struct TOPO_GROUP_NODE*)e;
@@ -2214,7 +2231,7 @@ static void topo_tx_ready(struct ll_queue* queue, void* arg) {
             }
         }
     }
-    if (result < 0) { topo_tx_fail(peer); return; }
+    if (result < 0) { topo_tx_fail(peer, "transport send"); return; }
     topo_group_peer_progressed(peer->group, peer);
     if (complete) {
         peer->tx_head = item->next;
@@ -2228,7 +2245,7 @@ static void topo_tx_wait(void* arg) {
     struct TOPO_GROUP_CONN_ITEM* peer = arg;
     peer->tx_wake = NULL;
     if (!peer->conn || !peer->conn->send_input_q || peer->conn->close_requested ||
-        queue_waiter_wait(peer->conn->send_input_q, &peer->tx_waiter, topo_tx_ready, peer) < 0) topo_tx_fail(peer);
+        queue_waiter_wait(peer->conn->send_input_q, &peer->tx_waiter, topo_tx_ready, peer) < 0) topo_tx_fail(peer, "send queue");
 }
 
 /* Небольшой ответ вне групповой сессии владеет NCD только до постановки пакета

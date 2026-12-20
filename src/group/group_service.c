@@ -36,12 +36,15 @@ int group_service_start(struct UTUN_INSTANCE* inst) {
     if (!inst->topo_sqlite_db || !sqlite3_get_autocommit(inst->topo_sqlite_db)) {
         DEBUG_ERROR(DEBUG_CATEGORY_GROUP, "group service legacy start requires committed SQLite"); return -1;
     }
-    char path[512]; snprintf(path, sizeof(path), "%s/chats.db", inst->config->global.db_path);
+    char path[512];
+    config_db_filename(inst->config, path);
     if (chat_core_init(inst, path) || chat_sync_init(inst) || attachment_service_start(inst, NULL)) {
         DEBUG_ERROR(DEBUG_CATEGORY_GROUP, "group service start failed; releasing partial runtime"); group_service_stop(inst); return -1;
     }
     group_started(inst);
-    DEBUG_INFO(DEBUG_CATEGORY_GROUP, "group service started: JOIN, MEMBERS, roles and group metadata"); return 0;
+    DEBUG_INFO(DEBUG_CATEGORY_GROUP, "group service started: JOIN, MEMBERS, roles and group metadata db=%s media_base=%s",
+               path, chat_core_media_base(inst));
+    return 0;
 }
 
 void group_service_stop(struct UTUN_INSTANCE* inst) {

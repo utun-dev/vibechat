@@ -54,7 +54,7 @@ object CallController : TelecomCallManager.Listener {
     } == true
 
     fun hasMedia(): Boolean = RadioAudioEngine.instance().activeGroup.value != null ||
-        StreamController.state.value?.ongoing == true || StreamPlayerEngine.viewing.value
+        StreamController.state.value?.ongoing == true || StreamPlayerEngine.viewing.value || Mp3ListenerService.view.value?.active == true
 
     fun mediaWarning(incoming: Boolean): Int {
         val radio = RadioAudioEngine.instance().activeGroup.value != null
@@ -216,6 +216,7 @@ object CallController : TelecomCallManager.Listener {
             StreamController.stop()
             StreamPlayerEngine.stopForCall()
             StreamController.stopForCall()
+            Mp3ListenerService.stopForCall()
             withContext(Dispatchers.IO) { radioStopped.get(); voiceStopped.forEach { it.get() }; MediaAudioController.awaitIdle() }
         }, activate = {
             if (deferredTelecom && TelecomCallManager.isReady()) {
@@ -439,14 +440,22 @@ object CallController : TelecomCallManager.Listener {
         _muted.value = audio.isMuted()
     }
 
+    fun headsetNeedsBluetoothPermission() = service?.audio?.router?.headsetNeedsBluetoothPermission() == true
+
     fun setRoute(route: AudioRoute) {
         checkMain()
-        if (_state.value?.phase != CallPhase.ACTIVE || service == null) {
+        val router = service?.audio?.router
+        if (_state.value?.phase != CallPhase.ACTIVE || router == null) {
             LogManager.addLog("WARN", "Call", "route ignored outside active call route=$route phase=${_state.value?.phase}")
             return
         }
+        // Список выходов может измениться между отрисовкой кнопки и нажатием.
+        if ((route == AudioRoute.EARPIECE && !router.hasEarpiece) || (route == AudioRoute.HEADSET && !router.headsetAvailable)) {
+            LogManager.addLog("WARN", "Call", "Unavailable call output ignored route=$route")
+            return
+        }
         videoSpeakerPending = false // Явный выбор пользователя отменяет ожидающее автоматическое переключение.
-        service?.audio?.router?.setRoute(route)
+        router.setRoute(route)
         syncProximity()
         scope.launch {
             try { ChatApplication.instance.configProvider.setCallAudioRoute(route) }
@@ -458,11 +467,12 @@ object CallController : TelecomCallManager.Listener {
         }
     }
 
-    private fun routeChanged(route: AudioRoute, headset: Boolean) {
-        if (_route.value != route || _headset.value != headset) LogManager.addLog("INFO", "Call",
-            "audio controls id=${_state.value?.callId} route=$route headset=$headset")
+    private fun routeChanged(route: AudioRoute, headset: Boolean, earpiece: Boolean) {
+        if (_route.value != route || _headset.value != headset || _earpiece.value != earpiece) LogManager.addLog("INFO", "Call",
+            "audio controls id=${_state.value?.callId} route=$route headset=$headset earpiece=$earpiece")
         _route.value = route
         _headset.value = headset
+        _earpiece.value = earpiece
         if (route != AudioRoute.EARPIECE) videoSpeakerPending = false
         syncProximity()
         service?.audio?.syncAecForRoute(route)
@@ -583,9 +593,9 @@ object CallController : TelecomCallManager.Listener {
                 val current = _state.value ?: return@prepareMedia
                 _state.value = current.copy(phase = CallPhase.ACTIVE, peerAddress = peer, peerName = name,
                     durationSeconds = 0, preparing = false, answering = false, startedAtElapsedRealtime = SystemClock.elapsedRealtime())
-                owner.audio.router.onChanged = { route, headset -> routeChanged(route, headset) }
-                _earpiece.value = owner.audio.router.hasEarpiece
-                routeChanged(owner.audio.router.route, owner.audio.router.headsetAvailable)
+                val router = owner.audio.router
+                router.onChanged = { route, headset -> routeChanged(route, headset, router.hasEarpiece) }
+                routeChanged(router.route, router.headsetAvailable, router.hasEarpiece)
                 owner.video?.let { engine ->
                     videoJob = scope.launch {
                         combine(engine.state, engine.display) { video, display -> video.settings.enabled || display != null }

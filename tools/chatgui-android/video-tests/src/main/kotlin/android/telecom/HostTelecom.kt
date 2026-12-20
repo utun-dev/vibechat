@@ -38,7 +38,7 @@ class DisconnectCause(val code: Int) { companion object { const val REJECTED = 1
 /** Реальные Connection callbacks и запросы управляются тестом; реального Telecom IPC/аудиоустройств нет. */
 open class Connection {
     companion object {
-        const val PROPERTY_SELF_MANAGED = 1; const val CAPABILITY_SUPPORT_HOLD = 2; const val CAPABILITY_MUTE = 4
+        const val PROPERTY_SELF_MANAGED = 1; const val CAPABILITY_SUPPORT_HOLD = 2; const val CAPABILITY_MUTE = 4; const val CAPABILITY_HOLD = 8
         val created = CopyOnWriteArrayList<Connection>()
         var nextFailures = emptySet<String>()
         fun stateToString(state: Int) = state.toString()
@@ -77,6 +77,9 @@ open class Connection {
     fun requestCallEndpointChange(endpoint: CallEndpoint, executor: Executor, outcome: OutcomeReceiver<Void, CallEndpointException>) {
         access("endpoint"); endpointRequests.add(EndpointRequest(endpoint, executor, outcome)); access("endpoint after")
     }
+    fun setOnHold() = update(5, "hold")
+    open fun onHold() {}
+    open fun onUnhold() {}
     open fun onAnswer() {}
     open fun onReject() {}
     open fun onDisconnect() {}

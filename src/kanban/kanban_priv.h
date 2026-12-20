@@ -62,17 +62,21 @@ uint64_t kb_read64(const uint8_t* p);
 void kb_write64(uint8_t* p, uint64_t n);
 int kb_error(sqlite3* db, const char* group, const char* stage);
 int kb_exec(sqlite3* db, const char* sql);
+
 /* Найти точный Ed25519 с подтверждённым JOIN. active требует действующего допуска. 1/0 или отрицательный SQLite-код. */
 int kb_member_access(sqlite3* db, const char* group, const uint8_t ed[32], int active);
 int kb_type(sqlite3* db, const char* group);
 const char* kb_action_name(int action);
+
 /* Палитра контура: index0..11; неверный индекс возвращает NULL. */
 const char* kb_color(unsigned index);
 int kb_fields_read(sqlite3* db, const char* body, struct kb_fields* fields);
 void kb_fields_free(struct kb_fields* fields);
 int kb_decode(sqlite3* db, const char* group, const uint8_t* wire, size_t size, struct kb_op* op);
+
 int kb_sign(sqlite3* db, const struct kanban_identity* writer, const char* group, const char* body, const uint8_t generation[32],
     int group_sign, uint8_t wire[KB_WIRE_MAX], size_t* size);
+
 void kb_op_free(struct kb_op* op);
 int kb_store(sqlite3* db, const char* group, const struct kb_op* op);
 int kb_delete_allowed(sqlite3* db, const char* group, const struct kb_op* op);
@@ -81,6 +85,7 @@ int kb_history_complete(sqlite3* db, const char* group);
 int kb_cache_update(sqlite3* db, const char* group, const uint8_t self[32]);
 int kb_build_snapshot(sqlite3* db, const char* group, const uint8_t self[32], char** result);
 int kb_reindex(sqlite3* db, const char* group, const uint8_t self[32]);
+
 /* SQL-хеш листа; не завершает EVP, возвращает число строк либо отрицательную ошибку. */
 int kb_leaf_hash(sqlite3* db, const char* group, uint8_t level, uint64_t prefix, EVP_MD_CTX* hash);
 void kb_publish(struct UTUN_INSTANCE* inst, const char* group);

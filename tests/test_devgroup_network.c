@@ -4,6 +4,7 @@
 #include "chat/chat_core.h"
 #include "chat/chat_devgroup.h"
 #include "chat/chat_clipboard.h"
+#include "chat/chat_mp3.h"
 #include "chat/group_info.h"
 #include "chat/chat_event.h"
 #include "chat/chat_member.h"
@@ -41,6 +42,19 @@ static unsigned clipboard_offers, clipboard_file_relay;
 static etcp_recv_fn clipboard_wire_receiver[3];
 static int clipboard_pull_finished, clipboard_pull_error;
 static int clipboard_scope;
+static unsigned mp3_received[5], mp3_relay;
+static const uint8_t mp3_payload[] = {7, 42, 0, 100};
+
+static void mp3_event(struct UTUN_INSTANCE* inst, int type, const uint8_t* data, int len) {
+    if (type != CHAT_EVT_MP3_PLAYER && type != CHAT_EVT_VIDEO_REMOTE) return;
+    assert((type == CHAT_EVT_VIDEO_REMOTE) == (data[0] == CHAT_VIDEO_REMOTE));
+    assert(inst == nodes[2] && len > CHAT_MP3_EVENT_SIZE && data[0] <= CHAT_VIDEO_REMOTE);
+    assert(!memcmp(data + 33, nodes[0]->my_ed25519_pubkey, 32));
+    if (data[0] == CHAT_MP3_PRESENCE) {
+        assert(len == CHAT_MP3_EVENT_SIZE + 8 && data[CHAT_MP3_EVENT_SIZE + 7] == 17);
+    } else assert(len == CHAT_MP3_EVENT_SIZE + sizeof(mp3_payload) && !memcmp(data + CHAT_MP3_EVENT_SIZE, mp3_payload, sizeof(mp3_payload)));
+    ++mp3_received[data[0]];
+}
 static void clipboard_pulled(void* arg, int error) { (void)arg; clipboard_pull_error = error; clipboard_pull_finished = 1; }
 static void clipboard_wire_receive(struct ETCP_CONN* conn, struct ll_entry* entry) {
     struct ll_entry* canonical = test_router_observe(entry, conn->instance->topo_groups, NULL, NULL);
@@ -80,6 +94,10 @@ static void clipboard_event(struct UTUN_INSTANCE* inst, int type, const uint8_t*
 static void relay_receive(struct ETCP_CONN* conn, struct ll_entry* entry) {
     struct ll_entry* canonical = test_router_observe(entry, conn->instance->topo_groups, NULL, NULL);
     const struct SVC_ROUTE_HDR* h = (const struct SVC_ROUTE_HDR*)canonical->dgram;
+    if (h->svc_id >= ETCP_RT_ID_MP3_CONTROL && h->svc_id <= ETCP_RT_ID_VIDEO_REMOTE) {
+        assert((h->flags & (ROUTE_CRYPTO_SIGN | ROUTE_CRYPTO_ENCRYPT)) == (ROUTE_CRYPTO_SIGN | ROUTE_CRYPTO_ENCRYPT));
+        mp3_relay |= 1u << (h->svc_id - ETCP_RT_ID_MP3_CONTROL);
+    }
     if ((h->svc_id == ETCP_RT_ID_CLIPBOARD || h->svc_id == ETCP_RT_ID_CLIPBOARD_FILES) &&
         h->dst_node_id != nodes[1]->node_id) {
         assert((h->flags & (ROUTE_CRYPTO_SIGN | ROUTE_CRYPTO_ENCRYPT)) == (ROUTE_CRYPTO_SIGN | ROUTE_CRYPTO_ENCRYPT));
@@ -319,6 +337,21 @@ int main(void) {
     } while (get_time_tb() < until);
     assert(!strcmp(r[0].json, topo_node_registry_find(nodes[2]->topo_groups, nodes[2]->node_id)->devgroup.json));
     wait_profile(1, nodes[0]->my_ed25519_pubkey, "New device group");
+    // Объявление проходит через B, звук и команды — адресно C. B не входит в devgroup и не управляет плеером.
+    const uint8_t* group_key = topo_group_wire_id(topo_groups_find(nodes[0]->topo_groups, gid));
+    assert(group_key);
+    chat_event_set_handler(nodes[2], mp3_event);
+    assert(chat_mp3_announce(nodes[0], group_key, 17) == 0);
+    for (int lane = CHAT_MP3_CONTROL; lane <= CHAT_VIDEO_REMOTE; ++lane)
+        assert(chat_mp3_send(nodes[0], lane, lane == CHAT_MP3_REMOTE ? NULL : group_key, nodes[2]->my_ed25519_pubkey,
+                            mp3_payload, sizeof(mp3_payload)) == 1);
+    assert(!etcp_router_conn_get(nodes[1], gid, nodes[2]->node_id, ETCP_RT_ID_MP3_REMOTE));
+    until = get_time_tb() + 150000;
+    while ((!mp3_received[0] || !mp3_received[1] || !mp3_received[2] || !mp3_received[3] || !mp3_received[4]) && get_time_tb() < until) test_clock_poll(ua, 5);
+    assert(mp3_received[0] == 1 && mp3_received[1] == 1 && mp3_received[2] == 1 && mp3_received[3] == 1 && mp3_received[4] == 1 && mp3_relay == 15);
+    assert(chat_mp3_send(nodes[0], CHAT_VIDEO_REMOTE, NULL, nodes[2]->my_ed25519_pubkey, mp3_payload, sizeof(mp3_payload)) < 0);
+    assert(!etcp_router_conn_get(nodes[1], gid, nodes[2]->node_id, ETCP_RT_ID_VIDEO_REMOTE));
+    puts("PASS MP3 and video network: signed discovery, routed control/audio, own device remote only");
     chat_event_set_handler(nodes[0], clipboard_event); chat_event_set_handler(nodes[2], clipboard_event);
     for (unsigned i = 0; i < sizeof(clipboard_expected); i++) clipboard_expected[i] = (uint8_t)('a' + i % 26);
     for (unsigned pass = 0; pass < 2; pass++) {
@@ -359,6 +392,8 @@ int main(void) {
     assert(!etcp_router_conn_get(nodes[1], gid, nodes[2]->node_id, ETCP_RT_ID_CLIPBOARD_FILES));
     chat_event_set_handler(nodes[0], NULL); chat_event_set_handler(nodes[2], NULL);
     assert(!chat_devgroup_leave(nodes[2])); wait_profile(0, nodes[2]->my_ed25519_pubkey, "");
+    assert(!etcp_router_conn_get(nodes[0], gid, nodes[2]->node_id, ETCP_RT_ID_MP3_REMOTE));
+    assert(!etcp_router_conn_get(nodes[0], gid, nodes[2]->node_id, ETCP_RT_ID_VIDEO_REMOTE));
     chat_event_set_handler(nodes[0], clipboard_event); chat_event_set_handler(nodes[2], clipboard_event);
     clipboard_scope = CHAT_CLIPBOARD_MEMBER;
     assert(chat_clipboard_send(nodes[0], 4, gid, nodes[2]->my_ed25519_pubkey, CHAT_CLIPBOARD_TEXT, clipboard_expected, sizeof(clipboard_expected)) < 0);

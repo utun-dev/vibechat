@@ -22,11 +22,16 @@ typedef struct opus_codec_decoder opus_codec_decoder_t;
 
 opus_codec_encoder_t* opus_codec_encoder_create(int sample_rate, int channels);
 void opus_codec_encoder_destroy(opus_codec_encoder_t* enc);
+
 int opus_codec_encode(opus_codec_encoder_t* enc, const int16_t* pcm, int frame_samples,
         uint8_t* out, int out_cap);
 
 opus_codec_decoder_t* opus_codec_decoder_create(int sample_rate, int channels);
 void opus_codec_decoder_destroy(opus_codec_decoder_t* dec);
+
+/* Снимок для пробного PLC. Декодеры должны иметь одинаковые формат и последовательного владельца. */
+int opus_codec_decoder_copy(opus_codec_decoder_t* dst, const opus_codec_decoder_t* src);
+
 int opus_codec_decode(opus_codec_decoder_t* dec, const uint8_t* data, int len,
         int16_t* pcm, int frame_samples);
 
@@ -34,6 +39,7 @@ int opus_codec_encoder_bitrate_set(opus_codec_encoder_t* enc, int bitrate_bps);
 int opus_codec_encoder_complexity_set(opus_codec_encoder_t* enc, int complexity);
 int opus_codec_encoder_signal_set(opus_codec_encoder_t* enc, int signal_type);
 int opus_codec_encoder_application_set(opus_codec_encoder_t* enc, int application);
+
 /* Задержка codec в сэмплах на канал; запрашивать после настройки encoder, не задавать константой. */
 int opus_codec_encoder_delay(opus_codec_encoder_t* enc, int* samples);
 

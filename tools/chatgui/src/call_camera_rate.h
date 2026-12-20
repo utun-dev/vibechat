@@ -22,6 +22,7 @@ public:
     CallCameraRate(const CallCameraRate&) = delete;
     CallCameraRate& operator=(const CallCameraRate&) = delete;
     ~CallCameraRate() { restore(); }
+
     /* Если activate изменил ненулевой флаг на 0, пытается записать 1 и закрывает fd даже при ошибке.
      * Когда флаг уже был 0, restore его не трогает; повтор безопасен. */
     void restore() {
@@ -34,6 +35,7 @@ public:
         ::close(fd); fd = -1;
 #endif
     }
+
     /* Сначала restore прежнего устройства; device — путь Qt/V4L2 вида /dev/video*.
      * Читает флаг и при ненулевом значении ставит 0; неподдерживаемое управление/ошибка не запрещают захват, логируются. */
     void activate(const QByteArray& device) {

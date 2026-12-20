@@ -38,25 +38,25 @@ void stream_frame_timing_write(uint8_t *wire, const struct stream_frame_timing *
     stream_write_be(wire + 16, t->first_pts, 8); stream_write_be(wire + 24, t->last_pts, 8);
     stream_write_be(wire + 32, t->period_us, 4); stream_write_be(wire + 36, t->started, 4);
     stream_write_be(wire + 40, t->audio_us, 4);
-    wire[44] = t->valid | (t->video << 1) | (t->continuation << 2);
+    wire[44] = t->valid | (t->video << 1) | (t->continuation << 2) | (t->low_latency << 3);
 }
 
 int stream_frame_timing_read(const uint8_t *wire, size_t length, struct stream_frame_timing *out) {
-    if (!wire || !out || length < STREAM_FRAME_TIMING_SIZE || (wire[44] & ~7u) || wire[45] || wire[46] || wire[47]) {
+    if (!wire || !out || length < STREAM_FRAME_TIMING_SIZE || (wire[44] & ~15u) || wire[45] || wire[46] || wire[47]) {
         DEBUG_WARN(DEBUG_CATEGORY_STREAM, "stream frame timing invalid header bytes=%zu", length); return STREAM_ERR_FORMAT;
     }
     struct stream_frame_timing t = {.first_frame = stream_read_be(wire, 8), .last_frame = stream_read_be(wire + 8, 8),
         .first_pts = stream_read_be(wire + 16, 8), .last_pts = stream_read_be(wire + 24, 8),
         .period_us = (uint32_t)stream_read_be(wire + 32, 4), .started = (uint32_t)stream_read_be(wire + 36, 4),
         .audio_us = (uint32_t)stream_read_be(wire + 40, 4), .valid = wire[44] & 1,
-        .video = (wire[44] >> 1) & 1, .continuation = (wire[44] >> 2) & 1};
+        .video = (wire[44] >> 1) & 1, .continuation = (wire[44] >> 2) & 1, .low_latency = (wire[44] >> 3) & 1};
     if ((!t.valid && (t.video || t.continuation || t.audio_us || t.period_us || t.started || t.first_frame || t.last_frame
                      || t.first_pts || t.last_pts))
-        || (!t.video && (t.continuation || t.started || t.first_frame || t.last_frame || t.first_pts || t.last_pts))
+        || (!t.video && (t.low_latency || t.continuation || t.started || t.first_frame || t.last_frame || t.first_pts || t.last_pts))
         || (t.video && (t.last_frame < t.first_frame || t.last_pts < t.first_pts || t.last_pts > INT64_MAX
                        || t.started > 16 || (!t.started && !t.continuation))) || t.audio_us > 320000) {
-        DEBUG_WARN(DEBUG_CATEGORY_STREAM, "stream frame timing invalid values frames=%u video=%u continuation=%u audio_us=%u",
-                   t.started, t.video, t.continuation, t.audio_us); return STREAM_ERR_FORMAT;
+        DEBUG_WARN(DEBUG_CATEGORY_STREAM, "stream frame timing invalid values frames=%u video=%u low_latency=%u continuation=%u audio_us=%u",
+                   t.started, t.video, t.low_latency, t.continuation, t.audio_us); return STREAM_ERR_FORMAT;
     }
     *out = t; return STREAM_OK;
 }
@@ -67,6 +67,8 @@ size_t stream_telemetry_write(uint8_t *wire, const struct stream_telemetry *t) {
         const struct stream_telemetry_row *r = &t->rows[i]; uint8_t *p = wire + 1 + i * STREAM_TELEMETRY_ROW_SIZE;
         memcpy(p, r->node.ed, SC_PUBKEY_SIZE); stream_write_be(p + 32, r->buffered_us, 8); stream_write_be(p + 40, r->sample, 8);
         stream_write_be(p + 48, r->frames, 4); stream_write_be(p + 52, r->age_ms, 4); p[56] = r->flags;
+        stream_write_be(p + 57, r->rtt_min_us, 4); stream_write_be(p + 61, r->rtt_max_us, 4);
+        stream_write_be(p + 65, r->jitter_us, 4); stream_write_be(p + 69, r->loss_permille, 2);
     }
     return 1 + t->count * STREAM_TELEMETRY_ROW_SIZE;
 }
@@ -82,9 +84,16 @@ int stream_telemetry_read(const uint8_t *wire, size_t length, struct stream_tele
         struct stream_telemetry_row *r = &t.rows[i];
         *r = (struct stream_telemetry_row){.node = stream_address_read(p), .buffered_us = stream_read_be(p + 32, 8),
             .sample = stream_read_be(p + 40, 8), .frames = (uint32_t)stream_read_be(p + 48, 4),
-            .age_ms = (uint32_t)stream_read_be(p + 52, 4), .flags = p[56]};
-        if (!stream_address_set(r->node) || r->buffered_us > INT64_MAX || (r->flags & ~7u)
-            || (!(r->flags & STREAM_TELEMETRY_KNOWN) && (r->buffered_us || r->frames))) {
+            .age_ms = (uint32_t)stream_read_be(p + 52, 4), .flags = p[56],
+            .rtt_min_us = (uint32_t)stream_read_be(p + 57, 4), .rtt_max_us = (uint32_t)stream_read_be(p + 61, 4),
+            .jitter_us = (uint32_t)stream_read_be(p + 65, 4), .loss_permille = (uint16_t)stream_read_be(p + 69, 2)};
+        if (!stream_address_set(r->node) || r->buffered_us > INT64_MAX
+            || r->rtt_min_us > r->rtt_max_us || (!r->rtt_min_us && r->rtt_max_us)
+            || ((r->flags & STREAM_TELEMETRY_JITTER) ? !r->rtt_min_us : !!r->jitter_us)
+            || ((r->flags & STREAM_TELEMETRY_ORDERED) && !(r->flags & STREAM_TELEMETRY_ORDER_KNOWN))
+            || r->loss_permille > 1000 || (!(r->flags & STREAM_TELEMETRY_LOSS) && r->loss_permille)
+            || (!(r->flags & STREAM_TELEMETRY_KNOWN) && r->buffered_us)
+            || (!(r->flags & STREAM_TELEMETRY_FRAMES_KNOWN) && r->frames)) {
             DEBUG_WARN(DEBUG_CATEGORY_STREAM, "stream telemetry invalid row=%u flags=%u", i, r->flags); return STREAM_ERR_FORMAT;
         }
         for (unsigned j = 0; j < i; j++) if (stream_address_equal(t.rows[j].node, r->node)) {

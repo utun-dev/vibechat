@@ -246,7 +246,7 @@ static void log_event(int level, const char* category, const char* message) {
         worker = pthread_self();
         pthread_mutex_lock(&observation_lock); ++finished; pthread_cond_broadcast(&changed); pthread_mutex_unlock(&observation_lock);
     }
-    if (!strstr(message, "Android identity save failed") && !strstr(message, "Android identity key pair is invalid")) return;
+    if (!strstr(message, "Android identity save failed") && !strstr(message, "Android identity validation failed")) return;
     pthread_mutex_lock(&observation_lock); ++identity_failures; pthread_cond_broadcast(&changed); pthread_mutex_unlock(&observation_lock);
 }
 
@@ -270,10 +270,10 @@ static int wait_for(const unsigned* counter, unsigned expected) {
     pthread_mutex_lock(&observation_lock);
     int result = 0;
     while (*counter < expected && !result) result = pthread_cond_timedwait(&changed, &observation_lock, &deadline);
-    int ready = *counter >= expected;
+    unsigned actual = *counter;
     pthread_mutex_unlock(&observation_lock);
-    if (!ready) DEBUG_ERROR(DEBUG_CATEGORY_CALL, "Android audio lifecycle timed out expected=%u", expected);
-    return ready;
+    if (actual < expected) DEBUG_ERROR(DEBUG_CATEGORY_CALL, "Android audio lifecycle timed out expected=%u actual=%u", expected, actual);
+    return actual >= expected;
 }
 
 static void inspect_radio(void* arg) {

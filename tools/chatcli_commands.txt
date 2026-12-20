@@ -58,13 +58,19 @@ members <ch_id>
     Строки возвращаются целиком с JSON escaping;ошибка SQL/размера не даёт частичный успешный список.
     Пример: chatcli members 12345
 
+member_role <ch_id> <ed25519> <0|1>
+    Владелец группы назначает участника суперузлом (1) или снимает роль (0).
+    Перед назначением проверьте наличие ключа в members у владельца.
+    В headless API передаются ch, ed25519 и числовое поле supernode.
+
 messages <ch_id> [count]
     Последние N сообщений канала (по умолчанию 20):
     id, timestamp, author_id, author_name, content_type, data.
     Пример: chatcli messages 12345 10
 
 send <ch_id> <text>
-    Отправить текстовое сообщение в канал.
+    Отправить текстовое сообщение в канал с MIME-типом text/plain.
+    Команда send в headless API использует text/plain, если поле content_type пропущено.
     Пример: chatcli send 12345 "hello world"
 
 attach <ch_id> <path> [--video]
@@ -76,6 +82,49 @@ attach <ch_id> <path> [--video]
     отправляется как есть.
     Пример: chatcli attach 12345 /tmp/photo.jpg
             chatcli attach 12345 /tmp/clip.mov --video
+
+media_get <ch> <message_id>
+media_adjacent <ch> <message_id> next|prev [--kind any|video|voice|file|jpeg|png]
+media_download <ch> <message_id>
+media_watch <ch> <message_id> [--fetch]
+media_opened <ch> <message_id>
+    Для DM вместо <ch> <message_id> передайте <conv_id> <author> и добавьте --dm <seq> <generation>.
+    Ключи CHAT и автор DM содержат 64 шестнадцатеричные цифры. Поколение беседы возвращает dm_list.
+    media_get читает состояние один раз. media_adjacent ищет по всей локальной истории, по умолчанию только видео.
+    media_download запускает загрузку, повышает приоритет автоматической загрузки или повторяет запрос после ошибки.
+    media_watch выводит изменения состояния до ready, failed или unavailable. С --fetch он также запускает загрузку.
+    Код выхода media_watch равен 0 при ready, 2 при failed или unavailable, 1 при ошибке соединения или команды.
+    Ctrl+C снимает подписку, начатая загрузка продолжается. media_opened подтверждает открытие файла в DM (TAKEN).
+    Примеры для CHAT и DM
+        chatcli media_adjacent "$CH" "$MESSAGE" next
+        chatcli media_watch "$CH" "$MESSAGE" --fetch
+        chatcli media_watch "$CONV" "$AUTHOR" --dm 15 1 --fetch
+        chatcli media_adjacent "$CONV" "$AUTHOR" prev --dm 15 1
+
+    Для TCP передавайте положительный id, cmd и поля ch, message_id или conv_id, author, seq, generation.
+    В DM все поля идентичности передаются строками. Для media_adjacent direction равен 1 или -1.
+    Число kind выбирает тип (0 любой, 1 файл, 2 голосовое, 3 видео, 4 JPEG, 5 PNG).
+    media_watch с fetch=1 или 0 подтверждает подписку и присылает события в том же соединении.
+    {"id":41,"cmd":"media_watch","ch":"…","message_id":"…","fetch":1}
+    {"event":"media","watch":41,"data":{"state":"downloading","received":1024,"total":4096,…}}
+    {"id":42,"cmd":"media_unwatch","watch":41}
+    Одновременно допускается до 32 запросов и подписок на соединение. Закрытие соединения снимает все подписки.
+    Значения state включают idle, queued, wait_source, downloading, verifying, wait_key, decrypting, ready, failed, unavailable.
+    Только ready содержит путь path. Счётчики received и total отражают передачу, включая шифрование.
+    Поле size сообщает размер открытого файла, если он известен.
+    Поле reason указывает причину ошибки или end на границе истории. Поле code содержит код chat_media_error.
+    Для покадровой диагностики источников и диапазонов CHAT используйте attachment_status.
+
+attachment_download <ch_id> <message_id>
+attachment_status <ch_id> <message_id>
+attachment_cancel <ch_id> <message_id>
+    Запустить загрузку вложения канала, узнать её состояние или отменить запрос этого сообщения.
+    message_id берётся из messages и содержит 64 шестнадцатеричные цифры.
+    Запуск асинхронный. Ответ описывает состояние на момент запроса.
+    Поле active означает активный запрос, peers показывает число передач, waiting — число блоков в ожидании источника.
+    bytes учитывает сохранённые данные, verified — число проверенных блоков активной загрузки.
+    Массив ranges показывает источник peer, блок block, текущую позицию pos, границу end и оценку bytes_per_sec.
+    Поле indexed означает наличие записи в каталоге готовых файлов.
 
 poll <ch_id> <question> <option1> <option2> ... [--multiple] [--custom]
     Создать неизменяемый опрос. По умолчанию разрешён один пункт.

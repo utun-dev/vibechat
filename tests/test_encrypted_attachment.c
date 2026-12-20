@@ -10,6 +10,7 @@
 #include "../src/utun_instance.h"
 #include "../src/ntp_time.h"
 #include "../src/chat/chat_core.h"
+#include "../src/chat/chat_media.h"
 #include "../src/chat/chat_core_priv.h"
 #include "../src/chat/chat_attachment.h"
 #include "../src/chat/chat_event.h"
@@ -41,6 +42,7 @@ struct media_test {
     uint8_t ed[NODES][32], ch_x[32], ch_ed[32], ch_priv[32], ch_sig[64], message[32];
     char dir[512], file[768];
     unsigned phase, ticks, heartbeats, hold, forced_cleanup;
+    int api_ready, api_denied, api_wait_key;
     unsigned grant_bind_faults, grant_rollbacks, result_acks; /* Linux: отказ записи GRANT и настоящий повтор до расшифровки. */
     unsigned decision_failures, decision_events; /* Linux: два отказа автора, restart и одно событие после commit. */
     unsigned request_rejections, request_restarts, request_sends, request_acks, request_events;
@@ -253,18 +255,26 @@ int __wrap_etcp_router_conn_send(struct ETCP_ROUTER_CONN* conn, const uint8_t* d
         if (conn->inst == t->nodes[A] && conn->remote_node_id == t->ids[B] && data[4] == 2) {
             sqlite3* reader = NULL; sqlite3_stmt* st = NULL;
             int rc = sqlite3_open_v2(sqlite3_db_filename(conn->inst->topo_sqlite_db, "main"), &reader, SQLITE_OPEN_READONLY, NULL);
-            if (rc == SQLITE_OK) rc = sqlite3_prepare_v2(reader, "SELECT state FROM attachment_key_requests"
-                " WHERE channel=? AND message_id=? AND peer=? AND incoming=1", -1, &st, NULL);
+            if (rc == SQLITE_OK) rc = sqlite3_prepare_v2(reader, "SELECT r.state,EXISTS(SELECT 1 FROM attachment_key_outbox o"
+                " WHERE o.channel=r.channel AND o.message_id=r.message_id AND o.peer=r.peer AND o.command=3)"
+                " FROM attachment_key_requests r WHERE r.channel=? AND r.message_id=? AND r.peer=? AND r.incoming=1", -1, &st, NULL);
             if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 1, CHANNEL, -1, SQLITE_STATIC);
             if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 2, data + 5, 32, SQLITE_STATIC);
             if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 3, t->nodes[B]->my_ed25519_pubkey, 32, SQLITE_STATIC);
-            int saved = rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 0;
+            // Первый ACK подтверждает ожидающий запрос. Повтор после решения автора заново ставит GRANT в outbox.
+            int state = rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int(st, 0) : -1;
+            int grant = state >= 0 && sqlite3_column_int(st, 1);
+            int saved = t->decision_events ? t->request_acks && (state == 2 || state == 4) && grant : state == 0 && !grant;
             if (sqlite3_finalize(st) != SQLITE_OK) saved = 0;
             if (sqlite3_close(reader) != SQLITE_OK) saved = 0;
-            if (t->request_external || !saved || !sqlite3_get_autocommit(conn->inst->topo_sqlite_db))
+            if (t->request_external || !saved || !sqlite3_get_autocommit(conn->inst->topo_sqlite_db)) {
+                DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "REQUEST_ACK inconsistent state=%d grant=%d decisions=%u prior_acks=%u rc=%d",
+                            state, grant, t->decision_events, t->request_acks, rc);
                 failure(t, "REQUEST_ACK before committed request");
+                return -1;
+            }
             t->request_acks++;
-            DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "PASS REQUEST_ACK: readonly pending request visible before real ACK, sends=%u", t->request_sends);
+            DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "PASS REQUEST_ACK: committed state=%d grant=%d sends=%u", state, grant, t->request_sends);
         }
     }
     if (t && t->nodes[B] && conn->inst == t->nodes[B] && conn->svc_id == ETCP_RT_ID_ATTACHMENT_KEYS &&
@@ -289,13 +299,23 @@ void* __wrap_uasync_set_timeout(struct UASYNC* ua, int delay, void* arg, timeout
     return __real_uasync_set_timeout(ua, delay, arg, cb, name);
 }
 void __real_media_download_handle_chunk(struct UTUN_INSTANCE*, uint64_t, const uint8_t*, const uint8_t*, size_t);
+static int prefix_hash(const char* path, uint32_t length, uint8_t digest[32]) {
+    uint8_t* data = u_malloc(length);
+    FILE* file = data ? fopen(path, "rb") : NULL;
+    int ok = file && fread(data, 1, length, file) == length && SHA256(data, length, digest);
+    if (file && fclose(file)) ok = 0;
+    u_free(data);
+    if (!ok) DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "encrypted fixture: cannot hash prefix=%u path=%s", length, path);
+    return ok;
+}
+
 void __wrap_media_download_handle_chunk(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t from[32], const uint8_t* data, size_t len) {
     __real_media_download_handle_chunk(inst, group, from, data, len);
     struct media_test* t = active_test;
     if (!t || t->forced_cleanup || inst != t->nodes[S] || !inst->md.downloads || !inst->md.downloads->head) return;
     struct media_download* dl = (struct media_download*)inst->md.downloads->head->data;
     struct media_download_block* block = &dl->blocks[0];
-    if (!block->source || !block->bytes_received || block->bytes_received >= block->expected_size) return;
+    if (!block->source || !block->source->available || block->bytes_received >= block->expected_size) return;
     if (!backfill_cb) { failure(t, "startup cleanup callback not captured"); return; }
     char temporary[FILE_IO_PATH_MAX], orphan[FILE_IO_PATH_MAX];
     snprintf(temporary, sizeof(temporary), "%s", block->source->storage.temporary);
@@ -306,13 +326,21 @@ void __wrap_media_download_handle_chunk(struct UTUN_INSTANCE* inst, uint64_t gro
     int error = fputs("stale", file) < 0;
     if (fclose(file)) error = 1;
     if (error) { failure(t, "orphan fixture write/close"); return; }
-    uint32_t prefix = block->bytes_received;
+    // Worker может уже дописывать следующий фрагмент. Проверяем неизменность всех опубликованных байтов.
+    uint32_t prefix = block->source->available;
+    uint8_t original[32], current[32];
+    if (!prefix_hash(temporary, prefix, original)) { failure(t, "active prefix not readable before cleanup"); return; }
     t->forced_cleanup++;
     struct chat_core_ctx* cc = CC(inst);
     if (cc->media_backfill_timer) uasync_cancel_timeout(inst->ua, cc->media_backfill_timer);
+    int64_t before = ma_file_size(temporary);
     backfill_cb(inst); /* Реальный startup callback между двумя настоящими CHUNK. */
-    if (ma_file_size(temporary) != prefix || access(orphan, F_OK) == 0) {
-        failure(t, "cleanup removed active block or retained orphan"); return;
+    int64_t after = ma_file_size(temporary);
+    int remains = access(orphan, F_OK) == 0;
+    DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "encrypted cleanup: active=%s prefix=%u before=%lld after=%lld orphan=%d scan=%d pending=%u",
+        temporary, prefix, (long long)before, (long long)after, remains, !!cc->media_scan, cc->media_scan_pending);
+    if (after < prefix || !prefix_hash(temporary, prefix, current) || memcmp(original, current, sizeof(original)) || remains) {
+        failure(t, "cleanup lost or changed active prefix or retained orphan"); return;
     }
     DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "encrypted fixture: cleanup kept active block prefix=%u and removed stale sibling", prefix);
 }
@@ -410,6 +438,23 @@ static void members_ready(const uint8_t peer[32], const char* channel, int resul
                (unsigned long long)inst->node_id, sc_public_key_hex(peer, (char[65]){0}), channel, result);
 }
 
+/* setup запускает member_sync в обе стороны. ETCP может быть уже в реестре до подтверждения линка. */
+static int member_link_ready(struct media_test* t, int from, int to) {
+    struct ETCP_CONN* conn = instance_find_conn(t->nodes[from], t->ids[to]);
+    if (conn && conn->state == 1 && conn->initialized && conn->links_up && !conn->close_requested) return 1;
+    if (t->ticks == 1 || t->ticks % 200 == 0)
+        DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "encrypted fixture: waiting for ETCP %d->%d state=%d initialized=%d up=%d closing=%d",
+                   from, to, conn ? conn->state : -1, conn && conn->initialized, conn && conn->links_up, conn && conn->close_requested);
+    return 0;
+}
+
+static int member_links_ready(struct media_test* t) {
+    for (int i = 0; i < NODES; i++) {
+        if (i != S && (!member_link_ready(t, i, S) || !member_link_ready(t, S, i))) return 0;
+    }
+    return 1;
+}
+
 static int setup(struct media_test* t) {
     const uint64_t ts = ntp_time_get_seconds(t->nodes[A]);
     for (int i = 0; i < NODES; i++) {
@@ -473,10 +518,29 @@ static int readable(struct media_test* t, int index) {
     if (fgetc(f) != EOF) ok = 0;
     fclose(f); return ok;
 }
+static void media_state(void* arg, uint64_t id, const struct chat_media_snapshot* s) {
+    struct media_test* t = arg;
+    int index = (int)id;
+    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "Encrypted API node=%d state=%s reason=%s done=%llu/%llu", index,
+        chat_media_state_name(s->state), chat_media_error_name(s->error), (unsigned long long)s->received, (unsigned long long)s->total);
+    if (s->state == CHAT_MEDIA_READY) {
+        if (index != B || !*s->path || strcmp(s->info.name, "private-name.bin") || !readable(t, B)) {
+            failure(t, "invalid READY for encrypted attachment"); return;
+        }
+        t->api_ready++;
+    } else {
+        if (*s->path) { failure(t, "ciphertext exposed as local file"); return; }
+        if (s->state == CHAT_MEDIA_WAIT_KEY && index == B) t->api_wait_key = 1;
+        if (s->error == CHAT_MEDIA_DENIED && index == M) t->api_denied = 1;
+    }
+    if (s->state == CHAT_MEDIA_READY || s->error == CHAT_MEDIA_DENIED)
+        chat_media_unsubscribe(t->nodes[index], (struct chat_media_listener){id, media_state, t});
+}
 static void download(struct media_test* t, int index) {
-    int id = value(t->nodes[index], "SELECT id FROM chat_history WHERE group_id=x'" CHANNEL "' ORDER BY id LIMIT 1");
-    if (id <= 0) { failure(t, "history not available before download"); return; }
-    chat_core_attachment_download(t->nodes[index], CHANNEL, id);
+    struct chat_media_ref ref = {.space = CHANNEL};
+    memcpy(ref.message, t->message, 32);
+    if (chat_media_subscribe(t->nodes[index], &ref, CHAT_MEDIA_FETCH, (struct chat_media_listener){index, media_state, t}))
+        failure(t, "encrypted API request");
 }
 /* Вход ПОСЛЕ router позволяет отдельно проверить требования флагов и точной идентичности. */
 static void inject(struct media_test* t, int source, int target, unsigned flags, int corrupt) {
@@ -513,13 +577,9 @@ static void tick(void* arg) {
         value(s, "SELECT count(*) FROM chat_history WHERE group_id=x'" CHANNEL "'"), value(c, "SELECT count(*) FROM chat_history WHERE group_id=x'" CHANNEL "'"));
     switch (t->phase) {
     case 0:
-        if (live(a, t->ids[S]) && live(b, t->ids[S]) && live(c, t->ids[S])) {
-            if (setup(t)) { failure(t, "signed group members"); return; } t->phase++;
-        }
-        /* UTUN routes precede CHAT routes; setup once physical links are UP. */
-        else if (t->ticks >= 20 && instance_find_conn(a, t->ids[S]) && instance_find_conn(b, t->ids[S]) && instance_find_conn(c, t->ids[S])) {
-            if (setup(t)) { failure(t, "signed group members"); return; } t->phase++;
-        }
+        if (!member_links_ready(t)) break;
+        if (setup(t)) { failure(t, "signed group members"); return; }
+        t->phase++;
         break;
     case 1:
 #ifdef __linux__
@@ -591,7 +651,8 @@ static void tick(void* arg) {
         }
         break;
     case 7:
-        if (readable(t, B) && value(c, "SELECT state FROM attachment_key_requests WHERE incoming=0") == 3 &&
+        if (t->api_wait_key && t->api_ready == 1 && t->api_denied && readable(t, B) &&
+            value(c, "SELECT state FROM attachment_key_requests WHERE incoming=0") == 3 &&
             value(a, "SELECT count(*) FROM attachment_key_outbox") == 0) {
             if (readable(t, M) || value(c, "SELECT count(*) FROM attachment_keys WHERE key IS NOT NULL") ||
                 value(s, "SELECT count(*) FROM attachment_keys WHERE key IS NOT NULL")) { failure(t, "key disclosed to denied/storage participant"); return; }
@@ -619,7 +680,7 @@ static void tick(void* arg) {
         }
         break;
     case 9:
-        if (readable(t, B) && ++t->hold >= 20) {
+        if (t->api_ready == 2 && readable(t, B) && ++t->hold >= 20) {
             if (value(a, "SELECT count(*) FROM attachment_key_requests") != 2) { failure(t, "cache restore requested another consent"); return; }
             chat_core_delete_channel(c, CHANNEL);
             if (value(c, "SELECT count(*) FROM attachment_keys") || value(c, "SELECT count(*) FROM attachment_key_requests") ||

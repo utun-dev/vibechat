@@ -40,8 +40,10 @@ enum radio_call_action {
 /* init: 0/-1; destroy отменяет таймер и удаляет контекст до остановки групп. */
 int radio_call_init(struct UTUN_INSTANCE* inst);
 void radio_call_destroy(struct UTUN_INSTANCE* inst);
+
 /* После commit состава: завершить отозванные ветки приглашений и снять их повторы; group=0 — все группы. */
 void radio_call_revalidate_members(struct UTUN_INSTANCE* inst, uint64_t group);
+
 /* Есть незавершённое приглашение, независимо от роли. */
 int radio_call_busy(struct UTUN_INSTANCE* inst);
 
@@ -59,6 +61,7 @@ struct radio_call_request {
     int devices;              /* START: вызвать devgroup peer, иначе только peer. */
 };
 void radio_call_execute(const struct radio_call_request* req);
+
 /* Выполняет запрос и освобождает выделенный через u_malloc аргумент. */
 void radio_call_trampoline(void* arg);
 

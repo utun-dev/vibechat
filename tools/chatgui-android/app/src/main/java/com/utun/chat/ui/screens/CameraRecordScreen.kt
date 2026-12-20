@@ -1,6 +1,7 @@
 package com.utun.chat.ui.screens
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.MediaFormat
@@ -12,6 +13,8 @@ import android.view.Surface
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.camera.core.*
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -32,11 +35,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -56,6 +61,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 enum class CaptureMode { PHOTO, VIDEO }
@@ -65,18 +71,36 @@ private enum class CaptureResolution(val label: String, val quality: Quality, va
     SD("480p", Quality.SD, 480), HD("720p", Quality.HD, 720), FHD("1080p", Quality.FHD, 1080)
 }
 
-/** CameraX фото/MP4 до 60 с: выбранный use case и cache принадлежат CameraCaptureResources до callback writer.
+/** CameraX 1.7 применяет исходный targetRotation к поверхности кодера, а поздние изменения оставляет в метаданных. */
+@SuppressLint("RestrictedApi")
+private fun orientedVideoCapture(builder: Recorder.Builder, audio: CameraRecordingAudioProcessor): VideoCapture<Recorder> =
+    VideoCapture.Builder(builder.setAudioProcessors(listOf(audio)).setMuxerFactory(audio::createMuxer).build())
+        .setSurfaceProcessingForceEnabled().build()
+
+/** CameraX фото/MP4: выбранный use case и cache принадлежат CameraCaptureResources до callback writer.
  * Передача sender происходит только после завершения/проверки файла; закрытие UI не удаляет работающий output. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -> Unit, onClose: () -> Unit) {
+fun CameraRecordScreen(initialMode: CaptureMode, clipboard: Boolean = false, onSend: (String, CaptureMode) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
+    LockCameraOrientation("Capture")
     val displayDegrees = StreamDisplayDegrees()
     val lifecycle = LocalLifecycleOwner.current
     val main = remember(context) { ContextCompat.getMainExecutor(context) }
     val scope = rememberCoroutineScope()
     val resources = remember { CameraCaptureResources() }
     val preferences = remember { ChatApplication.instance.configProvider }
+    val micSettings = remember { AtomicReference<RadioCompressorSettings>() }
+    var micSettingsReady by remember { mutableStateOf(false) }
+    LaunchedEffect(preferences) {
+        try {
+            preferences.radioCompressorSettings.collect { micSettings.set(it); micSettingsReady = true }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) {
+            LogManager.addLog("ERROR", "Capture", "Microphone settings read failed; using last available settings or defaults: $e")
+            micSettings.compareAndSet(null, RadioCompressorSettings()); micSettingsReady = true
+        }
+    }
     var photoSettings by remember { mutableStateOf(PhotoCaptureSettings()) }
     var videoSettings by remember { mutableStateOf(VideoCaptureSettings()) }
     var settingsReady by remember { mutableStateOf(false) }
@@ -100,6 +124,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
     var error by remember { mutableStateOf(false) }
     var provider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var camera by remember { mutableStateOf<Camera?>(null) }
+    var bindRetry by remember { mutableIntStateOf(0) }
     var lenses by remember { mutableStateOf<List<LensOption>>(emptyList()) }
     var lens by remember { mutableStateOf<LensOption?>(null) }
     var resolutions by remember { mutableStateOf<List<PhotoResolution>>(emptyList()) }
@@ -110,6 +135,13 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
     var codec by remember { mutableStateOf(StreamVideoCodec.H264) }
     var orientation by remember { mutableStateOf(StreamOrientation.AUTO) }
     var deviceDegrees by remember { mutableIntStateOf((360 - displayDegrees) % 360) }
+    val iconAngle = remember { Animatable(0f) }
+    LaunchedEffect(deviceDegrees, displayDegrees) {
+        val target = captureIconRotation(deviceDegrees, displayDegrees, iconAngle.value)
+        LogManager.addLog("DEBUG", "Capture", "Icon rotation device=$deviceDegrees display=$displayDegrees from=${iconAngle.value} to=$target")
+        iconAngle.animateTo(target, tween(220))
+    }
+    val iconModifier = Modifier.graphicsLayer { rotationZ = iconAngle.value }
     var videoOptions by remember(provider, lens?.cameraId) {
         mutableStateOf<Map<StreamVideoCodec, List<CaptureResolution>>?>(null)
     }
@@ -155,9 +187,12 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                 ResolutionStrategy(Size(it.width, it.height), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()) }
         }.build()
     }
-    val videoCapture = remember(quality, bitrate, codec) {
-        VideoCapture.withOutput(Recorder.Builder().setQualitySelector(QualitySelector.from(quality.quality))
-            .setVideoMimeType(codec.mime).setAudioMimeType(MediaFormat.MIMETYPE_AUDIO_AAC).setTargetVideoEncodingBitRate(bitrate).build())
+    val videoCapture = remember(quality, bitrate, codec, bindRetry) {
+        // AudioSource.release выполняется асинхронно: reset предыдущей попытки не должен закрыть DSP новой.
+        val noise = AndroidMicDsp.noiseSuppressionEnabled()
+        val builder = Recorder.Builder().setQualitySelector(QualitySelector.from(quality.quality))
+            .setVideoMimeType(codec.mime).setAudioMimeType(MediaFormat.MIMETYPE_AUDIO_AAC).setTargetVideoEncodingBitRate(bitrate)
+        orientedVideoCapture(builder, CameraRecordingAudioProcessor(noise) { checkNotNull(micSettings.get()) })
     }
 
     fun rememberPhotoSettings() {
@@ -172,6 +207,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
     fun reset() {
         recording = null
         val oldFile = output
+        if (mode == CaptureMode.VIDEO && oldFile != null) { camera = null; bindRetry++ }
         output = null; pendingSend = false; elapsed = 0; phase = CapturePhase.IDLE
         resources.discard(oldFile)
         LogManager.addLog("INFO", "Capture", "Capture discarded mode=$mode")
@@ -194,8 +230,8 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
     }
     BackHandler { reset(); onClose() }
 
-    // Авто работает независимо от автоповорота экрана; для MP4 угол фиксируется при старте записи.
-    DisposableEffect(hasCamera, settingsReady, mode, orientation, phase == CapturePhase.IDLE) {
+    // Датчик ведёт значки и при ручном угле, записи и просмотре. Поворот MP4 задаётся только при старте.
+    DisposableEffect(hasCamera, settingsReady) {
         val tracker = CallVideoOrientation()
         fun updateOrientation() {
             deviceDegrees = tracker.degrees
@@ -206,8 +242,8 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                 if (!closed && tracker.observe(angle, SystemClock.elapsedRealtime())) updateOrientation()
             }
         }
-        val auto = hasCamera && settingsReady && orientation == StreamOrientation.AUTO && phase == CapturePhase.IDLE
-        if (auto) {
+        val track = hasCamera && settingsReady
+        if (track) {
             resources.ownOrientation(listener)
             try {
                 if (listener.canDetectOrientation()) listener.enable()
@@ -218,7 +254,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
             }
         }
         // Подтверждение нужно и без новых событий: датчик может перестать присылать неизменный угол.
-        val confirmation = if (auto) scope.launch {
+        val confirmation = if (track) scope.launch {
             while (isActive) {
                 delay(250)
                 if (tracker.confirm(SystemClock.elapsedRealtime())) updateOrientation()
@@ -227,16 +263,17 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
         onDispose { confirmation?.cancel(); resources.releaseOrientation(listener) }
     }
 
+    fun targetRotation(): Int = when (orientation.targetDegrees(deviceDegrees)) {
+        90 -> Surface.ROTATION_90
+        180 -> Surface.ROTATION_180
+        270 -> Surface.ROTATION_270
+        else -> Surface.ROTATION_0
+    }
     fun captureRotation(): Int {
-        val degrees = orientation.targetDegrees(deviceDegrees)
-        val rotation = when (degrees) {
-            90 -> Surface.ROTATION_90
-            180 -> Surface.ROTATION_180
-            270 -> Surface.ROTATION_270
-            else -> Surface.ROTATION_0
-        }
+        val rotation = targetRotation()
         LogManager.addLog("INFO", "Capture", "Capture orientation mode=$mode selection=$orientation device=$deviceDegrees " +
-            "target=$degrees sensorRotation=${camera?.cameraInfo?.getSensorRotationDegrees(rotation)} camera=${lens?.cameraId}")
+            "target=${orientation.targetDegrees(deviceDegrees)} sensorRotation=${camera?.cameraInfo?.getSensorRotationDegrees(rotation)} " +
+            "camera=${lens?.cameraId}")
         return rotation
     }
 
@@ -330,7 +367,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
             }
         }
     }
-    LaunchedEffect(provider, lens, mode, imageCapture, videoCapture, videoOptions, hasCamera, hasAudio, phase == CapturePhase.IDLE) {
+    LaunchedEffect(provider, lens, mode, imageCapture, videoCapture, videoOptions, hasCamera, hasAudio, phase == CapturePhase.IDLE, bindRetry) {
         if (!hasCamera) { camera = null; resources.unbind(); return@LaunchedEffect }
         if (phase != CapturePhase.IDLE) return@LaunchedEffect
         val ready = provider ?: return@LaunchedEffect
@@ -340,6 +377,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
         if (mode == CaptureMode.VIDEO && (!hasAudio || videoOptions?.get(codec)?.contains(quality) != true)) return@LaunchedEffect
         try {
             val useCase: UseCase = if (mode == CaptureMode.PHOTO) imageCapture else videoCapture
+            if (mode == CaptureMode.VIDEO) videoCapture.targetRotation = targetRotation()
             resources.binding(ready, preview, useCase)
             camera = ready.bindToLifecycle(lifecycle, selected.selector(), preview, useCase)
             error = false
@@ -395,7 +433,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
         }
     }
     fun startVideo() {
-        if (phase != CapturePhase.IDLE || camera == null || !hasAudio) return
+        if (phase != CapturePhase.IDLE || camera == null || !hasAudio || !micSettingsReady) return
         val file = try { File.createTempFile("video_msg_", ".mp4", context.cacheDir) }
         catch (e: Exception) { error = true; LogManager.addLog("ERROR", "Capture", "Video cache failed: ${e.message}"); return }
         resources.own(file)
@@ -405,7 +443,17 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
         LogManager.addLog("INFO", "Capture", "Video capture requested camera=${lens?.cameraId} codec=$expectedMime " +
             "resolution=${quality.label} bitrate=$bitrate")
         try {
-            videoCapture.targetRotation = captureRotation()
+            val rotation = captureRotation()
+            if (videoCapture.targetRotation != rotation) {
+                val ready = checkNotNull(provider) { "No camera provider for video rebind" }
+                val selected = checkNotNull(lens) { "No camera selected for video rebind" }
+                LogManager.addLog("INFO", "Capture", "Rebinding video only for pixel rotation camera=${selected.cameraId} " +
+                    "surfaceRotation=${videoCapture.targetRotation}->$rotation")
+                // Preview остаётся в сессии. Поворот должен быть задан до построения поверхности кодера.
+                ready.unbind(videoCapture)
+                videoCapture.targetRotation = rotation
+                camera = ready.bindToLifecycle(lifecycle, selected.selector(), videoCapture)
+            }
             val pending = videoCapture.output.prepareRecording(context, FileOutputOptions.Builder(file).build()).withAudioEnabled()
             attemptedStart = true
             recording = pending.start(main) { event ->
@@ -420,21 +468,16 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                         is VideoRecordEvent.Start -> phase = CapturePhase.RECORDING
                         is VideoRecordEvent.Pause -> phase = CapturePhase.PAUSED
                         is VideoRecordEvent.Resume -> phase = CapturePhase.RECORDING
-                        is VideoRecordEvent.Status -> {
-                            elapsed = event.recordingStats.recordedDurationNanos / 1_000_000
-                            if (elapsed >= 60_000 && phase == CapturePhase.RECORDING) {
-                                try {
-                                    phase = CapturePhase.FINALIZING; checkNotNull(recording).stop()
-                                    LogManager.addLog("INFO", "Capture", "Video auto-stop duration=$elapsed")
-                                } catch (e: Exception) {
-                                    LogManager.addLog("ERROR", "Capture", "Video auto-stop failed: $e"); reset(); error = true
-                                }
-                            }
-                        }
+                        is VideoRecordEvent.Status -> elapsed = event.recordingStats.recordedDurationNanos / 1_000_000
                         is VideoRecordEvent.Finalize -> {
                             recording = null
-                            if (event.hasError()) {
-                                resources.discard(file); output = null; pendingSend = false; phase = CapturePhase.IDLE; error = true
+                            elapsed = event.recordingStats.recordedDurationNanos / 1_000_000
+                            val audio = event.recordingStats.audioStats
+                            val audioFailed = audio.audioState == AudioStats.AUDIO_STATE_SOURCE_ERROR ||
+                                audio.audioState == AudioStats.AUDIO_STATE_ENCODER_ERROR
+                            if (audioFailed) LogManager.addLog("ERROR", "Capture", "Video audio failed state=${audio.audioState}: ${audio.errorCause}")
+                            if (event.hasError() || audioFailed) {
+                                reset(); error = true
                             } else {
                                 phase = CapturePhase.FINALIZING
                                 scope.launch {
@@ -463,7 +506,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
             // Документированные precondition failures start не создают writer; прочие ждут Finalize после unbind.
             if (!attemptedStart || e is IllegalStateException || e is SecurityException || e is IllegalArgumentException) resources.completed(file)
             resources.discard(file); resources.unbind()
-            recording = null; camera = null; output = null; phase = CapturePhase.IDLE; error = true
+            recording = null; camera = null; output = null; phase = CapturePhase.IDLE; error = true; bindRetry++
             LogManager.addLog("ERROR", "Capture", "Video start failed: ${e.message}")
         }
     }
@@ -484,7 +527,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                 }
             }
         }, navigationIcon = {
-            IconButton(onClick = { reset(); onClose() }) { Icon(Icons.Default.Close, stringResource(R.string.close)) }
+            IconButton(onClick = { reset(); onClose() }) { Icon(Icons.Default.Close, stringResource(R.string.close), iconModifier) }
         }, actions = {
             if (camera?.cameraInfo?.hasFlashUnit() == true) IconButton(enabled = idle || phase == CapturePhase.RECORDING,
                 onClick = {
@@ -500,7 +543,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                             }
                         }, main)
                     } catch (e: Exception) { error = true; LogManager.addLog("ERROR", "Capture", "Torch request failed: $e") }
-                }) { Icon(if (torch) Icons.Default.FlashOn else Icons.Default.FlashOff, stringResource(R.string.camera_light)) }
+                }) { Icon(if (torch) Icons.Default.FlashOn else Icons.Default.FlashOff, stringResource(R.string.camera_light), iconModifier) }
         })
     }) { padding ->
         // Настройки, превью и управление занимают отдельные области; текст не накладывается на изображение.
@@ -517,7 +560,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                                 val focal = lens?.eqFocal?.takeIf { it > 0 }?.let {
                                     stringResource(R.string.stream_camera_focal_short, it.roundToInt())
                                 } ?: "—"
-                                CaptureValueIcon(CaptureIconShape.CAMERA, focal, front = lens?.type == LensType.SELFIE)
+                                CaptureValueIcon(CaptureIconShape.CAMERA, focal, front = lens?.type == LensType.SELFIE, modifier = iconModifier)
                             }
                             DropdownMenu(expanded = menu == CameraOption.CAMERA, properties = menuProperties,
                                 onDismissRequest = { if (menu == CameraOption.CAMERA) menu = null }) {
@@ -532,7 +575,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                             }
                         }
                         CaptureOrientationControl(orientation, displayDegrees, lens?.type == LensType.SELFIE,
-                            enabled = true, expanded = menu == CameraOption.ORIENTATION, properties = menuProperties,
+                            enabled = true, expanded = menu == CameraOption.ORIENTATION, properties = menuProperties, iconModifier = iconModifier,
                             onExpandedChange = { menu = if (it) CameraOption.ORIENTATION else null }, onChange = {
                                 orientation = it
                                 if (mode == CaptureMode.PHOTO) rememberPhotoSettings() else rememberVideoSettings()
@@ -543,7 +586,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                                 CaptureControlButton(stringResource(R.string.stream_video_codec, codec.label),
                                     enabled = !videoOptions.isNullOrEmpty(),
                                     onClick = { menu = if (menu == CameraOption.CODEC) null else CameraOption.CODEC }) {
-                                    CaptureValueIcon(CaptureIconShape.CHIP, codec.name)
+                                    CaptureValueIcon(CaptureIconShape.CHIP, codec.name, modifier = iconModifier)
                                 }
                                 DropdownMenu(expanded = menu == CameraOption.CODEC, properties = menuProperties,
                                     onDismissRequest = { if (menu == CameraOption.CODEC) menu = null }) {
@@ -569,7 +612,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                                 onClick = { menu = if (menu == CameraOption.RESOLUTION) null else CameraOption.RESOLUTION }) {
                                 val value = if (mode == CaptureMode.PHOTO) resolution?.let { "${minOf(it.width, it.height)}p" } ?: "—"
                                     else quality.label
-                                CaptureValueIcon(CaptureIconShape.SCREEN, value)
+                                CaptureValueIcon(CaptureIconShape.SCREEN, value, modifier = iconModifier)
                             }
                             DropdownMenu(expanded = menu == CameraOption.RESOLUTION, properties = menuProperties,
                                 onDismissRequest = { if (menu == CameraOption.RESOLUTION) menu = null }) {
@@ -594,7 +637,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                                 val description = stringResource(R.string.stream_bitrate_value, bitrate / 1_000_000.0)
                                 CaptureControlButton(stringResource(R.string.stream_bitrate, description),
                                     onClick = { menu = if (menu == CameraOption.BITRATE) null else CameraOption.BITRATE }) {
-                                    CaptureValueIcon(CaptureIconShape.GAUGE, captureBitrateLabel(bitrate))
+                                    CaptureValueIcon(CaptureIconShape.GAUGE, captureBitrateLabel(bitrate), modifier = iconModifier)
                                 }
                                 DropdownMenu(expanded = menu == CameraOption.BITRATE, properties = menuProperties,
                                     onDismissRequest = { if (menu == CameraOption.BITRATE) menu = null }) {
@@ -611,7 +654,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                             } else {
                                 CaptureControlButton(stringResource(R.string.capture_jpeg_quality, jpegQuality),
                                     onClick = { menu = if (menu == CameraOption.JPEG_QUALITY) null else CameraOption.JPEG_QUALITY }) {
-                                    CaptureValueIcon(CaptureIconShape.GAUGE, jpegQuality.toString(), detail = "JPEG")
+                                    CaptureValueIcon(CaptureIconShape.GAUGE, jpegQuality.toString(), detail = "JPEG", modifier = iconModifier)
                                 }
                                 DropdownMenu(expanded = menu == CameraOption.JPEG_QUALITY, properties = menuProperties,
                                     onDismissRequest = { if (menu == CameraOption.JPEG_QUALITY) menu = null }) {
@@ -628,6 +671,8 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                         }
                     }
                 }
+                if (clipboard) Text(stringResource(R.string.clipboard_camera_target), style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(vertical = 4.dp))
                 if (error) Text(stringResource(R.string.capture_failed), color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(8.dp))
                 if (!hasCamera || (mode == CaptureMode.VIDEO && !hasAudio)) Button(onClick = {
@@ -641,7 +686,16 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                     bitmap?.let { ZoomableImage(it, Modifier.fillMaxSize()) }
                 } else AndroidView(factory = { ctx -> PreviewView(ctx).also {
                     it.scaleType = PreviewView.ScaleType.FIT_CENTER; preview.surfaceProvider = it.surfaceProvider
-                } }, modifier = Modifier.fillMaxSize())
+                } }, modifier = Modifier.fillMaxSize(), update = { view ->
+                    val awake = mode == CaptureMode.VIDEO && when (phase) {
+                        CapturePhase.CAPTURING, CapturePhase.RECORDING, CapturePhase.PAUSED, CapturePhase.FINALIZING -> true
+                        else -> false
+                    }
+                    if (view.keepScreenOn != awake) {
+                        view.keepScreenOn = awake
+                        LogManager.addLog("DEBUG", "Capture", "Video keep screen on=$awake phase=$phase")
+                    }
+                })
             }
             Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
@@ -652,7 +706,8 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                     else if (phase == CapturePhase.CAPTURED && photoSize.first > 0)
                         "${photoSize.first}×${photoSize.second}\n${Formatter.formatShortFileSize(context, photoBytes)}" else ""
                 BoxWithConstraints(Modifier.fillMaxWidth().heightIn(min = 76.dp)) {
-                    val captureEnabled = camera != null && (idle || phase == CapturePhase.RECORDING || phase == CapturePhase.PAUSED)
+                    val captureEnabled = camera != null && ((idle && (mode == CaptureMode.PHOTO || micSettingsReady)) ||
+                        phase == CapturePhase.RECORDING || phase == CapturePhase.PAUSED)
                     val showDiscard = output != null && phase != CapturePhase.SENDING
                     val showSend = output != null &&
                         (phase == CapturePhase.CAPTURED || phase == CapturePhase.RECORDING || phase == CapturePhase.PAUSED)
@@ -667,7 +722,7 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                     Row(Modifier.align(Alignment.Center).heightIn(min = shutterSize), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(24.dp)) {
                         if (showDiscard) IconButton(onClick = { reset() }) {
-                            Icon(Icons.Default.Delete, stringResource(R.string.retake), tint = MaterialTheme.colorScheme.onSurface)
+                            Icon(Icons.Default.Delete, stringResource(R.string.retake), iconModifier, tint = MaterialTheme.colorScheme.onSurface)
                         } else Spacer(Modifier.width(48.dp))
                         if (captureEnabled) FilledIconButton(modifier = Modifier.size(shutterSize), shape = CircleShape,
                             onClick = {
@@ -680,20 +735,24 @@ fun CameraRecordScreen(initialMode: CaptureMode, onSend: (String, CaptureMode) -
                             }) {
                             Icon(if (mode == CaptureMode.PHOTO) Icons.Default.PhotoCamera else if (phase == CapturePhase.RECORDING)
                                 Icons.Default.Pause else Icons.Default.Videocam, stringResource(if (mode == CaptureMode.PHOTO)
-                                R.string.take_photo else R.string.record_video), modifier = Modifier.size(36.dp))
+                                R.string.take_photo else R.string.record_video), modifier = iconModifier.size(36.dp))
                         } else Spacer(Modifier.width(shutterWidth))
                         if (showSend) IconButton(onClick = {
                                 if (phase == CapturePhase.CAPTURED) sendResult()
                                 else {
                                     val previous = phase
-                                    try { pendingSend = true; phase = CapturePhase.FINALIZING; checkNotNull(recording).stop() }
+                                    try {
+                                        pendingSend = true; phase = CapturePhase.FINALIZING; checkNotNull(recording).stop()
+                                        LogManager.addLog("INFO", "Capture", "Video stop requested by send durationMs=$elapsed phase=$previous")
+                                    }
                                     catch (e: Exception) {
                                         pendingSend = false; phase = previous; error = true
                                         LogManager.addLog("ERROR", "Capture", "Recording stop failed: $e")
                                     }
                                 }
                             }) {
-                            Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.send), tint = MaterialTheme.colorScheme.onSurface)
+                            if (clipboard) Icon(painterResource(R.drawable.ic_clipboard_send), stringResource(R.string.clipboard_send), iconModifier)
+                            else Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.send), iconModifier, tint = MaterialTheme.colorScheme.onSurface)
                         } else Spacer(Modifier.width(48.dp))
                     }
                     if (info.isNotEmpty()) Column(Modifier.align(Alignment.CenterEnd).widthIn(max = infoWidth),

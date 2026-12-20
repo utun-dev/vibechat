@@ -20,7 +20,7 @@ int dm_core_prepare_write(sqlite3* db, const uint8_t self[32]) {
         DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM prepare: caller transaction and self required"); return SQLITE_MISUSE;
     }
     const char* names[] = {"dm_conversations", "dm_messages", "dm_deleted_messages", "dm_outbox", "dm_delivery", "dm_sequence",
-        "dm_history", "dm_local_files"};
+        "dm_history", "dm_local_files", "dm_mail_assignments"};
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) if (db_schema_table(db, names[i], NULL)) {
         int code = sqlite3_extended_errcode(db); return code ? code : SQLITE_ERROR;
     }
@@ -53,7 +53,7 @@ int dm_schema_init(struct UTUN_INSTANCE* inst) {
     sqlite3* db = inst ? inst->topo_sqlite_db : NULL;
     if (!db) return schema_error(db, "missing database");
     if (schema_exec(db, "SAVEPOINT dm_schema")) return -1;
-    const char* names[] = {"dm_conversations", "dm_messages", "dm_deleted_messages", "dm_outbox", "dm_delivery", "dm_sequence"};
+    const char* names[] = {"dm_conversations", "dm_messages", "dm_deleted_messages", "dm_outbox", "dm_delivery", "dm_sequence", "dm_mail_assignments"};
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) if (db_schema_table(db, names[i], NULL)) goto fail;
     sqlite3_stmt* st = NULL;
     int rc = sqlite3_prepare_v2(db, "INSERT INTO dm_sequence(ed25519,value) VALUES(?,0) ON CONFLICT(ed25519) DO NOTHING", -1, &st, NULL);
@@ -72,7 +72,8 @@ int dm_mailbox_schema_init(struct UTUN_INSTANCE* inst) {
     sqlite3* db = inst ? inst->topo_sqlite_db : NULL;
     if (!db) return schema_error(db, "missing mailbox database");
     if (schema_exec(db, "SAVEPOINT dm_mailbox_schema")) return -1;
-    if (db_schema_table(db, "dm_pending_messages", NULL) || db_schema_table(db, "dm_mail_receipts", NULL)) goto fail;
+    if (db_schema_table(db, "dm_pending_messages", NULL) || db_schema_table(db, "dm_mail_receipts", NULL) ||
+        db_schema_table(db, "dm_mail_assignments", NULL)) goto fail;
     if (schema_exec(db, "RELEASE dm_mailbox_schema")) goto fail;
     DEBUG_INFO(DEBUG_CATEGORY_DM, "DM mailbox schema ready without migrations");
     return 0;

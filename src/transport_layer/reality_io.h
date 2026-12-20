@@ -47,6 +47,7 @@ int reality_io_server_start(struct stcp_conn *c, void (*ready)(struct stcp_conn 
 
 // Число ещё не обработанных wire-байтов; NULL/отсутствие оболочки даёт 0.
 size_t reality_io_buffered(const struct stcp_conn *c);
+
 /* После выхода из read/resume: копирует позиции ключей и заимствует wire-хвост до create транспорта.
  * 0 — готово/нет REALITY, 1 — ждём полный handshake message, -1 — неверное состояние. */
 int reality_io_export(struct stcp_conn *c, struct stream_transport_config *config);

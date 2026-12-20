@@ -15,7 +15,8 @@ private const val LOCAL_ADDRESS_SIZE = LOCAL_KEY_SIZE + 1
 
 /** Адрес устройства из открытого объявления, сериализованный в hex для сравнения и передачи JNI. */
 data class LocalDevice(val address: String, val name: String) {
-    val label: String get() = "$name [${address.take(LOCAL_KEY_SIZE * 2).takeLast(6)}]"
+    private val transport get() = if (address.endsWith("01")) "Bluetooth" else "LAN"
+    val label: String get() = "$name [${address.take(LOCAL_KEY_SIZE * 2).takeLast(6)}] · $transport"
 }
 /** Полученная ссылка, уже проверенная C-кодеком; показ/подключение решает UI, автоматического JOIN нет. */
 data class LocalInvitation(val device: LocalDevice, val link: String)
@@ -36,11 +37,19 @@ object LocalDiscovery {
     private val _delivery = MutableStateFlow<LocalDelivery?>(null)
     val delivery = _delivery.asStateFlow()
     private var nextRequest = 0L
+    private var windowRequest = 0L
+
+    /** При смене группы закрываем доступ к снимку предыдущего окна. */
+    fun bindWindow(request: Long, clear: Boolean = false) {
+        checkMain()
+        windowRequest = request
+        if (clear) _devices.value = emptyList()
+    }
     private var multicastLock: WifiManager.MulticastLock? = null
 
     /** Одна pending-отправка на приложение; C проверяет ссылку/готовность и асинхронно сообщает результат по request+peer.
      * Повтор при pending игнорируется с предупреждением; отказ/исключение JNI оставляет терминальное состояние ошибки. */
-    fun send(device: LocalDevice, link: String) {
+    fun send(device: LocalDevice, link: String, window: Long = 0L) {
         checkMain()
         _delivery.value?.takeIf { it.pending }?.let {
             LogManager.addLog("WARN", "discovery", "send ignored: pending request=${it.request} peer=${it.device.address}"); return
@@ -50,7 +59,7 @@ object LocalDiscovery {
         val outgoing = LocalDelivery(nextRequest, device, pending = true)
         _delivery.value = outgoing
         try {
-            if (!NativeLib.sendLocalInvite(device.address.hexToByteArray(), outgoing.request, link)) {
+            if (!NativeLib.sendLocalInvite(device.address.hexToByteArray(), outgoing.request, link, window)) {
                 LogManager.addLog("WARN", "discovery", "invitation enqueue failed request=${outgoing.request} peer=${device.address}")
                 _delivery.value = outgoing.copy(pending = false)
             } else LogManager.addLog("DEBUG", "discovery", "invitation queued request=${outgoing.request} peer=${device.address}")
@@ -59,6 +68,12 @@ object LocalDiscovery {
             LogManager.addLog("ERROR", "discovery", "invitation send failed request=${outgoing.request} peer=${device.address}: ${error.javaClass.simpleName}")
             _delivery.value = outgoing.copy(pending = false)
         }
+    }
+
+    /** Устройство не обнаружено повторно после смены настроек сети. */
+    fun failed(device: LocalDevice) {
+        checkMain()
+        if (_delivery.value?.pending != true) _delivery.value = LocalDelivery(0L, device, pending = false)
     }
 
     /** Убрать только терминальный результат; активная отправка продолжает ждать ACK даже при закрытом диалоге. */
@@ -84,7 +99,8 @@ object LocalDiscovery {
         val input = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN)
         try { when (type) {
             61 -> {
-                require(input.remaining() >= 2) { "missing device count" }
+                require(input.remaining() >= 10) { "missing device header" }
+                if (input.long != windowRequest) return
                 val count = input.short.toInt() and 0xffff
                 require(count <= 128) { "invalid device count=$count" }
                 val devices = List(count) { readDevice(input) }

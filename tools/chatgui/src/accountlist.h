@@ -22,6 +22,10 @@
 #include <QPointer>
 #include <stdint.h>
 #include "memberlistmodel.h"
+#include "memberroutewidget.h"
+#include "deviceinterfaces.h"
+
+class MemberNetworkPanel;
 
 class DbManager;
 class MemberRowsView;
@@ -41,6 +45,8 @@ struct DetailAddress {
 };
 
 struct MemberLinkSnap {
+    int ipHint = 0; // Признак текущего IP-линка из CHAT_MEMBER_DETAIL, 0 — данных нет.
+    RouteLink quality; // Показатели этого физического линка в том же снимке.
     int direction = 0; // 0=неизвестно, 1=исходящее, 2=входящее физическое подключение
     bool hasIp = false; // IP-путь имеет адреса/порты; внешний пакетный канал — нет
     QString protocol; // подпись транспорта из снимка
@@ -51,20 +57,16 @@ struct MemberLinkSnap {
     char sockName[20]{}; // проверенная NUL-строка из codec
 };
 
-struct MemberSockSnap {
-    int sockId = 0; // ID сокета ядра
-    uint16_t port = 0; // host order
-    int linksUp = 0, linksDown = 0; // количество физических линков
-    QString ifname; // собственная UTF-8 строка интерфейса
-};
-
 class AccountList : public QWidget {
     Q_OBJECT
 public:
-    explicit AccountList(DbManager* db = nullptr, QWidget *parent = nullptr); // без db доступны снимки/действия, редактирование выключено
+    // networkHost — область чата для всплывающей панели, по умолчанию сам список. Без db редактирование выключено.
+    explicit AccountList(DbManager* db = nullptr, QWidget* parent = nullptr, QWidget* networkHost = nullptr);
     ~AccountList();
 
     QSize minimumSizeHint() const override; // Минимум по ширине составляет 1/1,6 от подсказки layout.
+    void setDeviceButtons(bool enabled); // true размещает вызовы и у отдельных устройств.
+    void setConnectionCount(int count); // Число соединений в мониторе ETCP.
     void setChannel(const QString& channelId, quint64 dmGeneration = 0); // CHAT или dm:ID; GROUPS generation берётся из БД либо caller.
     void refresh(); // асинхронно запросить список, показанные строки сохраняются до ответа
     void setAssignmentState(std::function<int(const QString&)> state); // GUI callback состояния выбранной карточки; обновляет оба списка.
@@ -82,6 +84,9 @@ public:
     MemberListModel* model() const { return m_model; } // заимствован до уничтожения панели
 
 signals:
+    void memberCountChanged(int total, int online); // Живые записи без удалённых, для шапки чата.
+    void connectionsRequested(); // Открыть монитор соединений.
+    void inviteGroupRequested(const QString& channel); // Создать приглашение в текущую группу.
     void assignmentRequested(const QString& ed25519);
     void memberRenamed(); // приняты изменения rename/properties, список уже запрошен заново
     void callRequested(const QString& channelId, const QByteArray& ed, const QString& name, bool devices = false);
@@ -97,10 +102,12 @@ private slots:
     void onDetailTimerTick();
 
 protected:
+    void changeEvent(QEvent* event) override; // Перекрасить значки при смене темы.
     void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
 
 private:
+    void updatePanelIcons(); // Цвета кнопок участников и соединений из текущей палитры.
     void selectTarget(const MemberRowId& target, const char* source);
     void projectSelection();
     void saveMemberViewport();
@@ -127,13 +134,27 @@ private:
     GroupedMemberModel* m_grouped;
     QPointer<DbManager> m_db; // не владеет ни объектом, ни SQLite; доступ к handle сериализует внешний lifecycle
     QLabel          *m_header;
+    QLabel *m_presence; // Число активных и недоступных устройств без перестановки раскрытых групп.
     QWidget         *m_detailPanel;
     bool m_detailsEnabled = true;
+    QLabel *m_connections, *m_count; // Счётчики соединений и участников.
+    QPushButton* m_addMember; // Приглашение в текущую группу.
     QLabel          *m_detailHeader;
-    QTextEdit      *m_detailText;
+    QLabel          *m_deviceIcon; // Монитор в заголовке собственного устройства.
+    QLabel* m_pathCount; // Общее число посредников, включая свёрнутых.
+    DeviceInterfaces* m_interfaces; // Карточка локального устройства вместо маршрута.
+    MemberRouteWidget* m_route; // Схема под списком участников.
+    QPointer<MemberNetworkPanel> m_network; // Владелец — центральная область чата.
+    QPushButton* m_showNetwork; // Раскрывает подробности, не меняя размеры колонок.
+    quint64 m_connectionId = 0, m_bestLink = 0; // Гистерезис только для одного соединения.
+    int m_chainRtt = 65535; // RTT одновременно с цепочкой посредников.
+    void resetRoute(); // Сбросить снимок и выбор линка.
     MemberRowsView *m_groupDevices;
     QSortFilterProxyModel* m_groupDevicesModel;
     MemberRowId     m_selection;
+    bool m_deviceButtons = false; // false — заголовок раскрытой группы указывает на выбранное устройство.
+    void callMember(const QModelIndex& index, bool radio); // Обычный или радиовызов проверенной цели строки.
+    void updateMemberCount(); // Число участников без удалённых записей и синтетических заголовков.
     MemberRowId     m_viewAnchor; // Верхняя видимая строка перед reset модели, только до окончания reset.
     int             m_viewAnchorOffset = 0, m_viewScroll = 0;
     QTimer          *m_detailTimer; // child, 1 с; запускается только для выбранной видимой карточки
@@ -151,7 +172,7 @@ private:
     quint64           m_detailRequest = 0;    // ожидаемый request_id; 0 = нет запроса
     qint64            m_detailRequestedAt = 0; // m_detailClock.elapsed() при постановке запроса
     bool              m_detailDirty = false;  // снимок участника изменился после отправки запроса
-    QVector<QByteArray> m_detailHops;            // доп. путь; сбрасывается при следующем member-событии
+    QVector<QByteArray> m_detailHops;            // от цели до соседа, очищается при смене цели или недоступности
     QVector<MemberLinkSnap> m_snapLinks; // копии последнего принятого ответа, не указатели ядра
     QVector<MemberSockSnap> m_snapSocks;
 };

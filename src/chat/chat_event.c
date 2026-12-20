@@ -107,15 +107,67 @@ void chat_event_submitted(struct UTUN_INSTANCE* inst, uint64_t request_id, int r
     chat_event_post(inst, CHAT_EVT_MSG_SUBMITTED, data, sizeof(data));
 }
 
+static const char* preparation_stage(unsigned snapshot) {
+    static const char* const stages[] = {"preparing", "copy", "video", "voice", "encrypt", "SHA256", "sign blocks"};
+    return (snapshot >> 8) <= MA_SIGN ? stages[snapshot >> 8] : "invalid";
+}
+
 /* ID задачи не даёт позднему завершению изменить статус другой подготовки. */
-void chat_event_attachment(struct UTUN_INSTANCE* inst, int is_dm, const char* target, const uint8_t id[16], int state) {
+static void attachment_event(struct UTUN_INSTANCE* inst, int is_dm, const char* target, const uint8_t id[16], int state, unsigned snapshot) {
     if (!target || !id) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment: preparation event requires target and UUID"); return; }
     char name[68];
     int n = snprintf(name, sizeof(name), "%s%s", is_dm ? "dm:" : "", target);
-    if (n <= 0 || (size_t)n >= sizeof(name) || state < 0 || state > 2) {
+    if (n <= 0 || (size_t)n >= sizeof(name) || state < 0 || state > 3) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment: invalid preparation event target=%s state=%d", target, state); return;
     }
-    uint8_t data[1 + 68 + 16 + 1];
-    data[0] = (uint8_t)n; memcpy(data + 1, name, (size_t)n); memcpy(data + 1 + n, id, 16); data[17 + n] = (uint8_t)state;
-    chat_event_post(inst, CHAT_EVT_ATTACHMENT_PREPARATION, data, n + 18);
+    uint8_t data[68 + CHAT_PREPARATION_OVERHEAD];
+    data[0] = (uint8_t)n; memcpy(data + 1, name, (size_t)n); memcpy(data + 1 + n, id, 16);
+    data[17 + n] = (uint8_t)(snapshot >> 8); data[18 + n] = (uint8_t)snapshot; data[19 + n] = (uint8_t)state;
+    static const char* const states[] = {"start", "ready", "failed", "progress"};
+    DEBUG_TRACE(DEBUG_CATEGORY_MEDIA, "attachment: target=%s job=%02x%02x%02x%02x state=%s stage=%s percent=%d",
+                name, id[0], id[1], id[2], id[3], states[state], preparation_stage(snapshot), (int8_t)snapshot);
+    chat_event_post(inst, CHAT_EVT_ATTACHMENT_PREPARATION, data, n + CHAT_PREPARATION_OVERHEAD);
+}
+
+void chat_event_attachment(struct UTUN_INSTANCE* inst, int is_dm, const char* target, const uint8_t id[16], int state) {
+    attachment_event(inst, is_dm, target, id, state, 255);
+}
+
+/* Таймеры uasync измеряются в десятых долях миллисекунды. Не ставим в очередь событие на каждый блок. */
+enum { PREPARATION_INTERVAL_TB = 100 * 10 };
+
+static void preparation_tick(void* arg) {
+    struct chat_preparation* watch = arg;
+    if (watch->inst->destroying || (watch->current && !watch->current(watch->arg))) return;
+    unsigned value = __atomic_load_n(&watch->progress.snapshot, __ATOMIC_RELAXED);
+    uasync_timer_set(watch->timer, PREPARATION_INTERVAL_TB);
+    if (watch->visible && value == watch->sent) return;
+    int state = watch->visible ? 3 : 0;
+    if (!watch->visible || (value >> 8) != (watch->sent >> 8) || (value & 255) / 25 != (watch->sent & 255) / 25)
+        DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "attachment: progress target=%s job=%02x%02x%02x%02x stage=%s percent=%d",
+                    watch->target, watch->id[0], watch->id[1], watch->id[2], watch->id[3], preparation_stage(value), (int8_t)value);
+    watch->sent = value;
+    watch->visible = 1;
+    attachment_event(watch->inst, watch->is_dm, watch->target, watch->id, state, value);
+}
+
+void chat_preparation_watch(struct chat_preparation* watch, struct UTUN_INSTANCE* inst, int is_dm, const char* target,
+                            const uint8_t id[16], int (*current)(void*), void* arg, int delayed) {
+    watch->inst = inst; watch->is_dm = is_dm; watch->target = target; watch->id = id;
+    watch->current = current; watch->arg = arg;
+    watch->sent = watch->progress.snapshot = 255;
+    watch->visible = !delayed;
+    watch->timer = uasync_reserve_timer(inst->ua, watch, preparation_tick, "attachment progress");
+    if (watch->timer) uasync_timer_set(watch->timer, PREPARATION_INTERVAL_TB);
+    else DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "attachment: progress timer unavailable target=%s", target);
+    if (watch->visible) chat_event_attachment(inst, is_dm, target, id, 0);
+}
+
+void chat_preparation_stop(struct chat_preparation* watch, int state) {
+    if (watch->timer) uasync_cancel_timeout(watch->inst->ua, watch->timer);
+    watch->timer = NULL;
+    if (!watch->visible) return;
+    watch->visible = 0;
+    if (state >= 0 && !watch->inst->destroying && (!watch->current || watch->current(watch->arg)))
+        chat_event_attachment(watch->inst, watch->is_dm, watch->target, watch->id, state);
 }

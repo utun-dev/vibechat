@@ -76,6 +76,20 @@ class PhoneStateMonitorLifecycleTest {
         deliver(10, TelephonyManager.CALL_STATE_OFFHOOK); state(2)
     }
 
+    @Test fun activeSimKeepsCapturePausedDuringCallWaiting() {
+        subscriptions.ids = listOf(10, 20)
+        options(1)
+        deliver(10, TelephonyManager.CALL_STATE_RINGING)
+        assertEquals(AudioPath.PhoneUse.RINGING, AudioPath.phone)
+        deliver(10, TelephonyManager.CALL_STATE_OFFHOOK)
+        deliver(20, TelephonyManager.CALL_STATE_RINGING)
+        assertEquals(AudioPath.PhoneUse.TALKING, AudioPath.phone)
+        deliver(10, TelephonyManager.CALL_STATE_IDLE)
+        assertEquals(AudioPath.PhoneUse.RINGING, AudioPath.phone)
+        options(0)
+        assertEquals(AudioPath.PhoneUse.FREE, AudioPath.phone)
+    }
+
     @Test fun minimumAndroidUsesLegacyListenerAndReceivesUpdates() {
         Build.VERSION.SDK_INT = 26
         options(1); state(1)

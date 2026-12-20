@@ -1,0 +1,705 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Получение файла по узлам</title>
+<style>
+*{box-sizing:border-box}
+body{max-width:1280px;margin:0 auto;padding:24px;color:#183346;background:#f3f6f9;font:14px/1.45 system-ui;font-variant-numeric:tabular-nums}
+h1,h2,p{margin:0}h1{font-size:26px;letter-spacing:-.7px}h2,summary{font-size:16px;font-weight:650}
+p{margin-top:5px}.muted,small{color:#577087}small{font-size:12px}
+section,details,header{background:white;border:1px solid #dfe7ed;border-radius:12px;padding:16px;margin-top:12px}
+details>summary{cursor:pointer}details[open] summary{margin-bottom:10px}
+button,select{font:inherit;color:#193e55;padding:5px 10px;background:white;border:1px solid #c7d4df;border-radius:6px;cursor:pointer}
+button:hover,select:hover{border-color:#08786d}button:disabled{opacity:.5;cursor:default}
+.flex{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.spread{justify-content:space-between}
+#cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:16px}
+#cards>div{background:white;border:1px solid #dfe7ed;border-radius:10px;padding:12px 16px}
+b{font-weight:650}#cards b,#amount{display:block;font-size:23px;margin:2px 0;letter-spacing:-.4px}
+#graphs{display:grid;grid-template-columns:minmax(0,2.4fr) minmax(270px,1fr);gap:12px}
+#focus{border-top:3px solid #bc521c;overflow-wrap:anywhere}
+#focus p{margin:10px 0 0}#focus small{display:block}
+#progress{width:100%;height:228px;display:block;cursor:crosshair}
+.legend{gap:14px;font-size:12px;color:#466074}.key{display:inline-block;width:14px;height:4px;vertical-align:middle;margin-right:5px}
+.band{height:11px;background:#b9e5e0}.median{background:#08776e}.orange{background:#bc521c}.limits{border-top:2px dotted #6788a0}
+header{position:sticky;top:0;z-index:2;box-shadow:0 3px 8px #18334608;padding:10px 14px}
+input[type=range]{accent-color:#08776e;min-width:100px;flex:1}
+output{display:inline-block;min-width:68px;text-align:center;font-weight:650}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse}
+td,th{padding:7px;text-align:right;border-bottom:1px solid #e3eaef;white-space:nowrap}
+th{background:#eef3f6;color:#415971;font-size:12px;font-weight:600}
+td:first-child,th:first-child,#nodes td:nth-last-child(-n+2),#nodes th:nth-last-child(-n+2){text-align:left}
+#nodes tbody tr{cursor:pointer}#nodes tbody tr:hover{background:#eef9f8}
+tr.selected{background:#fff5ee;box-shadow:inset 3px 0 #bc521c}
+.wait,#warning{color:#a44012}.ok{color:#057164}#warning:not(:empty){padding:8px;background:#fff2e1}
+.history{width:21%;min-width:156px}.track{position:relative;height:18px;border-radius:3px;cursor:crosshair}
+.track:after{content:'';position:absolute;top:-2px;bottom:-2px;left:var(--cursor);background:#152c46;width:2px;box-shadow:0 0 0 1px #ffffffbc}
+#scale{display:inline-block;width:85px;height:10px;border-radius:2px;background:linear-gradient(to right,#edf2f6,#08776e)}
+#stats{margin:9px 0}.note{font-size:13px;color:#526c81}
+#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(204px,100%),1fr));gap:8px;margin:12px 0}
+.tile{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:6px;padding:8px 10px;background:#fbfcfe;
+border:1px solid #dfe7ed;border-radius:8px}
+.tile.gap{border-color:#b75264;background:#fff2f3}.tile.gap .caption{color:#97394b;font-weight:600}
+.tile.selected{border-color:#bc521c;box-shadow:0 0 0 1px #bc521c;background:#fff9f4}
+.tile.excluded{border-style:dashed;background:#f4f2fa}.excluded>b:first-child:after{content:' *';color:#7146ab}
+.tile>small{text-align:center}.tile>b:last-of-type{text-align:right}
+.line,.caption{grid-column:1/-1;display:flex;gap:4px;justify-content:space-between}.caption{flex-wrap:wrap}
+.line button{flex:1;min-width:0;padding:0;border:none;background:none;display:block}
+.line canvas{width:100%;height:17px;border-radius:3px;display:block}
+.line button:disabled{opacity:1}.line button:hover{outline:2px solid #193e55;outline-offset:1px}
+#colors i{width:11px;height:11px;border-radius:2px}
+#colors{margin:8px 0;gap:6px 16px}
+#play{min-width:74px;color:white;background:#08776e}
+#hint{min-height:20px;overflow-wrap:anywhere}
+#rxMap{display:grid;grid-template-columns:46px repeat(var(--steps),minmax(21px,1fr));gap:2px;max-height:48vh;
+overflow:auto;isolation:isolate;margin:10px 0;font-size:11px;line-height:15px;text-align:center}
+#rxMap span{position:sticky;left:0;background:white;z-index:1}
+#rxMap .axis{top:0;left:auto;z-index:2;line-height:20px;color:#577087}
+#rxMap span:first-child{left:0;z-index:3}
+#rxMap .marked{background:#193e55;color:white;border-radius:3px}
+.critical{--rx:#cc3948}.low{--rx:#f3b548}.busy{--rx:#5285d4}.ok{--rx:#249d8d}
+.paused,.reduced{--rx:#a890cf}.doneRx{--rx:#e6edf2}.unknown,.short{--rx:repeating-linear-gradient(130deg,#bdcbd5 0 2px,#f6f7fa 2px 5px)}
+.rxKey,.rxCell{background:var(--rx);border-radius:2px}.rxKey{width:12px;height:12px;display:inline-block;margin-right:5px;vertical-align:-2px}
+.rxCell{padding:0;border:0;min-height:15px}.rxCell:hover,.rxCell:focus-visible,.rxCell.current{outline:2px solid #183346;outline-offset:-2px}
+.rxCell.current{box-shadow:inset 0 0 0 4px white}
+.return{background-image:radial-gradient(circle,#17293c 2.5px,white 3px,transparent 4px)}
+#rxLegend .return{background-color:#e4ebf1}
+#rxInfo{padding:8px 12px;border-left:5px solid var(--rx,#b6c5d0);background:#f5f8fb;overflow-wrap:anywhere}
+#rxInfo details{padding:6px 10px;margin-top:6px}#rxInfo summary{font-size:13px}
+#rxMessages{font-size:12px;overflow:auto;max-height:175px;margin:0;white-space:pre-wrap}
+.rxBadge{text-align:left!important;grid-column:1/-1;border-left:5px solid var(--rx);padding-left:6px}
+#rxTitle a{color:#126861;font-size:13px}
+@media(max-width:850px){body{padding:10px}#cards{grid-template-columns:1fr 1fr}#graphs{display:block}section{padding:12px}
+#cards b{font-size:20px}header .flex{gap:5px}#progress{height:210px}}
+@media(max-width:520px){header{padding:8px}header button{font-size:13px;padding:5px 7px}
+#grid{grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:5px}.tile{font-size:12px;padding:6px;gap:4px}
+.tile small{font-size:10px}.caption{flex-wrap:wrap}.line canvas{height:13px}#cards>div{padding:10px}}
+</style>
+<h1>Сколько файла получили узлы</h1>
+<p class="muted" id="scope"></p><p id="warning"></p>
+<header><div class="flex">
+<button id="play">Пуск</button>
+<button id="prev" aria-label="Предыдущий срез">−</button><output id="time"></output><button id="next" aria-label="Следующий срез">+</button>
+<input id="slider" type="range" min="0" value="0" aria-label="Срез">
+<button id="wide">Макс. разброс</button><button id="tail">Макс. отставание</button><button id="end">Конец</button>
+</div></header>
+<section id="rxPanel" hidden>
+<div class="flex spread" id="rxTitle"><h2>Загрузка входящего канала</h2>
+<div class="flex"><button id="rxWorst" hidden></button><a href="rx_low.log">Журнал провалов</a><a href="rx_intervals.csv">Все интервалы CSV</a></div></div>
+<p class="note">Строка — получатель. Выберите ячейку, чтобы увидеть его действия за интервал до указанной секунды.
+Вход учитывает весь трафик eth0, файл — только новые байты. Обе доли от входящего лимита.</p>
+<p class="flex legend" id="rxLegend"></p>
+<div id="rxMap"></div>
+<div id="rxInfo">
+<div class="flex spread"><b id="rxPoint"></b><span id="rxNumbers"></span></div>
+<p class="note" id="rxPeers"></p><p class="note" id="rxStock"></p>
+<p class="note" id="rxPending"></p>
+<details id="rxEvents"><summary id="rxCount"></summary><pre id="rxMessages"></pre></details>
+</div>
+</section>
+<div id="cards">
+<div>В среднем принято<b id="mean"></b><small id="meanBytes"></small></div>
+<div>Медиана<b id="median"></b><small id="medianBytes"></small></div>
+<div>Разброс P90 − P10<b id="spread"></b><small id="bounds"></small></div>
+<div>Весь файл получен<b id="finished"></b><small id="verified"></small><small id="zeros"></small></div>
+</div>
+<section>
+<div class="flex spread"><h2>Карта загрузки</h2>
+<select id="mode" aria-label="Порядок частей файла"><option>По полосам</option><option>По порядку в файле · 4 КиБ</option></select></div>
+<p class="note" id="balance"></p>
+<p class="note" id="circulation"></p>
+<div class="flex legend" id="colors"></div>
+<div id="grid"></div>
+<p class="note">Розовая рамка отмечает узлы с высокой отдачей и слабо загруженным приёмом, когда у соседей уже есть части свободных полос.</p>
+<p id="hint" class="note"></p>
+</section>
+<div id="graphs">
+<section>
+<div class="flex spread"><h2>Прогресс получателей</h2><div class="legend flex">
+<span><i class="key limits"></i>Мин. и макс.</span><span><i class="key band"></i>P10–P90</span>
+<span><i class="key median"></i>Медиана</span><span><i class="key orange"></i><b id="chosen"></b></span></div></div>
+<canvas id="progress" aria-label="Накопленная доля файла у получателей по секундам"></canvas>
+<p class="note" id="lag"></p>
+</section>
+<section id="focus">
+<div class="flex spread"><h2>Получатель</h2><select id="client" aria-label="Получатель"></select></div>
+<p id="amount"></p><div id="difference"></div>
+<p><small>За интервал</small><span id="gain"></span></p>
+<p><small>Получает от · КиБ/с</small><span id="links"></span></p>
+<p><small>Полезная отдача</small><span id="sent"></span></p>
+<p id="backlog"><small>Уже есть в сети · ещё не принято этим узлом</small><span id="missing"></span></p>
+<p><small>При перекосе · блок/полоса без поставщика с данными у соседей</small><span id="gaps"></span></p>
+<p><small>Открыт запрос без прироста</small><span id="pending"></span></p>
+</section>
+</div>
+<section>
+<div class="flex spread"><h2>Все узлы</h2>
+<div class="flex"><span class="note">0% <i id="scale"></i> 100%</span>
+<select id="order" aria-label="Порядок узлов"><option>Меньше принято</option><option>По номеру</option>
+<option>Меньше отдано</option><option>Больше отдано</option></select>
+<select id="filter" aria-label="Фильтр"><option>Все узлы</option><option>Пауза от 2 с</option><option>Идёт передача</option>
+<option>Ниже медианы</option><option>Отдаёт больше и ищет полосы</option><option>Ещё ничего не отдали</option>
+<option>Вход &lt; 80%</option><option>Вход занят, файл &lt; 30%</option></select></div></div>
+<p class="note" id="stats"></p>
+<div class="scroll"><table id="nodes"><thead><tr><th>Узел</th><th class="history" id="interval"></th>
+<th>Принято, КиБ</th><th>Доля</th><th title="Принято минус медиана по группе">Δ медианы, КиБ</th><th>Отдано, КиБ</th>
+<th>↓ КиБ/с</th><th>↑ КиБ/с</th><th>Пауза, с</th><th>Вход</th><th>Состояние</th><th>От кого · КиБ/с</th><th>Ждёт от</th>
+</tr></thead><tbody id="rows"></tbody></table></div>
+<p class="note">Выберите узел в таблице. Нажатие на цветную полосу меняет и узел, и время. Вся строка показывает долю файла к выбранному срезу.</p>
+</section>
+<details open id="lanes"><summary>Полосы получателя</summary>
+<p>Узел и блок <select id="target"></select></p>
+<div class="scroll"><table><thead><tr><th>Полоса</th><th>Принято, КиБ</th><th>КиБ/с</th><th>Сейчас запрошено у</th>
+<th>Последние данные от</th><th>Состояние</th><th>Пробует CHECK</th></tr></thead><tbody id="stripeRows"></tbody></table></div>
+</details>
+<details id="tx"><summary>Регулятор отдачи</summary>
+<p>Узел <select id="sender"></select> <span id="counts"></span></p>
+<canvas id="chart" width="1120" height="208" style="width:100%;background:white"></canvas>
+<p>Отметки показывают конец пробы. В таблице приведены скорости по ACK в КиБ/с. При смене состава или большом остаточном трафике результат не используется.</p>
+<div class="scroll"><table><thead><tr><th>Время, с</th><th>Кому</th><th>Пауза, мс</th><th>До паузы</th><th>Остаток</th>
+<th>Другие до</th><th>Во время</th><th>Выигрыш</th><th>Решение</th></tr></thead><tbody id="checks"></tbody></table></div>
+</details>
+<details><summary>Как читать отчёт</summary>
+<p>В каждой карточке одна линия. Отдельные блоки файла разделены промежутком и занимают одинаковую ширину.
+Внутри блока можно сгруппировать части по полосам или показать их в порядке смещений в файле.
+В полосе передаётся каждая восьмая часть по 4 КиБ. Пустые полосы в конце файла пропущены.</p>
+<p>Зелёный цвет показывает полученные байты. Цвет остатка соответствует состоянию полосы.
+«Приём» означает прирост за последний интервал. В отсутствие прироста показаны запрос DATA или активная проба CHECK
+на границе среза. Если они есть одновременно, карта показывает запрос DATA, а таблица полос показывает оба.
+При сценарной паузе открытые запросы остаются в таблице, на карте остаток полосы отмечен красным.
+Время простоя отсчитывается от последнего нового байта или от начала опыта.</p>
+<p>В каждом срезе учитываем все уникальные байты с начала опыта. В группе остаются и получатели с нулём, и уже завершившие загрузку.
+Длительная сценарная пауза исключает участника из расчёта на весь прогон. Фильтр влияет только на строки таблицы.</p>
+<p>↓ показывает приём, ↑ показывает полезную отдачу. Отдано столько, сколько новых байтов приняли от узла все его получатели.
+Автор показан отдельно. Для остальных узлов индекс Джейна сравнивает накопленные объёмы с начала опыта.
+При одинаковых объёмах индекс равен 1. Чем сильнее перекос, тем он ниже. До первых данных показан прочерк.</p>
+<p>В сети учитываем части, которые принял хотя бы один получатель. Для каждого узла делим отставание на три группы.
+«Без поставщика» означает, что на эту полосу нет открытого запроса DATA. «У поставщика» означает, что у выбранного
+поставщика эти байты уже есть. «Дальше по цепочке» означает, что их приняли другие узлы, а сам поставщик ещё ждёт.
+Срез показывает приём, без учёта задержки записи на диск, свободных слотов и пакетов в пути.
+Такое разделение возможно при последовательном приёме частей внутри каждой полосы.</p>
+<p>Розовая рамка появляется, если полезная отдача за интервал достигла 4 КиБ/с и минимум вдвое выше приёма,
+а в конце интервала у другого получателя есть следующая часть хотя бы одной свободной полосы.
+У соседа может быть занят слот. По этому признаку можно выбрать интервал для проверки журнала поиска.</p>
+<p>Медиана показывает середину группы. Чем уже полоса между 10-м и 90-м процентилями, тем ближе большинство узлов друг к другу.
+Один отставший узел может оказаться за пределами этой полосы. Отдельно показана разница между медианой и минимумом.
+Все разницы долей выражены в процентных пунктах.</p>
+<p>Время отсчитывается от первого запроса. Шаг 1 с, последний интервал может быть короче.
+Скорости в таблице отражают новые байты на приёме и у получателей от данного узла за интервал.
+Проверка SHA-256 отмечается отдельно. При перезапуске уже принятый диапазон учитывается один раз.</p>
+</details>
+<script>
+const progress = /*PROGRESS*/
+const metrics = /*METRICS*/
+const blocks = /*BLOCKS*/
+const gaps = new Map((/*GAPS*/).map(([time,node,lanes]) => [time+' '+node,lanes]))
+const gapFor = row => gaps.get(row[0]+' '+row[1])
+const ingress = new Map((/*INGRESS*/).map(([t,n,wire,file,flag,limit,start,stop,bytes,actions,pending,returns]) =>
+    [t+' '+n, {wire,file,flag,limit,start,stop,bytes,actions,pending,returns}]))
+const rxFor = row => ingress.get(row[0]+' '+row[1])
+const backlog = new Map((/*BACKLOG*/).map(([time,node,...counts]) => [time+' '+node,counts]))
+const frames = new Map()
+for (const row of /*SNAPSHOTS*/) {
+    if (!frames.has(row[0])) frames.set(row[0], [])
+    frames.get(row[0]).push(row)
+}
+const times = [...frames.keys()]
+const get = id => document.getElementById(id)
+const slider = get('slider')
+const kib = v => (+v / 1024).toFixed(1)
+const labels = {author:'Автор', receiving:'Приём', waiting:'Пауза', received:'Принято', verified:'Проверено'}
+const probes = /*PROBES*/
+const samples = /*SAMPLES*/
+const stripeFrames = new Map(), target = get('target')
+for (const [t,node,block,...values] of /*STRIPES*/) {
+    const key = node + ' / ' + block
+    if (!stripeFrames.has(key)) {
+        stripeFrames.set(key,new Map())
+        target.add(new Option(key,key))
+    }
+    const group = stripeFrames.get(key)
+    if (!group.has(t)) group.set(t,[])
+    group.get(t).push(values)
+}
+get('lanes').hidden = !target.length
+const sender = get('sender')
+const decisions = {drop:'Снята',resume:'Продолжена',residual:'Остаток > 20%',invalid:'Замер отклонён',cancelled:'Отменена'}
+for (const node of [...new Set([...probes,...samples].map(x => x.node))].sort()) sender.add(new Option(node,node))
+if (probes.length) sender.value = probes[0].node
+get('tx').hidden = !sender.length
+function plot() {
+    const node = sender.value, tests = probes.filter(p => p.node === node)
+    const series = samples.filter(s => s.node === node)
+    get('counts').textContent = 'Проб у узла ' + tests.length + ' · всего в сети ' + probes.length
+    const ctx = get('chart').getContext('2d')
+    ctx.clearRect(0,0,1120,208)
+    const x = t => 195 + 910 * t / times[times.length-1]
+    ctx.font = '13px system-ui'
+    const metrics = [['Слоты',s => +s.slots,'#077869'],['Лимит',s => +s.limit,'#34749c'],
+                     ['Очередь, мс',s => s.delay_us/1000,'#a24b0a'],['Отдача, КиБ/с',s => s.ack*1e6/s.dt_us/1024,'#7851a9']]
+    metrics.forEach(([label,fn,color],i) => {
+        const y = 44 + i*46, peak = series.reduce((v,s) => Math.max(v,fn(s)),0)
+        ctx.fillStyle = ctx.strokeStyle = color
+        ctx.fillText(label + ' · пик ' + Math.round(peak),6,y-12)
+        for (const s of series) {
+            const w = 910*s.dt_us/1e6/times[times.length-1]
+            ctx.fillRect(x(s.time_s)-w,y,Math.max(w,1),-35*fn(s)/(peak || 1))
+        }
+    })
+    ctx.fillStyle = '#183346'
+    for (let i=0;i<6;i++) {
+        const t = times[times.length-1]*i/5
+        ctx.fillText(Math.round(t)+' с',x(t)-16,201)
+    }
+    get('checks').replaceChildren()
+    for (const p of tests) {
+        ctx.fillStyle = p.decision === 'drop' ? '#c13910' : '#183346'
+        ctx.fillRect(x(p.time_s),0,1.5,184)
+        const tr = get('checks').insertRow()
+        const rate = key => !p[key] ? '–' : kib(p[key])
+        const gain = ['drop','resume'].includes(p.decision) ? p.gain_pct+'%' : '–'
+        for (const v of [(+p.time_s).toFixed(2),p.peer,p.pause_us && Math.round(p.pause_us/1000),rate('candidate_Bps'),
+                         rate('residual_Bps'),rate('others_Bps'),rate('after_Bps'),gain,decisions[p.decision] || p.decision])
+            tr.insertCell().textContent = v || '–'
+    }
+}
+sender.onchange = plot
+if (sender.length) plot()
+slider.max = times.length - 1
+const sequential = /*SEQUENTIAL*/
+const client = get('client'), mode = get('mode')
+const size = progress[0].size_bytes, duration = +times[times.length - 1]
+const recipients = frames.get(times[0]).filter(r => r[7] !== 'author').map(r => r[1])
+const excluded = new Set(metrics.excluded)
+const show = (id, value) => get(id).textContent = value
+const pct = n => (100*n/size).toFixed(1) + '%'
+const amount = n => kib(n) + ' КиБ'
+const behind = (free,ready,upstream) => 'без поставщика ' + amount(free) + ' · у поставщика ' + amount(ready) +
+    ' · дальше по цепочке ' + amount(upstream)
+const diff = n => (n > 0 ? '+' : '') + kib(n)
+const sources = row => row[8].split(' ').filter(Boolean).map(s => {
+    const [node,rate] = s.split('=')
+    return node + ' · ' + kib(rate)
+}).join('   ') || '–'
+const states = {
+    done:['Принято','#12836c'], active:['Приём','#4099e3'], check:['Ищет поставщика','#f2ac33'],
+    pending:['Ждёт DATA','#9474cc'], idle:['Нет запроса','#dae2eb']
+}
+if (Object.keys(metrics.pauses).length) states.paused = ['Пауза по сценарию','#d65d56']
+const paused = new Set()
+function state([lane,n,rate,holder,last,capacity,checks],node) {
+    if (n === capacity) return 'done'
+    if (paused.has(node)) return 'paused'
+    return rate > 0 ? 'active' : holder ? 'pending' : checks ? 'check' : 'idle'
+}
+function element(parent, tag, cls, text) {
+    const el = document.createElement(tag)
+    el.className = cls
+    if (text !== undefined) el.textContent = text
+    parent.append(el)
+    return el
+}
+for (const [label,color] of Object.values(states)) {
+    const item = element(get('colors'),'span','')
+    element(item,'i','key').style.background = color
+    item.append(label)
+}
+for (const node of recipients) client.add(new Option(node,node))
+mode.hidden = !sequential
+show('scope', amount(size) + ' · ' + blocks.length + ' бл. · ' + (metrics.score_available ? 'в зачёте ' : 'в расчёте ') +
+    progress[0].recipients + ' из ' + recipients.length +
+    ' получателей · ' + duration.toFixed(2) + ' с от первого запроса' +
+    (metrics.coordinator ? ' · ' + metrics.coordinator + ' только координирует раздачу' : '') +
+    (excluded.size ? ' · * вне зачёта ' + [...excluded].join(', ') : ''))
+show('warning', [!metrics.score_available && 'Нет отдельного зачёта. Учтены все получатели.',
+    [...excluded].some(n => !metrics.pauses[n]) && 'В архиве отсутствуют границы сценарных пауз. Во время остановки могут оставаться открытые запросы.',
+    metrics.incomplete_rx.length && 'Неполный журнал приёма у ' + metrics.incomplete_rx.join(', ') + '. Объёмы могут быть занижены.',
+    !sequential && 'Доступны только накопленные объёмы. Восстановить порядок частей по полосам нельзя.'].filter(Boolean).join(' '))
+show('interval','За ' + duration.toFixed(1) + ' с')
+function selectNode(node, block) {
+    client.value = node
+    const key = node + ' / ' + block
+    target.value = stripeFrames.has(key) ? key : [...stripeFrames.keys()].find(k => k.startsWith(node + ' / ')) || ''
+}
+const rxLabels = {critical:'Вход < 30%',low:'Вход 30–80%',ok:'Вход ≥ 80%, файл ≥ 30%',busy:'Вход ≥ 80%, файл < 30%',
+    paused:'Пауза по сценарию',reduced:'Снижение лимита',unknown:'Нет замера',short:'Меньше 250 мс',doneRx:'Файл получен'}
+const percent = v => v == null ? '—' : v.toFixed(1)+'%'
+const seconds = v => +v.toFixed(3)
+const rxText = r => 'Вход '+percent(r.wire)+' · файл '+percent(r.file)
+const rxRange = (node,r) => node+' · '+seconds(r.start)+'–'+seconds(r.stop)+' с'
+const rxMap = get('rxMap')
+const hasRx = [...ingress.values()].some(r => r.wire != null)
+let longest
+function buildRxMap() {
+    if (!hasRx) {
+        get('filter').options.length = 6
+        return
+    }
+    get('rxPanel').hidden = false
+    for (const [flag,label] of Object.entries(rxLabels)) {
+        if (flag !== 'doneRx' && !metrics.ingress[flag]) continue
+        const key = element(get('rxLegend'),'span','')
+        element(key,'i','rxKey '+flag)
+        key.append(label)
+    }
+    if ([...ingress.values()].some(r => r.returns)) {
+        const key = element(get('rxLegend'),'span','')
+        element(key,'i','rxKey return')
+        key.append('CHECK или ответ ушёл к уже пройденному узлу')
+    }
+    rxMap.style.setProperty('--steps',times.length)
+    element(rxMap,'span','axis','Узел / с')
+    for (const t of times) element(rxMap,'span','axis',+Number(t).toFixed(2))
+    for (const node of recipients) {
+        element(rxMap,'span','',node+(excluded.has(node) ? '*' : ''))
+        let start = null
+        times.forEach((time,i) => {
+            const r = ingress.get(time+' '+node)
+            start = r?.flag === 'critical' ? (start ?? r.start) : null
+            if (start != null && (!longest || r.stop-start > longest.length))
+                longest = {node, i, start, stop:r.stop, length:r.stop-start}
+            const cell = element(rxMap,'button','rxCell '+(r?.flag || 'doneRx')+(r?.returns ? ' return' : ''))
+            cell.title = r ? rxRange(node,r)+' · '+rxText(r)+' · '+rxLabels[r.flag] : node+' · '+time+' с · файл получен'
+            if (r?.returns) cell.title += ' · возвратов по маршруту '+r.returns
+            cell.setAttribute('aria-label',cell.title)
+            cell.onclick = () => {
+                if (r?.returns) get('rxEvents').open = true
+                selectNode(node)
+                jump(i)
+            }
+        })
+    }
+    if (longest) {
+        get('rxWorst').hidden = false
+        show('rxWorst','Дольше всех ниже 30% · '+rxRange(longest.node,longest))
+        get('rxWorst').onclick = () => { selectNode(longest.node); jump(longest.i) }
+    }
+}
+function renderRx(row,i) {
+    if (!hasRx) return
+    const node = row[1], r = rxFor(row), first = (recipients.indexOf(node)+1)*(times.length+1)
+    rxMap.querySelectorAll('.marked,.current').forEach(el => el.classList.remove('marked','current'))
+    rxMap.children[i+1].classList.add('marked')
+    rxMap.children[first].classList.add('marked')
+    const cell = rxMap.children[first+i+1]
+    cell.classList.add('current')
+    const box = rxMap.getBoundingClientRect(), pos = cell.getBoundingClientRect()
+    if (pos.left < box.left+46 || pos.right > box.left+rxMap.clientWidth) rxMap.scrollLeft += pos.left-box.left-rxMap.clientWidth/2
+    if (pos.top < box.top+20 || pos.bottom > box.top+rxMap.clientHeight) rxMap.scrollTop += pos.top-box.top-rxMap.clientHeight/2
+    get('rxInfo').className = r?.flag || 'doneRx'
+    show('rxPoint',r ? rxRange(node,r)+' · '+rxLabels[r.flag] : node+' · файл получен')
+    show('rxNumbers',r ? rxText(r)+' (+'+amount(r.bytes)+') · лимит '+Number((r.limit*8/1000).toFixed(1))+' кбит/с' : '')
+    const counts = backlog.get(row[0]+' '+node)
+    show('rxStock',counts ? 'Доступно у других узлов · '+behind(...counts) : '')
+    show('rxPeers',r ? 'Получал (КиБ/с) · '+sources(row)+'  /  Ждёт DATA · '+(row[9] || '–') : '')
+    get('rxEvents').hidden = !r
+    show('rxCount','События поиска и маршрутизации · '+(r?.actions.length || 0)+(r?.returns ? ' · возвратов по маршруту '+r.returns : ''))
+    show('rxMessages',r?.actions.join('\n') || 'Событий поиска и смены поставщика за этот интервал нет.')
+    get('rxMessages').scrollTop = 0
+    show('rxPending',r?.pending ? 'В ожидании · '+r.pending : '')
+}
+function describe(node,block,values) {
+    const [lane,n,rate,holder,last,capacity,checks] = values
+    return 'Блок ' + block + (lane == null ? '' : ' · полоса ' + lane) + ' · ' + states[state(values,node)][0] +
+        ' · ' + kib(n) + ' из ' + amount(capacity) + (rate ? ' · ' + kib(rate) + ' КиБ/с' : '') +
+        (holder ? ' · запрос к ' + holder : '') + (last ? ' · последние данные от ' + last : '') +
+        (checks ? ' · CHECK ' + checks : '')
+}
+const hint = 'Наведите на часть файла для подробностей. Выберите узел, чтобы увидеть его на графике и в таблице полос.'
+function drawBlock(line, node, block, lanes, author) {
+    const button = element(line,'button','')
+    button.setAttribute('aria-label',node + ', блок ' + block + ', ' + amount(blocks[block]))
+    button.disabled = author
+    if (!author) button.onclick = () => { selectNode(node,block); render() }
+    const bar = element(button,'canvas','')
+    const byPart = mode.selectedIndex === 1 && lanes[0][0] != null
+    const length = blocks[block]
+    const count = byPart ? Math.ceil(length/4096) : lanes.length
+    bar.width = Math.max(count, 480)
+    bar.height = 1
+    const ctx = bar.getContext('2d')
+    const laneAt = i => lanes[byPart ? i%8 : i]
+    const capacity = i => byPart ? Math.min(4096, length-i*4096) : lanes[i][5]
+    const received = i => byPart ? Math.min(capacity(i),Math.max(0,laneAt(i)[1]-Math.floor(i/8)*4096)) : lanes[i][1]
+    for (let i=0;i<count;i++) {
+        const values = laneAt(i)
+        const x = Math.round(i*bar.width/count)
+        const w = Math.round((i+1)*bar.width/count) - x - (byPart || count === 1 || i === count-1 ? 0 : 3)
+        ctx.fillStyle = states[state(values,node)][1]
+        ctx.fillRect(x,0,w,1)
+        ctx.fillStyle = states.done[1]
+        ctx.fillRect(x,0,w*received(i)/capacity(i),1)
+    }
+    bar.onmousemove = e => {
+        const i = Math.max(0,Math.min(count-1, Math.floor(e.offsetX*count/bar.getBoundingClientRect().width)))
+        const part = byPart ? ' · часть ' + i + ' · ' + received(i) + ' из ' + capacity(i) + ' байт' : ''
+        const desc = node + part + ' · ' + describe(node,block,laneAt(i))
+        show('hint',desc)
+        bar.title = desc
+    }
+    bar.onmouseleave = () => show('hint',hint)
+}
+function tile(row,t) {
+    const [,node,bytes,,rate,tx,idle,status] = row
+    const author = status === 'author'
+    const el = element(get('grid'),'div','tile' + (excluded.has(node) ? ' excluded' : '') + (node === client.value ? ' selected' : ''))
+    if (gapFor(row)) el.classList.add('gap')
+    element(el,'b','',node)
+    element(el,'small','',amount(bytes))
+    element(el,'b','',pct(bytes))
+    const line = element(el,'div','line')
+    const modes = new Set()
+    blocks.forEach((length,block) => {
+        const key = node + ' / ' + block
+        let lanes = stripeFrames.get(key)?.get(t)
+        if (!lanes) {
+            const aggregate = !author && blocks.length === 1
+            lanes = [[null,author ? length : aggregate ? +bytes : 0,aggregate ? +rate : 0,aggregate ? row[9] : '','',length,'']]
+        }
+        drawBlock(line,node,block,lanes,author)
+        for (const lane of lanes) modes.add(state(lane,node))
+    })
+    let label = labels[status]
+    if (paused.has(node)) label = states.paused[0]
+    else if (status === 'waiting') {
+        label = states[modes.has('pending') ? 'pending' : modes.has('check') ? 'check' : 'idle'][0]
+    }
+    const caption = element(el,'small','caption')
+    element(caption,'span',+idle >= 2 ? 'wait' : '',label)
+    element(caption,'span','',+idle >= 2 ? Math.floor(idle) + ' с простоя' : '↑ ' + amount(row[10]))
+    const speed = element(el,'small','caption')
+    if (!author) element(speed,'span','','↓ ' + kib(rate) + ' КиБ/с')
+    element(speed,'span','','↑ ' + kib(tx) + ' КиБ/с')
+    el.title = node + ' · отдано ' + amount(row[10])
+    if (!author) {
+        const rx = rxFor(row)
+        if (hasRx && rx) element(el,'small','rxBadge '+rx.flag,rxText(rx))
+        el.style.cursor = 'pointer'
+        el.onclick = e => { if (!e.target.closest('button')) { selectNode(node); render() } }
+        el.title += ' · принято ' + amount(bytes) + ' · ' + sources(row)
+    }
+}
+const historyByNode = new Map(), gradients = new Map()
+for (const rows of frames.values()) {
+    for (const [,node,bytes] of rows) {
+        if (!historyByNode.has(node)) historyByNode.set(node,[recipients.includes(node) ? 0 : size])
+        historyByNode.get(node).push(+bytes)
+    }
+}
+for (const [node,series] of historyByNode) {
+    const colors = series.map((n,i) => {
+        const f = n/size
+        const color = [237-229*f,242-123*f,246-136*f].map(Math.round)
+        return 'rgb(' + color.join(',') + ') ' + (i ? 100*times[i-1]/duration : 0) + '%'
+    })
+    gradients.set(node,'linear-gradient(to right,' + colors.join(',') + ')')
+}
+function timeIndex(t) {
+    const i = times.findIndex(v => +v >= t)
+    if (i < 0) return times.length-1
+    return i && t-times[i-1] < times[i]-t ? i-1 : i
+}
+const chart = get('progress')
+function graph() {
+    const w = chart.clientWidth, h = chart.clientHeight, dpr = devicePixelRatio || 1
+    chart.width = w*dpr
+    chart.height = h*dpr
+    const ctx = chart.getContext('2d')
+    ctx.scale(dpr,dpr)
+    const x = t => 42 + (w-64)*t/duration
+    const y = n => h-27-(h-44)*n/size
+    ctx.font = '12px system-ui'
+    ctx.textAlign = 'right'
+    ctx.fillStyle = '#577087'
+    for (let p=0;p<=100;p+=25) {
+        const at = y(size*p/100)
+        ctx.fillText(p+'%',36,at+4)
+        ctx.fillStyle = '#e2eaf0'
+        ctx.fillRect(x(0),at,w-64,1)
+        ctx.fillStyle = '#577087'
+    }
+    ctx.textAlign = 'center'
+    const ticks = w < 500 ? 3 : 6
+    for (let i=0;i<=ticks;i++) ctx.fillText(+(i*duration/ticks).toFixed(1)+' с',x(i*duration/ticks),h-6)
+    function path(key,back=false) {
+        for (let i=0;i<progress.length;i++) {
+            const j = back ? progress.length-1-i : i
+            const n = typeof key === 'string' ? progress[j][key] : key[j+1]
+            ctx.lineTo(x(times[j]),y(n))
+        }
+    }
+    function curve(key,color,width) {
+        ctx.beginPath()
+        ctx.moveTo(x(0),y(0))
+        path(key)
+        ctx.strokeStyle = color
+        ctx.lineWidth = width
+        ctx.stroke()
+    }
+    if (progress[0].recipients) {
+        ctx.beginPath()
+        ctx.moveTo(x(0),y(0))
+        path('p90_bytes')
+        path('p10_bytes',true)
+        ctx.fillStyle = '#b9e5e0'
+        ctx.fill()
+        ctx.setLineDash([3,3])
+        curve('min_bytes','#6788a0',1.5)
+        curve('max_bytes','#6788a0',1.5)
+        ctx.setLineDash([])
+        curve('median_bytes','#08776e',2.5)
+    }
+    const selected = historyByNode.get(client.value)
+    curve(selected,'#bc521c',2)
+    const cursor = x(times[slider.value])
+    ctx.fillStyle = '#18334680'
+    ctx.fillRect(cursor,y(size),1,h-44)
+    ctx.beginPath()
+    ctx.arc(cursor,y(selected[+slider.value+1]),4,0,2*Math.PI)
+    ctx.fillStyle = '#bc521c'
+    ctx.fill()
+    chart.onclick = e => jump(timeIndex((e.offsetX-42)*duration/(w-64)))
+}
+function renderTable(rows,frame) {
+    const table = get('rows')
+    table.replaceChildren()
+    const mid = frame.median_bytes
+    const visible = rows.filter(r => [true,+r[6]>=2,+r[4]>0 || +r[5]>0,+r[2]<mid,gapFor(r),
+        r[7] !== 'author' && !r[10],['critical','low'].includes(rxFor(r)?.flag),rxFor(r)?.flag === 'busy'][get('filter').selectedIndex])
+    const order = get('order').selectedIndex
+    if (order === 0) visible.sort((a,b) => a[2]-b[2])
+    if (order >= 2) visible.sort((a,b) => order === 2 ? a[10]-b[10] : b[10]-a[10])
+    show('stats','Показано ' + visible.length + ' из ' + rows.length + ' · получают ' + rows.filter(r => +r[4]>0).length +
+        ' · без прироста от 2 с у ' + rows.filter(r => +r[6]>=2).length + ' · проверено SHA-256 у ' + rows.filter(r => r[7]==='verified').length)
+    for (const row of visible) {
+        const [t,node,bytes,,rx,tx,idle,status] = row
+        const author = status === 'author'
+        const tr = table.insertRow()
+        if (node === client.value) tr.className = 'selected'
+        tr.insertCell().textContent = node + (excluded.has(node) ? ' · вне зачёта' : '')
+        const track = element(tr.insertCell(),'div','track')
+        track.style.background = gradients.get(node)
+        track.style.setProperty('--cursor',100*t/duration + '%')
+        for (const v of [kib(bytes),pct(bytes),author || mid == null ? '–' : diff(bytes-mid),kib(row[10]),kib(rx),kib(tx),
+                         idle ? (+idle).toFixed(1) : '–',percent(rxFor(row)?.wire),paused.has(node) ? states.paused[0] : labels[status],sources(row),row[9] || '–'])
+            tr.insertCell().textContent = v
+        const r = rxFor(row)
+        if (r) {
+            tr.cells[9].title = rxText(r)
+            element(tr.cells[9],'i','rxKey '+r.flag)
+        }
+        if (+idle >= 2) tr.cells[8].className = 'wait'
+        tr.onclick = e => {
+            if (!author) selectNode(node)
+            jump(e.target === track ? timeIndex(duration*e.offsetX/track.clientWidth) : +slider.value)
+        }
+    }
+}
+function render() {
+    const i = +slider.value, t = times[i], frame = progress[i], rows = frames.get(t)
+    const mid = frame.median_bytes
+    paused.clear()
+    for (const [node,intervals] of Object.entries(metrics.pauses))
+        if (intervals.some(([a,b]) => a <= +t && +t < b)) paused.add(node)
+    show('time',(+t).toFixed(Number.isInteger(+t) ? 0 : 2) + ' с')
+    get('prev').disabled = i === 0
+    get('next').disabled = i === times.length-1
+    if (frame.recipients) {
+        show('mean',pct(frame.mean_bytes))
+        show('meanBytes',amount(frame.mean_bytes))
+        show('median',pct(mid))
+        show('medianBytes',amount(mid))
+        show('spread',frame.spread_pp.toFixed(1) + ' п. п.')
+        show('bounds',pct(frame.p10_bytes) + ' – ' + pct(frame.p90_bytes))
+        show('lag',frame.slowest ? 'Отставание от медианы · ' + amount(mid-frame.min_bytes) + ' (' + frame.tail_pp.toFixed(1) +
+            ' п. п.) · ' + frame.slowest : 'Минимум совпадает с медианой.')
+    } else {
+        for (const k of ['mean','median','spread']) show(k,'–')
+        show('lag','Нет получателей в зачёте.')
+    }
+    show('finished',frame.complete + ' из ' + frame.recipients)
+    const index = value => value == null ? '–' : value.toFixed(3)
+    show('balance','Автор отдал ' + amount(frame.author_bytes) + ' · отдают ' + frame.tx_active + ' из ' + frame.recipients +
+        ' получателей в зачёте · ещё ничего не отдали ' + frame.tx_zero + ' · индекс Джейна по приёму ' + index(frame.jain_rx) +
+        ' · по отдаче ' + index(frame.jain_tx))
+    get('circulation').hidden = !sequential || !frame.recipients
+    if (sequential && frame.recipients)
+        show('circulation','У получателей есть ' + amount(frame.circulating_bytes) + ' из ' + amount(size) +
+            ' · в среднем осталось получить из них ' + behind(frame.mean_unassigned_bytes,frame.mean_supplier_bytes,frame.mean_upstream_bytes))
+    show('verified','SHA-256 у ' + rows.filter(r => r[7]==='verified' && !excluded.has(r[1])).length)
+    show('zeros',' · без данных ' + frame.zero)
+    show('hint',hint)
+    get('grid').replaceChildren()
+    for (const row of rows) tile(row,t)
+    const row = rows.find(r => r[1] === client.value)
+    renderRx(row,i)
+    const bytes = +row[2]
+    show('chosen',client.value)
+    show('amount',amount(bytes) + ' · ' + pct(bytes))
+    show('difference',(excluded.has(client.value) ? 'Вне зачёта · ' : '') +
+        (mid == null ? 'Нет медианы' : diff(bytes-mid) + ' КиБ к медиане'))
+    show('gain','+' + amount(bytes-historyByNode.get(client.value)[i]) + ' · ' + kib(row[4]) + ' КиБ/с')
+    show('links',sources(row))
+    show('sent',amount(row[10]) + ' · ' + kib(row[5]) + ' КиБ/с')
+    const pending = backlog.get(t+' '+client.value)
+    get('backlog').hidden = !pending
+    if (pending) show('missing',behind(...pending))
+    show('gaps',gapFor(row) || '–')
+    show('pending',row[9] || '–')
+    graph()
+    renderTable(rows,frame)
+    const lanes = stripeFrames.get(target.value)?.get(t)
+    get('lanes').hidden = !lanes
+    get('stripeRows').replaceChildren()
+    for (const values of lanes || []) {
+        const [lane,n,rate,holder,last,capacity,checks] = values
+        const tr = get('stripeRows').insertRow()
+        for (const v of [lane,kib(n)+' / '+kib(capacity),kib(rate),holder || '–',last || '–',states[state(values,client.value)][0],checks || '–'])
+            tr.insertCell().textContent = v
+    }
+}
+let timer
+function pause() {
+    clearInterval(timer)
+    timer = null
+    show('play','Пуск')
+}
+function jump(i) {
+    pause()
+    slider.value = i
+    render()
+}
+function highlight(frame) {
+    if (frame?.slowest) selectNode(frame.slowest.split(' ')[0])
+    jump(timeIndex(frame?.time_s || 0))
+}
+get('play').onclick = () => {
+    if (timer) return pause()
+    if (+slider.value === times.length-1) jump(0)
+    show('play','Пауза')
+    timer = setInterval(() => {
+        slider.stepUp()
+        render()
+        if (+slider.value === times.length-1) pause()
+    },700)
+}
+slider.oninput = () => jump(+slider.value)
+get('prev').onclick = () => jump(+slider.value-1)
+get('next').onclick = () => jump(+slider.value+1)
+get('end').onclick = () => jump(times.length-1)
+get('wide').disabled = get('tail').disabled = !metrics.widest
+get('wide').onclick = () => highlight(metrics.widest)
+get('tail').onclick = () => highlight(metrics.largest_lag)
+get('order').onchange = get('filter').onchange = mode.onchange = render
+client.onchange = () => { selectNode(client.value); render() }
+target.onchange = () => { client.value = target.value.split(' / ')[0]; render() }
+window.addEventListener('resize',graph)
+buildRxMap()
+const params = new URLSearchParams(location.search)
+selectNode(recipients.includes(params.get('node')) ? params.get('node') : client.value)
+if (params.has('node') || params.has('t')) {
+    get('rxEvents').open = true
+    jump(timeIndex(+params.get('t') || 0))
+}
+else if (longest) get('rxWorst').click()
+else highlight(metrics.widest)
+</script></html>

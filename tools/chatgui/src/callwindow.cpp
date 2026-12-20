@@ -402,6 +402,10 @@ CallWindow::CallWindow(QWidget* parent)
     m_videoMenuBar->setObjectName("callVideoControls");
     auto* menuStyle = new MenuStyle; menuStyle->setParent(this); m_videoMenuBar->setStyle(menuStyle);
     videoLayout->addWidget(m_videoMenuBar, 0, Qt::AlignHCenter); lay->insertWidget(0, m_videoControls);
+    auto* audioPath = new QPushButton(callText("Sound and microphone"),m_videoControls);
+    audioPath->setObjectName("callAudioSettings");
+    videoLayout->addWidget(audioPath,0,Qt::AlignHCenter);
+    connect(audioPath, &QPushButton::clicked, this, &CallWindow::audioSettingsRequested);
     auto makeMenu = [this](const char* heading, const char* name) {
         auto* menu = m_videoMenuBar->addMenu(QString()); menu->setObjectName(QString::fromLatin1(name));
         new QActionGroup(menu); menu->addSection(callText(heading)); return menu;

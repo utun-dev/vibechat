@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Собирает Qt Multimedia для MSYS2 UCRT64 с патчами Unicode-ошибок камеры и экспорта MinGW.
+# Собирает Qt Multimedia для MSYS2 UCRT64 с патчами камеры и экспорта MinGW.
 # Принимает каталог GUI build и число jobs; готовит DLL/плагин, лицензии и chatgui_qt_multimedia_runtime.txt.
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -43,9 +43,10 @@ if [[ ! -d "$SOURCE" ]]; then
     (cd "$WORK" && sha256sum --check "$ARCHIVE.sha256") || die "Qt source checksum mismatch"
     SOURCE_STAGE=$(mktemp -d "$WORK/source.XXXXXX")
     tar -xf "$WORK/$ARCHIVE" --strip-components=1 -C "$SOURCE_STAGE"
-    log "Applying Unicode camera errors and MSYS2 constexpr export fixes"
-    patch --batch --fuzz=0 -d "$SOURCE_STAGE" -p1 -i "$SCRIPT_DIR/camera-error-unicode.patch"
-    patch --batch --fuzz=0 -d "$SOURCE_STAGE" -p1 -i "$SCRIPT_DIR/mingw-constexpr.patch"
+    for patch_name in camera-error-unicode.patch active-camera-source.patch camera-high-frame-rate.patch mingw-constexpr.patch; do
+        log "Applying $patch_name to Qt Multimedia $VERSION"
+        patch --batch --fuzz=0 -d "$SOURCE_STAGE" -p1 -i "$SCRIPT_DIR/$patch_name" || die "$patch_name did not apply to Qt Multimedia $VERSION"
+    done
     mv "$SOURCE_STAGE" "$SOURCE"; SOURCE_STAGE=""
 fi
 log "Configuring Qt Multimedia $VERSION; FFmpeg=$FFMPEG_PREFIX"

@@ -13,6 +13,7 @@ using PttKeyChord = QSet<int>;
 inline bool pttChordHeld(const PttKeyChord& chord, const PttKeyChord& held) {
     return !chord.isEmpty() && (chord - held).isEmpty();
 }
+
 /* Сортирует коды по возрастанию и соединяет десятичные числа запятыми; пустое множество даёт пустую строку.
  * Диапазон кодов здесь не проверяется; передавать допустимый PttKeyChord. */
 inline QString pttEncodeChord(const PttKeyChord& chord) {
@@ -22,6 +23,7 @@ inline QString pttEncodeChord(const PttKeyChord& chord) {
     for (int key : keys) values << QString::number(key);
     return values.join(',');
 }
+
 /* Разбирает целые 8..255, удаляя дубликаты; пустой ввод либо ошибка любого элемента возвращают пустое множество. */
 inline PttKeyChord pttDecodeChord(const QString& value) {
     PttKeyChord chord;

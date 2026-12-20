@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ETCP · Парное сравнение</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:24px 3%;max-width:1250px;background:#f2f6fa;color:#192f45;font:15px/1.48 system-ui}
+h1,h2,h3{line-height:1.2;margin:8px 0 16px}h1{font-size:clamp(24px,4vw,36px)}h2{font-size:21px}h3{font-size:15px;margin-bottom:4px}
+section{padding:20px;margin-top:18px;border:1px solid #dfe7ef;border-radius:12px;background:white}
+p{margin:8px 0;color:#465b71}select{font:inherit;color:inherit;padding:6px;border:1px solid #c0cfdd;border-radius:6px;max-width:100%}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap;font-size:14px}
+td,th{text-align:right;border-bottom:1px solid #e6ecf2;padding:7px 9px}td:first-child,th:first-child{text-align:left}
+th{background:#f5f8fb;color:#50627a;font-size:13px}.up{color:#05765b;background:#ebf9f4}.down{color:#aa3e15;background:#fff2eb}
+svg{display:block;width:100%;height:auto;max-height:265px}svg text{font:12px system-ui;fill:#526981}
+small{font-size:13px;color:#516982}.legend{display:flex;flex-wrap:wrap;gap:14px;margin:12px 0;font-weight:600}
+</style>
+<small>ETCP &nbsp; / &nbsp; BBR &nbsp; / &nbsp; ПАРНЫЕ ПРОГОНЫ</small>
+<h1>Что изменилось на линии</h1>
+<p id="info"></p>
+<label>Сценарий &nbsp;<select id="group"></select></label>
+<section>
+<h2>Изменения по всем повторам</h2>
+<p>Для каждой пары вычитаем исходное значение из нового. В таблице приведены медианы, для числа достижений и сбросов — суммы.
+Медиана разностей может отличаться от разности медиан. Для загрузки показаны проценты и изменение в процентных пунктах.</p>
+<div class="scroll"><table><thead><tr><th>Метрика</th><th>Было</th><th>Стало</th><th>Изменение</th><th>Размах Δ по парам</th>
+<th>Лучше / хуже</th><th>Пар</th><th id="control">Повтор исходного</th><th id="aa">Разброс A/A</th>
+<th id="both">Лучше / хуже обоих</th></tr></thead><tbody id="metrics"></tbody></table></div>
+<p id="noise"></p>
+<p>Время до 98% — начало двух соседних окон от секунды с загрузкой ≥ 98% в каждом. Время сравниваем только при достижении в обоих запусках.
+Итоги за весь опыт включают и недоборы. Показатели в конце относятся к последним 5 с фазы разгона или восстановления.</p>
+<small>Цвет показывает направление изменения одной метрики. Занятость линии включает повторы и служебный трафик.
+Ожидание окна учитывает только время, когда отправку сдерживало одно окно. При разгоне это может уменьшить пик очереди.
+Небольшие отличия могут объясняться разбросом. Суммарная оценка качества не вычисляется.</small>
+</section>
+<section>
+<h2>Одна пара на общей шкале времени</h2>
+<label>Seed &nbsp;<select id="seed"></select></label>
+<div id="legend" class="legend"></div>
+<div id="plots"></div>
+<small>Интервал среза около 25 мс. По горизонтали указаны секунды от начала измерения. У нескольких путей скорости суммируются,
+для очереди берётся наибольшее ожидание начала передачи кадра, для RTT — первый путь. Пропуски не заполняются.</small>
+</section>
+<script>
+const data=__DATA__;
+const by=id=>document.getElementById(id);
+const fmt=x=>x==null?'—':x.toLocaleString('ru-RU',{maximumFractionDigits:3});
+const sign=x=>x>0?'+'+fmt(x):fmt(x);
+const colors=['#3567b2','#068767','#b26c17','#8a99ac'];
+const control=data.names.length===3;
+by('info').textContent=data.groups.reduce((n,g)=>n+g.curves.length,0)+' пар с одинаковыми планами, CPU и seed. Сравниваются '+data.names.join(' · ')+'.';
+for(const key of ['aa','control','both'])by(key).hidden=!control;
+by('noise').textContent=control?'Разброс A/A — медиана абсолютного изменения при повторе исходной сборки. Последний столбец показывает, сколько раз новая версия обошла обе исходные или уступила обеим. В скобках число доступных сравнений. Это ориентир, статистическую значимость он не определяет.':'';
+data.groups.forEach((g,i)=>by('group').add(new Option(g.case+' · '+g.title+' · '+g.mode+' · '+(g.real==='True'?'обычные':'ускоренные')+' часы · '+(g.full==='True'?'полный':'короткий')+' · нагрузка '+g.load+' · '+g.curves.length+' пар',i)));
+by('legend').innerHTML=[...['Исходный','Новый','Повтор исходного'].slice(0,data.names.length),'Полоса'].map((s,i,a)=>'<span style="color:'+colors[i===a.length-1?3:i]+'">━ '+s+'</span>').join('');
+function showGroup(){
+  const g=data.groups[by('group').value];
+  by('metrics').innerHTML=g.table.map(r=>{
+    const [label,dir]=data.metrics[r.metric], change=r.delta*dir;
+    const values=[label,fmt(r.base),fmt(r.test),sign(r.delta),sign(r.low)+' … '+sign(r.high),r.better+' / '+r.worse,r.n+' / '+r.runs];
+    if(control)values.push(fmt(r.control),fmt(r.noise)+' ('+r.noise_n+')',r.better_both+' / '+r.worse_both+' ('+r.control_n+')');
+    return '<tr>'+values.map((v,i)=>'<td class="'+(i===3&&change?(change>0?'up':'down'):'')+'">'+v+'</td>').join('')+'</tr>';
+  }).join('');
+  by('seed').length=0;
+  g.curves.forEach((c,i)=>by('seed').add(new Option(c.seed,i)));
+  draw();
+}
+function draw(){
+  const lines=data.groups[by('group').value].curves[by('seed').value].lines;
+  const titles=['','Загрузка линии, Мбит/с','Пик очереди за срез, мс','Сглаженный RTT, мс','Темп отправки, Мбит/с','','Окно DATA, кБ'];
+  const video=Number(data.groups[by('group').value].source)>0;
+  if(video)titles.push('Возраст доставленных кадров, максимум за срез, мс','Кадры в ожидании, шт.');
+  const ack=lines.every(a=>a[0].at(-3)!=null);
+  titles.push('Средняя очередь на обратном пути, мс',ack?'Подтверждения на обратном пути, кбит/с':'','Повторы DATA за срез, шт.');
+  if(lines.some(a=>a.some(p=>p.at(-1)>0)))titles.push('Потери на обратном пути за срез, шт.');
+  const last=Math.max(...lines.map(a=>a[a.length-1][0]));
+  by('plots').innerHTML=titles.map((title,k)=>{
+    if(!title)return '';
+    const curves=lines.map((a,i)=>[a,k,i]);
+    if(k===1||k===4)curves.unshift([lines[0],5,3]);
+    const max=Math.max(1,...curves.map(([a,j])=>a.reduce((m,p)=>Math.max(m,p[j]),0)));
+    const X=t=>55+910*t/last,Y=v=>175-158*v/max;
+    let svg='<h3>'+title+'</h3><svg viewBox="0 0 995 208">';
+    for(let i=0;i<=4;i++){
+      const y=Y(i*max/4), x=X(i*last/4);
+      svg+='<path stroke="#e1e9f1" d="M55 '+y+' H965 M'+x+' 17 V175"/><text x="49" y="'+(y+4)+'" text-anchor="end">'+fmt(i*max/4)+'</text>';
+      svg+='<text x="'+x+'" y="196" text-anchor="middle">'+fmt(i*last/4000)+'</text>';
+    }
+    for(const [a,j,i] of curves){
+      let d='',pen='M';
+      for(const p of a){
+        if(p[j]==null){pen='M';continue}
+        d+=pen+X(p[0]).toFixed(2)+' '+Y(p[j]).toFixed(2);
+        if(video&&k===7&&pen==='M')d+='h1'; // При 30 кадрах/с между соседними точками бывает пустой срез.
+        pen='L';
+      }
+      svg+='<path fill="none" stroke="'+colors[i]+'" stroke-width="1.6" '+(i>=2?'stroke-dasharray="4 3"':'')+' d="'+d+'"/>';
+    }
+    return svg+'</svg>';
+  }).join('');
+}
+by('group').onchange=showGroup;
+by('seed').onchange=draw;
+showGroup();
+</script></html>

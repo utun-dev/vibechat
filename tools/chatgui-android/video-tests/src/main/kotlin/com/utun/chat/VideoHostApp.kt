@@ -13,6 +13,8 @@ object R { object string {
     const val stream_waiting_decoder = 7; const val stream_group_closed = 8; const val chat_service_stopped = 9
     const val stream_source_changed = 10; const val stream_member_removed = 11; const val stream_failed = 12
     const val stream_decoder_unsupported = 13
+    const val stream_decoder_slow = 19
+    const val stream_ultra_low_unsupported = 18
     const val video_open_failed = 14; const val video_playback_failed = 15
     const val stream_source_offline = 16
     const val stream_capacity_exceeded = 17

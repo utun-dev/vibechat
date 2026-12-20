@@ -19,7 +19,7 @@ data class ChannelInitialPolicy(val allowUnverifiedWrite: Boolean = false, val a
 
 /** Значения соответствуют enum chat_post_access; неизвестный ответ отключает ввод. */
 enum class ChatPostAccess(val code: Int) {
-    Unavailable(0), Allowed(1), VerifiedOnly(2), NotMember(3), Joining(4), Review(5), Denied(6);
+    Unavailable(0), Allowed(1), VerifiedOnly(2), NotMember(3), Joining(4), Review(5), Denied(6), Syncing(7), Conflict(8);
 
     companion object {
         fun fromNative(code: Int) = entries.firstOrNull { it.code == code } ?: Unavailable
@@ -293,7 +293,10 @@ class ChatRepository(private val reportFailure: (String) -> Unit = { LogManager.
     fun getMessages(channelId: String, limit: Int = 50, anchor: String = "", exact: Boolean = false): List<Message>? {
         val list = mutableListOf<Message>()
         try {
-            val arr = JSONArray(NativeLib.getMessages(channelId, limit, anchor, exact))
+            val started = chatTimeUs()
+            val json = NativeLib.getMessages(channelId, limit, anchor, exact)
+            val read = chatTimeUs()
+            val arr = JSONArray(json)
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
                 val text = obj.optString("text", "")
@@ -415,6 +418,7 @@ class ChatRepository(private val reportFailure: (String) -> Unit = { LogManager.
                     deliveryStatusRes = if (encryptionState == "ready") R.string.attachment_encrypted else 0
                 ))
             }
+            chatTiming { "snapshot ch=$channelId n=${list.size} native_us=${read - started} parse_us=${chatTimeUs() - read}" }
         } catch (e: Exception) {
             reportFailure("Message snapshot failed channel=$channelId anchor=$anchor: $e"); return null
         }

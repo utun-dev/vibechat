@@ -20,10 +20,11 @@ import com.utun.chat.data.OwnJournalReview
 fun OwnJournalReviewDialog(review: OwnJournalReview, decide: (Boolean) -> Unit) {
     AlertDialog(
         onDismissRequest = {},
-        title = { Text(stringResource(R.string.own_review_title)) },
+        title = { Text(stringResource(if (review.conflict) R.string.own_conflict_title else R.string.own_review_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(stringResource(R.string.own_review_intro, review.name))
+                if (review.conflict) Text(stringResource(R.string.own_conflict_intro, review.name, review.first))
+                else Text(stringResource(R.string.own_review_intro, review.name))
                 LazyColumn(Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(review.actions, key = { it.seq }) { row ->
                         val label = when (row.kind) {
@@ -51,7 +52,9 @@ fun OwnJournalReviewDialog(review: OwnJournalReview, decide: (Boolean) -> Unit) 
             }
         },
         confirmButton = {
-            TextButton(onClick = { decide(true) }, enabled = !review.waiting) { Text(stringResource(R.string.own_review_confirm)) }
+            TextButton(onClick = { decide(true) }, enabled = !review.waiting) {
+                Text(stringResource(if (review.conflict) R.string.own_conflict_keep else R.string.own_review_confirm))
+            }
         },
         dismissButton = {
             TextButton(onClick = { decide(false) }, enabled = !review.waiting) { Text(stringResource(R.string.own_review_block)) }

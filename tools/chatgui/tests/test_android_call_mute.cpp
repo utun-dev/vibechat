@@ -108,7 +108,8 @@ int main(int argc, char** argv) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_ERROR);
     debug_set_category_level(DEBUG_CATEGORY_CALL, DEBUG_LEVEL_INFO);
     bool legacy = argc == 2 && !strcmp(argv[1], "legacy");
-    if (legacy) { aec_enabled = 1; agc_enabled = 0; }
+    bool conditioned = argc == 2 && !strcmp(argv[1], "conditioned");
+    if (legacy || conditioned) { aec_enabled = 1; agc_enabled = conditioned; }
     else {
         CHECK(argc == 3 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")) &&
               (!strcmp(argv[2], "0") || !strcmp(argv[2], "1")));
@@ -140,10 +141,13 @@ int main(int argc, char** argv) {
         if (phase == 2 && ns_enabled) { CHECK(!call_audio_set_noise_suppression(0)); ns_enabled = false; }
         saw_aec = saw_ns = saw_agc = saw_encode = false;
         if (phase >= 0) observe(phases[phase].raw, expected_raw.data());
+        const bool shared = conditioned && phase < 2;
         feeding = true;
-        CHECK(utun_bridge_call_audio_feed(42, expected_raw.data(), Samples, muted_frame, expected_pts) == 0);
+        int result = shared ? call_audio_feed_conditioned_pcm(42, expected_raw.data(), Samples, muted_frame, expected_pts)
+                            : utun_bridge_call_audio_feed(42, expected_raw.data(), Samples, muted_frame, expected_pts);
+        CHECK(result == 0);
         feeding = false;
-        CHECK(saw_aec == bool(aec_enabled) && saw_ns == ns_enabled && saw_agc && saw_encode);
+        CHECK(saw_aec == (aec_enabled && !shared) && saw_ns == (ns_enabled && !shared) && saw_agc && saw_encode);
         CHECK(expected_raw == (legacy && mute ? silence : microphone)); // Mute не изменяет массив вызывающего.
         uasync_poll(inst.ua, 0);
     }
@@ -157,8 +161,8 @@ int main(int argc, char** argv) {
     for (unsigned i = 0; i < phases.size(); ++i) {
         const auto& stats = phases[i];
         CHECK(stats.raw.frames == PhaseFrames && stats.agc.frames == PhaseFrames && stats.opus.frames == PhaseFrames);
-        CHECK(stats.aec.frames == (aec_enabled ? PhaseFrames : 0));
-        CHECK(stats.ns.frames == (i < 2 ? PhaseFrames : 0));
+        CHECK(stats.aec.frames == (aec_enabled && (!conditioned || i == 2) ? PhaseFrames : 0));
+        CHECK(stats.ns.frames == (!conditioned && i < 2 ? PhaseFrames : 0));
         bool valid = !stats.mismatches && (i == 1 && !legacy ? !stats.opus.nonzero : stats.opus.nonzero > 0);
         valid = valid && (legacy && i == 1 ? !stats.raw.nonzero : stats.raw.nonzero > 0);
         ok = ok && valid;

@@ -23,6 +23,7 @@
 #include "../transport_layer/etcp_api.h"
 #include "invite_link.h"
 #include "invite_build.h"
+#include "chat_local.h"
 #include "member_sync.h"
 #include "chat_event.h"
 #include "../group/admin_state.h"
@@ -170,6 +171,21 @@ static void hold_members(struct ETCP_CONN* conn, struct ll_entry* entry) {
 }
 
 static etcp_recv_fn join_receive;
+/* Для отказа по ключу нужен работающий путь C → B → A. Записываем состояние при первом запросе J. */
+static void observe_relay(struct ETCP_CONN* conn, struct ll_entry* entry) {
+    if (conn->peer_node_id == g_sh.nid[IDX_J] && entry->len >= 2 && entry->dgram[1] == CS_MSG_JOIN_RELAY) {
+        struct UTUN_INSTANCE* inst = conn->instance;
+        struct TOPO_GROUP* group = topo_groups_find_channel(inst->topo_groups, g_sh.ch_id);
+        const struct TOPO_NODEPATH* path = group ? topo_node_best_path(topo_node_find_by_ed(group, g_sh.ed_pub[IDX_A])) : NULL;
+        DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN fixture C received t=%llu group=%d wire=%d allowed=%d path=%d via_B=%d held=%d",
+            (unsigned long long)get_time_us(), !!group, group && !!topo_group_wire_id(group),
+            group && topo_group_chat_key_allowed(inst, group->group_id, g_sh.ed_pub[IDX_A]), !!path,
+            path && path->conn && path->conn->peer_node_id == g_sh.nid[IDX_B], !!member_receive);
+        assert(!etcp_bind(inst, ETCP_ID_CHAT_SYNC, join_receive));
+    }
+    join_receive(conn, entry);
+}
+
 static int ready_dropped;
 static void drop_join_ready(struct ETCP_CONN* conn, struct ll_entry* entry) {
     if (test_join_open(conn->instance, entry->dgram, entry->len, NULL, NULL) == CS_MSG_JOIN_READY) {
@@ -298,12 +314,22 @@ static int wait_signed(struct UTUN_INSTANCE* inst, int person, const uint8_t* wa
     return 0;
 }
 
-static int wait_not_member(struct UTUN_INSTANCE* inst, uint64_t nid, int max_iter) {
-    for (int a = 0; a < max_iter; a++) {
-        if (topo_node_sqlite_member_in_channel(inst->topo_sqlite_db, g_sh.ch_id, nid)) return 0;
+/* Участники продолжают обслуживать JOIN до явного отказа на J и проверяют состав всё время ожидания. */
+static int wait_not_member(struct UTUN_INSTANCE* inst, int min_polls, const char* denied) {
+    uint64_t deadline = get_time_us() + 10000000;
+    for (int a = 0; ; a++) {
+        if (topo_node_sqlite_member_in_channel(inst->topo_sqlite_db, g_sh.ch_id, g_sh.nid[IDX_J])) {
+            DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "JOIN fixture: J unexpectedly admitted on node=%016llx", (unsigned long long)inst->node_id);
+            return 0;
+        }
+        if (a >= min_polls && (!denied || !access(denied, F_OK))) return 1;
+        if (get_time_us() >= deadline) {
+            DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "JOIN fixture: rejection not confirmed on node=%016llx polls=%d",
+                        (unsigned long long)inst->node_id, a);
+            return 0;
+        }
         poll_checked(inst);
     }
-    return 1;
 }
 
 static int wait_file(struct UTUN_INSTANCE* inst, const char* path, int max_iter) {
@@ -317,10 +343,12 @@ static int wait_file(struct UTUN_INSTANCE* inst, const char* path, int max_iter)
 /* CHAT_EVT_CONNECT_RESULT с успехом приходит после публикации локального допуска. */
 static int g_j_join_ok = 0;
 static int g_j_join_finished, g_j_join_result;
+static uint64_t g_j_join_request;
 
 static void join_event_handler(struct UTUN_INSTANCE* inst, int type, const uint8_t* data, int len) {
     if (type == CHAT_EVT_CONNECT_RESULT && len == CHAT_CONNECT_RESULT_SIZE) {
         int r = 0; memcpy(&r, data + CHAT_CONNECT_RESULT_CODE_OFF, 4);
+        memcpy(&g_j_join_request, data + CHAT_CONNECT_RESULT_REQUEST_OFF, sizeof(g_j_join_request));
         g_j_join_finished++; g_j_join_result = r;
         if (r == 0) {
             char id[65]; sc_public_key_hex(data + CHAT_CONNECT_RESULT_GROUP_OFF, id);
@@ -440,6 +468,7 @@ static int check_gui_superseded(struct UTUN_INSTANCE* inst) {
     uint64_t deadline = get_time_tb() + 10000;
     while (!gui_results && get_time_tb() < deadline) poll_checked(inst);
     chat_event_set_handler(inst, join_event_handler);
+    chat_invite_cancel_window(inst, 102);
     return deferred && gui_results == 1 && gui_result_valid && !inst->invite_gui_request;
 }
 
@@ -518,45 +547,78 @@ out:
 /* ── child_main ── */
 
 /* Проверяем выбор на реальных мемберах канала; изменения производных полей откатываем до следующего poll. */
+static size_t test_bt_peers(void* arg, struct local_peer* peers, size_t capacity) {
+    (void)arg;
+    assert(capacity >= 3);
+    memset(peers, 0, 3 * sizeof(*peers));
+    const int indexes[] = {IDX_B, IDX_C, IDX_J};
+    for (int i = 0; i < 3; i++) {
+        memcpy(peers[i].address.ble_x, g_sh.x_pub[indexes[i]], 32);
+        strcpy(peers[i].name, "test");
+    }
+    return 3;
+}
+
 static int check_invite_priority(struct UTUN_INSTANCE* inst) {
-    uint64_t channel_id = topo_groups_channel_slot(inst->topo_groups, g_sh.ch_id); uint8_t selected[32] = {0};
+    uint64_t channel_id = topo_groups_channel_slot(inst->topo_groups, g_sh.ch_id);
     struct TOPO_GROUP* group = topo_groups_find(inst->topo_groups, channel_id);
     struct TOPO_GROUP_NODE* peer = topo_node_find_by_id(group, g_sh.nid[IDX_C]);
     struct TOPO_GROUP_NODE* other = topo_node_find_by_id(group, g_sh.nid[IDX_B]);
-    if (!topo_node_best_path(peer)) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "test invite priority: no live path to C group=%s", g_sh.ch_id); return 0;
+    if (!topo_node_best_path(peer) || !topo_node_best_path(other)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "test invite priority: routes to B=%d C=%d",
+            !!topo_node_best_path(other), !!topo_node_best_path(peer));
+        return 0;
     }
-    char table[80], sql[256];
-    peers_table_name(g_sh.ch_id, table, sizeof(table));
     sqlite3* db = inst->topo_sqlite_db;
-    if (sqlite3_exec(db, "SAVEPOINT invite_priority", NULL, NULL, NULL) != SQLITE_OK) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "test invite priority: savepoint failed: %s", sqlite3_errmsg(db)); return 0;
-    }
-    int ok = 0;
-    struct ll_queue* paths = peer->paths, *other_paths = other ? other->paths : NULL;
-    if (other) other->paths = NULL;
-    snprintf(sql, sizeof(sql), "UPDATE \"%s\" SET node_type=1", table);
-    if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK) goto out;
-    if (chat_invite_best_node(inst, channel_id, selected) || memcmp(selected, g_sh.ed_pub[IDX_C], 32)) goto out;
-    snprintf(sql, sizeof(sql), "UPDATE \"%s\" SET node_type=4 WHERE node_id=%lld", table, (long long)inst->node_id);
-    if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK) goto out;
-    if (chat_invite_best_node(inst, channel_id, selected) || memcmp(selected, inst->my_ed25519_pubkey, 32)) goto out;
-    snprintf(sql, sizeof(sql), "UPDATE \"%s\" SET node_type=1 WHERE node_id=%lld", table, (long long)inst->node_id);
-    if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK) goto out;
-    snprintf(sql, sizeof(sql), "UPDATE \"%s\" SET node_type=4 WHERE node_id=%lld", table, (long long)g_sh.nid[IDX_C]);
-    if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK) goto out;
-    if (chat_invite_best_node(inst, channel_id, selected) || memcmp(selected, g_sh.ed_pub[IDX_C], 32)) goto out;
+    assert(!sqlite3_exec(db, "SAVEPOINT invite_priority", NULL, NULL, NULL));
+    struct ll_queue* paths = peer->paths, *other_paths = other->paths;
+    struct chat_local_provider provider = {.peers=test_bt_peers};
+    const struct chat_local_provider* previous = inst->bluetooth_discovery;
+    inst->bluetooth_discovery = &provider;
+    struct local_peer nearby[3];
+    test_bt_peers(NULL, nearby, 3);
+    assert(!chat_local_recipient_available(inst, channel_id, &nearby[0].address));
+    assert(!chat_local_recipient_available(inst, channel_id, &nearby[1].address));
+    assert(chat_local_recipient_available(inst, channel_id, &nearby[2].address));
+    other->paths = NULL;
+    assert(chat_local_recipient_available(inst, channel_id, &nearby[0].address));
+    uint8_t own_type = inst->client_type, remote_type = peer->identity->client_type, selected[32];
+    int changed, hidden = inst->config->global.hide_my_sockets;
+    assert(!admin_state_chat_member_flags_write(db, g_sh.ch_ed_pub, g_sh.ch_ed_pub, g_sh.ch_ed_priv,
+        inst->my_ed25519_pubkey, 10, 1, 0, -1, &changed));
+    assert(!test_member_publish_access(inst, g_sh.ch_id));
+    inst->client_type = CLIENT_TYPE_DESKTOP; peer->identity->client_type = CLIENT_TYPE_SERVER;
+    assert(!sqlite3_exec(db, "UPDATE node_addresses SET addr_type=3", NULL, NULL, NULL));
+    assert(!chat_invite_best_node(inst, channel_id, selected) && !memcmp(selected, inst->my_ed25519_pubkey, 32));
+    char sql[192];
+    snprintf(sql, sizeof(sql), "UPDATE node_addresses SET addr_type=1 WHERE node_x=x'%s'",
+        sc_public_key_hex(g_sh.x_pub[IDX_C], (char[65]){0}));
+    assert(!sqlite3_exec(db, sql, NULL, NULL, NULL));
+    assert(!chat_invite_best_node(inst, channel_id, selected) && !memcmp(selected, g_sh.ed_pub[IDX_C], 32));
+    peer->identity->client_type = CLIENT_TYPE_MOBILE;
+    assert(!chat_invite_best_node(inst, channel_id, selected) && !memcmp(selected, inst->my_ed25519_pubkey, 32));
+    inst->config->global.hide_my_sockets = 1;
+    assert(!chat_invite_best_node(inst, channel_id, selected) && !memcmp(selected, g_sh.ed_pub[IDX_C], 32));
+    inst->config->global.hide_my_sockets = hidden;
+    assert(!admin_state_chat_member_flags_write(db, g_sh.ch_ed_pub, g_sh.ch_ed_pub, g_sh.ch_ed_priv,
+        g_sh.ed_pub[IDX_C], 11, 1, 1, -1, &changed) && changed);
+    assert(!test_member_publish_access(inst, g_sh.ch_id));
+    assert(group_policy_member_role_key(inst, g_sh.ch_id, g_sh.ed_pub[IDX_C], GROUP_MEMBER_SUPERNODE) == 1);
+    assert(!chat_invite_best_node(inst, channel_id, selected) && !memcmp(selected, g_sh.ed_pub[IDX_C], 32));
+    assert(!admin_state_chat_member_flags_write(db, g_sh.ch_ed_pub, g_sh.ch_ed_pub, g_sh.ch_ed_priv,
+        inst->my_ed25519_pubkey, 12, 1, 1, -1, &changed) && changed);
+    assert(!test_member_publish_access(inst, g_sh.ch_id));
+    assert(!chat_invite_best_node(inst, channel_id, selected) && !memcmp(selected, inst->my_ed25519_pubkey, 32));
     peer->paths = NULL;
-    if (chat_invite_best_node(inst, channel_id, selected) || memcmp(selected, inst->my_ed25519_pubkey, 32)) goto out;
-    ok = 1;
-out:
-    peer->paths = paths;
-    if (other) other->paths = other_paths;
-    if (sqlite3_exec(db, "ROLLBACK TO invite_priority; RELEASE invite_priority", NULL, NULL, NULL) != SQLITE_OK) ok = 0;
-    if (!ok) DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "test invite priority failed: selected=%s err=%s",
-                         sc_public_key_hex(selected, (char[65]){0}), sqlite3_errmsg(db));
-    else DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "test invite priority: regular, self-supernode, supernode, unreachable PASS");
-    return ok;
+    assert(chat_local_recipient_available(inst, channel_id, &nearby[1].address));
+    assert(!chat_invite_best_node(inst, channel_id, selected) && !memcmp(selected, inst->my_ed25519_pubkey, 32));
+    inst->bluetooth_discovery = previous;
+    peer->paths = paths; other->paths = other_paths;
+    inst->client_type = own_type; peer->identity->client_type = remote_type;
+    assert(!sqlite3_exec(db, "ROLLBACK TO invite_priority; RELEASE invite_priority", NULL, NULL, NULL));
+    assert(!test_member_publish_access(inst, g_sh.ch_id));
+    DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "test invite: BT direct/transit filter, self, hidden, server direct/NAT, mobile, signed role PASS");
+    return 1;
 }
 
 static int child_main(const char* role, const char* dir, int invalid_key) {
@@ -586,6 +648,9 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
         assert(!inst->utun_started && !topo_groups_get_default(inst->topo_groups));
     }
     int rc = 1;
+    char exit_ready[512], denied[512];
+    snprintf(exit_ready, sizeof(exit_ready), "%s/exit_ready", dir);
+    snprintf(denied, sizeof(denied), "%s/join_denied", dir);
 
     if (strcmp(role, "a") == 0) {
         if (!g_sh.degraded && !wait_conn(inst, g_sh.nid[IDX_B], 4000)) {
@@ -601,7 +666,8 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
         if (!g_sh.degraded && !wait_bgp(inst, g_sh.nid[IDX_C], 8000)) {
             fprintf(stderr, "A: no BGP to C\n"); goto out;
         }
-        if (!g_sh.degraded && !invalid_key && !check_invite_priority(inst)) goto out;
+        /* Выбор приглашённого проверяет оба маршрута. NODEINFO о C может прийти раньше NODEINFO о B. */
+        if (!g_sh.degraded && !invalid_key && (!wait_bgp(inst, g_sh.nid[IDX_B], 8000) || !check_invite_priority(inst))) goto out;
 
         if (!check_gui_superseded(inst)) { fprintf(stderr, "GUI: stale invite result\n"); goto out; }
         if (!check_headless_invites(inst)) goto out;
@@ -634,14 +700,14 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
         }
         char lf[512];
         snprintf(lf, sizeof(lf), "%s/link.txt", dir);
+        /* NODEINFO в направлении A → C и в обратном направлении приходят независимо. */
+        if (!g_sh.degraded && !wait_file(inst, exit_ready, 8000)) {
+            DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "JOIN fixture A: C did not confirm route to A via B");
+            goto out;
+        }
         if (wf(lf, "%s", result.link)) goto out;
 
-        if (invalid_key) {
-            /* J с неверным ключом — мембером стать не должен */
-            if (!wait_not_member(inst, g_sh.nid[IDX_J], 1500)) {
-                fprintf(stderr, "A: J unexpectedly became member\n"); goto out;
-            }
-        } else {
+        if (!invalid_key) {
             if (g_sh.lose_ready) {
                 struct admin_member_state guest = {0};
                 for (unsigned i = 0; i < 8000 && !guest.active; i++) {
@@ -664,9 +730,10 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
         member_put_fixture(inst, IDX_B, "B");
         member_put_fixture(inst, IDX_C, "C");
         if (!wait_bgp(inst, g_sh.nid[IDX_A], 8000) || !wait_bgp(inst, g_sh.nid[IDX_C], 8000)) goto out;
-        if (invalid_key && !wait_not_member(inst, g_sh.nid[IDX_J], 1500)) goto out;
         rc = 0;
     } else if (strcmp(role, "c") == 0) {
+        join_receive = inst->api_bindings.callbacks[ETCP_ID_CHAT_SYNC];
+        assert(join_receive && !etcp_bind(inst, ETCP_ID_CHAT_SYNC, observe_relay));
         if (!wait_conn(inst, g_sh.nid[IDX_B], 4000)) {
             fprintf(stderr, "C: no conn to B\n"); goto out;
         }
@@ -681,11 +748,12 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
         struct TOPO_GROUP* group = topo_groups_find_channel(inst->topo_groups, g_sh.ch_id);
         const struct TOPO_NODEPATH* path = topo_node_best_path(topo_node_find_by_ed(group, g_sh.ed_pub[IDX_A]));
         assert(path && path->conn && path->conn->peer_node_id == g_sh.nid[IDX_B]);
+        assert(topo_group_wire_id(group) && topo_group_chat_key_allowed(inst, group->group_id, g_sh.ed_pub[IDX_A]));
         member_receive = inst->api_bindings.callbacks[ETCP_ID_MEMBER_SYNC];
         assert(member_receive && !etcp_bind(inst, ETCP_ID_MEMBER_SYNC, hold_members));
-        if (invalid_key) {
-            if (!wait_not_member(inst, g_sh.nid[IDX_J], 1500)) goto out;
-        } else {
+        DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "JOIN fixture C ready t=%llu via=B", (unsigned long long)get_time_us());
+        if (wf(exit_ready, "ready")) goto out;
+        if (!invalid_key) {
             char ready[512]; snprintf(ready, sizeof(ready), "%s/join_ready", dir);
             if (!wait_file(inst, ready, 8000)) { fprintf(stderr, "C: J did not complete JOIN\n"); goto out; }
             if (topo_node_sqlite_member_in_channel(inst->topo_sqlite_db, g_sh.ch_id, g_sh.nid[IDX_J])) {
@@ -738,12 +806,17 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
             utun_instance_destroy(inst); uasync_destroy(ua, 0);
             _exit(0);
         } else if (invalid_key) {
-            for (unsigned i = 0; i < 8000 && !g_j_join_finished; i++) poll_checked(inst);
-            rc = g_j_join_finished == 1 && g_j_join_result != 0 && !g_j_join_ok
-                && topo_node_sqlite_channel_get(inst->topo_sqlite_db, g_sh.ch_id, NULL, 0, NULL, NULL, NULL, NULL) != 0
-                && wait_not_member(inst, g_sh.nid[IDX_J], 200) ? 0 : 1;
-            if (rc) fprintf(stderr, "J: wrong key failed to deny description/membership: finished=%d result=%d\n",
-                            g_j_join_finished, g_j_join_result);
+            uint64_t start = get_time_us();
+            while (!g_j_join_finished && get_time_us() - start < 9000000) poll_checked(inst);
+            if (!wait_not_member(inst, 200, NULL)) goto out;
+            int described = !topo_node_sqlite_channel_get(inst->topo_sqlite_db, g_sh.ch_id, NULL, 0, NULL, NULL, NULL, NULL);
+            if (g_j_join_finished != 1 || g_j_join_request != 1 || g_j_join_result != CHAT_CONNECT_AUTH || g_j_join_ok || described) {
+                DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "JOIN fixture J: expected AUTH request=1, got request=%llu events=%d result=%d "
+                            "admitted=%d described=%d elapsed_ms=%llu", (unsigned long long)g_j_join_request, g_j_join_finished,
+                            g_j_join_result, g_j_join_ok, described, (unsigned long long)((get_time_us() - start) / 1000));
+                goto out;
+            }
+            rc = wf(denied, "AUTH") != 0;
         } else {
             /* J получил результат JOIN после локального допуска. */
             if (!wait_join_result(inst, 8000)) {
@@ -762,10 +835,13 @@ static int child_main(const char* role, const char* dir, int invalid_key) {
         }
     }
 
-    /* Участники обслуживают обмен до публикации допуска на J. */
-    if (rc == 0 && !invalid_key && strcmp(role, "j") != 0) {
-        char ready[512]; snprintf(ready, sizeof(ready), "%s/group_ready", dir);
-        if (!wait_file(inst, ready, 8000)) { fprintf(stderr, "%s: join delivery not confirmed\n", role); rc = 1; }
+    /* Участники обслуживают обмен до подтверждения результата на J. */
+    if (rc == 0 && strcmp(role, "j") != 0) {
+        if (invalid_key) rc = !wait_not_member(inst, 1500, denied);
+        else {
+            char ready[512]; snprintf(ready, sizeof(ready), "%s/group_ready", dir);
+            if (!wait_file(inst, ready, 8000)) { fprintf(stderr, "%s: join delivery not confirmed\n", role); rc = 1; }
+        }
     }
 
 out:
@@ -778,7 +854,7 @@ out:
 /* ── parent ── */
 
 static int run_scenario(const char* name, int degraded, int invalid_key, int lose_ready) {
-    char dir[512]; snprintf(dir, sizeof(dir), "/tmp/utun_e2e_%s_XXXXXX", name);
+    char dir[128]; snprintf(dir, sizeof(dir), "/tmp/utun_e2e_%s_XXXXXX", name);
     if (test_mkdtemp(dir)) { perror("join scenario temporary directory"); return 0; }
 
     fill_shared(degraded);
@@ -814,7 +890,7 @@ static int run_scenario(const char* name, int degraded, int invalid_key, int los
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ok = 0;
     }
 
-    char cmd[512]; snprintf(cmd, sizeof(cmd), "rm -rf %s", dir); (void)!system(cmd);
+    if (test_remove_tree(dir)) return 0;
     return ok;
 }
 

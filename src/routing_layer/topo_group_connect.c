@@ -37,6 +37,7 @@ struct tgc_candidate {
     size_t priority; // текущая позиция в SQL-порядке connected/RTT/Ed25519
     struct TOPO_PEER_REQUEST* request;
     uint8_t kind, tested, manual, listed, rejected; // rejected сохраняется до READY
+    uint8_t resume_join; // Транспорт ранее готовой сессии может вернуться до срока нового набора.
     uint8_t admission_wait; // Последняя попытка истекла при живом транспорте, ожидая локального допуска.
 };
 
@@ -102,9 +103,14 @@ int topo_group_connect_active_count(struct TOPO_GROUP* group) {
     return count;
 }
 
-/* Добавить кандидата один раз; живые запросы сохраняются при обновлении списка. */
-static struct tgc_candidate* tgc_add(struct TOPO_GROUP_CONNECT* gc, const uint8_t ed[32], const uint8_t x[32]) {
+/* Полный Ed25519 однозначно задаёт уже проверенный X25519. При обновлении
+ * списка сохраняем ключи и живые запросы, а приоритет и роль читаем заново. */
+static struct tgc_candidate* tgc_find(struct TOPO_GROUP_CONNECT* gc, const uint8_t ed[32]) {
     for (size_t i = 0; i < gc->count; i++) if (!memcmp(gc->candidates[i].ed, ed, 32)) return &gc->candidates[i];
+    return NULL;
+}
+
+static struct tgc_candidate* tgc_append(struct TOPO_GROUP_CONNECT* gc, const uint8_t ed[32], const uint8_t x[32]) {
     if (gc->count == gc->capacity) {
         if (gc->count >= UINT32_MAX / sizeof(*gc->candidates)) {
             DEBUG_ERROR(DEBUG_CATEGORY_BGP, "group candidate limit reached count=%zu", gc->count); return NULL;
@@ -133,12 +139,18 @@ static int tgc_apply(struct TOPO_GROUP_CONNECT* gc, const struct topo_connect_pe
     }
     for (size_t i = 0; i < gc->count; i++) gc->candidates[i].listed = 0;
     int self_super = 0;
+    size_t reused = 0;
     for (size_t i = 0; i < count; i++) {
         if (!memcmp(peers[i].ed, group->instance->my_ed25519_pubkey, 32)) { self_super = peers[i].supernode; continue; }
-        uint8_t x[32]; if (sc_identity_public_x("group candidate", peers[i].ed, x) != SC_OK) continue;
         size_t previous_count = gc->count;
-        struct tgc_candidate* c = tgc_add(gc, peers[i].ed, x);
-        if (!c) return -1;
+        struct tgc_candidate* c = tgc_find(gc, peers[i].ed);
+        if (c) reused++;
+        else {
+            uint8_t x[32];
+            if (sc_identity_public_x("group candidate", peers[i].ed, x) != SC_OK) continue;
+            c = tgc_append(gc, peers[i].ed, x);
+            if (!c) return -1;
+        }
         if (c->priority != i)
             DEBUG_DEBUG(DEBUG_CATEGORY_BGP, "group candidate priority: group=%016llx node=%016llx position=%zu",
                         (unsigned long long)group->group_id, (unsigned long long)c->node_id, i);
@@ -170,6 +182,8 @@ static int tgc_apply(struct TOPO_GROUP_CONNECT* gc, const struct topo_connect_pe
         }
     }
     gc->count = retained;
+    DEBUG_TRACE(DEBUG_CATEGORY_BGP, "group candidates applied group=%016llx rows=%zu retained=%zu reused_keys=%zu",
+                (unsigned long long)group->group_id, count, retained, reused);
     if (gc->self_super != self_super) gc->logged = 0;
     gc->self_super = self_super; return 0;
 }
@@ -292,6 +306,7 @@ static int tgc_pause(struct TOPO_GROUP_CONNECT* gc) {
 static void tgc_retry(struct TOPO_GROUP_CONNECT* gc, struct tgc_candidate* c, uint64_t now, int rejected) {
     uint64_t delay = c->retry_delay;
     c->admission_wait = 0;
+    c->resume_join = 0;
     if (rejected) {
         delay = c->rejected ? TGC_REJECT_REPEAT_TB : TGC_REJECT_FIRST_TB;
         c->rejected = 1;
@@ -437,19 +452,33 @@ void topo_group_connect_changed(struct TOPO_GROUP* group) {
 }
 
 /* Общая проверка для исходящих JOIN, в том числе от conn_mgr и повторных UP транспорта. */
-int topo_group_connect_defer_join(struct TOPO_GROUP* group, const uint8_t x[32]) {
+static int tgc_defer(struct TOPO_GROUP* group, const uint8_t x[32], int live) {
     struct TOPO_GROUP_CONNECT* gc = group ? group->connect : NULL;
     if (!gc || !x) return 0;
     uint64_t now = get_time_tb();
     for (size_t i = 0; i < gc->count; i++) {
         struct tgc_candidate* c = &gc->candidates[i];
         if (memcmp(c->x, x, 32) || c->manual || c->retry_at <= now) continue;
+        if (live && c->resume_join && !c->rejected) {
+            DEBUG_INFO(DEBUG_CATEGORY_BGP, "restore group JOIN on returned transport group=%016llx peer=%016llx dial_retry_ms=%llu",
+                       (unsigned long long)group->group_id, (unsigned long long)c->node_id,
+                       (unsigned long long)((c->retry_at - now) / 10));
+            return 0;
+        }
         DEBUG_DEBUG(DEBUG_CATEGORY_BGP, "group JOIN deferred: group=%016llx peer=%s retry_in_ms=%llu",
                     (unsigned long long)group->group_id, sc_public_key_hex(c->ed, (char[65]){0}),
                     (unsigned long long)((c->retry_at - now) / 10));
         return 1;
     }
     return 0;
+}
+
+int topo_group_connect_defer_join(struct TOPO_GROUP* group, const uint8_t x[32]) {
+    return tgc_defer(group, x, 0);
+}
+
+int topo_group_connect_defer_live_join(struct TOPO_GROUP* group, const uint8_t x[32]) {
+    return tgc_defer(group, x, 1);
 }
 
 void topo_group_connect_admitted(struct TOPO_GROUP* group, struct ETCP_CONN* conn) {
@@ -534,7 +563,7 @@ void topo_group_connect_on_up(struct TOPO_GROUP* group, struct ETCP_CONN* conn) 
             if (c->rejected)
                 DEBUG_INFO(DEBUG_CATEGORY_BGP, "group connect rejection history cleared after READY: group=%016llx node=%016llx",
                            (unsigned long long)group->group_id, (unsigned long long)c->node_id);
-            c->rejected = 0; c->retry_at = 0; c->retry_delay = TGC_RETRY_MIN_TB;
+            c->rejected = 0; c->resume_join = 0; c->retry_at = 0; c->retry_delay = TGC_RETRY_MIN_TB;
             break;
         }
     }
@@ -542,7 +571,8 @@ void topo_group_connect_on_up(struct TOPO_GROUP* group, struct ETCP_CONN* conn) 
 }
 
 /* Сессия уже удалена/помечена DOWN: задержка нужна и после освобождения запроса при UP. */
-void topo_group_connect_on_down(struct TOPO_GROUP* group, struct ETCP_CONN* conn, enum topo_group_remove_reason reason) {
+void topo_group_connect_on_down(struct TOPO_GROUP* group, struct ETCP_CONN* conn,
+                                enum topo_group_remove_reason reason, int was_ready) {
     if (!group || group->group_type != TOPO_GROUP_TYPE_CHAT || !conn) return;
     if (group->instance->topo_sqlite_db &&
         topo_node_sqlite_set_connected(group->instance->topo_sqlite_db, group->channel_id, conn->peer_ed25519_pubkey, 0) < 0)
@@ -556,6 +586,7 @@ void topo_group_connect_on_down(struct TOPO_GROUP* group, struct ETCP_CONN* conn
             int had_request = request != NULL;
             topo_group_peer_close(request);
             tgc_retry(gc, c, get_time_tb(), reason == TOPO_REMOVE_REJECTED);
+            c->resume_join = reason == TOPO_REMOVE_TRANSPORT_DOWN && was_ready;
             if (had_request) tgc_notify(gc);
             break;
         }
@@ -575,7 +606,8 @@ int topo_group_connect_node_once(struct TOPO_GROUP* group, const uint8_t ed[32])
         group->connect->group = group;
     }
     struct TOPO_GROUP_CONNECT* gc = group->connect;
-    struct tgc_candidate* c = tgc_add(gc, ed, x);
+    struct tgc_candidate* c = tgc_find(gc, ed);
+    if (!c) c = tgc_append(gc, ed, x);
     if (!c) return -1;
     c->manual = 1;
     if (c->request) return 0;

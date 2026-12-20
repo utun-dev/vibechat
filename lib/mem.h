@@ -30,19 +30,25 @@ void u_check(void* ptr, const char* text, const char* location);
 // Выделяет size байт с метаданными; NULL при OOM/переполнении полного размера. size=0 тоже создаёт учтённый блок.
 // location — обязательная строка места вызова, копируется в метаданные; payload не обнуляется.
 void* u_malloc_impl(uint32_t size, const char* location);
+
 // Выделяет и обнуляет nmemb*size байт; NULL при произведении > UINT32_MAX или ошибке malloc.
 void* u_calloc_impl(uint32_t nmemb, uint32_t size, const char* location);
+
 // NULL ptr → malloc(size), включая size=0. Для живого ptr: size=0 → free и NULL;
 // иначе новый блок с min(старый размер, size) байтами данных. При OOM возвращает NULL, старый блок сохранён.
 // Результат сохранять временно: tmp = u_realloc(ptr, size); if (tmp) ptr = tmp; (при size > 0).
 void* u_realloc_impl(void* ptr, uint32_t size, const char* location);
+
 // Проверяет и освобождает живой блок из этих обёрток; NULL допустим. Обычный free к нему неприменим.
 void u_free_impl(void* ptr, const char* location);
+
 // Копирует ASCIIZ-строку (strlen(s)+1 должно помещаться в uint32_t); NULL при NULL s/OOM. Освобождать u_free.
 char* u_strdup_impl(const char* s, const char* location);
+
 // Потокобезопасный снимок статистики/мест аллокаций. Может устареть к моменту печати; блоки не освобождает.
 // Временный снимок использует обычный malloc; при OOM логирует отказ, без небезопасного обхода списка.
 void u_report_unfreed_blocks(void);
+
 // Под lock возвращает число живых блоков на момент чтения; значение может сразу измениться другим потоком.
 size_t u_get_allocated_count(void);
 #ifdef __cplusplus

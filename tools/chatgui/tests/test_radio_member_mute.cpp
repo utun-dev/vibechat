@@ -208,8 +208,15 @@ int main() {
     radio_audio_stop(); radio_audio_destroy(inst);
     sql = "UPDATE \"peers_" + channel + "\" SET local_nick='local alias' WHERE node_id=42";
     REQUIRE(sqlite3_exec(inst->topo_sqlite_db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    /* Снимок старой БД готовим после остановки ядра. Его TEMP-триггеры обращаются к radio_muted. */
+    utun_instance_destroy(inst);
+    const auto path = directory.filePath("chats.db").toUtf8();
+    sqlite3* fixture = nullptr;
+    REQUIRE(sqlite3_open_v2(path.constData(), &fixture, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
     sql = "ALTER TABLE \"peers_" + channel + "\" DROP COLUMN radio_muted";
-    REQUIRE(sqlite3_exec(inst->topo_sqlite_db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    const int rc = sqlite3_exec(fixture, sql.c_str(), nullptr, nullptr, nullptr);
+    if (rc != SQLITE_OK) std::fprintf(stderr, "radio mute: %s failed: %s\n", sql.c_str(), sqlite3_errmsg(fixture));
+    REQUIRE(rc == SQLITE_OK);
     /* Старый формат отвергается без миграции: проверяем сохранность схемы и локального имени. */
     auto read_text = [](sqlite3* db, const std::string& query) {
         sqlite3_stmt* stmt = nullptr;
@@ -222,11 +229,11 @@ int main() {
         return result;
     };
     const std::string schema_query = "SELECT sql FROM sqlite_schema WHERE name='peers_" + channel + "'";
-    const std::string old_schema = read_text(inst->topo_sqlite_db, schema_query);
-    utun_instance_destroy(inst);
+    const std::string old_schema = read_text(fixture, schema_query);
+    REQUIRE(sqlite3_close(fixture) == SQLITE_OK);
     inst = utun_instance_create_from_str(ua, config.c_str()); REQUIRE(!inst);
     sqlite3* unchanged = nullptr;
-    REQUIRE(sqlite3_open_v2(directory.filePath("chats.db").toUtf8().constData(), &unchanged, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_open_v2(path.constData(), &unchanged, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
     REQUIRE(read_text(unchanged, schema_query) == old_schema);
     REQUIRE(read_text(unchanged, "SELECT local_nick FROM \"peers_" + channel + "\" WHERE node_id=42") == "local alias");
     REQUIRE(sqlite3_close(unchanged) == SQLITE_OK);

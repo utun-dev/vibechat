@@ -114,6 +114,23 @@ int main() {
         else FAIL("rc=%d active=%d talking=%d max=%d", rc, active, talking, mx);
     }
 
+    TEST("PaulStretch звучит при недоборе и прекращается по FIN"); {
+        int freqs[8] = {440,440,440,440,440,440,440,440}, seq[8] = {0,1,2,3,4,5,6,7}, lens[8];
+        uint8_t pkt[8][256], ed[32] = {};
+        uint64_t src = SRC_A;
+        memcpy(ed, &src, sizeof(src));
+        int ok = encode_frames(freqs, 8, pkt, lens) && radio_audio_start(GID, 0) == 0;
+        if (ok) {
+            feed_frames(pkt, lens, seq, seq, 8);
+            pull_max_abs(25);
+            ok = pull_max_abs(10) > 1000;
+            radio_audio_on_frame(NULL, GID, ed, 1, 8, 1, NULL, 0, NULL);
+            ok = ok && pull_max_abs(4) == 0;
+            radio_audio_stop();
+        }
+        if (ok) OK(); else FAIL("Неожиданный звук до или после FIN");
+    }
+
     TEST("TX stop/start mono/stereo сохраняет накопленный RX PCM"); {
         const int npulls = 16;
         int freqs[6] = {300, 1000, 2000, 3000, 4000, 5000};

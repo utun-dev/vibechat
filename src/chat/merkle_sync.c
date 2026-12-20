@@ -8,6 +8,7 @@
 #include "../transport_layer/etcp.h"
 #include "../transport_layer/node_conn_direct.h"
 #include "../../lib/debug_config.h"
+#include "../../lib/chat_timing.h"
 #include "../../lib/mem.h"
 #include "../../lib/u_async.h"
 #include "../../lib/ll_queue.h"
@@ -17,7 +18,7 @@
 #include <stdlib.h>
 #include <errno.h>
 
-/* Wire v5: svc:1, group_key:32, type:1, round:8, request:4, dataset:1,
+/* Wire v7: svc:1, group_key:32, type:1, round:8, request:4, dataset:1,
  * round_id:16, accept_id:16, payload. round — диагностический счётчик;
  * пара случайных идентификаторов связывает запрос с текущим handshake обеих сторон.
  * Все целые заголовка big-endian. Один запрос на проход и один исходящий пакет на сессию.
@@ -26,6 +27,7 @@
  * MEMBERS сверяет прочитанные листья с корнем и требует его подтверждения перед commit. */
 #define MS_TOKEN_SIZE 16
 #define MS_CONTROL_LIMIT 8u /* Команды одной сессии, ожидающие завершения её короткого SQL-шага. */
+#define MS_QUERY_RANGE 2u /* В байте флагов QUERY младший бит означает наличие курсора. */
 #define MS_QUERY_SIZE (10 + MT_KEY_SIZE)
 #define MS_PAGE_HEADER (1 + MT_KEY_SIZE)
 #define MS_PROGRESS_TIMEOUT_TB (30u * 10000u)
@@ -37,8 +39,6 @@
 /* В type два флага отделяют pull от обычного обмена и встречного pull того же пира. */
 #define MS_READ_ONLY 0x40
 #define MS_RESPONSE 0x80
-enum { MS_WAKE = 0x10, MS_BEGIN, MS_READY, MS_QUERY, MS_HASHES, MS_PAGE, MS_TURN, MS_CHECK, MS_DONE, MS_ERROR,
-    MS_DEP_QUERY, MS_DEP_REPLY, MS_SOURCE_CHECK, MS_SOURCE_OK };
 enum { MS_IDLE, MS_BEGIN_WAIT, MS_PULL, MS_SERVE, MS_DONE_WAIT, MS_FAILED, MS_FAILING, MS_COMPLETE,
     MS_APPLY_WAIT, MS_READER_APPLY_WAIT, MS_MEMBERS_COMMITTED, MS_SOURCE_WAIT, MS_WAKE_WAIT };
 enum { MS_EXCHANGE, MS_READER, MS_WRITER };
@@ -51,8 +51,8 @@ struct ms_request {
 
 struct ms_frame {
     uint64_t prefix;
-    uint32_t children;
-    uint8_t level;
+    uint32_t children, ranges; /* Различия и подмножество пустых локальных ветвей. */
+    uint8_t level, range;
 };
 
 struct ms_dataset {
@@ -92,7 +92,8 @@ struct ms_session {
     char ns[65], tree_ns[70];
     int state, leader, dirty, depth, after_valid, waiting;
     uint32_t request_id, remote_request_id;
-    struct merkle_sync_dependency fetch;
+    uint32_t range_pages, dependencies; /* Локальные запросы текущего раунда. */
+    uint64_t started_us, first_dependency_us;
     merkle_key_t after; /* Курсор обычного обхода листа. */
     struct ms_frame stack[MT_MAX_LEVEL + 1];
     uint8_t (*source_children)[MT_BUCKETS * MT_HASH_SIZE]; /* Доказательство текущего входящего прохода MEMBERS. */
@@ -166,6 +167,17 @@ static int ms_members(const struct ms_session* s);
 
 static void ms_notify(struct ms_session* s, int result) {
     if (result == MT_OK) s->restart_delay = 0;
+    if (s->started_us && s->dataset->ops->get_range && (result || s->request_id > 1 || s->remote_request_id > 1)) {
+        uint64_t elapsed = get_time_us() - s->started_us;
+        DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC,
+            "merkle round dataset=%u ns=%s round=%llu leader=%d rc=%d elapsed_us=%llu local_queries=%u ranges=%u deps=%u first_dep_us=%llu remote=%u",
+            s->dataset->id, s->ns, (unsigned long long)s->round, s->leader, result, (unsigned long long)elapsed,
+            s->request_id - s->dependencies, s->range_pages, s->dependencies, (unsigned long long)s->first_dependency_us, s->remote_request_id);
+        CHAT_PROFILE(DEBUG_CATEGORY_CHAT_SYNC,
+            "merkle_round ch=%s peer=%.8s dataset=%u leader=%d rc=%d us=%llu queries=%u ranges=%u deps=%u first_dep_us=%llu remote=%u",
+            s->ns, sc_public_key_hex(s->peer, (char[65]){0}), s->dataset->id, s->leader, result, (unsigned long long)elapsed,
+            s->request_id - s->dependencies, s->range_pages, s->dependencies, (unsigned long long)s->first_dependency_us, s->remote_request_id);
+    }
     /* Все данные копируются до callback: callback вправе отменить сессию. */
     struct ms_request* r = s->requests;
     s->requests = NULL;
@@ -272,7 +284,7 @@ static void ms_untrack_cleanup(struct ms_sql_job* job) {
 
 static void ms_abort_pull(struct ms_session* s) {
     u_free(s->source_children); s->source_children = NULL;
-    ms_sql_cancel(s); s->publish_pending=0; s->fetch.length = 0;
+    ms_sql_cancel(s); s->publish_pending=0;
     if (!s->pull) return;
     void* pull = s->pull; s->pull = NULL;
     if (ms_sql_enabled(s)) {
@@ -734,22 +746,37 @@ static int ms_query(struct ms_session* s) {
     uint8_t body[MS_QUERY_SIZE], level; uint64_t prefix; int valid; merkle_key_t after;
     ms_query_position(s, &level, &prefix, &valid, &after);
     body[0] = level; ms_write64(body + 1, prefix);
-    body[9] = (uint8_t)valid; memcpy(body + 10, after.bytes, MT_KEY_SIZE);
+    body[9] = (uint8_t)valid;
+    if (s->stack[s->depth].range) {
+        body[9] |= MS_QUERY_RANGE;
+        s->range_pages++;
+    }
+    memcpy(body + 10, after.bytes, MT_KEY_SIZE);
     if (++s->request_id == 0) return -1;
     s->waiting = 1;
     return ms_send(s, MS_QUERY, s->request_id, body, sizeof(body));
 }
 
+/* Единственный запрос хранится в модели до обработки ответа. Между отправкой и ответом
+ * нет SQL-шага, меняющего pull. Сессии без зависимостей обходятся без буфера. */
+static const struct merkle_sync_dependency* ms_dependency(const struct ms_session* s) {
+    if (s->mode != MS_EXCHANGE || s->state != MS_APPLY_WAIT || !s->pull) return NULL;
+    const struct merkle_sync_dependency* fetch = s->dataset->ops->dependency(s->pull);
+    return fetch && fetch->length && fetch->length <= sizeof(fetch->data) ? fetch : NULL;
+}
+
 static int ms_query_dependency(struct ms_session* s) {
-    if (s->mode != MS_EXCHANGE || s->state != MS_APPLY_WAIT || s->waiting || !s->pull ||
-        s->dataset->ops->dependency(s->pull, &s->fetch) < 0 || !s->fetch.length || s->fetch.length > MT_DEPENDENCY_MAX) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "merkle missing dependency ns=%s round=%llu state=%d mode=%u waiting=%d bytes=%zu",
-            s->ns, (unsigned long long)s->round, s->state, s->mode, s->waiting, s->fetch.length);
+    const struct merkle_sync_dependency* fetch = ms_dependency(s);
+    if (s->waiting || !fetch) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "merkle missing dependency ns=%s round=%llu state=%d mode=%u waiting=%d",
+            s->ns, (unsigned long long)s->round, s->state, s->mode, s->waiting);
         return MT_ERR_DATA;
     }
     if (++s->request_id == 0) return MT_ERR_PROTOCOL;
     s->waiting = 1;
-    return ms_send(s, MS_DEP_QUERY, s->request_id, s->fetch.data, s->fetch.length) < 0 ? MT_ERR_IO : MT_OK;
+    if (!s->dependencies) s->first_dependency_us = get_time_us() - s->started_us;
+    s->dependencies++;
+    return ms_send(s, MS_DEP_QUERY, s->request_id, fetch->data, fetch->length) < 0 ? MT_ERR_IO : MT_OK;
 }
 
 static int ms_pull_start(struct ms_session* s) {
@@ -786,7 +813,8 @@ static int ms_walk_next(struct ms_session* s) {
             uint8_t level = f->level + 1;
             uint64_t prefix = f->prefix | ((uint64_t)i << (64 - level * 5));
             if (s->source_children) memcpy(s->source_expected, s->source_children[f->level] + i * MT_HASH_SIZE, MT_HASH_SIZE);
-            s->stack[++s->depth] = (struct ms_frame){ .prefix = prefix, .level = level };
+            int range = (f->ranges >> i) & 1;
+            s->stack[++s->depth] = (struct ms_frame){ .prefix = prefix, .level = level, .range = range };
             s->after_valid = 0; memset(&s->after, 0, sizeof(s->after));
             return ms_query(s);
         }
@@ -829,6 +857,13 @@ static int ms_walk_next(struct ms_session* s) {
     return ms_send(s, MS_CHECK, 0, root, sizeof(root));
 }
 
+static void ms_reset_requests(struct ms_session* s) {
+    s->request_id = s->remote_request_id = 0;
+    s->dependencies = s->range_pages = 0;
+    s->first_dependency_us = 0;
+    s->started_us = get_time_us();
+}
+
 static int ms_begin(struct ms_session* s) {
     ms_stop_deadline(s);
     ms_abort_pull(s);
@@ -843,7 +878,7 @@ static int ms_begin(struct ms_session* s) {
     if (!s->round) return -1;
     memcpy(s->round_id, token, sizeof(token));
     memset(s->accept_id, 0, sizeof(s->accept_id));
-    s->request_id = s->remote_request_id = 0;
+    ms_reset_requests(s);
     s->state = MS_BEGIN_WAIT; s->dirty = 0; s->waiting = 0;
     DEBUG_INFO(DEBUG_CATEGORY_MEMBER_SYNC, "merkle_sync: begin self=%s dataset=%u ns=%s peer=%s round=%llu",
         sc_public_key_hex(s->ms->inst->my_ed25519_pubkey, (char[65]){0}), s->dataset->id, s->ns, sc_public_key_hex(s->peer, (char[65]){0}), (unsigned long long)s->round);
@@ -1003,25 +1038,46 @@ static int ms_cursor_shape(const struct ms_session* s, const merkle_key_t* key) 
     return !memcmp(key->bytes + MT_KEY_SIZE - tail, zero.bytes, tail);
 }
 
-static const char* ms_page_cursor_error(const struct ms_session* s, uint64_t prefix, const merkle_key_t* after,
+static const char* ms_page_cursor_error(const struct ms_session* s, uint8_t level, uint64_t prefix, const merkle_key_t* after,
     const merkle_key_t* next, int more, size_t size) {
     if (!ms_cursor_shape(s, next)) return "nonzero next suffix";
     if (!more) return NULL;
     if (more != 1) return "invalid more flag";
     if (!size) return "empty continuation page";
-    if (merkle_sync_level_prefix(ms_read64(next->bytes), MT_MAX_LEVEL) != prefix) return "next outside requested leaf";
+    if (merkle_sync_level_prefix(ms_read64(next->bytes), level) != prefix) return "next outside requested range";
     if (after && memcmp(next->bytes, after->bytes, MT_KEY_SIZE) <= 0) return "next did not advance";
     return NULL;
 }
 
 /* Неверный результат get_page — отказ локальной модели, независимо от режима хранения. */
-static int ms_page_output(const struct ms_session* s, uint64_t prefix, const merkle_key_t* after,
+static int ms_page_output(const struct ms_session* s, uint8_t level, uint64_t prefix, const merkle_key_t* after,
     const merkle_key_t* next, int more, size_t size, size_t capacity) {
-    const char* error = size > capacity ? "capacity exceeded" : ms_page_cursor_error(s, prefix, after, next, more, size);
+    const char* error = size > capacity ? "capacity exceeded" : ms_page_cursor_error(s, level, prefix, after, next, more, size);
     if (!error) return MT_OK;
     DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "merkle local page invalid dataset=%u ns=%s prefix=%016llx more=%d size=%zu capacity=%zu: %s",
         s->dataset->id, s->ns, (unsigned long long)prefix, more, size, capacity, error);
     return MT_ERR_IO;
+}
+
+static int ms_serve_hashes(struct ms_session* s, uint32_t request, uint8_t level, uint64_t prefix) {
+    if (ms_sql_enabled(s)) {
+        struct merkle_sync_sql_request query = {.prefix=prefix};
+        return ms_sql_submit(s, MS_DB_SERVE_HASHES, &query, level, request, NULL, 0);
+    }
+    uint8_t hashes[MT_BUCKETS][MT_HASH_SIZE];
+    if (merkle_tree_children(s->ms->inst->topo_sqlite_db, s->tree_ns, level, prefix, hashes) < 0) return MT_ERR_IO;
+    return ms_send(s, MS_HASHES, request, &hashes[0][0], sizeof(hashes)) < 0 ? MT_ERR_IO : MT_OK;
+}
+
+static int ms_send_page(struct ms_session* s, uint32_t request, uint8_t level, const struct merkle_sync_sql_request* r) {
+    int rc = ms_page_output(s, level, r->prefix, r->after_valid ? &r->after : NULL, &r->next, r->more, r->length,
+                            ms_frame_limit(s) - MS_HEADER - MS_PAGE_HEADER);
+    if (rc) return rc;
+    uint8_t body[MT_PAGE_SIZE - MS_HEADER];
+    body[0] = (uint8_t)r->more;
+    memcpy(body + 1, r->next.bytes, MT_KEY_SIZE);
+    memcpy(body + MS_PAGE_HEADER, r->data, r->length);
+    return ms_send(s, MS_PAGE, request, body, r->length + MS_PAGE_HEADER) < 0 ? MT_ERR_IO : MT_OK;
 }
 
 static int ms_serve_query(struct ms_session* s, uint32_t request, const uint8_t* p, size_t len) {
@@ -1031,18 +1087,20 @@ static int ms_serve_query(struct ms_session* s, uint32_t request, const uint8_t*
     uint64_t prefix = ms_read64(p + 1);
     merkle_key_t after; memcpy(after.bytes, p + 10, MT_KEY_SIZE);
     static const merkle_key_t empty;
-    if (level > MT_MAX_LEVEL || prefix != merkle_sync_level_prefix(prefix, level) || p[9] > 1) return MT_ERR_PROTOCOL;
-    if ((!p[9] || level < MT_MAX_LEVEL) && memcmp(&after, &empty, sizeof(after))) return MT_ERR_PROTOCOL;
-    if (level < MT_MAX_LEVEL && p[9]) return MT_ERR_PROTOCOL;
-    if (p[9]) {
+    int range = p[9] & MS_QUERY_RANGE, valid = p[9] & 1;
+    if (level > MT_MAX_LEVEL || prefix != merkle_sync_level_prefix(prefix, level) || p[9] > 3) return MT_ERR_PROTOCOL;
+    if (range && (level == MT_MAX_LEVEL || !s->dataset->ops->get_range)) return MT_ERR_PROTOCOL;
+    if (!valid && memcmp(&after, &empty, sizeof(after))) return MT_ERR_PROTOCOL;
+    if (valid && level < MT_MAX_LEVEL && !range) return MT_ERR_PROTOCOL;
+    if (valid) {
         int shape = ms_cursor_shape(s, &after);
-        if (!shape || merkle_sync_level_prefix(ms_read64(after.bytes), MT_MAX_LEVEL) != prefix) {
+        if (!shape || merkle_sync_level_prefix(ms_read64(after.bytes), level) != prefix) {
             DEBUG_WARN(DEBUG_CATEGORY_MEMBER_SYNC, "merkle invalid QUERY cursor dataset=%u ns=%s prefix=%016llx: %s",
-                s->dataset->id, s->ns, (unsigned long long)prefix, shape ? "after outside requested leaf" : "nonzero after suffix");
+                s->dataset->id, s->ns, (unsigned long long)prefix, shape ? "after outside requested range" : "nonzero after suffix");
             return MT_ERR_PROTOCOL;
         }
     }
-    if (ms_members(s) && !s->served_root_known && (level || request != 1)) return MT_ERR_PROTOCOL;
+    if (ms_members(s) && !s->served_root_known && (level || range || request != 1)) return MT_ERR_PROTOCOL;
     s->remote_request_id = request;
     if (ms_members(s) && !ms_sql_enabled(s)) {
         if (!s->served_root_known) {
@@ -1053,30 +1111,16 @@ static int ms_serve_query(struct ms_session* s, uint32_t request, const uint8_t*
             if (rc < 0) return rc;
         }
     }
-    if (level < MT_MAX_LEVEL) {
-        if (ms_sql_enabled(s)) {
-            struct merkle_sync_sql_request query = {.prefix=prefix};
-            return ms_sql_submit(s, MS_DB_SERVE_HASHES, &query, level, request, NULL, 0);
-        }
-        uint8_t hashes[MT_BUCKETS][MT_HASH_SIZE];
-        if (merkle_tree_children(s->ms->inst->topo_sqlite_db, s->tree_ns, level, prefix, hashes) < 0) return MT_ERR_IO;
-        return ms_send(s, MS_HASHES, request, &hashes[0][0], sizeof(hashes)) < 0 ? MT_ERR_IO : 0;
-    }
-    uint8_t body[MT_PAGE_SIZE - MS_HEADER];
-    size_t size = ms_frame_limit(s) - MS_HEADER - MS_PAGE_HEADER;
-    if (ms_sql_enabled(s)) {
-        struct merkle_sync_sql_request query = {.action=MT_SQL_PAGE, .prefix=prefix, .after_valid=p[9],
-            .after=after, .capacity=size};
-        return ms_sql_submit(s, MS_DB_SERVE_PAGE, &query, level, request, NULL, 0);
-    }
-    merkle_key_t next = {{0}}; int more = 0;
-    int rc = s->dataset->ops->get_page(s->dataset->data_ctx, s->ns, prefix, p[9], &after,
-        body + MS_PAGE_HEADER, &size, &next, &more);
-    if (rc < 0) return MT_ERR_IO;
-    rc = ms_page_output(s, prefix, p[9] ? &after : NULL, &next, more, size, ms_frame_limit(s) - MS_HEADER - MS_PAGE_HEADER);
-    if (rc) return rc;
-    body[0] = (uint8_t)more; memcpy(body + 1, next.bytes, MT_KEY_SIZE);
-    return ms_send(s, MS_PAGE, request, body, size + MS_PAGE_HEADER) < 0 ? MT_ERR_IO : 0;
+    if (!range && level < MT_MAX_LEVEL) return ms_serve_hashes(s, request, level, prefix);
+    struct merkle_sync_sql_request query = {.action=MT_SQL_PAGE, .prefix=prefix, .range_levels=MT_MAX_LEVEL - level,
+        .after_valid=valid, .after=after, .capacity=ms_frame_limit(s) - MS_HEADER - MS_PAGE_HEADER};
+    if (ms_sql_enabled(s)) return ms_sql_submit(s, MS_DB_SERVE_PAGE, &query, level, request, NULL, 0);
+    strcpy(query.ns, s->ns);
+    query.length = query.capacity;
+    const struct merkle_sync_data_ops* ops = s->dataset->ops;
+    int rc = query.range_levels ? ops->get_range(s->dataset->data_ctx, &query) :
+        ops->get_page(s->dataset->data_ctx, s->ns, prefix, valid, &after, query.data, &query.length, &query.next, &query.more);
+    return rc < 0 ? MT_ERR_IO : ms_send_page(s, request, level, &query);
 }
 
 static int ms_compare_hashes(struct ms_session* s, const uint8_t* local, const uint8_t* remote) {
@@ -1100,17 +1144,38 @@ static int ms_compare_hashes(struct ms_session* s, const uint8_t* local, const u
         }
         memcpy(s->source_children[frame->level], remote, MT_BUCKETS * MT_HASH_SIZE);
     }
-    frame->children = 0;
-    for (unsigned i = 0; i < MT_BUCKETS; i++)
-        if (memcmp(local + i * MT_HASH_SIZE, remote + i * MT_HASH_SIZE, MT_HASH_SIZE)) frame->children |= UINT32_C(1) << i;
+    static const uint8_t empty[MT_BUCKETS * MT_HASH_SIZE];
+    int ranges = s->dataset->ops->get_range != NULL;
+    frame->children = frame->ranges = 0;
     s->waiting = 0;
+    /* JOIN загружает снимок целиком. В обычном обмене это нужно только для пустого дерева.
+     * Равные корни и пустой источник не требуют передачи страниц. */
+    if (!memcmp(local, remote, sizeof(empty))) return ms_walk_next(s);
+    if (ranges && !memcmp(remote, empty, sizeof(empty))) return ms_walk_next(s);
+    if (!frame->level && ranges && (s->join_path.attempt || !memcmp(local, empty, sizeof(empty)))) {
+        if (s->source_children) memcpy(s->source_expected, s->source_root, MT_HASH_SIZE);
+        frame->range = 1;
+        DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC, "merkle full snapshot dataset=%u ns=%s reason=%s",
+            s->dataset->id, s->ns, s->join_path.attempt ? "JOIN" : "empty tree");
+        return ms_query(s);
+    }
+    unsigned next = frame->level + 1;
+    for (unsigned i = 0; i < MT_BUCKETS; i++) {
+        const uint8_t* src = remote + i * MT_HASH_SIZE;
+        const uint8_t* dst = local + i * MT_HASH_SIZE;
+        if (!memcmp(dst, src, MT_HASH_SIZE) || (ranges && !memcmp(src, empty, MT_HASH_SIZE))) continue;
+        frame->children |= UINT32_C(1) << i;
+        if (ranges && next < MT_MAX_LEVEL && (next == s->dataset->ops->range_level || !memcmp(dst, empty, MT_HASH_SIZE)))
+            frame->ranges |= UINT32_C(1) << i;
+    }
+    DEBUG_TRACE(DEBUG_CATEGORY_MEMBER_SYNC, "merkle walk level=%u children=%08x ranges=%08x", frame->level, frame->children, frame->ranges);
     return ms_walk_next(s);
 }
 
 static int ms_receive_hashes(struct ms_session* s, uint32_t request, const uint8_t* p, size_t len) {
     if (s->state != MS_PULL || !s->waiting || request != s->request_id || len != MT_BUCKETS * MT_HASH_SIZE) return MT_ERR_PROTOCOL;
     struct ms_frame* f = &s->stack[s->depth];
-    if (f->level >= MT_MAX_LEVEL) return MT_ERR_PROTOCOL;
+    if (f->range || f->level >= MT_MAX_LEVEL) return MT_ERR_PROTOCOL;
     if (ms_sql_enabled(s)) return ms_sql_submit(s, MS_DB_COMPARE_HASHES, NULL, f->level, request, p, len);
     uint8_t local[MT_BUCKETS][MT_HASH_SIZE];
     if (ms_members(s)) {
@@ -1133,8 +1198,8 @@ static int ms_receive_page(struct ms_session* s, uint32_t request, const uint8_t
     uint8_t level; uint64_t prefix; int valid; merkle_key_t after;
     ms_query_position(s, &level, &prefix, &valid, &after);
     merkle_key_t next; memcpy(next.bytes, p + 1, MT_KEY_SIZE);
-    if (level != MT_MAX_LEVEL) return MT_ERR_PROTOCOL;
-    const char* error = ms_page_cursor_error(s, prefix, valid ? &after : NULL, &next, p[0], len - MS_PAGE_HEADER);
+    if (level != MT_MAX_LEVEL && !s->stack[s->depth].range) return MT_ERR_PROTOCOL;
+    const char* error = ms_page_cursor_error(s, level, prefix, valid ? &after : NULL, &next, p[0], len - MS_PAGE_HEADER);
     if (error) {
         DEBUG_WARN(DEBUG_CATEGORY_MEMBER_SYNC, "merkle invalid PAGE cursor dataset=%u ns=%s prefix=%016llx: %s",
             s->dataset->id, s->ns, (unsigned long long)prefix, error);
@@ -1143,7 +1208,7 @@ static int ms_receive_page(struct ms_session* s, uint32_t request, const uint8_t
     const struct merkle_sync_data_ops* ops = s->dataset->ops;
     if (ms_sql_enabled(s) || ops->stage_page_request) {
         struct merkle_sync_sql_request query = {.action=s->pull ? MT_SQL_STAGE_PAGE : MT_SQL_APPLY_PAGE, .pull=s->pull,
-            .prefix=prefix, .after_valid=valid, .after=after, .next=next, .more=p[0], .length=len - MS_PAGE_HEADER,
+            .prefix=prefix, .range_levels=MT_MAX_LEVEL - level, .after_valid=valid, .after=after, .next=next, .more=p[0], .length=len - MS_PAGE_HEADER,
             .verify_source=s->source_children != NULL};
         if (query.verify_source) memcpy(query.source_hash, s->source_expected, MT_HASH_SIZE);
         memcpy(query.data, p + MS_PAGE_HEADER, query.length);
@@ -1193,7 +1258,7 @@ static int ms_serve_dependency(struct ms_session* s, uint32_t request, const uin
 }
 
 static int ms_dependency_applied(struct ms_session* s) {
-    s->fetch.length = 0; s->waiting = 0; s->state = MS_PULL;
+    s->waiting = 0; s->state = MS_PULL;
     return ms_walk_next(s);
 }
 
@@ -1201,17 +1266,18 @@ static int ms_receive_dependency(struct ms_session** live, uint32_t request, con
     struct ms_session* s = *live;
     const struct merkle_sync_data_ops* ops = s->dataset->ops;
     if (!ops->dependency || s->mode != MS_EXCHANGE || !request || !len || len > MT_PAGE_SIZE - MS_HEADER) return MT_ERR_PROTOCOL;
-    if (request < s->request_id || (request == s->request_id && !s->fetch.length)) {
+    if (request < s->request_id || (request == s->request_id && s->state != MS_APPLY_WAIT)) {
         DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC, "merkle stale dependency reply ns=%s round=%llu request=%u current=%u",
             s->ns, (unsigned long long)s->round, request, s->request_id);
         return MT_OK;
     }
-    if (s->state != MS_APPLY_WAIT || !s->waiting || !s->fetch.length || request != s->request_id) {
+    const struct merkle_sync_dependency* fetch = ms_dependency(s);
+    if (!fetch || !s->waiting || request != s->request_id) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "merkle unexpected dependency reply ns=%s round=%llu request=%u expected=%u state=%d",
             s->ns, (unsigned long long)s->round, request, s->request_id, s->state);
         return MT_ERR_PROTOCOL;
     }
-    struct merkle_sync_sql_request reply = {.action=MT_SQL_APPLY_DEPENDENCY, .pull=s->pull, .fetch=s->fetch, .length=len};
+    struct merkle_sync_sql_request reply = {.action=MT_SQL_APPLY_DEPENDENCY, .pull=s->pull, .fetch=*fetch, .length=len};
     memcpy(reply.data, p, len);
     if (ms_sql_enabled(s)) return ms_sql_submit(s, MS_DB_APPLY_DEPENDENCY, &reply, 0, request, NULL, 0);
     strcpy(reply.ns, s->ns);
@@ -1420,7 +1486,7 @@ static int ms_apply_control(struct ms_session* s, const struct ms_control* c) {
         ms_abort_pull(s);
         memcpy(s->round_id, c->round_id, MS_TOKEN_SIZE); memcpy(s->accept_id, token, sizeof(token));
         s->round = c->round; s->state = MS_SERVE; s->waiting = 0;
-        s->request_id = s->remote_request_id = 0; s->dirty = 0; s->verified_revision = s->revision;
+        ms_reset_requests(s); s->dirty = 0; s->verified_revision = s->revision;
         s->served_root_known = s->served_confirmed = 0;
         rc = ms_send(s, MS_READY, 0, NULL, 0);
     }
@@ -1518,6 +1584,7 @@ static void ms_sql_done(void* arg, const struct db_async_result* outcome) {
         s->state = job->continuation == MS_DB_COMMIT_READER ? MS_READER_APPLY_WAIT : MS_APPLY_WAIT;
     /* Durable изменения публикуются даже после отмены отдельной сессии, пока живо то же поколение сервиса. */
     if (!outcome->status && ms_sql_current(job) && job->model && job->ops->publish) {
+        request->detached = s == NULL;
         struct ms_dataset* dataset = &job->owner->datasets[job->dataset];
         if (dataset->ops && dataset->ops->sql == job->ops) job->ops->publish(dataset->data_ctx, job->scope, request);
     }
@@ -1556,15 +1623,8 @@ static void ms_sql_done(void* arg, const struct db_async_result* outcome) {
             s->served_root_known = 1;
         }
         rc = ms_send(s, MS_HASHES, job->wire_request, &job->hashes[0][0], sizeof(job->hashes)); break;
-    case MS_DB_SERVE_PAGE: {
-        uint8_t page[MT_PAGE_SIZE - MS_HEADER];
-        rc = ms_page_output(s, request->prefix, request->after_valid ? &request->after : NULL, &request->next,
-            request->more, request->length, ms_frame_limit(s) - MS_HEADER - MS_PAGE_HEADER);
-        if (rc) break;
-        page[0] = (uint8_t)request->more;
-        memcpy(page + 1, request->next.bytes, MT_KEY_SIZE); memcpy(page + MS_PAGE_HEADER, request->data, request->length);
-        rc = ms_send(s, MS_PAGE, job->wire_request, page, request->length + MS_PAGE_HEADER); break;
-    }
+    case MS_DB_SERVE_PAGE:
+        rc = ms_send_page(s, job->wire_request, job->level, request); break;
     case MS_DB_COMPARE_HASHES: rc = ms_compare_hashes(s, &job->hashes[0][0], job->remote); break;
     case MS_DB_APPLY_PAGE: rc = ms_page_applied(s, request); break;
     case MS_DB_SERVE_DEPENDENCY:
@@ -2009,7 +2069,7 @@ int merkle_sync_activate(struct UTUN_INSTANCE* inst, uint8_t svc_id, const struc
     if (merkle_sync_register(inst, MT_DATA_MEMBERS, ops, data_ctx) < 0) { inst->msync = NULL; u_free(ms); return -1; }
     etcp_bind(inst, svc_id, ms_receive);
     etcp_add_conn_status_cbk(inst, ms_conn_status, ms);
-    DEBUG_INFO(DEBUG_CATEGORY_MEMBER_SYNC, "merkle_sync: initialized service=%u protocol=5", svc_id);
+    DEBUG_INFO(DEBUG_CATEGORY_MEMBER_SYNC, "merkle_sync: initialized service=%u protocol=7", svc_id);
     return 0;
 }
 
@@ -2018,6 +2078,8 @@ int merkle_sync_register(struct UTUN_INSTANCE* inst, uint8_t dataset, const stru
     struct merkle_sync* ms = inst ? inst->msync : NULL;
     if (!ms || ms->datasets[dataset].ops || !ops || ops->cursor_zero_tail > MT_KEY_SIZE - 8 || !ops->update_bucket_hash || !ops->get_page
         || (!ops->apply_items && !ops->apply_page && !ops->stage_page && !ops->stage_page_request) || (ops->validate_request && !ops->begin_pull)
+        || (ops->get_range && !ops->stage_page_request)
+        || (ops->range_level && (!ops->get_range || ops->range_level >= MT_MAX_LEVEL))
         || (ops->dependency && (!ops->begin_pull || !ops->dependency_work || ops->validate_request))
         || ((ops->begin_pull || ops->commit_pull || ops->abort_pull || ops->stage_page || ops->stage_page_request || ops->publish_pull)
             && !(ops->begin_pull && ops->commit_pull && ops->abort_pull && (ops->stage_page || ops->stage_page_request)))) {

@@ -15,7 +15,13 @@ interface ChatEventCallback {
  * Очередь JNI подтверждает приём команды, результат операции приходит отдельным CHAT_EVT_*.
  * JSON snapshots читаются в worker синхронно: тяжёлые getters вызывать на IO. */
 object NativeLib {
+    external fun nativeVideoRemoteSend(group: ByteArray, peer: ByteArray, packet: ByteArray): Boolean
+    external fun nativeMp3RemoteSend(peer: ByteArray, packet: ByteArray): Boolean
     external fun nativeClipboardSend(request: Long, type: Int, data: ByteArray, group: ByteArray?, peer: ByteArray?): Boolean
+    /** Публикует один неизменяемый файл только своим устройствам. До остановки ядра путь должен оставаться доступен. */
+    external fun nativeClipboardOffer(request: Long, manifest: ByteArray, id: ByteArray, size: Long, path: String): Boolean
+    /** Только IO. Ждёт закрытия временного файла или отказа ядра. SHA-256 проверяет вызывающий. */
+    external fun nativeClipboardPull(header: ByteArray, id: ByteArray, size: Long, destination: String): Boolean
     external fun nativeClipboardApplied(header: ByteArray, success: Boolean): Boolean
     /** Preview без token; применение с token снимка и JSON-массивом decimal ID для переподписи. Результат — событие74. */
     external fun nativeGroupPolicy(id: Long, group: String, all: Boolean, chatFlags: Int, token: String?, keep: String): Boolean
@@ -46,6 +52,7 @@ object NativeLib {
             return false
         }
         eventCallback?.let { nativeSetEventCallback(it) }
+        AndroidMicDsp.applyPath(provider.audioPath())
         nativeVoiceSetPreset(settings.preset)
         nativeVoiceSetCompressor(settings.compressorEnabled)
         nativeVoiceSetCompressorConfig(settings.maxGainDb, settings.lookbackMs, settings.lookaheadMs,
@@ -138,6 +145,7 @@ object NativeLib {
     private suspend fun prepareForCoreStop() {
         val radioStopped = withContext(Dispatchers.Main.immediate) {
             coreStopping = true
+            Mp3RemoteMediaSession.coreStopped()
             val radio = RadioAudioEngine.instance().stop()
             AudioRecorderManager.stopAll()
             RadioCallController.reset()
@@ -145,6 +153,7 @@ object NativeLib {
             radio
         }
         LogManager.addLog("INFO", "Core", "Waiting for radio audio cleanup")
+        Mp3ListenerService.stopForCore()
         withContext(Dispatchers.IO) { radioStopped.get() }
         withContext(Dispatchers.Main.immediate) {
             CallService.requireReleased() // Не останавливать native при неподтверждённой очистке его media-владельца.
@@ -171,12 +180,13 @@ object NativeLib {
     fun getMySigningAddress(): String = getMySigningKey()?.let(MemberFilesProtocol::addressHex).orEmpty()
 
     fun requestInviteCandidates(channelId: String): Boolean = nativeRequestInviteCandidates(channelId)
-    fun requestInviteLink(channelId: String, target: String, requestId: Long): Boolean =
-        MemberFilesProtocol.validAddress(target) && nativeRequestInviteLink(channelId, MemberFilesProtocol.addressBytes(target), requestId)
+    fun requestInviteLink(channelId: String, target: String?, requestId: Long, recipient: LocalDevice?): Boolean =
+        (target == null || MemberFilesProtocol.validAddress(target)) &&
+            nativeRequestInviteLink(channelId, target?.let(MemberFilesProtocol::addressBytes), requestId, recipient?.address?.hexToByteArray())
     fun cancelInviteLink(requestId: Long): Boolean = nativeCancelInviteLink(requestId)
     fun requestLocalDevices(): Boolean = nativeRequestLocalDevices()
-    fun sendLocalInvite(peer: ByteArray, request: Long, link: String): Boolean =
-        nativeSendLocalInvite(peer, request, link.toByteArray(Charsets.UTF_8))
+    fun sendLocalInvite(peer: ByteArray, request: Long, link: String, window: Long): Boolean =
+        nativeSendLocalInvite(peer, request, link.toByteArray(Charsets.UTF_8), window)
 
     fun ping() { nativePing() }
     fun requestCpuLoad(): Boolean = nativeRequestCpuLoad()
@@ -344,17 +354,21 @@ object NativeLib {
 
     /* Live media используют отдельную ограниченную очередь, минуя чатовый event bus. */
     fun streamOpen(id: Long, group: String, source: String = "", width: Int = 0, height: Int = 0,
-                   rotation: Int = 0, audio: Boolean = true, epoch: Long = 0, videoCodec: Int = 1): Boolean {
+                   rotation: Int = 0, audio: Boolean = true, epoch: Long = 0, videoCodec: Int = 1, fastVideo: Boolean = false, stripes: Int = 0): Boolean {
         if (coreStopping) { LogManager.addLog("WARN", "stream", "Open rejected during core teardown id=$id group=$group"); return false }
-        return nativeStreamOpen(id, MemberFilesProtocol.addressBytes(group), source.takeIf { it.isNotEmpty() }?.let(MemberFilesProtocol::addressBytes), width, height, rotation, audio, epoch, videoCodec)
+        return nativeStreamOpen(id, MemberFilesProtocol.addressBytes(group), source.takeIf { it.isNotEmpty() }?.let(MemberFilesProtocol::addressBytes),
+            width, height, rotation, audio, epoch, videoCodec, fastVideo, stripes)
     }
     fun streamWatch(group: String?): Boolean {
         if (coreStopping) { LogManager.addLog("WARN", "stream", "Watch rejected during core teardown group=$group"); return false }
         return nativeStreamWatch(group?.let(MemberFilesProtocol::addressBytes))
     }
     fun streamFeed(id: Long, video: Boolean, pts: Long, key: Boolean, data: ByteArray, revision: Long = 0,
-                   width: Int = 0, height: Int = 0, rotation: Int = 0, audio: Boolean = true, videoCodec: Int = 1): Int =
-        nativeStreamFeed(id, video, pts, key, data, revision, width, height, rotation, audio, videoCodec)
+                   width: Int = 0, height: Int = 0, rotation: Int = 0, audio: Boolean = true, videoCodec: Int = 1, vadActive: Boolean = false, singleStripe: Boolean = false): Int =
+        nativeStreamFeed(id, video, pts, key, data, revision, width, height, rotation, audio, videoCodec, vadActive, singleStripe)
+    external fun streamFeedDelta(id: Long, pts: Long, data: java.nio.ByteBuffer, offset: Int, length: Int,
+        revision: Long, width: Int, height: Int, rotation: Int, audio: Boolean, codec: Int,
+        stripes: Int, lane: Int, sensorUs: Long, inputUs: Long): Int
     fun streamTxStats(id: Long): LongArray? = nativeStreamTxStats(id)
     fun streamSetAudioEnabled(id: Long, enabled: Boolean): Boolean = nativeStreamSetAudioEnabled(id, enabled)
     fun streamVideoRate(id: Long, automatic: Boolean, nominal: Int, minimum: Int): Int =
@@ -364,39 +378,51 @@ object NativeLib {
         nativeStreamPull(id, positionUs, video, audioAheadUs, records)
     fun streamStatus(id: Long): LongArray? = nativeStreamStatus(id)
     fun streamTelemetry(id: Long): ByteArray? = nativeStreamTelemetry(id)
+    external fun videoTraceEnabled(): Boolean
     external fun videoLog(trace: Boolean, message: String)
+    external fun recordingAudioCompressorCreate(rate: Int, channels: Int, enabled: Boolean, maxGainDb: Int, riseRate: Int): Long
+    external fun recordingAudioCompressorProcess(handle: Long, noise: Long, buffer: java.nio.ByteBuffer, bytes: Int): Boolean
+    external fun recordingAudioCompressorClose(handle: Long)
+    external fun recordingAudioNoiseCreate(rate: Int, channels: Int): Long
+    external fun recordingAudioNoiseClose(handle: Long)
     fun streamResync(id: Long): Boolean = nativeStreamResync(id)
     external fun streamSignalCreate(id: Long): Long
     external fun streamSignalNotify(handle: Long)
     external fun streamSignalWait(handle: Long, timeoutMs: Int): Int
     external fun streamSignalClose(handle: Long)
-    fun streamPlaybackCreate(id: Long, pts: Long, audio: Boolean): Long {
+    fun streamPlaybackCreate(id: Long, pts: Long, audio: Boolean, lowLatency: Boolean, stripes: Int, codec: Int, local: Boolean): Long {
         if (coreStopping) { LogManager.addLog("WARN", "stream", "Playback rejected during core teardown id=$id"); return 0 }
-        return nativeStreamPlaybackCreate(id, pts, audio, StreamPlayerEngine.lowLatency)
+        return nativeStreamPlaybackCreate(id, pts, audio, lowLatency, stripes, codec, local)
     }
+    external fun streamPlaybackAdvanceStart(handle: Long, pts: Long): Boolean
     external fun streamPlaybackBuffering(handle: Long): Boolean
-    fun streamPlaybackFeed(handle: Long, pts: Long, packet: ByteArray): Int = nativeStreamPlaybackFeed(handle, pts, packet)
+    fun streamPlaybackFeed(handle: Long, pts: Long, packet: ByteArray, vadActive: Boolean): Int =
+        nativeStreamPlaybackFeed(handle, pts, packet, vadActive)
     fun streamPlaybackPrepare(handle: Long): Int = nativeStreamPlaybackPrepare(handle)
     fun streamPlaybackBuffered(handle: Long): Int = nativeStreamPlaybackBuffered(handle)
-    fun streamPlaybackPull(handle: Long, pcm: ShortArray, frames: Int, limit: Long): Int =
-        nativeStreamPlaybackPull(handle, pcm, frames, limit)
-    fun streamPlaybackSilence(handle: Long, frames: Int) { nativeStreamPlaybackSilence(handle, frames) }
-    fun streamPlaybackUpdate(handle: Long, now: Long, played: Long, ready: Long, guard: Long, starved: Boolean, sourceFinished: Boolean = false): LongArray? =
-        nativeStreamPlaybackUpdate(handle, now, played, ready, guard, starved, StreamPlayerEngine.lowLatency, sourceFinished)
+    fun streamPlaybackRender(handle: Long, pcm: ShortArray, frames: Int, allowGap: Boolean, result: IntArray): Int =
+        nativeStreamPlaybackRender(handle, pcm, frames, allowGap, result)
+    fun streamPlaybackUpdate(handle: Long, now: Long, played: Long, ready: Long, guard: Long, starved: Boolean,
+                             lowLatency: Boolean, sourceFinished: Boolean): LongArray? =
+        nativeStreamPlaybackUpdate(handle, now, played, ready, guard, starved, lowLatency, sourceFinished)
     fun streamPlaybackFinish(handle: Long) { nativeStreamPlaybackFinish(handle) }
     fun streamPlaybackEmpty(handle: Long): Boolean = nativeStreamPlaybackEmpty(handle)
     fun streamPlaybackNeedsInput(handle: Long): Boolean = nativeStreamPlaybackNeedsInput(handle)
     fun streamPlaybackClose(handle: Long) { nativeStreamPlaybackClose(handle) }
-    fun streamOpusCreate(encode: Boolean): Long = nativeStreamOpusCreate(encode)
-    fun streamOpusEncode(handle: Long, pcm: ShortArray, compressor: RadioCompressorSettings): ByteArray? =
-        nativeStreamOpusEncode(handle, pcm, compressor.enabled, compressor.maxGainDb, compressor.riseRate)
-    fun streamOpusDecode(handle: Long, packet: ByteArray): ShortArray? = nativeStreamOpusDecode(handle, packet)
-    fun streamOpusClose(handle: Long) { nativeStreamOpusClose(handle) }
+    external fun streamAudioEncoderCreate(lc3plus: Boolean): Long
+    /** Сбросить историю пропущенного PCM, сохранив загружаемую или готовую модель Silero. */
+    external fun streamAudioEncoderReset(handle: Long): Boolean
+    /** Блок 20 мс даёт один Opus, блок 10 мс — восемь LC3plus по 40 байт с общим признаком VAD. */
+    fun streamAudioEncode(handle: Long, pcm: ShortArray, compressor: RadioCompressorSettings, vad: BooleanArray): ByteArray? =
+        nativeStreamAudioEncode(handle, pcm, compressor.enabled, compressor.maxGainDb, compressor.riseRate, vad)
+    external fun streamAudioEncoderClose(handle: Long)
+    external fun streamStripe(id: Long, pts: Long, key: Boolean, full: Boolean, data: ByteArray, revision: Long,
+                              width: Int, height: Int, rotation: Int, audio: Boolean, codec: Int, count: Int, lane: Int, sensorUs: Long, inputUs: Long): Int
     private external fun nativeStreamOpen(id: Long, group: ByteArray, source: ByteArray?, width: Int, height: Int, rotation: Int,
-                                         audio: Boolean, epoch: Long, videoCodec: Int): Boolean
+                                         audio: Boolean, epoch: Long, videoCodec: Int, fastVideo: Boolean, stripes: Int): Boolean
     private external fun nativeStreamWatch(group: ByteArray?): Boolean
     private external fun nativeStreamFeed(id: Long, video: Boolean, pts: Long, key: Boolean, data: ByteArray,
-                                         revision: Long, width: Int, height: Int, rotation: Int, audio: Boolean, videoCodec: Int): Int
+        revision: Long, width: Int, height: Int, rotation: Int, audio: Boolean, videoCodec: Int, vadActive: Boolean, singleStripe: Boolean): Int
     private external fun nativeStreamTxStats(id: Long): LongArray?
     private external fun nativeStreamSetAudioEnabled(id: Long, enabled: Boolean): Boolean
     private external fun nativeStreamVideoRate(id: Long, automatic: Boolean, nominal: Int, minimum: Int): Int
@@ -405,22 +431,20 @@ object NativeLib {
     private external fun nativeStreamStatus(id: Long): LongArray?
     private external fun nativeStreamTelemetry(id: Long): ByteArray?
     private external fun nativeStreamResync(id: Long): Boolean
-    private external fun nativeStreamPlaybackCreate(id: Long, pts: Long, audio: Boolean, lowLatency: Boolean): Long
-    private external fun nativeStreamPlaybackFeed(handle: Long, pts: Long, packet: ByteArray): Int
+    private external fun nativeStreamPlaybackCreate(id: Long, pts: Long, audio: Boolean, lowLatency: Boolean,
+                                                    stripes: Int, codec: Int, local: Boolean): Long
+    private external fun nativeStreamPlaybackFeed(handle: Long, pts: Long, packet: ByteArray, vadActive: Boolean): Int
     private external fun nativeStreamPlaybackPrepare(handle: Long): Int
     private external fun nativeStreamPlaybackBuffered(handle: Long): Int
-    private external fun nativeStreamPlaybackPull(handle: Long, pcm: ShortArray, frames: Int, limit: Long): Int
-    private external fun nativeStreamPlaybackSilence(handle: Long, frames: Int)
+    private external fun nativeStreamPlaybackRender(handle: Long, pcm: ShortArray, frames: Int, allowGap: Boolean, result: IntArray): Int
     private external fun nativeStreamPlaybackUpdate(handle: Long, now: Long, played: Long, ready: Long,
                                                    guard: Long, starved: Boolean, lowLatency: Boolean, sourceFinished: Boolean): LongArray?
     private external fun nativeStreamPlaybackFinish(handle: Long)
     private external fun nativeStreamPlaybackEmpty(handle: Long): Boolean
     private external fun nativeStreamPlaybackNeedsInput(handle: Long): Boolean
     private external fun nativeStreamPlaybackClose(handle: Long)
-    private external fun nativeStreamOpusCreate(encode: Boolean): Long
-    private external fun nativeStreamOpusEncode(handle: Long, pcm: ShortArray, compressor: Boolean, maxGainDb: Int, riseRate: Int): ByteArray?
-    private external fun nativeStreamOpusDecode(handle: Long, packet: ByteArray): ShortArray?
-    private external fun nativeStreamOpusClose(handle: Long)
+    private external fun nativeStreamAudioEncode(handle: Long, pcm: ShortArray, compressor: Boolean,
+        maxGainDb: Int, riseRate: Int, vad: BooleanArray): ByteArray?
 
     /* ── Photo message ── */
     fun photoSend(channelId: String, filePath: String, width: Int, height: Int, contentType: String,
@@ -463,9 +487,9 @@ object NativeLib {
         if (coreStopping) { LogManager.addLog("WARN", "Call", "Audio start rejected during core teardown id=$callId"); return false }
         return nativeCallAudioStart(callId)
     }
-    /** Настоящий raw PCM и mute кадра: зануление выполняется в core после AEC/NS/AGC. */
-    fun callAudioFeed(callId: Long, samples: ShortArray, muted: Boolean, capturePtsUs: Long): Boolean =
-        nativeCallAudioFeed(callId, samples, muted, capturePtsUs)
+    /** Очищенный PCM и маска mute. Ядро применяет маску после компрессора. */
+    fun callAudioFeed(callId: Long, samples: ShortArray, mask: ByteArray, capturePtsUs: Long, meter: FloatArray?): Boolean =
+        nativeCallAudioFeed(callId, samples, mask, capturePtsUs, meter)
     fun callAudioPull(callId: Long, out: ShortArray): Int = nativeCallAudioPull(callId, out)
     fun callAudioProgress(callId: Long, epoch: Long, position: Long, atUs: Long, nowUs: Long, measured: Boolean) =
         nativeCallAudioProgress(callId, epoch, position, atUs, nowUs, measured)
@@ -495,7 +519,8 @@ object NativeLib {
         radioRoute = if (route != 0L) groupId to route else null
         return route != 0L
     }
-    fun radioAudioFeed(groupId: String, samples: ShortArray): Boolean = nativeRadioAudioFeed(radioRouteFor(groupId), samples)
+    fun radioAudioFeed(groupId: String, samples: ShortArray, prepared: Boolean = false): Boolean =
+        nativeRadioAudioFeed(radioRouteFor(groupId), samples, prepared)
     fun radioAudioPull(groupId: String, out: ShortArray, playedFrames: Long): Int = nativeRadioAudioPull(radioRouteFor(groupId), out, playedFrames)
     fun radioAudioStop() { radioRoute = null; nativeRadioAudioStop() }
     fun radioCaptureStart(groupId: String, channels: Int, mode: Int): Boolean {
@@ -582,10 +607,10 @@ object NativeLib {
     private external fun nativeGetMySigningKey(): ByteArray?
     private external fun nativeGetBluetoothPeers(): String?
     private external fun nativeRequestInviteCandidates(channelId: String): Boolean
-    private external fun nativeRequestInviteLink(channelId: String, target: ByteArray, requestId: Long): Boolean
+    private external fun nativeRequestInviteLink(channelId: String, target: ByteArray?, requestId: Long, recipient: ByteArray?): Boolean
     private external fun nativeCancelInviteLink(requestId: Long): Boolean
     private external fun nativeRequestLocalDevices(): Boolean
-    private external fun nativeSendLocalInvite(peer: ByteArray, request: Long, link: ByteArray): Boolean
+    private external fun nativeSendLocalInvite(peer: ByteArray, request: Long, link: ByteArray, window: Long): Boolean
     private external fun nativeRestart(configText: String): Boolean
     private external fun nativeUpdateSockets(configText: String): Boolean
     private external fun nativePing()
@@ -657,7 +682,7 @@ object NativeLib {
     private external fun nativeCallContinue(callId: Long): Boolean
     private external fun nativeSetPhoneState(state: Int, policy: Int): Boolean
     private external fun nativeCallAudioStart(callId: Long): Boolean
-    private external fun nativeCallAudioFeed(callId: Long, samples: ShortArray, muted: Boolean, capturePtsUs: Long): Boolean
+    private external fun nativeCallAudioFeed(callId: Long, samples: ShortArray, mask: ByteArray, capturePtsUs: Long, meter: FloatArray?): Boolean
     private external fun nativeCallAudioPull(callId: Long, out: ShortArray): Int
     private external fun nativeCallAudioProgress(callId: Long, epoch: Long, position: Long, atUs: Long, nowUs: Long, measured: Boolean)
     private external fun nativeCallAudioClock(callId: Long, nowUs: Long, out: LongArray): Boolean
@@ -673,7 +698,7 @@ object NativeLib {
     private external fun nativeRadioSetActive(groupId: String, on: Boolean)
     private external fun nativeRadioSubscribers(groupId: String): Int
     private external fun nativeRadioAudioStart(groupId: String, channels: Int): Long
-    private external fun nativeRadioAudioFeed(groupId: Long, samples: ShortArray): Boolean
+    private external fun nativeRadioAudioFeed(groupId: Long, samples: ShortArray, prepared: Boolean): Boolean
     private external fun nativeRadioAudioPull(groupId: Long, out: ShortArray, playedFrames: Long): Int
     private external fun nativeRadioAudioStop()
     private external fun nativeRadioCaptureStart(groupId: Long, channels: Int, mode: Int): Boolean

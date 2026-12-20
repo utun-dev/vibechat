@@ -116,6 +116,10 @@ void media_async_submit(struct media_async* ma, struct UASYNC* ua,
 
 /* Синхронный SHA256; результат не публикуется при ошибке чтения/close. */
 int ma_sha256_file(const char* path, uint8_t hash_out[32]) {
+    return ma_sha256_file_progress(path, hash_out, NULL);
+}
+
+int ma_sha256_file_progress(const char* path, uint8_t hash_out[32], struct ma_progress* progress) {
     if (!hash_out) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "SHA256 requires output"); return -1; }
     memset(hash_out, 0, 32);
     FILE* file = file_io_open_read(path);
@@ -123,8 +127,13 @@ int ma_sha256_file(const char* path, uint8_t hash_out[32]) {
     SHA256_CTX ctx;
     int error = SHA256_Init(&ctx) != 1;
     uint8_t buffer[65536]; size_t count;
-    while (!error && (count = fread(buffer, 1, sizeof(buffer), file)) > 0)
+    int64_t size = progress ? ma_file_size(path) : 0;
+    uint64_t done = 0;
+    while (!error && (count = fread(buffer, 1, sizeof(buffer), file)) > 0) {
         if (SHA256_Update(&ctx, buffer, count) != 1) error = 1;
+        done += count;
+        ma_progress_set(progress, MA_HASH, done, size);
+    }
     if (ferror(file)) error = 1;
     if (fclose(file)) error = 1;
     if (!error && SHA256_Final(hash_out, &ctx) != 1) error = 1;
@@ -157,6 +166,10 @@ int ma_sign_block(const uint8_t* key, const uint8_t* data, size_t len, uint8_t s
 
 /* Источник открыт до сравнения идентичности; назначение меняется только после полной записи и закрытия. */
 int ma_copy_file(const char* source, const char* destination) {
+    return ma_copy_file_progress(source, destination, NULL);
+}
+
+int ma_copy_file_progress(const char* source, const char* destination, struct ma_progress* progress) {
     FILE* input = file_io_open_read(source);
     if (!input) return -1;
     struct file_io_temp output = {0};
@@ -166,6 +179,7 @@ int ma_copy_file(const char* source, const char* destination) {
     if (status == 0) phase = "create temporary";
     if (status == 0 && file_io_temp_open(&output, destination, 0)) status = -1;
     if (status == 0) {
+        int64_t size = progress ? ma_file_size(source) : 0;
         uint8_t buffer[65536]; size_t count;
         while (1) {
             phase = "read source"; count = fread(buffer, 1, sizeof(buffer), input);
@@ -179,6 +193,7 @@ int ma_copy_file(const char* source, const char* destination) {
                 status = -1; break;
             }
             total += count;
+            ma_progress_set(progress, MA_COPY, total, size);
         }
     }
     if (fclose(input)) {
@@ -264,10 +279,12 @@ static int ma_walk_recursive(const char* directory, struct ma_walk_ctx* ctx, uns
     if (!search) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "directory search allocation failed"); return -1; }
     if (file_io_wide(directory, search->pattern)) { u_free(search); return -1; }
     size_t length = wcslen(search->pattern);
-    if (length + 3 > FILE_IO_PATH_MAX) {
+    int separator = !length || search->pattern[length - 1] != L'\\';
+    if (length + separator + 2 > FILE_IO_PATH_MAX) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "directory search path too long path=%s", directory); u_free(search); return -1;
     }
-    memcpy(search->pattern + length, L"/*", 3 * sizeof(wchar_t));
+    if (separator) search->pattern[length++] = L'\\';
+    search->pattern[length++] = L'*'; search->pattern[length] = 0;
     HANDLE find = FindFirstFileW(search->pattern, &search->data);
     if (find == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();

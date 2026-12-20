@@ -5,8 +5,12 @@
   python3 tools/prepare_dependencies.py --only common    # SQLite, miniaudio, Silero
   python3 tools/prepare_dependencies.py --only sodium --sodium-target TARGET  # статическая libsodium для CC
   python3 tools/prepare_dependencies.py --only wintun    # DLL для Windows x64, включая кросс-сборку
-  python3 tools/prepare_dependencies.py --only android   # ONNX Runtime и OpenSSL для двух ABI
+  python3 tools/prepare_dependencies.py --only android   # ONNX Runtime, OpenSSL и исходники LC3plus для двух ABI
   python3 tools/prepare_dependencies.py --only rlottie   # исходники + локальные патчи + сборка
+  python3 tools/prepare_dependencies.py --only localvqe   # LocalVQE, GGML и модель v1.3 для стенда AEC
+  python3 tools/prepare_dependencies.py --only webrtc      # WebRTC AudioProcessing и Abseil для стенда AEC
+  python3 tools/prepare_dependencies.py --only samplerate  # архив libsamplerate для ChatGUI и RTLA
+  python3 tools/prepare_dependencies.py --only libyuv   # архив libyuv для настольных трансляций
   python3 tools/prepare_dependencies.py --only dnsmasq   # архив исходников dnsmasq для build.sh
   python3 tools/prepare_dependencies.py --output /tmp/deps-check --jobs 4
 
@@ -35,18 +39,47 @@ from urllib.parse import urlsplit
 REPO = Path(__file__).resolve().parents[1]
 PATCHES = REPO / "tools/dependency_patches"
 RLOTTIE = "ea06d2f29ba01b8d06c00a838d107f5e484ae59b"
+LIBYUV = "880aafb04485a7d0cc3cd2f5333dd6374921f316"
 NDK_VERSION = "29.0.14206865"
+# В 1.23.2 Silero на SM8850 (SME без SME2) падал с SIGILL при первом Run.
+ORT_VERSION = "1.24.3"
+ORT_AAR = f"onnxruntime-android-{ORT_VERSION}.aar"
 ABIS = {"arm64-v8a": "android-arm64", "x86_64": "android-x86_64"}
 ANDROID_CPP = Path("tools/chatgui-android/app/src/main/cpp")
 
 # Только официальные источники. При смене версии обновляются URL, SHA-256 и патчи.
 DOWNLOADS = {
+    "localvqe-7f61cd0.tar.gz": (
+        "https://codeload.github.com/localai-org/LocalVQE/tar.gz/7f61cd05095d42e56a135b303f5bb4d761da22b9",
+        "8afcecf160b92e6e80cd4e77c357476597fd8bd741e0d5b9e0bfb55b13e33a67"),
+    "localvqe-ggml-c044a8e.tar.gz": (
+        "https://codeload.github.com/ggml-org/ggml/tar.gz/c044a8eeae2591faa0950c8b5e514cbc4bbfc4ca",
+        "d5bdf6f42a60368ee6a73076492a880d66f9e4435bffc82992ea6dd28b70bb0d"),
+    "localvqe-v1.3-4.8M-f32.gguf": (
+        "https://huggingface.co/LocalAI-io/LocalVQE/resolve/29ca38495cba9d6393a92a4dd890f28dd81f758d/localvqe-v1.3-4.8M-f32.gguf",
+        "c4f7912485c32cfc206c536f2f050b52513f2f613fdbc616391f6b26ab1d51ec"),
+    "webrtc-audio-processing-2.1.tar.xz": (
+        "https://www.freedesktop.org/software/pulseaudio/webrtc-audio-processing/webrtc-audio-processing-2.1.tar.xz",
+        "ae9302824b2038d394f10213cab05312c564a038434269f11dbf68f511f9f9fe"),
+    "abseil-cpp-20240722.0.tar.gz": (
+        "https://codeload.github.com/abseil/abseil-cpp/tar.gz/refs/tags/20240722.0",
+        "f50e5ac311a81382da7fa75b97310e4b9006474f9560ac46f54a9967f07d4ae3"),
+    "libsamplerate-0.2.2.tar.gz": (
+        "https://codeload.github.com/libsndfile/libsamplerate/tar.gz/refs/tags/0.2.2",
+        "16e881487f184250deb4fcb60432d7556ab12cb58caea71ef23960aec6c0405a"),
+    f"libyuv-{LIBYUV}.tar.gz": (
+        # Зеркало точного коммита: Gitiles меняет байты сжатого архива между скачиваниями.
+        f"https://codeload.github.com/lemenkov/libyuv/tar.gz/{LIBYUV}",
+        "b7623ba563abf8cca767ef1da88ae7dc3e1e43772a11dfa8a1e831a887c511d5"),
     "libsodium-1.0.22.tar.gz": (
         "https://download.libsodium.org/libsodium/releases/libsodium-1.0.22.tar.gz",
         "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349"),
     "libsodium-1.0.22-mingw.tar.gz": (
         "https://download.libsodium.org/libsodium/releases/libsodium-1.0.22-mingw.tar.gz",
         "1d99e0afaf27bce664249232e9dc628ae6bb7b49f0ab53ad6db372b028a35d9d"),
+    "ts_103634v010701p0.zip": (
+        "https://www.etsi.org/deliver/etsi_ts/103600_103699/103634/01.07.01_60/ts_103634v010701p0.zip",
+        "0b9de69247d2f24ae782ada4255e31c044a1ab4f14ec6798ccf6dd3651d77f7e"),
     "android-commandlinetools.zip": (
         "https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip",
         "7ec965280a073311c339e571cd5de778b9975026cfcbe79f2b1cdcb1e15317ee"),
@@ -65,9 +98,9 @@ DOWNLOADS = {
     "dnsmasq-2.93.tar.xz": (
         "https://thekelleys.org.uk/dnsmasq/dnsmasq-2.93.tar.xz",
         "0c00d4e5c97c8306e5fb932b348b34269c9c29a0e7df0e8e82958b407092bc19"),
-    "onnxruntime.aar": (
-        "https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.23.2/onnxruntime-android-1.23.2.aar",
-        "82048d1f462218adae4ba76477089ab0ba76093d84f733540066db1a8ba6b827"),
+    ORT_AAR: (
+        f"https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/{ORT_VERSION}/{ORT_AAR}",
+        "67397e4a970e75617f765d2015ceaf911917e1d822276cfb5792744e8085cbce"),
     "openssl.tar.gz": (
         "https://github.com/openssl/openssl/releases/download/openssl-3.5.5/openssl-3.5.5.tar.gz",
         "b28c91532a8b65a1f983b4c28b7488174e4a01008e29ce8e69bd789f28bc2a89"),
@@ -206,7 +239,7 @@ def preparation_fingerprint(component, root, ndk):
     patch = {"common": "miniaudio.patch", "rlottie": "rlottie.patch"}.get(component)
     if patch:
         inputs["patch"] = digest(PATCHES / patch)
-    if component in ("android", "rlottie", "sodium"):
+    if component in ("android", "rlottie", "sodium", "lc3plus"):
         inputs["environment"] = {key: os.environ.get(key) for key in
                                  ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "CMAKE_GENERATOR", "MSYSTEM")}
         if ndk and component == "android":
@@ -282,16 +315,16 @@ def prepare_sodium(root, cache, offline, work, target, jobs, mingw):
 
 
 def prepare_android(root, cache, offline, work, ndk, jobs):
-    outputs = []
+    outputs = extract_lc3plus(cache, offline, root / ".cache/dependencies/lc3plus/1.9.2")
     # AAR содержит и C/C++ заголовки, и готовые .so; Java/JNI обёртка нам не нужна.
-    with zipfile.ZipFile(download("onnxruntime.aar", cache, offline)) as archive:
+    with zipfile.ZipFile(download(ORT_AAR, cache, offline)) as archive:
         for name in archive.namelist():
             if name.startswith("headers/") and name.endswith(".h"):
                 outputs.append(install(archive.read(name), root / ANDROID_CPP / "onnxruntime/include/onnxruntime" / Path(name).name))
         for abi in ABIS:
             outputs.append(install(archive.read(f"jni/{abi}/libonnxruntime.so"),
                                    root / ANDROID_CPP.parent / "jniLibs" / abi / "libonnxruntime.so"))
-    log("ONNX Runtime 1.23.2: заголовки и обе Android-библиотеки готовы")
+    log(f"ONNX Runtime {ORT_VERSION}: заголовки и обе Android-библиотеки готовы")
 
     archive = download("openssl.tar.gz", cache, offline)
     source = work / "openssl"
@@ -327,19 +360,60 @@ def prepare_rlottie(root, cache, offline, work, jobs):
     build = root / "tools/chatgui/rlottie_build"
     generator = ["-G", "Ninja"] if os.name == "nt" or os.environ.get("MSYSTEM") else []
     run(["cmake", "-S", destination, "-B", build, *generator, "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=ON",
-         "-DLOTTIE_MODULE=OFF", "-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON"])
+         "-DLOTTIE_MODULE=OFF", "-DCMAKE_EXPORT_PACKAGE_REGISTRY=OFF"])
     run(["cmake", "--build", build, "--target", "rlottie", "--parallel", jobs])
-    log(f"rlottie {RLOTTIE}: готова; CMake find_package использует {build}")
+    log(f"rlottie {RLOTTIE} готова, каталог пакета CMake: {build}")
     outputs.extend(path for path in build.glob("librlottie.*") if path.is_file())
     outputs.extend(build / name for name in ("rlottieConfig.cmake", "rlottieConfigVersion.cmake", "rlottieTargets.cmake"))
     return outputs
+
+
+def extract_lc3plus(cache, offline, source):
+    """Один и тот же floating-point профиль ETSI для NDK и настольной библиотеки."""
+    prefix = "ETSI_Release/LC3plus_ETSI_src_v78d6b913cb5_20260615/src/floating_point/"
+    outputs = []
+    with zipfile.ZipFile(download("ts_103634v010701p0.zip", cache, offline)) as archive:
+        for entry in archive.infolist():
+            if entry.filename.startswith(prefix) and not entry.is_dir():
+                relative = Path(entry.filename.removeprefix(prefix))
+                if relative.is_absolute() or ".." in relative.parts:
+                    raise RuntimeError(f"Некорректный путь в архиве LC3plus: {relative}")
+                outputs.append(install(archive.read(entry), source / relative))
+    if source / "lc3plus.h" not in outputs:
+        raise RuntimeError("В архиве ETSI нет заголовка LC3plus")
+    log(f"LC3plus V1.9.2 ETSI: подготовлены исходники ({len(outputs)} файлов)")
+    return outputs
+
+
+def prepare_lc3plus(root, cache, offline, work, jobs):
+    source, build = work / "lc3plus", work / "lc3plus-build"
+    extract_lc3plus(cache, offline, source)
+    windows = os.name == "nt" or bool(os.environ.get("MSYSTEM"))
+    generator = ["-G", "Ninja"] if windows else []
+    linker = []
+    if platform.system() == "Linux":
+        # Иначе ELF может подставить одноимённые функции MDCT из libvorbis.
+        script = work / "lc3plus.exports"
+        script.write_text("{ global: lc3plus_*; local: *; };\n", encoding="ascii")
+        linker.append(f'-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--version-script,"{script}"')
+    run(["cmake", "-S", source, "-B", build, *generator, *linker, "-DOPTIM=3", "-DDEBUG=0", "-DCMAKE_BUILD_TYPE=Release"])
+    run(["cmake", "--build", build, "--target", "LC3plus_shared", "--parallel", jobs])
+    name = "libLC3plus.dll" if windows else "libLC3plus.so"
+    binary = next((path for base in (source, build) for path in base.rglob(name) if path.is_file()), None)
+    if binary is None:
+        raise RuntimeError(f"Сборка ETSI LC3plus не создала {name}")
+    output = install(binary.read_bytes(), root / ".cache/dependencies/lc3plus" / name)
+    log(f"LC3plus V1.9.2 ETSI: готова; UTUN_LC3PLUS_LIBRARY={output}")
+    return [output]
 
 
 def main():
     if sys.version_info < (3, 9):
         raise RuntimeError(f"Нужен Python 3.9 или новее; запущен {platform.python_version()}")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--only", choices=("common", "sodium", "wintun", "android", "rlottie", "dnsmasq"), help="подготовить только одну группу")
+    parser.add_argument("--only", choices=("common", "sodium", "wintun", "android", "rlottie", "dnsmasq", "lc3plus",
+                                           "samplerate", "libyuv", "webrtc", "localvqe"),
+                        help="подготовить только одну группу")
     parser.add_argument("--sodium-target", help="целевой triplet компилятора при --only sodium")
     parser.add_argument("--output", type=Path, default=REPO, help="корень назначения (по умолчанию репозиторий)")
     parser.add_argument("--cache", type=Path, help="каталог скачанных файлов (по умолчанию OUTPUT/.cache/dependencies/downloads)")
@@ -373,6 +447,8 @@ def main():
             if not compiler:
                 raise RuntimeError(f"Пустая переменная {variable}; укажите компилятор или удалите переменную из окружения")
             commands.add(compiler[0])
+    if "lc3plus" in components:
+        commands.update(("cmake", "ninja" if os.name == "nt" or os.environ.get("MSYSTEM") else "make"))
     ndk = None
     if "android" in components:
         commands.update(("perl", "make", "tar"))
@@ -414,6 +490,26 @@ def main():
                 archive = download("dnsmasq-2.93.tar.xz", cache, args.offline)
                 outputs = [install(archive.read_bytes(), root / "src/dnsmasq" / archive.name)]
                 log(f"dnsmasq 2.93: архив готов, SHA-256={digest(outputs[0])}, файл={outputs[0]}")
+            elif component == "lc3plus":
+                outputs = prepare_lc3plus(root, cache, args.offline, work, args.jobs)
+            elif component == "localvqe":
+                names = ("localvqe-7f61cd0.tar.gz", "localvqe-ggml-c044a8e.tar.gz", "localvqe-v1.3-4.8M-f32.gguf")
+                outputs = [install(download(name, cache, args.offline).read_bytes(), root / ".cache/dependencies/localvqe" / name)
+                           for name in names]
+                log("LocalVQE v1.3: исходники, GGML и GGUF готовы")
+            elif component == "webrtc":
+                names = ("webrtc-audio-processing-2.1.tar.xz", "abseil-cpp-20240722.0.tar.gz")
+                outputs = [install(download(name, cache, args.offline).read_bytes(), root / ".cache/dependencies/webrtc" / name)
+                           for name in names]
+                log("WebRTC AudioProcessing 2.1 и Abseil 20240722.0: архивы готовы")
+            elif component == "samplerate":
+                archive = download("libsamplerate-0.2.2.tar.gz", cache, args.offline)
+                outputs = [install(archive.read_bytes(), root / ".cache/dependencies/samplerate/libsamplerate.tar.gz")]
+                log(f"libsamplerate 0.2.2: архив готов, файл={outputs[0]}")
+            elif component == "libyuv":
+                archive = download(f"libyuv-{LIBYUV}.tar.gz", cache, args.offline)
+                outputs = [install(archive.read_bytes(), root / ".cache/dependencies/libyuv/libyuv.tar.gz")]
+                log(f"libyuv {LIBYUV}: архив готов, файл={outputs[0]}")
             else:
                 outputs = prepare_rlottie(root, cache, args.offline, work, args.jobs)
             state = {"fingerprint": fingerprint, "files": {str(path.relative_to(root)): digest(path) for path in outputs}}

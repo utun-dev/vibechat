@@ -306,7 +306,7 @@ static void storage_on_insert(struct DB_SYNC_INSTANCE* si, const uint8_t message
     DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "[mdc] auto-download on node=%d ch=%s ct=%s blocks=%d author=0x%016llx dest=%s",
                idx, CH_ID, content_type, result.num_blocks, (unsigned long long)author, dest);
     ensure_supernode_type(idx);
-    media_download_start(inst, g_group_id, &result, dest, mbase, author_ed, dl_done_cb, (void*)(intptr_t)idx, NULL, NULL);
+    media_download_start(inst, g_group_id, &result, dest, mbase, author_ed, dl_done_cb, (void*)(intptr_t)idx, NULL, NULL, 0);
     media_index_result_free(&result);
 }
 
@@ -360,6 +360,14 @@ static int author_index_file(void) {
 }
 
 static int author_publish_message(void) {
+    /* Маршруты могут появиться раньше ответа CHAT_LOG. Синхронный API не ставит команды в очередь. */
+    uint64_t start = get_time_tb();
+    while (!db_sync_own_checked(g_inst[I_N1], CH_ID) && get_time_tb() - start < 100000) uasync_poll(g_ua, POLL_MS);
+    if (!db_sync_own_checked(g_inst[I_N1], CH_ID)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "[mdc] author journal check timed out, syncing=%d", db_sync_own_syncing(g_inst[I_N1], CH_ID));
+        return -1;
+    }
+    DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "[mdc] author journal verified after %.1f ms", (get_time_tb() - start) / 10.);
     /* body: <base>|<fsize>|<bsize>|<nb>|<mid_hex>|<hash_hex>|<id0>,<sig0>,... */
     char body[8192]; size_t off = 0;
     off += snprintf(body + off, sizeof(body) - off, "%s|%d|%d|%d|",
@@ -551,7 +559,7 @@ int main(void) {
     if (getenv("UTUN_TEST_DEBUG")) {
         debug_set_category_level_by_name("media", "info");
         debug_set_category_level_by_name("general", "info");
-        debug_set_category_level_by_name("chat_sync", "info");
+        debug_set_category_level_by_name("chat_sync", "debug");
         debug_set_category_level_by_name("etcp_route", "info");
         debug_set_category_level_by_name("bgp", "trace");
     }

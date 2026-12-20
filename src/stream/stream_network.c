@@ -7,18 +7,29 @@
 #include "../../lib/db_async.h"
 #include "../utun_instance.h"
 #include "../transport_layer/etcp.h"
+#include "../transport_layer/etcp_tx.h"
 #include "../transport_layer/node_conn_direct.h"
+#include "../transport_layer/pkt_normalizer.h"
 #include "../routing_layer/route_crypto.h"
 #include "../routing_layer/topo_node_sqlite.h"
 #include "../chat/chat_core.h"
+#include "stream_frame_meter.h"
+#include "stream_latency.h"
 #include "stream_member.h"
 #include "stream_priv.h"
+#include "stream_rs_budget.h"
+
+#if STREAM_WIRE_HEADER + 1 + STREAM_PATH_MAX * SC_PUBKEY_SIZE + STREAM_DATA_HEAD_SIZE + STREAM_FRAME_TIMING_SIZE \
+    + STREAM_BLOCK_MAX_SIZE > PKTNORM_MAX_DGRAM_SIZE
+#error Stream DATA must fit in an ETCP datagram
+#endif
 
 #define STREAM_CONTROL_MAX (STREAM_WIRE_HEADER + STREAM_OVERLOAD_HEADER + STREAM_OVERLOAD_MAX * 16)
 #define STREAM_RENEW_TB 20000
 #define STREAM_LEASE_TB 60000
 #define STREAM_CONNECT_TB 50000
 #define STREAM_TICK_TB 1000
+#define STREAM_LOW_LATENCY_TB 30000 // 3 с с последнего успешно переданного блока низколатентного видео.
 #define STREAM_CPU_BUSY_PERCENT 80
 #define STREAM_CPU_CLEAR_PERCENT 70
 #define STREAM_RELAY_LIMIT 8
@@ -67,6 +78,13 @@ struct stream_peer_diagnostics {
     uint64_t report_ms, tx_blocks, tx_bytes, rx_blocks, rx_bytes, duplicates, expired, tx_gaps, rx_gaps, dropped_blocks, dropped_bytes;
     uint64_t last_rx_ms, reset_id, peer_reset_id, acked_bytes, retries, rtos;
     uint64_t control_packets, control_bytes, info_requests, wait_report_ms; // Control за интервал и срок диагностики ожидания.
+    uint64_t wait_since_us, queue_us, dispatch_us, backlog_report_ms; // Раздельно ждём порог ETCP и вызов готового pump.
+    int waiting_queue; // queue_waiter_wait вернул 0, порог ещё не достигнут. Включает доставку callback.
+};
+struct stream_peer_loss {
+    uint64_t checked_ms, conn_id, reset_id, peer_reset_id, acked, gap, rto;
+    uint16_t permille;
+    int valid;
 };
 enum stream_flow_budget { STREAM_FLOW_REGULAR, STREAM_FLOW_RESERVED, STREAM_FLOW_BACKGROUND, STREAM_FLOW_RESCUE };
 struct stream_receive_reservation {
@@ -101,6 +119,7 @@ struct STREAM_RECEIVE {
     struct stream_descriptor descriptor;
     struct stream_receive_info info;
     uint64_t requested, deadline, renewed;
+    uint64_t low_latency_until; // Только downstream. 0 — выдача не участвует в выборе режима ETCP.
     uint64_t seek_from; // Старый ID до ACCEPT переноса; отмена незавершённого SEEK снимает также старую выдачу.
     uint8_t subblock;
     int outgoing, owned, bootstrap, info_sent, info_ready;
@@ -122,6 +141,10 @@ struct stream_peer {
     struct stream_network *network;
     struct NODE_CONN_DIRECT *ncd;
     struct STREAM_RECEIVE *flows, *last_sent, *last_request;
+    struct ETCP_CONN *rs_conn; // Удерживается до снятия Low Latency на исходящем соединении.
+    struct stream_rs_budget rs_budget; // Одна локальная квота на все выдачи к этому соседу.
+    uint64_t rs_sent, rs_revision; // Принятые ETCP байты Low Latency и поколение состава выдач.
+    int rs_dirty;
     struct ll_queue *control, *wait_q; // control содержит только обязательные ответы, ограниченные согласованным окном.
     struct ll_entry *notices[3]; // Последние OVERLOAD, SELECT, END; не занимают запросное окно.
     struct stream_pending_request *requests;
@@ -141,6 +164,7 @@ struct stream_peer {
     uint64_t pressure_cursor; // Последний handle порции OVERLOAD; недоступные замены не блокируют остальные выдачи пира.
     int cooling;
     struct stream_peer_diagnostics diagnostic;
+    struct stream_peer_loss loss;
 };
 struct relay_candidates {
     char channel[65]; /* Worker использует только channel/peers/count. */
@@ -260,6 +284,7 @@ static void load_account(struct STREAM_RECEIVE *f, uint64_t packets, uint64_t by
                         (unsigned long long)packets, (unsigned long long)bytes);
         }
     }
+    if (f->peer->rs_conn) etcp_tx_set_stream_queue(f->peer->rs_conn, f->peer->load.queued.bytes);
 }
 
 static int same_stream(const struct stream_descriptor *a, const struct stream_descriptor *b) {
@@ -290,6 +315,18 @@ static uint64_t new_epoch(void) {
     return value;
 }
 
+/* Не складываем перекрывающиеся ожидания. Повторный pump может быть вызван новым DATA до send_ready.
+ * Замеряем только интервалы, начавшиеся при накопленной очереди выдачи. Часы не нужны на пустом потоке. */
+static void peer_wait_finish(struct stream_peer_diagnostics *d, uint64_t now_us) {
+    if (!d->wait_since_us) return;
+    if (now_us > d->wait_since_us) {
+        uint64_t elapsed = now_us - d->wait_since_us;
+        if (d->waiting_queue) d->queue_us += elapsed;
+        else d->dispatch_us += elapsed;
+    }
+    d->wait_since_us = 0;
+}
+
 /* Waiter callback только планирует pump; рекурсивная отправка из ETCP-очереди исключена. */
 static void peer_schedule(struct stream_peer *p) {
     if (p->network->stopping || p->pump) return;
@@ -298,7 +335,14 @@ static void peer_schedule(struct stream_peer *p) {
 }
 
 static void send_ready(struct ll_queue *queue, void *arg) {
-    (void)queue; struct stream_peer *p = arg; p->wait_q = NULL; peer_schedule(p);
+    (void)queue; struct stream_peer *p = arg;
+    if (p->diagnostic.wait_since_us) {
+        uint64_t now = get_time_us();
+        peer_wait_finish(&p->diagnostic, now);
+        p->diagnostic.wait_since_us = now;
+        p->diagnostic.waiting_queue = 0;
+    }
+    p->wait_q = NULL; peer_schedule(p);
 }
 
 /* Waiter только будит отправку актуального состояния запроса; DATA и старые STATUS в нём не копируются. */
@@ -310,6 +354,7 @@ static void relay_send_ready(struct ll_queue *queue, void *arg) {
 
 /* Сохранённый указатель очереди используется только пока waiter действительно зарегистрирован. */
 static void peer_cancel_wait(struct stream_peer *p) {
+    if (p->diagnostic.wait_since_us) peer_wait_finish(&p->diagnostic, get_time_us());
     if (p->waiter.internal || p->waiter.call_soon_id)
         queue_waiter_cancel(p->waiter.call_soon_id ? p->waiter.defer_q : p->wait_q, &p->waiter);
     memset(&p->waiter, 0, sizeof(p->waiter)); p->wait_q = NULL;
@@ -511,6 +556,39 @@ static void budget_put(struct stream_network *net, enum stream_flow_budget budge
     if (budget == STREAM_FLOW_BACKGROUND) net->background_used--;
 }
 
+/* Объединяем пределы только выдач с недавней низколатентной DATA. Повторы одного эфира по полосам не меняют min/max. */
+static void peer_rs_refresh(struct stream_peer *p) {
+    if (!p->rs_dirty) return;
+    p->rs_dirty = 0;
+    p->rs_revision++;
+    struct etcp_rs_limits limits = {0};
+    struct ETCP_CONN *conn = p->up && !p->network->stopping ? node_conn_direct_get_conn(p->ncd) : NULL;
+    if (conn && !conn->close_requested && !conn->reinit_pending) for (struct STREAM_RECEIVE *f = p->flows; f; f = f->next) {
+        struct stream_local local;
+        if (!f->low_latency_until || f->info.state != STREAM_RECEIVE_ACTIVE
+            || stream_local_get(p->network->inst, &f->descriptor, &local) != STREAM_OK) continue;
+        if (!limits.max_k || local.rs_limits.max_k < limits.max_k) limits.max_k = local.rs_limits.max_k;
+        if (local.rs_limits.parity8 > limits.parity8) limits.parity8 = local.rs_limits.parity8;
+    }
+    if (!limits.max_k) conn = NULL;
+    if (p->rs_conn != conn) {
+        p->rs_budget = (struct stream_rs_budget){0};
+        if (p->rs_conn) {
+            struct ETCP_CONN *old = p->rs_conn; p->rs_conn = NULL;
+            etcp_rs_set_stream_limits(old, (struct etcp_rs_limits){0}); etcp_conn_ref_free(old);
+        }
+        if (conn && etcp_conn_ref_take(conn) != 0) {
+            DEBUG_WARN(DEBUG_CATEGORY_STREAM, "stream RS limits cannot retain transport peer=%s", STREAM_ADDRESS_TEXT(p->address));
+            return;
+        }
+        p->rs_conn = conn;
+    }
+    if (conn) {
+        etcp_rs_set_stream_limits(conn, limits);
+        etcp_tx_set_stream_queue(conn, p->load.queued.bytes);
+    }
+}
+
 /* Закрытие не ждёт доставки уведомления. Память flow освобождается после выхода из pump/receiver. */
 static void flow_close(struct STREAM_RECEIVE *f, int reason, int notify) {
     if (f->info.state == STREAM_RECEIVE_CLOSED) return;
@@ -551,6 +629,7 @@ static void flow_close(struct STREAM_RECEIVE *f, int reason, int notify) {
     if (!p || !p->up) f->seek_from = 0;
     f->seek_pending = 0;
     f->info.state = STREAM_RECEIVE_CLOSED; f->info.reason = reason;
+    if (p && !f->outgoing) p->rs_dirty = 1;
     f->closing_ms = get_time_tb() / 10;
     if (p) {
         budget_put(p->network, f->budget);
@@ -584,6 +663,7 @@ static void flow_close(struct STREAM_RECEIVE *f, int reason, int notify) {
 /* Caller-owned receive после detach живёт до close; внутренние downstream принадлежат модулю. */
 static void peer_sweep(struct stream_peer *p) {
     if (p->busy) return;
+    peer_rs_refresh(p);
     struct STREAM_RECEIVE **link = &p->flows;
     while (*link) {
         struct STREAM_RECEIVE *f = *link;
@@ -604,7 +684,7 @@ static void peer_sweep(struct stream_peer *p) {
 
 /* Смена поколения может сохранить запросы до SUBSCRIBE; разрыв/ошибка отправки отменяют и эти запросы. */
 static void peer_reset(struct stream_peer *p, int reason, unsigned flags, struct STREAM_RECEIVE *keep) {
-    peer_cancel_wait(p);
+    p->rs_dirty = 1; peer_cancel_wait(p);
     p->diagnostic.last_rx_ms = 0;
     uint64_t now = get_time_tb(); unsigned pending = 0;
     struct ll_entry *e;
@@ -649,7 +729,7 @@ static void peer_reset(struct stream_peer *p, int reason, unsigned flags, struct
 static void ncd_changed(struct NODE_CONN_DIRECT *handle, enum ncd_event event, void *arg) {
     (void)handle; struct stream_peer *p = arg;
     if (p->network->stopping) return;
-    if (event == NCD_EVENT_UP) { p->up = 1; peer_schedule(p); }
+    if (event == NCD_EVENT_UP) { p->up = 1; p->rs_dirty = 1; peer_schedule(p); }
     else if (event == NCD_EVENT_DOWN || event == NCD_EVENT_CLOSED) {
         p->up = 0;
         for (struct STREAM_RECEIVE *f = p->flows; f; f = f->next)
@@ -1001,6 +1081,61 @@ static int raw_send(struct stream_peer *p, struct stream_message m, const uint8_
     return STREAM_OK;
 }
 
+#define STREAM_LINK_SAMPLE_US 2000000
+#define STREAM_LINK_LOSS_MS 5000
+
+static int telemetry_link_active(const struct ETCP_LINK *link) {
+    return !link->closing && link->initialized && link->link_status;
+}
+
+/* ACK, GAP и RTO относятся к завершённым физическим попыткам, включая повторы DATA. */
+static void telemetry_loss(struct stream_peer *p, const struct ETCP_CONN *conn, uint64_t now, struct stream_telemetry_row *row) {
+    struct stream_peer_loss *s = &p->loss;
+    if (!s->checked_ms || s->conn_id != conn->diagnostic_id || s->reset_id != conn->reset_id || s->peer_reset_id != conn->peer_reset_id) {
+        *s = (struct stream_peer_loss){.checked_ms = now, .conn_id = conn->diagnostic_id,
+            .reset_id = conn->reset_id, .peer_reset_id = conn->peer_reset_id,
+            .acked = conn->diagnostic_attempt_acks, .gap = conn->diagnostic_fast_losses, .rto = conn->diagnostic_rtos};
+        return;
+    }
+    if (now - s->checked_ms >= STREAM_LINK_LOSS_MS) {
+        uint64_t acked = conn->diagnostic_attempt_acks - s->acked;
+        uint64_t lost = (conn->diagnostic_fast_losses - s->gap) + (conn->diagnostic_rtos - s->rto);
+        s->valid = acked || lost;
+        s->permille = s->valid ? (uint16_t)(1000.0 * lost / ((double)acked + lost) + 0.5) : 0;
+        s->checked_ms = now; s->acked = conn->diagnostic_attempt_acks; s->gap = conn->diagnostic_fast_losses; s->rto = conn->diagnostic_rtos;
+        DEBUG_TRACE(DEBUG_CATEGORY_STREAM, "stream link loss peer=%s acked=%llu lost=%llu valid=%d permille=%u",
+            STREAM_ADDRESS_TEXT(p->address), (unsigned long long)acked, (unsigned long long)lost, s->valid, s->permille);
+    }
+    if (s->valid) { row->loss_permille = s->permille; row->flags |= STREAM_TELEMETRY_LOSS; }
+}
+
+static void telemetry_rtt(const struct ETCP_CONN *conn, uint64_t now_us, struct stream_telemetry_row *row) {
+    for (const struct ETCP_LINK *link = conn->links; link; link = link->next) {
+        if (!telemetry_link_active(link) || !link->data_rtt_us || !link->data_rtt_sample_us
+            || now_us < link->data_rtt_sample_us || now_us - link->data_rtt_sample_us > STREAM_LINK_SAMPLE_US) continue;
+        uint32_t rtt = link->data_rtt_us;
+        if (!row->rtt_min_us || rtt < row->rtt_min_us) row->rtt_min_us = rtt;
+        if (rtt > row->rtt_max_us) row->rtt_max_us = rtt;
+        if (!link->data_jitter_valid) continue;
+        row->flags |= STREAM_TELEMETRY_JITTER;
+        if (link->data_jitter_us > row->jitter_us) row->jitter_us = link->data_jitter_us;
+    }
+}
+
+/* Порядок DATA наблюдает получатель. Дополняется только последний переход в принятой цепочке. */
+static void telemetry_order(const struct ETCP_CONN *conn, uint64_t now, struct stream_telemetry_row *row) {
+    row->flags &= ~(STREAM_TELEMETRY_ORDER_KNOWN | STREAM_TELEMETRY_ORDERED);
+    if (!conn) return;
+    int known = 0, ordered = 1;
+    for (const struct ETCP_LINK *link = conn->links; link; link = link->next) {
+        if (!telemetry_link_active(link) || !link->rx_order.samples || !link->rx_data_time_us
+            || now < link->rx_data_time_us || now - link->rx_data_time_us > STREAM_LINK_SAMPLE_US) continue;
+        known = 1;
+        ordered &= link->rx_order.reordered < ETCP_LINK_REORDER_LIMIT;
+    }
+    if (known) row->flags |= STREAM_TELEMETRY_ORDER_KNOWN | (ordered ? STREAM_TELEMETRY_ORDERED : 0);
+}
+
 /* Путь измерения относится к очередной DATA; пустая очередь сохраняет путь последнего доступного блока. */
 static int telemetry_send(struct STREAM_RECEIVE *f, uint64_t now) {
     struct stream_peer *p = f->peer;
@@ -1042,8 +1177,10 @@ static int telemetry_send(struct STREAM_RECEIVE *f, uint64_t now) {
     struct stream_telemetry_row *own = &t.rows[t.count++];
     *own = (struct stream_telemetry_row){.node = stream_address_read(p->network->inst->my_ed25519_pubkey), .sample = ++p->network->telemetry_sequence,
         .buffered_us = delay.known ? (delay.video_us > delay.audio_us ? delay.video_us : delay.audio_us) : 0,
-        .frames = delay.known ? (delay.frames > UINT32_MAX ? UINT32_MAX : (uint32_t)delay.frames) : 0,
-        .flags = delay.known ? STREAM_TELEMETRY_KNOWN : 0};
+        .frames = delay.frames_known ? (delay.frames > UINT32_MAX ? UINT32_MAX : (uint32_t)delay.frames) : 0,
+        .flags = (delay.known ? STREAM_TELEMETRY_KNOWN : 0) | (delay.frames_known ? STREAM_TELEMETRY_FRAMES_KNOWN : 0)};
+    const struct ETCP_CONN *conn = node_conn_direct_get_conn(p->ncd);
+    if (conn) { telemetry_rtt(conn, get_time_us(), own); telemetry_loss(p, conn, now, own); }
     uint8_t payload[1 + STREAM_PATH_MAX * STREAM_TELEMETRY_ROW_SIZE];
     struct stream_message m = {.descriptor = f->descriptor, .handle = f->info.handle, .subblock = f->subblock,
         .command = STREAM_CMD_TELEMETRY};
@@ -1098,7 +1235,25 @@ static int downstream_send(struct STREAM_RECEIVE *f) {
         memcpy(payload + path_bytes, wire, length);
         m.command = STREAM_CMD_DATA;
         if (raw_send(p, m, payload, path_bytes + length) != STREAM_OK) { flow_close(f, STREAM_REASON_TRANSPORT, 0); return 0; }
+        if (timing.video && debug_should_output(DEBUG_LEVEL_TRACE, DEBUG_CATEGORY_VIDEO)) {
+            const struct ETCP_CONN *conn = node_conn_direct_get_conn(p->ncd);
+            DEBUG_TRACE(DEBUG_CATEGORY_VIDEO,
+                "video DATA queued epoch=%llx seq=%llu sub=%u frames=%llu..%llu peer=%s mono_us=%llu bytes=%zu etcp_queue=%llu inflight=%llu",
+                (unsigned long long)f->descriptor.source_epoch, (unsigned long long)actual, f->subblock,
+                (unsigned long long)timing.first_frame, (unsigned long long)timing.last_frame, STREAM_ADDRESS_TEXT(p->address),
+                (unsigned long long)stream_latency_now(), length, (unsigned long long)etcp_tx_queued(conn), (unsigned long long)etcp_tx_inflight(conn));
+        }
         if (f->info.state == STREAM_RECEIVE_ACTIVE) {
+            if (timing.low_latency) {
+                p->rs_sent += length;
+                if (!f->low_latency_until) {
+                    p->rs_dirty = 1;
+                    DEBUG_DEBUG(DEBUG_CATEGORY_STREAM, "stream Low Latency TX start peer=%s epoch=%llx sub=%u relay=%d timeout_ms=%u",
+                        STREAM_ADDRESS_TEXT(p->address), (unsigned long long)f->descriptor.source_epoch, f->subblock,
+                        !local.publisher, STREAM_LOW_LATENCY_TB / 10);
+                }
+                f->low_latency_until = get_time_tb() + STREAM_LOW_LATENCY_TB;
+            }
             load_account(f, 1, length, 0, 1); f->info.next = actual + 1; f->info.blocks++;
         }
         return 1;
@@ -1131,7 +1286,7 @@ static int downstream_send(struct STREAM_RECEIVE *f) {
         || (local.last == UINT64_MAX && !f->info.blocks && !f->info.next))) {
         m.command = STREAM_CMD_END;
         if (raw_send(p, m, local.end, STREAM_END_SIZE) == STREAM_OK) {
-            f->info.state = STREAM_RECEIVE_ENDED; stream_metrics_end(&f->history->offered_metrics);
+            f->info.state = STREAM_RECEIVE_ENDED; p->rs_dirty = 1; stream_metrics_end(&f->history->offered_metrics);
             stream_load_changed(&p->load); stream_load_changed(&p->network->load); return 1;
         }
         flow_close(f, STREAM_REASON_TRANSPORT, 0);
@@ -1252,6 +1407,7 @@ static int request_send(struct stream_peer *p, struct ETCP_CONN *conn) {
                         if (p->requested.cuts[i].handle == f->seek_from) p->requested.cuts[i].handle = m.handle;
                 }
                 f->info.handle = p->next_handle++; f->requested = f->info.start = requested;
+                f->info.queue_sample_ms = 0;
                 f->info.state = STREAM_RECEIVE_REQUESTED; f->info.subscribe_ms = now / 10;
             }
             if (!control_send(p, conn, e)) return 0;
@@ -1347,6 +1503,7 @@ static int notice_send(struct stream_peer *p, struct ETCP_CONN *conn) {
 
 /* Round-robin DATA не зависит от наполнения окна запросов и имеет гарантированную очередь после серии control. */
 static int peer_data_send(struct stream_peer *p) {
+    peer_rs_refresh(p);
     struct STREAM_RECEIVE *first = p->last_sent && p->last_sent->next ? p->last_sent->next : p->flows;
     struct STREAM_RECEIVE *f = first;
     if (!f) return 0;
@@ -1360,17 +1517,28 @@ static int peer_data_send(struct stream_peer *p) {
     return 0;
 }
 
+static void peer_wait_send(struct stream_peer *p, struct ll_queue *queue) {
+    p->wait_q = queue;
+    int result = queue_waiter_wait(queue, &p->waiter, send_ready, p);
+    if (result < 0) {
+        p->wait_q = NULL;
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream transport waiter failed peer=%s", STREAM_ADDRESS_TEXT(p->address));
+    } else if (p->load.queued.packets) {
+        p->diagnostic.wait_since_us = get_time_us();
+        p->diagnostic.waiting_queue = !result;
+    }
+}
+
 /* Один waiter на транспорт; круговой обход классов управления и не более8 control подряд при готовой DATA. */
 static void peer_pump(void *arg) {
     struct stream_peer *p = arg; p->pump = NULL;
+    if (p->diagnostic.wait_since_us) peer_wait_finish(&p->diagnostic, get_time_us());
     if (!p->up || !p->own_epoch || p->network->stopping) return;
     limits_refresh(p->network);
     struct ETCP_CONN *conn = node_conn_direct_get_conn(p->ncd);
     if (!conn || !conn->send_input_q || conn->state == 2 || conn->close_requested || conn->reinit_pending || !conn->initialized) return;
     if (conn->send_input_q->count) {
-        p->wait_q = conn->send_input_q;
-        if (queue_waiter_wait(p->wait_q, &p->waiter, send_ready, p) < 0)
-            DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream transport waiter failed peer=%s", STREAM_ADDRESS_TEXT(p->address));
+        peer_wait_send(p, conn->send_input_q);
         return;
     }
     p->busy++;
@@ -1394,11 +1562,7 @@ static void peer_pump(void *arg) {
     }
     if (!sent && p->own_epoch == epoch && peer_data_send(p)) { sent = 1; p->control_burst = 0; }
     p->busy--; peer_sweep(p);
-    if (sent && p->up && p->own_epoch == epoch) {
-        p->wait_q = conn->send_input_q;
-        if (queue_waiter_wait(p->wait_q, &p->waiter, send_ready, p) < 0)
-            DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream post-send waiter failed peer=%s", STREAM_ADDRESS_TEXT(p->address));
-    }
+    if (sent && p->up && p->own_epoch == epoch) peer_wait_send(p, conn->send_input_q);
 }
 
 /* SUBSCRIBE выделяет слот; SEEK переносит существующий cursor вперёд с новым ID. Повтор ID/позиции идемпотентен. */
@@ -1582,9 +1746,12 @@ static void dispatch(struct stream_network *net, struct stream_address sender, c
         const struct TOPO_NODE *node = sc_identity_public_x("stream statistics", sender.ed, x) == SC_OK
             ? topo_node_registry_lookup(net->inst->topo_groups, sc_derive_node_id_from_pubkey(x), x) : NULL;
         snprintf(e->data.name, sizeof(e->data.name), "%s", node && node->node_name ? node->node_name : "");
-        DEBUG_DEBUG(DEBUG_CATEGORY_STREAM, "statistics RX node=%s epoch=%llx seq=%llu RX=%llu TX=%llu lag=%llu pause=%llu CPU=%llu NAT=%llu",
+        DEBUG_DEBUG(DEBUG_CATEGORY_STREAM,
+            "statistics RX node=%s epoch=%llx seq=%llu RX=%llu TX=%llu assemble_lag_ms=%llu output_lag_ms=%lld video_pause_max_ms=%lld pause=%llu CPU=%llu NAT=%llu",
             STREAM_ADDRESS_TEXT(sender), (unsigned long long)m.descriptor.source_epoch, (unsigned long long)sample.sequence,
             (unsigned long long)sample.v[ST_RX], (unsigned long long)sample.v[ST_TX], (unsigned long long)sample.v[ST_LAG],
+            sample.v[ST_VIDEO_OUTPUT_LAG_MS] == UINT64_MAX ? -1LL : (long long)sample.v[ST_VIDEO_OUTPUT_LAG_MS],
+            sample.v[ST_VIDEO_PAUSE_MAX_MS] == UINT64_MAX ? -1LL : (long long)sample.v[ST_VIDEO_PAUSE_MAX_MS],
             (unsigned long long)sample.v[ST_PAUSE_MS], (unsigned long long)sample.v[ST_CPU], (unsigned long long)sample.v[ST_NAT]);
         return;
     }
@@ -1810,7 +1977,12 @@ static void dispatch(struct stream_network *net, struct stream_address sender, c
         }
         if (valid && t.rows[t.count - 1].sample > f->telemetry_sample) {
             t.received_ms = get_time_tb() / 10;
+            telemetry_order(node_conn_direct_get_conn(p->ncd), get_time_us(), &t.rows[t.count - 1]);
             f->telemetry_sample = t.rows[t.count - 1].sample;
+            const struct stream_telemetry_row *row = &t.rows[t.count - 1];
+            f->info.queue_sample_ms = (row->flags & (STREAM_TELEMETRY_FRAMES_KNOWN | STREAM_TELEMETRY_STALE | STREAM_TELEMETRY_DOWN))
+                == STREAM_TELEMETRY_FRAMES_KNOWN && !row->age_ms ? t.received_ms : 0;
+            f->info.queue_frames = row->frames;
             if (stream_buffer_set_telemetry(local.buffer, f->subblock, &t) == STREAM_OK) {
                 for (struct stream_peer *down = net->peers; down; down = down->next)
                     for (struct STREAM_RECEIVE *flow = down->flows; flow; flow = flow->next)
@@ -1859,6 +2031,11 @@ static void dispatch(struct stream_network *net, struct stream_address sender, c
                     (unsigned long long)stream_read_be(block + STREAM_BLOCK_EPOCH_OFF, 8), (unsigned long long)f->descriptor.source_epoch);
                 flow_close(f, STREAM_REASON_PROTOCOL, 1);
             } else {
+                if (timing.video) DEBUG_TRACE(DEBUG_CATEGORY_VIDEO,
+                    "video DATA incoming epoch=%llx seq=%llu sub=%u frames=%llu..%llu peer=%s mono_us=%llu bytes=%zu",
+                    (unsigned long long)f->descriptor.source_epoch, (unsigned long long)seq, f->subblock,
+                    (unsigned long long)timing.first_frame, (unsigned long long)timing.last_frame,
+                    STREAM_ADDRESS_TEXT(sender), (unsigned long long)stream_latency_now(), m.length - used);
                 int result = stream_ingest_path(net->inst, block, m.length - used, &path);
                 if (result == STREAM_OK || result == STREAM_DUPLICATE || result == STREAM_EXPIRED) {
                     stream_local_head(net->inst, &f->descriptor, head_us);
@@ -1990,6 +2167,25 @@ static void peer_report(struct stream_peer *p, uint64_t now) {
     uint64_t acked = same_epoch ? conn->diagnostic_acked_bytes - d->acked_bytes : 0;
     uint64_t retries = same_epoch ? conn->diagnostic_retries - d->retries : 0;
     uint64_t rtos = same_epoch ? conn->diagnostic_rtos - d->rtos : 0;
+    if (d->wait_since_us) {
+        uint64_t at = get_time_us();
+        peer_wait_finish(d, at); d->wait_since_us = at;
+    }
+    const struct stream_load_snapshot *load = &p->load.snapshot;
+    if (load->confirmed && p->load.queued.bytes && now >= d->backlog_report_ms) {
+        d->backlog_report_ms = now + 3000;
+        const char *wait = d->queue_us > elapsed * 500 ? "ETCP_input_threshold"
+            : d->dispatch_us > elapsed * 500 ? "ready_callback_or_pump" : "no_majority";
+        DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "stream TX backlog peer=%s oldest_ms=%llu queued_B=%llu input_Bps=%llu output_Bps=%llu "
+            "growth_Bps=%llu dominant_wait=%s interval_ms=%llu etcp_wait_us=%llu ready_dispatch_us=%llu "
+            "core_thread_cpu_pct=%.1f cpu_valid=%d loop_late_ms=%llu same_session=%d retries=%llu rto=%llu",
+            STREAM_ADDRESS_TEXT(p->address), (unsigned long long)load->oldest_age_ms, (unsigned long long)p->load.queued.bytes,
+            (unsigned long long)load->input_rate, (unsigned long long)load->output_rate, (unsigned long long)load->growth_rate, wait,
+            (unsigned long long)elapsed, (unsigned long long)d->queue_us, (unsigned long long)d->dispatch_us,
+            p->network->cpu.average_percent, p->network->cpu.valid, (unsigned long long)p->network->callback_late_ms,
+            same_epoch, (unsigned long long)retries, (unsigned long long)rtos);
+    }
+    d->queue_us = d->dispatch_us = 0;
     unsigned tx = 0, rx = 0, connecting = 0, stopped = 0, flows = 0, probes = 0, closing = 0;
     uint64_t lag = 0, worst_group = 0, worst_epoch = 0;
     struct stream_address worst_source = {{0}};
@@ -2111,6 +2307,7 @@ static void network_tick(void *arg) {
     uint64_t now_ms = now / 10;
     net->callback_late_ms = now_ms > net->next_tick_ms ? now_ms - net->next_tick_ms : 0;
     uasync_get_load(net->inst->ua, &net->cpu);
+    stream_poll_frame_meters(net->inst);
     struct stream_peer *p = net->peers;
     while (p) {
         struct stream_peer *next = p->next;
@@ -2118,6 +2315,12 @@ static void network_tick(void *arg) {
         control_report_wait(p, now_ms);
         for (struct STREAM_RECEIVE *f = p->flows; f; f = f->next) {
             if (f->info.state == STREAM_RECEIVE_CLOSED) continue;
+            if (f->low_latency_until && now >= f->low_latency_until) {
+                DEBUG_DEBUG(DEBUG_CATEGORY_STREAM, "stream Low Latency TX expired peer=%s epoch=%llx sub=%u idle_ms=%llu",
+                    STREAM_ADDRESS_TEXT(p->address), (unsigned long long)f->descriptor.source_epoch, f->subblock,
+                    (unsigned long long)((now - f->low_latency_until + STREAM_LOW_LATENCY_TB) / 10));
+                f->low_latency_until = 0; p->rs_dirty = 1;
+            }
             if (!f->outgoing && f->info.state == STREAM_RECEIVE_ACTIVE
                 && (!f->telemetry_sent_ms || now_ms - f->telemetry_sent_ms >= STREAM_TELEMETRY_PERIOD_MS)) peer_schedule(p);
             f->info.metrics_valid = stream_metrics_poll(&f->history->metrics, now_ms, &f->info.metrics) == STREAM_OK;
@@ -2143,7 +2346,16 @@ static void network_tick(void *arg) {
         }
         p->busy--; peer_sweep(p);
         if (p->up) peer_schedule(p);
-        if (p->idle && now - p->idle >= STREAM_LEASE_TB && !p->control->count) peer_free(p);
+        /* peer_sweep мог начать отсчёт простоя уже после снимка now. */
+        if (p->idle > now) {
+            DEBUG_DEBUG(DEBUG_CATEGORY_STREAM, "stream idle started during sweep peer=%s epoch=%llx tick_tb=%llu idle_tb=%llu",
+                STREAM_ADDRESS_TEXT(p->address), (unsigned long long)p->own_epoch, (unsigned long long)now, (unsigned long long)p->idle);
+        } else if (p->idle && now - p->idle >= STREAM_LEASE_TB && !p->control->count) {
+            DEBUG_DEBUG(DEBUG_CATEGORY_STREAM, "stream idle lease expired peer=%s epoch=%llx tick_tb=%llu idle_tb=%llu elapsed_tb=%llu limit_tb=%u",
+                STREAM_ADDRESS_TEXT(p->address), (unsigned long long)p->own_epoch, (unsigned long long)now,
+                (unsigned long long)p->idle, (unsigned long long)(now - p->idle), STREAM_LEASE_TB);
+            peer_free(p);
+        }
         p = next;
     }
     stats_flush(net, now_ms);
@@ -2221,6 +2433,16 @@ void stream_network_destroy(struct stream_network *net) {
     }
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "stream network stopped flows=%u regular=%u temporary=%u background=%u",
         net->flow_count, net->regular_used, net->temporary_used, net->background_used); u_free(net);
+}
+
+void stream_network_rs_limits_changed(struct stream_network *net, const struct stream_descriptor *d) {
+    if (!net || net->stopping) return;
+    for (struct stream_peer *p = net->peers; p; p = p->next) {
+        for (struct STREAM_RECEIVE *f = p->flows; f; f = f->next) {
+            if (f->outgoing || f->info.state != STREAM_RECEIVE_ACTIVE || !same_stream(&f->descriptor, d)) continue;
+            p->rs_dirty = 1; peer_rs_refresh(p); break;
+        }
+    }
 }
 
 void stream_network_changed(struct stream_network *net) {
@@ -2549,19 +2771,53 @@ int stream_receive_restart(struct STREAM_HANDLE *subscription) {
     return stream_local_restart(inst, &d, UINT64_MAX);
 }
 
+static const struct stream_cut *receive_requested_cut(const struct STREAM_RECEIVE *f) {
+    if (f->peer && f->peer->requested.active) for (unsigned i = 0; i < f->peer->requested.count; i++)
+        if (f->peer->requested.cuts[i].handle == f->info.handle) return &f->peer->requested.cuts[i];
+    return NULL;
+}
+
+enum stream_receive_state stream_receive_peer(const struct STREAM_RECEIVE *f, struct stream_address *peer) {
+    *peer = f ? f->info.peer : (struct stream_address){{0}};
+    return f ? f->info.state : STREAM_RECEIVE_CLOSED;
+}
+
+enum stream_receive_progress stream_receive_get_progress(struct STREAM_RECEIVE *f, uint64_t now, const struct stream_path **path) {
+    if (path) *path = NULL;
+    if (!f || f->info.state != STREAM_RECEIVE_ACTIVE || f->info.close_requested) return STREAM_PROGRESS_INACTIVE;
+    const struct stream_cut *cut = receive_requested_cut(f);
+    if (cut && cut->selected) return STREAM_PROGRESS_INACTIVE;
+    if (!f->info.blocks) return f->info.last_available == UINT64_MAX ? STREAM_PROGRESS_IDLE : STREAM_PROGRESS_STALLED;
+    int working = f->history ? stream_metrics_check_progress(&f->history->metrics, now) == STREAM_OK && !f->history->metrics.stopped
+                             : f->info.metrics_valid && !f->info.metrics.stopped;
+    if (!working) return STREAM_PROGRESS_STALLED;
+    if (path) *path = &f->info.path;
+    return STREAM_PROGRESS_DATA;
+}
+
 int stream_receive_get_info(struct STREAM_RECEIVE *f, struct stream_receive_info *info) {
     if (!f || !info) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream receive info invalid arguments"); return STREAM_ERR_ARGUMENT; }
     *info = f->info;
     if (f->history) info->metrics_valid = stream_metrics_poll(&f->history->metrics, get_time_tb() / 10, &info->metrics) == STREAM_OK;
     if (f->peer) { info->overload_id = f->peer->requested.id; info->overload_outcome = f->peer->requested.outcome; }
-    if (f->peer && f->peer->requested.active) for (unsigned i = 0; i < f->peer->requested.count; i++)
-        if (f->peer->requested.cuts[i].handle == f->info.handle) {
-            info->supplier_overloaded = 1;
-            info->relocate_requested = f->peer->requested.cuts[i].relocate;
-            info->overload_id = f->peer->requested.id;
-            if (f->peer->requested.cuts[i].selected) info->close_requested = 1;
-        }
+    const struct stream_cut *cut = receive_requested_cut(f);
+    if (cut) {
+        info->supplier_overloaded = 1;
+        info->relocate_requested = cut->relocate;
+        if (cut->selected) info->close_requested = 1;
+    }
     return STREAM_OK;
+}
+
+void stream_receive_startup_queue(const struct STREAM_RECEIVE *f, struct stream_startup_queue *queue) {
+    *queue = (struct stream_startup_queue){0};
+    if (!f || f->info.state != STREAM_RECEIVE_ACTIVE || !f->info.handle) return;
+    const struct stream_receive_info *info = &f->info;
+    const uint64_t now = get_time_tb() / 10;
+    *queue = (struct stream_startup_queue){.peer = info->peer, .handle = info->handle, .peer_epoch = info->peer_epoch,
+        .local_epoch = info->local_epoch, .sampled_ms = info->queue_sample_ms, .frames = info->queue_frames,
+        .known = info->blocks && info->queue_sample_ms && info->queue_sample_ms >= info->subscribe_ms &&
+                 now >= info->queue_sample_ms && now - info->queue_sample_ms < STREAM_TELEMETRY_STALE_MS};
 }
 
 /* Терминальные записи остаются на минуту: повтор REQUEST/CANCEL не создаёт новое владение. */
@@ -3229,10 +3485,35 @@ static void pressure_tick(struct stream_network *net, uint64_t now) {
     unsigned troubled = 0; uint64_t maximum_age = 0;
     for (struct stream_peer *p = net->peers; p; p = p->next) {
         uint64_t oldest = 0;
+        struct stream_rs_sample rs = {.now_ms = now, .revision = p->rs_revision, .sent = p->rs_sent, .removed = p->load.removed.bytes};
         for (struct STREAM_RECEIVE *f = p->flows; f; f = f->next) {
             if (f->info.state == STREAM_RECEIVE_CLOSED) continue;
             uint64_t age = flow_age(f, now); if (age > oldest) oldest = age;
+            if (f->low_latency_until && f->info.state == STREAM_RECEIVE_ACTIVE) {
+                rs.pending += f->history->load.queued.bytes;
+                if (age > rs.oldest_ms) rs.oldest_ms = age;
+            }
             struct stream_load_snapshot snapshot; stream_load_poll(&f->history->load, now, age, &snapshot);
+        }
+        struct ETCP_CONN *conn = p->rs_conn;
+        if (conn && conn->rs_stream_limits.max_k && !conn->close_requested && !conn->reinit_pending) {
+            rs.tx = etcp_rs_tx_snapshot(conn, get_time_us());
+            rs.blocked = p->wait_q == conn->send_input_q && conn->send_input_q->count;
+            struct stream_rs_budget *b = &p->rs_budget;
+            enum stream_rs_decision change = stream_rs_budget_update(b, &rs);
+            if (change != STREAM_RS_KEEP) {
+                const char *why = change == STREAM_RS_PROBE ? "probe" : change == STREAM_RS_ROLLBACK ? "rollback"
+                    : change == STREAM_RS_REDUCE ? "reduce" : "release";
+                DEBUG_INFO(DEBUG_CATEGORY_STREAM, "stream RS budget peer=%s action=%s pending_B=%llu transport_B=%llu age_ms=%llu "
+                    "floor_ms=%llu fresh_Bps=%llu growth_Bps=%llu parity_Bps=%llu safe_Bps=%llu limit_Bps=%u limited=%d hold_ms=%u "
+                    "forward_path=%llu forward_us=%u forward_growth_us=%u",
+                    STREAM_ADDRESS_TEXT(p->address), why, (unsigned long long)rs.pending, (unsigned long long)rs.tx.queued,
+                    (unsigned long long)rs.oldest_ms, (unsigned long long)b->wait_ms, (unsigned long long)b->fresh_Bps,
+                    (unsigned long long)b->growth_Bps, (unsigned long long)b->parity_Bps, (unsigned long long)rs.tx.safe_Bps,
+                    b->limit.parity_Bps, b->limit.limited, b->hold_ms, (unsigned long long)rs.tx.forward.path_id,
+                    rs.tx.forward.delay_us, b->forward_growth_us);
+                etcp_rs_set_budget(conn, b->limit);
+            }
         }
         struct stream_load_snapshot snapshot;
         int sampled = stream_load_poll(&p->load, now, oldest, &snapshot) == STREAM_OK;
@@ -3388,13 +3669,27 @@ static void pressure_tick(struct stream_network *net, uint64_t now) {
     }
 }
 
-uint64_t stream_network_pending_bytes(struct UTUN_INSTANCE *inst, const struct stream_descriptor *d) {
-    struct stream_network *net = stream_network_get(inst); uint64_t bytes = 0;
-    if (!net || !d) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "pending stream snapshot unavailable"); return 0; }
-    for (struct stream_peer *p = net->peers; p; p = p->next)
-        for (struct STREAM_RECEIVE *f = p->flows; f; f = f->next)
-            if (!f->outgoing && f->info.state != STREAM_RECEIVE_CLOSED && same_stream(&f->descriptor, d)) bytes += f->history->load.queued.bytes;
-    return bytes;
+struct stream_network_tx_status stream_network_get_tx_status(struct UTUN_INSTANCE *inst, const struct stream_descriptor *d) {
+    struct stream_network *net = stream_network_get(inst); struct stream_network_tx_status status = {0};
+    if (!net || !d) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "stream TX snapshot unavailable"); return status; }
+    for (struct stream_peer *p = net->peers; p; p = p->next) {
+        int sending = 0;
+        for (struct STREAM_RECEIVE *f = p->flows; f; f = f->next) {
+            if (f->outgoing || f->info.state == STREAM_RECEIVE_CLOSED || !same_stream(&f->descriptor, d)) continue;
+            status.subscribers++;
+            status.pending_bytes += f->history->load.queued.bytes;
+            if (!f->info.probe_only && f->info.state == STREAM_RECEIVE_ACTIVE && f->info.blocks) sending = 1;
+        }
+        // Несколько субпотоков одного пира используют одно и то же прямое соединение.
+        if (sending && p->up) {
+            const struct ETCP_CONN *conn = node_conn_direct_get_conn(p->ncd);
+            if (!conn || conn->close_requested) continue;
+            status.connections++;
+            status.queued_bytes += etcp_tx_queued(conn); status.inflight_bytes += etcp_tx_inflight(conn);
+            status.retransmits += conn->diagnostic_retries;
+        }
+    }
+    return status;
 }
 
 /* Выбираем целый путь; общие узлы разных субпотоков никогда не склеиваются в искусственную цепочку. */
@@ -3496,14 +3791,31 @@ int stream_peer_get_load(struct UTUN_INSTANCE *inst, struct stream_address node,
     result.load.removed = p->load.removed; result.load.rejected = p->load.rejected;
     struct ETCP_CONN *conn = node_conn_direct_get_conn(p->ncd);
     if (conn) {
-        struct ll_queue *queues[] = {conn->send_input_q, conn->input_queue};
-        for (unsigned i = 0; i < 2; i++) if (queues[i]) {
-            result.transport_queued_packets += queues[i]->count; result.transport_queued_bytes += queues[i]->total_bytes;
-        }
+        const struct ll_queue *queues[] = {conn->send_input_q, conn->input_queue, conn->input_send_q};
+        for (unsigned i = 0; i < 3; i++) if (queues[i]) result.transport_queued_packets += queues[i]->count;
         result.transport_queued_bytes = etcp_tx_queued(conn);
-        result.inflight_bytes = conn->unacked_bytes;
+        result.inflight_bytes = etcp_tx_inflight(conn);
     }
     *info = result; return STREAM_OK;
+}
+
+void stream_network_frame_losses(struct UTUN_INSTANCE *inst, const struct stream_descriptor *key, struct stream_frame_meter *meter, uint64_t at) {
+    struct stream_network *net = stream_network_get(inst);
+    if (!net || !stream_frame_meter_loss_begin(meter, at)) return;
+    uint64_t now = get_time_us();
+    for (struct stream_peer *p = net->peers; p; p = p->next) {
+        if (!p->up) continue;
+        const struct STREAM_RECEIVE *f = p->flows;
+        while (f && (!f->outgoing || f->info.probe_only || f->info.state != STREAM_RECEIVE_ACTIVE
+            || !same_stream(&f->descriptor, key))) f = f->next;
+        if (!f) continue;
+        struct ETCP_CONN *conn = node_conn_direct_get_conn(p->ncd);
+        if (!conn) continue;
+        for (struct ETCP_LINK *link = conn->links; link; link = link->next)
+            if (!link->closing) etcp_rx_loss_stats_flush(link, now);
+        stream_frame_meter_loss_observe(meter, conn->diagnostic_id, conn->diagnostic_rx_repaired, conn->diagnostic_rx_unrepaired);
+    }
+    stream_frame_meter_loss_end(meter);
 }
 
 /* Снимок очередей точной трансляции, без общей ETCP очереди других сервисов. */
@@ -3543,11 +3855,14 @@ static void stats_flush(struct stream_network *net, uint64_t now) {
             .handle = pending->sample.sequence, .command = STREAM_CMD_STATS};
         int result = route_control(net, key->source, m, payload, sizeof(payload), NULL);
         DEBUG_DEBUG(DEBUG_CATEGORY_STREAM, "statistics TX source=%s epoch=%llx seq=%llu audio_output_ms=%llu max_audio_glitch_ms=%lld"
-            " audio_glitch_ms=%llu NAT=%llu CPU=%llu result=%d",
+            " audio_glitch_ms=%llu output_lag_ms=%lld video_pause_max_ms=%lld NAT=%llu CPU=%llu result=%d",
             STREAM_ADDRESS_TEXT(key->source), (unsigned long long)key->source_epoch,
             (unsigned long long)m.handle, (unsigned long long)pending->sample.v[ST_AUDIO_OBSERVED],
             pending->sample.v[ST_PAUSE_MAX] == UINT64_MAX ? -1LL : (long long)pending->sample.v[ST_PAUSE_MAX],
-            (unsigned long long)pending->sample.v[ST_PAUSE_MS], (unsigned long long)pending->sample.v[ST_NAT],
+            (unsigned long long)pending->sample.v[ST_PAUSE_MS],
+            pending->sample.v[ST_VIDEO_OUTPUT_LAG_MS] == UINT64_MAX ? -1LL : (long long)pending->sample.v[ST_VIDEO_OUTPUT_LAG_MS],
+            pending->sample.v[ST_VIDEO_PAUSE_MAX_MS] == UINT64_MAX ? -1LL : (long long)pending->sample.v[ST_VIDEO_PAUSE_MAX_MS],
+            (unsigned long long)pending->sample.v[ST_NAT],
             (unsigned long long)pending->sample.v[ST_CPU], result);
         if (result == STREAM_OK) { *link = pending->next; u_free(pending); }
         else link = &pending->next;

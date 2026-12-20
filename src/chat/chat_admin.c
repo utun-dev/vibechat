@@ -110,8 +110,9 @@ int chat_admin_post_access_read(sqlite3* db, const char* channel, enum chat_post
     }
     if (rc) goto failed;
     rc = chat_recovery_write_allowed(db, channel, self);
+    if (rc == SQLITE_BUSY_RECOVERY) { *access = CHAT_POST_SYNCING; return SQLITE_OK; }
     if (rc == SQLITE_BUSY) { *access = CHAT_POST_REVIEW; return SQLITE_OK; }
-    if (rc == SQLITE_AUTH) return SQLITE_OK;
+    if (rc == SQLITE_AUTH) { *access = CHAT_POST_CONFLICT; return SQLITE_OK; }
     if (rc) goto failed;
     *access = CHAT_POST_ALLOWED;
     return SQLITE_OK;

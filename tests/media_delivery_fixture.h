@@ -29,12 +29,16 @@
 #include <sanitizer/asan_interface.h>
 #endif
 
+#ifdef MEDIA_TEST_CM
+#include "media_cm_fixture.h"
+#endif
 #define GROUP 111
 #define GROUP_KEY "6f00000000000000000000000000000000000000000000000000000000000001"
 #define GROUP2_KEY "de00000000000000000000000000000000000000000000000000000000000001"
 #define SERVER media_fixture_id(256)
 #define CLIENT media_fixture_id(512)
-#define MAX_WIRE (MEDIA_QUERY_RESP_HDR_SIZE + MEDIA_QUERY_MAX_BLOCKS * sizeof(struct media_pkt_query_resp_entry) + 1)
+#define MAX_WIRE (MEDIA_BLOCK_CHUNK_MAX + 1)
+_Static_assert(MAX_WIRE > MEDIA_QUERY_RESP_HDR_SIZE + MEDIA_QUERY_MAX_BLOCKS * sizeof(struct media_pkt_query_resp_entry), "query fixture");
 #define REQUIRE(x) do { if (!(x)) { DEBUG_ERROR(DEBUG_CATEGORY_DEBUG, "QUERY test line=%d: %s", __LINE__, #x); exit(1); } } while (0)
 
 /* Полная копия после удаления service ID: from/to/group — ID узлов/группы; data[0] — MEDIA_SUBCMD_*.
@@ -52,6 +56,7 @@ static uint8_t author_key[32] = {99, 1}; // Фиксированный Ed25519 p
 static void (*sent_hook)(struct UTUN_INSTANCE*, uint64_t, uint64_t, int); // Синхронный callback успешной отправки (inst/group/dst/subcmd).
 
 int __real_RAND_bytes(unsigned char* out, int count);
+
 // При fail_rng вернуть 0 без заполнения out; иначе вызвать настоящий RAND_bytes.
 int __wrap_RAND_bytes(unsigned char* out, int count) {
     if (fail_rng) return 0;
@@ -59,6 +64,8 @@ int __wrap_RAND_bytes(unsigned char* out, int count) {
 }
 
 /* Вернуть 0/-1 по fail_send, посчитать QUERY/BLOCK_REQ и при необходимости скопировать payload в FIFO. */
+static struct media_pkt_block_req* grant_capture;
+static struct media_pkt_block_req last_grant;
 static int media_fixture_send(struct UTUN_INSTANCE* inst, uint64_t group, uint64_t dst,
                               const uint8_t* payload, size_t len, int force, int mode) {
     REQUIRE(mode == (ROUTER_FLAG_SIGNED | ROUTER_FLAG_ENCRYPTED));
@@ -66,6 +73,11 @@ static int media_fixture_send(struct UTUN_INSTANCE* inst, uint64_t group, uint64
     if (cmd == MEDIA_SUBCMD_SYNC_REQ || cmd == MEDIA_SUBCMD_SYNC_RESP || cmd == MEDIA_SUBCMD_CHANGED) REQUIRE(!force);
     if (cmd == MEDIA_SUBCMD_BLOCK_REQ) request_count++;
     if (cmd == MEDIA_SUBCMD_QUERY) query_count++;
+    if (!rc && cmd == MEDIA_SUBCMD_GRANTED && grant_capture) {
+        REQUIRE(len == sizeof(*grant_capture));
+        memcpy(grant_capture,payload,len);
+        return 0;
+    }
     if (!rc && (cmd == MEDIA_SUBCMD_QUERY || cmd == MEDIA_SUBCMD_QUERY_RESP || capture_blocks)) {
         REQUIRE(packet_count < 128 && len <= MAX_WIRE);
         struct packet* p = &packets[packet_count++];
@@ -85,7 +97,22 @@ int __wrap_etcp_route_send(struct UTUN_INSTANCE* inst, uint64_t group, uint64_t 
 int __wrap_etcp_route_send_key(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t dst[32],
                               struct ll_entry* entry, int force, int mode) {
     uint8_t x[32]; REQUIRE(sc_identity_public_x("media fixture", dst, x) == SC_OK);
+    if (entry->len == MEDIA_BLOCK_REQ_SIZE+1 && entry->dgram[1] == MEDIA_SUBCMD_BLOCK_REQ &&
+        !((struct media_pkt_block_req*)(entry->dgram+1))->check)
+        REQUIRE(etcp_router_conn_get_key(inst,group,dst,ETCP_RT_ID_MEDIA_DELIVERY));
     return __wrap_etcp_route_send(inst, group, sc_derive_node_id_from_pubkey(x), entry, force, mode);
+}
+
+int __wrap_etcp_route_send_datagram_key(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t dst[32], uint8_t svc,
+                                        const uint8_t* data, size_t len, int mode, uint32_t* seq) {
+#ifdef MEDIA_TEST_CM
+    if (cm_grant(inst,group,dst,data,len)) return 0;
+#endif
+    struct ll_entry* e = ll_alloc_lldgram(len+1);
+    if (!e) return -1;
+    if (seq) *seq = 1;
+    e->dgram[0] = svc; memcpy(e->dgram+1,data,len); e->len = len+1;
+    return __wrap_etcp_route_send_key(inst,group,dst,e,0,mode);
 }
 
 int __wrap_etcp_router_conn_send(struct ETCP_ROUTER_CONN* conn, const uint8_t* data, size_t len, int mode) {
@@ -102,7 +129,7 @@ static void release_injected(uint8_t* data) {
 
 /* Скопировать p в router envelope с src/group и вызвать настоящий media callback выбранного inst.
  * p заимствован на вызов; callback обязан потребить payload синхронно, что проверяется через injected. */
-static void receive(struct UTUN_INSTANCE* inst, const struct packet* p) {
+static void receive_wire(struct UTUN_INSTANCE* inst, const struct packet* p, int datagram) {
     struct ll_entry* entry = queue_entry_new(0); REQUIRE(entry);
     size_t bytes = ROUTER_SVC_PAYLOAD_OFF + p->len;
     entry->dgram = u_calloc(1, bytes + 64); REQUIRE(entry->dgram);
@@ -118,8 +145,49 @@ static void receive(struct UTUN_INSTANCE* inst, const struct packet* p) {
     __asan_poison_memory_region(poison_tail, 64);
 #endif
     struct ETCP_CONN conn = {.instance = inst};
-    inst->router_bindings.callbacks[ETCP_RT_ID_MEDIA_DELIVERY](&conn, entry);
+#ifdef MEDIA_TEST_CM
+    unsigned before = cm_opens;
+#endif
+    if (datagram) inst->router_bindings.datagrams[ETCP_RT_ID_MEDIA_DELIVERY](&conn,entry);
+    else inst->router_bindings.callbacks[ETCP_RT_ID_MEDIA_DELIVERY](&conn,entry);
     REQUIRE(!injected);
+#ifdef MEDIA_TEST_CM
+    if (!cm_hold && before != cm_opens && !grant_capture && p->data[0] != MEDIA_SUBCMD_BLOCK_REQ) {
+        uasync_poll(inst->ua,0);
+        uasync_poll(inst->ua,0);
+    }
+#endif
+}
+
+/* Для тестов выдачи без сетевого получателя проводим настоящий обмен с поставщиком.
+ * Специальные тесты резерва используют receive_wire для каждого этапа отдельно. */
+static void receive(struct UTUN_INSTANCE* inst, const struct packet* p) {
+#ifdef MEDIA_TEST_CM
+    const struct media_pkt_block_req* req = (const void*)p->data;
+    if (p->len == sizeof(*req) && req->subcmd == MEDIA_SUBCMD_BLOCK_REQ && !req->check && !memcmp(req->slot,(uint8_t[16]){0},16)) {
+        struct packet attempt = *p;
+        struct media_pkt_block_req* wire = (void*)attempt.data;
+        wire->subcmd = MEDIA_SUBCMD_RESERVE;
+        struct media_pkt_block_req grant = {0};
+        unsigned before = cm_opens;
+        grant_capture = &grant;
+        receive_wire(inst,&attempt,1);
+        grant_capture = NULL;
+        if (!grant.subcmd || cm_opens == before) return;
+        last_grant = grant;
+        wire->subcmd = MEDIA_SUBCMD_BLOCK_REQ;
+        wire->lanes = grant.lanes;
+        memcpy(wire->slot,grant.slot,16);
+        receive_wire(inst,&attempt,0);
+        if (!cm_hold) {
+            struct CONN_MGR_HANDLE* h = cm_last;
+            uasync_call_soon_cancel(h->ua,h->deliver_up_token);
+            cm_up(h);
+        }
+        return;
+    }
+#endif
+    receive_wire(inst,p,0);
 }
 
 // Извлечь первую копию FIFO по значению; пустая очередь завершает тест. Данные результата не требуют free.
@@ -209,7 +277,7 @@ static void start(struct UTUN_INSTANCE* inst, struct media_index_result* r) {
     REQUIRE(!sqlite3_exec(inst->topo_sqlite_db, "UPDATE peers_" GROUP_KEY
         " SET adm_tags='{\"supernode\":\"yes\"}' WHERE node_id=fixture_node(256)", NULL, NULL, NULL));
     media_test_publish(inst->topo_sqlite_db, GROUP, SERVER, r);
-    REQUIRE(!media_download_start(inst, GROUP, r, path, directory, media_test_public(SERVER, (uint8_t[32]){0}), completed, NULL, NULL, NULL));
+    REQUIRE(!media_download_start(inst, GROUP, r, path, directory, media_test_public(SERVER, (uint8_t[32]){0}), completed, NULL, NULL, NULL, 0));
 }
 
 /* Добавить availability первых count блоков r для GROUP: node_id=1000+h при distinct=0,
@@ -252,6 +320,7 @@ static struct packet answer(struct UTUN_INSTANCE* server) {
  * Нужны уже выбранный holder и активная загрузка CLIENT; последний DONE может завершить/освободить загрузку. */
 static void deliver_block(struct UTUN_INSTANCE* c, struct media_download* dl, int bi) {
     struct media_download_block* b = &dl->blocks[bi];
+    if (b->state == MD_BLK_CONN) { uasync_poll(c->ua,0); uasync_poll(c->ua,0); }
     struct packet p = {.from = fixture_address(b->holders[b->holder_idx]), .to = CLIENT, .group = GROUP, .len = MEDIA_BLOCK_CHUNK_HDR_SIZE + 1};
     struct media_pkt_block_chunk* chunk = (struct media_pkt_block_chunk*)p.data;
     chunk->subcmd = MEDIA_SUBCMD_BLOCK_CHUNK; chunk->chunk = bi; chunk->data_len = 1;

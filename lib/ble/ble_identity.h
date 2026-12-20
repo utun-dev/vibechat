@@ -25,14 +25,19 @@ enum ble_identity_result {
     BLE_IDENTITY_ERR_UTF8 = -6
 };
 int ble_identity_encode(uint8_t output[24], uint64_t node_id, const char* name);
+
 /* UUID: f61a9020-<selector upper16>-4506-98e1-<selector lower48>. 37 байт с NUL, 0/-1, селектор ненулевой. */
 int ble_service_uuid_encode(char output[37], uint64_t node_id);
+
 /* Проверить семейство/версию/ненулевой ID. Регистр hex произвольный, node_id меняется лишь при успехе;0/-1. */
 int ble_service_uuid_decode(const char* uuid, uint64_t* node_id);
+
 /* Разбирает data[size]; output меняется только при успехе. Ошибка — отрицательный код. */
 int ble_identity_decode(struct ble_identity* output, const uint8_t* data, size_t size);
+
 /* Короткое имя результата decode для диагностики; возвращает статическую строку. */
 const char* ble_identity_result_name(int result);
+
 /* Проверить полное UTF-8 имя длиной 0..BLE_NAME_MAX; 0 при успехе, -1 с диагностикой при ошибке. */
 int ble_name_validate(const char* name);
 #ifdef __cplusplus

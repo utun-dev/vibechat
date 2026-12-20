@@ -61,12 +61,14 @@ struct tcp_proxy_server {
 // Без конфига/при отключении не bind-ит сервис. При включении bind SERVER обязателен; отказ возвращает -1.
 // Общими UDP/ICMP владеет instance; init/destroy TCP-сервера их не затрагивают.
 int  tcp_proxy_server_init(struct UTUN_INSTANCE* inst);
+
 // Удалить потоки, выключить сервер и снять свой binding; NULL inst и повторный destroy допустимы.
 // Дать ua обработать отложенные освобождения до уничтожения instance.
 void tcp_proxy_server_destroy(struct UTUN_INSTANCE* inst);
 
 // Линейный поиск в ненулевом ctx по группе, пиру и sid; заимствованный указатель или NULL.
 struct tcp_proxy_server_conn* tcp_proxy_server_find_conn(struct tcp_proxy_server* ctx, uint64_t group, const uint8_t peer[32], uint32_t stream_id);
+
 // Немедленно удалить rc из списка, закрыть TCP и отменить таймеры/waiter; NULL допустим.
 // Память rc освобождается отложенно в ua; сама функция не отправляет CLOSE/ERROR пиру.
 void tcp_proxy_server_conn_free(struct tcp_proxy_server_conn* rc);

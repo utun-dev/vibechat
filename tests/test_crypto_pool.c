@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sched.h>
+#endif
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line=%d: %s\n", __LINE__, #x); abort(); } } while (0)
 struct test_group {
@@ -30,6 +33,13 @@ static void work(void *arg) {
     struct test_job *job = arg;
     struct test_group *g = job->group;
     if (g->gate) {
+#if defined(__linux__) && !defined(__ANDROID__)
+        /* Прогон под chrt -r 5 проверяет, что worker не наследует приоритет владельца. */
+        int policy;
+        struct sched_param sched;
+        CHECK(!pthread_getschedparam(pthread_self(), &policy, &sched));
+        CHECK(policy == SCHED_OTHER && sched.sched_priority == 0);
+#endif
         pthread_mutex_lock(&g->mutex);
         if (++g->entered >= g->gate) pthread_cond_broadcast(&g->cond);
         struct timespec deadline;

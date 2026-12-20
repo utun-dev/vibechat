@@ -105,7 +105,7 @@ int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_INFO); test_clock_init(100);
     size_t baseline = u_get_allocated_count();
     ua = uasync_create(); CHECK(ua);
-    struct utun_config cfg = {0}; cfg.global.bbr_max_cwnd = INFLIGHT_LIM_MAX;
+    struct utun_config cfg = {0}; cfg.global.bbr_max_cwnd = INFLIGHT_LIM_DEFAULT;
     struct UTUN_INSTANCE inst = {.ua = ua, .config = &cfg, .node_id = 1};
     inst.connections = queue_new(ua, 16, offsetof(struct conn_queue_entry, x25519), SC_PUBKEY_SIZE, "rto_connections");
     inst.pkt_pool = memory_pool_init(sizeof(struct ETCP_DGRAM) + PACKET_DATA_SIZE, "rto_packets");

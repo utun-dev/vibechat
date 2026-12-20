@@ -10,9 +10,10 @@ import time
 from topology import COUNTRIES, NATS, NODES, WANS, wan
 
 
-def nat_rules(gateway, stun_trial=False, extra_destinations=()):
-    clients = [node for node in NODES if node.nat == gateway.name]
-    destinations = sorted({n.ip for n in NODES if not n.nat} | {g.ip for g in NATS} | set(extra_destinations))
+def nat_rules(gateway, stun_trial=False, extra_destinations=(), nodes=NODES):
+    clients = [node for node in nodes if node.nat == gateway.name]
+    destinations = sorted({n.ip for n in nodes if not n.nat} | {g.ip for g in NATS} | set(extra_destinations))
+    stride = max(100, len(destinations))
     lines = ["table ip lab {",
              " set active { type inet_service; flags dynamic,timeout; timeout 60s; }",
              " set contacts { type ipv4_addr . inet_service . inet_service; flags dynamic,timeout; timeout 60s; }",
@@ -25,7 +26,7 @@ def nat_rules(gateway, stun_trial=False, extra_destinations=()):
             lines.append(f"{match} update @contacts {{ ip daddr . udp dport . {node.mapped_port} timeout 60s }}")
         elif gateway.mode == "strict":
             for index, destination in enumerate(destinations):
-                port = 40000 + node.number * 100 + index
+                port = 40000 + node.number * stride + index
                 lines.append(f"{match} ip daddr {destination} update @contacts {{ ip daddr . udp dport . {port} timeout 60s }}")
     # STUN-сценарий использует одного клиента шлюза. Его случайные тестовые порты
     # получают тот же класс NAT, что рабочий 32000; внешние порты остаются другими.
@@ -38,13 +39,13 @@ def nat_rules(gateway, stun_trial=False, extra_destinations=()):
             lines.append(f"{match} update @contacts {{ ip daddr . udp dport . udp sport timeout 60s }}")
         else:
             for index, destination in enumerate(destinations):
-                port = 40000 + trial.number * 100 + index
+                port = 40000 + trial.number * stride + index
                 lines.append(f"{match} ip daddr {destination} update @contacts {{ ip daddr . udp dport . {port} timeout 60s }}")
     # Запрещённый вход отсекается ДО conntrack. Иначе первая неуспешная
     # входящая проба закрепляет tuple без DNAT и блокирует последующее открытие.
     lines += [" }", " chain ingress_guard { type filter hook prerouting priority raw; policy accept;"]
     for node in clients:
-        ports = ([40000 + node.number * 100 + index for index in range(len(destinations))]
+        ports = ([40000 + node.number * stride + index for index in range(len(destinations))]
                  if gateway.mode == "strict" else [node.mapped_port])
         for port in ports:
             match = f' iifname "wan" udp dport {port}'
@@ -72,7 +73,7 @@ def nat_rules(gateway, stun_trial=False, extra_destinations=()):
         match = f' oifname "wan" ip saddr {node.ip} udp sport {node.udp_port}'
         if gateway.mode == "strict":
             for index, destination in enumerate(destinations):
-                port = 40000 + node.number * 100 + index
+                port = 40000 + node.number * stride + index
                 lines.append(f"{match} ip daddr {destination} snat to {gateway.ip}:{port}")
         else:
             lines.append(f"{match} snat to {gateway.ip}:{node.mapped_port}")
@@ -80,7 +81,7 @@ def nat_rules(gateway, stun_trial=False, extra_destinations=()):
         match = f' oifname "wan" ip saddr {trial.ip} udp sport 49152-65535'
         if gateway.mode == "strict":
             for index, destination in enumerate(destinations):
-                port = 40000 + trial.number * 100 + index
+                port = 40000 + trial.number * stride + index
                 lines.append(f"{match} ip daddr {destination} snat to {gateway.ip}:{port}")
         else:
             lines.append(f"{match} snat to {gateway.ip}")
@@ -92,9 +93,12 @@ def nat_rules(gateway, stun_trial=False, extra_destinations=()):
 
 
 class Network:
-    def __init__(self, directory, seed, host_namespace):
+    def __init__(self, directory, seed, host_namespace, nodes=NODES, *, clean=False):
+        self.nodes = nodes
+        self.gateways = [g for g in NATS if any(n.nat == g.name for n in nodes)]
         self.directory = Path(directory)
         self.seed = seed
+        self.clean = clean
         self.host_namespace = host_namespace
         self.controller = os.readlink("/proc/self/ns/net")
         if self.controller == host_namespace or not host_namespace:
@@ -132,12 +136,13 @@ class Network:
         return child
 
     def create_namespace(self, name):
-        keeper = "import os,sys; print(os.getpid(),flush=True); sys.stdin.buffer.read()"
-        child = subprocess.Popen(["unshare", "--net", "--", "python3", "-u", "-c", keeper],
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        keeper = 'echo $$; exec sleep infinity'
+        child = subprocess.Popen(["unshare", "--net", "--", "sh", "-c", keeper],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
         self.children.append(child)
         if not select.select([child.stdout], [], [], 5)[0] or child.stdout.readline().strip() != str(child.pid):
             raise RuntimeError(f"Cannot create namespace {name}")
+        child.stdout.close()
         inode = os.readlink(f"/proc/{child.pid}/ns/net")
         if inode in {self.controller, self.host_namespace}:
             raise RuntimeError(f"Namespace isolation failed for {name}")
@@ -180,6 +185,8 @@ class Network:
                                 "seed", str(self.seed + node.number * 10 + index)])
 
     def receiver(self, node):
+        if self.clean:
+            return  # Без IFB и netem, скорость ограничивается на выходе шлюза.
         self.command(node.name, ["ip", "link", "add", "ifb0", "type", "ifb"])
         self.command(node.name, ["ip", "link", "set", "ifb0", "up"])
         self.command(node.name, ["tc", "qdisc", "add", "dev", "eth0", "clsact"])
@@ -200,20 +207,20 @@ class Network:
                                          "root", "tbf", "rate", f"{mbps}mbit", "burst", "64kb", "latency", "100ms"])
 
     def build(self):
-        for name in [n.name for n in NODES] + [c.router for c in COUNTRIES] + [g.name for g in NATS]:
+        for name in [n.name for n in self.nodes] + [c.router for c in COUNTRIES] + [g.name for g in self.gateways]:
             self.create_namespace(name)
         for country in COUNTRIES:
             self.bridge(country.router, country.gateway)
-        for gateway in NATS:
+        for gateway in self.gateways:
             self.bridge(gateway.name, "10.64.1.1")
             self.attach(gateway.name, "r" + gateway.country, "p" + gateway.name)
             self.command(gateway.name, ["ip", "addr", "add", gateway.ip + "/24", "dev", "wan"])
             country = next(c for c in COUNTRIES if c.name == gateway.country)
             self.command(gateway.name, ["ip", "route", "add", "default", "via", country.gateway])
-            rules = nat_rules(gateway)
+            rules = nat_rules(gateway, nodes=self.nodes)
             (self.directory / f"{gateway.name}.nft").write_text(rules)
             self.command(gateway.name, ["nft", "-f", "-"], input=rules)
-        for node in NODES:
+        for node in self.nodes:
             self.attach(node.name, node.nat or "r" + node.country, "p" + node.name)
             self.command(node.name, ["ip", "addr", "add", node.ip + "/24", "dev", "eth0"])
             self.command(node.name, ["ip", "route", "add", "default", "via", node.gateway])
@@ -226,7 +233,8 @@ class Network:
                 subnet = next(c.subnet for c in COUNTRIES if c.name == destination)
                 self.command("r" + country, ["ip", "addr", "add", address + "/30", "dev", interface])
                 self.command("r" + country, ["ip", "route", "add", subnet, "via", peer])
-            self.bandwidth(link, link.mbps)
+            if not self.clean:
+                self.bandwidth(link, link.mbps)
         state = {name: {"pid": child.pid, "namespace": inode} for name, (child, inode) in self.namespaces.items()}
         (self.directory / "namespaces.json").write_text(json.dumps(state, indent=2) + "\n")
 

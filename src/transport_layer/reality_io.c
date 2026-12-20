@@ -331,16 +331,12 @@ reject:
 }
 
 static int append_application(struct stcp_conn *c, const uint8_t *data, size_t len) {
-    if (len > STCP_RECV_BUF_MAX - c->recv_buf_len) { DEBUG_WARN(DEBUG_CATEGORY_REALITY, "STCP plaintext buffer full"); return -1; }
-    if (c->recv_buf_len + len > c->recv_buf_cap) {
-        size_t cap = c->recv_buf_len + len;
-        if (cap < STCP_RECV_BUF_INIT) cap = STCP_RECV_BUF_INIT;
-        uint8_t *p = u_realloc(c->recv_buf, cap);
-        if (!p) { DEBUG_ERROR(DEBUG_CATEGORY_REALITY, "STCP plaintext buffer allocation failed: %zu", cap); return -1; }
-        c->recv_buf = p; c->recv_buf_cap = cap;
+    int error = stcp_recv_append(c, data, len);
+    if (error) {
+        DEBUG_WARN(DEBUG_CATEGORY_REALITY, "STCP plaintext buffer append failed: err=%d buffered=%zu incoming=%zu",
+                   error, c->recv_buf_len, len);
+        return -1;
     }
-    if (len) memcpy(c->recv_buf + c->recv_buf_len, data, len);
-    c->recv_buf_len += len;
     stcp_recv_try(c);
     return c->reality_io ? 0 : -1;
 }

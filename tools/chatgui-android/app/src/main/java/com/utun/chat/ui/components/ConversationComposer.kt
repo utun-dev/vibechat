@@ -22,6 +22,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.utun.chat.data.ConversationTarget
+import com.utun.chat.data.PreparationProgress
+import com.utun.chat.data.PreparationStage
 import com.utun.chat.data.LogManager
 import com.utun.chat.data.NativeLib
 import com.utun.chat.viewmodel.ChatViewModel
@@ -105,6 +107,7 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
     var pickerGeneration by rememberSaveable { mutableStateOf(0L) }
     var pickerCard by rememberSaveable { mutableStateOf("") }
     var preparing by remember(target) { mutableStateOf(false) }
+    var copying by remember(target) { mutableStateOf<PreparationProgress?>(null) }
     var error by remember(target) { mutableStateOf<Int?>(null) }
     var menu by remember(target) { mutableStateOf(false) }
     var chooseVideo by rememberSaveable(target) { mutableStateOf(false) }
@@ -177,7 +180,8 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
             }
         }
         error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(8.dp)) }
-        if (preparing || preparation?.jobs?.isNotEmpty() == true) Text(stringResource(R.string.media_preparing), modifier = Modifier.padding(8.dp))
+        val active = preparation?.jobs?.values?.firstOrNull() ?: copying
+        if (active != null) PreparationIndicator(active, preparation?.jobs?.size ?: 1)
         else if (preparation?.failed == true) Text(stringResource(R.string.attachment_prepare_failed), color = MaterialTheme.colorScheme.error,
             modifier = Modifier.padding(8.dp))
         key(target) { InputBar(
@@ -220,7 +224,12 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
                     var cache: String? = null
                     try {
                         if (attachment != null) {
-                            withContext(Dispatchers.IO) { cache = viewModel.copyUriToCache(context, attachment.uri, attachment.name) }
+                            copying = PreparationProgress(PreparationStage.Copy, if (attachment.size > 0) 0 else null)
+                            withContext(Dispatchers.IO) {
+                                cache = viewModel.copyUriToCache(context, attachment.uri, attachment.name, attachment.size) {
+                                    copying = PreparationProgress(PreparationStage.Copy, it)
+                                }
+                            }
                             checkNotNull(cache) { "Attachment copy failed" }
                         }
                         val token = java.util.UUID.randomUUID().toString()
@@ -237,6 +246,7 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
                         error = R.string.attachment_send_failed
                     }
                     finally {
+                        copying = null
                         val abandoned = cache
                         if (abandoned != null) withContext(NonCancellable + Dispatchers.IO) {
                             try {
@@ -281,4 +291,27 @@ fun ConversationComposer(target: ConversationTarget, viewModel: ChatViewModel,
         confirmButton = { TextButton(onClick = { sendAsVideo = true; chooseVideo = false }) { Text(stringResource(R.string.as_video)) } },
         dismissButton = { TextButton(onClick = { sendAsVideo = false; chooseVideo = false }) { Text(stringResource(R.string.as_file)) } }
     )
+}
+
+@Composable
+private fun PreparationIndicator(active: PreparationProgress, count: Int) {
+    val title = stringResource(when (active.stage) {
+        PreparationStage.Preparing -> R.string.media_preparing
+        PreparationStage.Copy -> R.string.media_copy
+        PreparationStage.Video -> R.string.media_video_prepare
+        PreparationStage.Voice -> R.string.media_voice_encode
+        PreparationStage.Encrypt -> R.string.media_encrypt
+        PreparationStage.Hash -> R.string.media_hash
+        PreparationStage.Sign -> R.string.media_sign
+    })
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            if (count > 1) Text("(+" + (count - 1) + ")", style = MaterialTheme.typography.bodySmall)
+            active.percent?.let { Text("$it%", style = MaterialTheme.typography.labelMedium) }
+        }
+        val percent = active.percent
+        if (percent == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+        else LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
+    }
 }

@@ -6,6 +6,7 @@
 #include "../../lib/u_async.h"
 #include "../utun_instance.h"
 #include "stream.h"
+#include "stream_frame_meter.h"
 #include "stream_member.h"
 #include "stream_viewer.h"
 #include "stream_network.h"
@@ -16,6 +17,8 @@ struct viewer {
     struct stream_address group_key, source;
     unsigned tracks;
     struct STREAM_HANDLE *handle;
+    struct stream_frame_meter *frame_meter;
+    int frame_meter_pending;
     struct stream_viewer_record *record, *tail;
     void (*notify)(void *);
     void *notify_arg;
@@ -24,10 +27,13 @@ struct viewer {
     uint64_t telemetry_requested_ms;
     uint64_t telemetry_report_ms;
     int opening, stopping, resync, requested, waiting;
-    unsigned video, records, ended_tracks;
+    unsigned video, records, ended_tracks, seek_tracks;
+    int independent;
+    int64_t seek_pts[2];
     int64_t position, audio_ahead;
     uint64_t replies, fulfilled_repeats; /* Выданные ответы и погашенные ими повторные запросы. */
     uint64_t created_us, prepared_us, report_us;
+    uint64_t video_requested_at; /* Первое разрешение на видео в ожидающей пачке, часы stream_latency_now(). */
     /* Время подготовки ответа и его ожидания до pull; статистика за отчётный интервал. */
     uint64_t demand_us, delivered, prepare_total_us, prepare_max_us, handoff_total_us, handoff_max_us;
     uint64_t batches, batch_records_max, batch_bytes_max;
@@ -102,6 +108,19 @@ void stream_viewer_records_free(struct stream_viewer_record *records) {
     while (records) { struct stream_viewer_record *next = records->next; u_free(records); records = next; }
 }
 
+static void discard_track(struct viewer *s, unsigned track) {
+    struct stream_viewer_record **link = &s->record;
+    s->tail = NULL;
+    while (*link) {
+        struct stream_viewer_record *r = *link;
+        int same = track == STREAM_MEDIA_TRACK_VIDEO ? r->kind == STREAM_VIEWER_VIDEO || r->kind == STREAM_VIEWER_VIDEO_END
+            || r->kind == STREAM_VIEWER_VIDEO_RESET
+            : r->kind == STREAM_VIEWER_AUDIO || r->kind == STREAM_VIEWER_AUDIO_END || r->kind == STREAM_VIEWER_AUDIO_RESET;
+        if (same) { *link = r->next; u_free(r); }
+        else { s->tail = r; link = &r->next; }
+    }
+}
+
 /* Батч копирует только разрешённые ближайшие записи; оставшийся поток хранится в общем кольце. */
 static int output(struct viewer *s, enum stream_viewer_kind kind, int reason, const struct stream_media_packet *p) {
     size_t length = !p ? 0 : kind == STREAM_VIEWER_VIDEO ? p->video.length : p->audio.length;
@@ -115,18 +134,29 @@ static int output(struct viewer *s, enum stream_viewer_kind kind, int reason, co
     if (p) {
         r->format = p->format;
         r->pts = kind == STREAM_VIEWER_VIDEO ? p->video.pts_us : p->audio.pts_us;
-        r->flags = kind == STREAM_VIEWER_VIDEO ? p->video.flags : 0;
+        r->timing = kind == STREAM_VIEWER_VIDEO ? p->video.timing : p->audio.timing;
+        r->ready_mono = p->ready_mono; r->ready_unix = p->ready_unix;
+        if (kind == STREAM_VIEWER_VIDEO) {
+            r->flags = p->video.flags; r->frame_id = p->video.frame_id; r->stripe = p->video.stripe;
+            r->first_seq = p->first_seq; r->last_seq = p->last_seq;
+            r->received_mono = p->received_mono;
+        } else r->vad_active = p->audio.vad_active;
         memcpy(r->data, kind == STREAM_VIEWER_VIDEO ? p->video.data : p->audio.data, length);
     }
     if (s->tail) s->tail->next = r;
     else s->record = r;
     s->tail = r; s->prepared_us = get_time_us();
+    if (kind == STREAM_VIEWER_VIDEO) {
+        r->requested_mono = s->video_requested_at;
+        r->prepared_mono = stream_latency_now();
+    }
     if (s->record == r && s->notify) s->notify(s->notify_arg);
     return 0;
 }
 
 /* Закрываем handle, сохраняя последний status/END до чтения и явного stop владельца. */
 static void close_viewer(struct viewer *s, enum stream_viewer_kind kind, int reason) {
+    stream_frame_meter_release(s->frame_meter); s->frame_meter = NULL; s->frame_meter_pending = 0;
     if (s->handle) stream_close(s->handle);
     s->handle = NULL; s->opening = s->requested = s->waiting = s->resync = 0;
     if (kind == STREAM_VIEWER_CLOSED) {
@@ -136,6 +166,24 @@ static void close_viewer(struct viewer *s, enum stream_viewer_kind kind, int rea
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "viewer released id=%llu group=%llx source=%s kind=%d reason=%d replies=%llu repeats=%llu",
         (unsigned long long)s->id, (unsigned long long)s->group, STREAM_ADDRESS_TEXT(s->source), kind, reason,
         (unsigned long long)s->replies, (unsigned long long)s->fulfilled_repeats);
+}
+
+static void close_media_error(struct viewer *s, int result) {
+    int reason = STREAM_CLOSE_UNSUPPORTED;
+    if (result != STREAM_ERR_MEDIA_VERSION) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "viewer media failed id=%llu result=%d", (unsigned long long)s->id, result);
+        reason = STREAM_CLOSE_FAILED;
+    }
+    close_viewer(s, STREAM_VIEWER_CLOSED, reason);
+}
+
+static void shared_gap(struct viewer *s, int reason) {
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "viewer shared resync id=%llu result=%d generation=%llu",
+        (unsigned long long)s->id, reason, (unsigned long long)s->status.generation);
+    stream_viewer_records_free(s->record); s->record = s->tail = NULL;
+    s->position = -1; s->ended_tracks = s->seek_tracks = 0; memset(&s->status, 0, sizeof(s->status));
+    if (stream_media_resync(s->handle) < 0 || output(s, STREAM_VIEWER_GAP, reason, NULL) < 0)
+        close_viewer(s, STREAM_VIEWER_CLOSED, STREAM_CLOSE_FAILED);
 }
 
 /* Событие будит всех readers этой эпохи, не меняя их независимые позиции и запросы. */
@@ -189,16 +237,35 @@ static void process(void *arg) {
         if (!stream_handle_active(s->handle)) {
             close_viewer(s, STREAM_VIEWER_CLOSED, stream_handle_reason(s->handle)); continue;
         }
+        if (s->frame_meter_pending) {
+            s->frame_meter_pending = 0;
+            s->frame_meter = stream_media_frame_meter(s->handle);
+        }
         viewer_telemetry(v, s);
         if (s->tail && s->tail->kind == STREAM_VIEWER_GAP) continue;
         if (s->resync) {
-            s->resync = s->waiting = 0; s->position = -1; s->ended_tracks = 0;
-            if (stream_media_resync(s->handle) < 0) { close_viewer(s, STREAM_VIEWER_CLOSED, STREAM_CLOSE_FAILED); continue; }
+            s->resync = s->waiting = 0; s->position = -1; s->ended_tracks = s->seek_tracks = 0;
+            int result = stream_media_resync(s->handle);
+            if (result < 0) { close_media_error(s, result); continue; }
         }
-        if (stream_media_get_status(s->handle, &s->status) < 0) {
-            DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "viewer index failed id=%llu", (unsigned long long)s->id);
-            close_viewer(s, STREAM_VIEWER_CLOSED, STREAM_CLOSE_FAILED); continue;
+        for (unsigned i = 0; i < 2; i++) {
+            unsigned track = i == 0 ? STREAM_MEDIA_TRACK_VIDEO : STREAM_MEDIA_TRACK_AUDIO;
+            if (!(s->seek_tracks & track)) continue;
+            int64_t first_audio_pts = -1;
+            int result = stream_media_seek_track(s->handle, track, s->seek_pts[i], &first_audio_pts);
+            if (result == STREAM_WAIT) continue; /* Пока одна дорожка ждёт KEY/PCM, вторая выдаётся с прежней позиции. */
+            if (result == STREAM_GAP) { shared_gap(s, result); break; }
+            if (result != STREAM_OK) { close_media_error(s, result); break; }
+            s->seek_tracks &= ~track; s->ended_tracks &= ~track;
+            int kind = i == 0 ? STREAM_VIEWER_VIDEO_RESET : STREAM_VIEWER_AUDIO_RESET;
+            if (output(s, kind, 0, NULL) < 0) { close_viewer(s, STREAM_VIEWER_CLOSED, STREAM_CLOSE_FAILED); break; }
+            if (kind == STREAM_VIEWER_AUDIO_RESET) {
+                s->tail->seek_pts = s->seek_pts[i]; s->tail->first_audio_pts = first_audio_pts;
+            }
         }
+        if (!s->handle || (s->tail && s->tail->kind == STREAM_VIEWER_GAP)) continue;
+        int status_result = stream_media_get_status(s->handle, &s->status);
+        if (status_result < 0) { close_media_error(s, status_result); continue; }
         uint64_t now = get_time_us();
         if (now - s->report_us >= 1000000) {
             s->report_us = now;
@@ -222,7 +289,8 @@ static void process(void *arg) {
         }
         if (!s->requested || s->waiting || s->record) continue;
         s->requested = 0;
-        unsigned count = 0, video = s->video;
+        unsigned count = 0, video = s->seek_tracks & STREAM_MEDIA_TRACK_VIDEO ? 0 : s->video;
+        int64_t audio_ahead = s->seek_tracks & STREAM_MEDIA_TRACK_AUDIO ? -1 : s->audio_ahead;
         size_t bytes = 0;
         uint64_t began = get_time_us();
         do {
@@ -239,12 +307,10 @@ static void process(void *arg) {
                     (unsigned long long)s->id, track == STREAM_MEDIA_TRACK_VIDEO ? "video" : "audio", count);
                 continue;
             }
-            struct stream_media_packet p;
-            int result = stream_media_read(s->handle, s->position, video > 0, s->audio_ahead, &p);
-            if (stream_media_get_status(s->handle, &s->status) < 0) {
-                DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "viewer read status failed id=%llu", (unsigned long long)s->id);
-                close_viewer(s, STREAM_VIEWER_CLOSED, STREAM_CLOSE_FAILED); break;
-            }
+            struct stream_media_packet p = {0};
+            int result = stream_media_read(s->handle, s->position, video > 0, audio_ahead, &p);
+            status_result = stream_media_get_status(s->handle, &s->status);
+            if (status_result < 0) { close_media_error(s, status_result); break; }
             if (result == STREAM_OK) {
                 if (p.kind == STREAM_MEDIA_READ_END) {
                     if (s->status.initialized && s->ended_tracks != (STREAM_MEDIA_TRACK_VIDEO | STREAM_MEDIA_TRACK_AUDIO)) continue;
@@ -263,23 +329,24 @@ static void process(void *arg) {
                     if (!s->waiting && schedule(v) < 0) close_viewer(s, STREAM_VIEWER_CLOSED, STREAM_CLOSE_FAILED);
                 }
                 break;
+            } else if (s->independent && result == STREAM_EXPIRED && p.fault_track) {
+                DEBUG_WARN(DEBUG_CATEGORY_STREAM, "viewer local expiry id=%llu track=%u generation=%llu",
+                    (unsigned long long)s->id, p.fault_track, (unsigned long long)s->status.generation);
+                discard_track(s, p.fault_track);
+                s->seek_tracks |= p.fault_track; s->seek_pts[p.fault_track == STREAM_MEDIA_TRACK_AUDIO] = -1;
+                s->requested = 1; s->waiting = 0;
+                if (schedule(v) < 0) close_viewer(s, STREAM_VIEWER_CLOSED, STREAM_CLOSE_FAILED);
+                break;
             } else if (result == STREAM_GAP || result == STREAM_EXPIRED) {
-                DEBUG_INFO(DEBUG_CATEGORY_STREAM, "viewer resync id=%llu result=%d", (unsigned long long)s->id, result);
-                stream_viewer_records_free(s->record); s->record = s->tail = NULL;
-                s->position = -1; s->ended_tracks = 0; memset(&s->status, 0, sizeof(s->status));
-                if (stream_media_resync(s->handle) < 0 || output(s, STREAM_VIEWER_GAP, 0, NULL) < 0)
-                    close_viewer(s, STREAM_VIEWER_CLOSED, STREAM_CLOSE_FAILED);
+                shared_gap(s, result);
                 break;
             } else {
-                DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "viewer read failed id=%llu result=%d", (unsigned long long)s->id, result);
-                close_viewer(s, STREAM_VIEWER_CLOSED, STREAM_CLOSE_FAILED); break;
+                close_media_error(s, result); break;
             }
-        } while (count < s->records && bytes < 256u * 1024u && get_time_us() - began < 2000 && (video || s->audio_ahead >= 0));
+        } while (count < s->records && bytes < 256u * 1024u && get_time_us() - began < 2000 && (video || audio_ahead >= 0));
         if (!s->handle || (s->tail && s->tail->kind == STREAM_VIEWER_GAP)) continue;
-        if (stream_media_get_status(s->handle, &s->status) < 0) {
-            DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "viewer batch status failed id=%llu", (unsigned long long)s->id);
-            close_viewer(s, STREAM_VIEWER_CLOSED, STREAM_CLOSE_FAILED);
-        }
+        status_result = stream_media_get_status(s->handle, &s->status);
+        if (status_result < 0) close_media_error(s, status_result);
     }
     pthread_mutex_unlock(&v->lock);
 }
@@ -309,7 +376,7 @@ void stream_viewers_destroy(struct stream_viewers *v) {
 
 int stream_viewer_open(struct stream_viewers *v, uint64_t id, struct stream_address group, struct stream_address source, uint64_t epoch, unsigned tracks) {
     if (!v || !id || !stream_address_set(group) || !stream_address_set(source) || !epoch || !(tracks & STREAM_MEDIA_TRACK_VIDEO)
-        || (tracks & ~(STREAM_MEDIA_TRACK_VIDEO | STREAM_MEDIA_TRACK_AUDIO))) {
+        || (tracks & ~STREAM_MEDIA_TRACK_MASK)) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "viewer open invalid identity/tracks"); return -1;
     }
     pthread_mutex_lock(&v->lock);
@@ -388,8 +455,8 @@ struct stream_viewer_record *stream_viewer_pull(struct stream_viewers *v, uint64
     pthread_mutex_unlock(&v->lock); return head;
 }
 
-int stream_viewer_request(struct stream_viewers *v, uint64_t id, int64_t position, unsigned video,
-                          int64_t audio_ahead, unsigned records) {
+int stream_viewer_request_tracks(struct stream_viewers *v, uint64_t id, int64_t position, unsigned video,
+                                 int64_t audio_ahead, unsigned records, int independent) {
     if (!v || !records || records > STREAM_VIEWER_BATCH_RECORDS || video > records || audio_ahead < -1 || audio_ahead > 60000000) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "viewer demand invalid"); return -1;
     }
@@ -397,14 +464,22 @@ int stream_viewer_request(struct stream_viewers *v, uint64_t id, int64_t positio
     struct viewer *s = find(v, id);
     int result = -1;
     if (s && !s->stopping && (s->opening || s->handle)) {
-        int changed = s->position != position || s->video != video || s->audio_ahead != audio_ahead || s->records != records;
+        int changed = s->position != position || s->video != video || s->audio_ahead != audio_ahead || s->records != records
+            || s->independent != independent;
         if (!s->requested && !s->record) s->demand_us = get_time_us();
-        s->position = position; s->video = video; s->audio_ahead = audio_ahead; s->records = records;
+        if (!video) s->video_requested_at = 0;
+        else if (!s->requested || !s->video) s->video_requested_at = stream_latency_now();
+        s->position = position; s->video = video; s->audio_ahead = audio_ahead; s->records = records; s->independent = independent;
         s->requested = 1; /* Нулевой media-бюджет всё равно разрешает управляющие события. */
         result = 0;
         if (s->requested && !s->record && (!s->waiting || changed)) { s->waiting = 0; result = schedule(v); }
     }
     pthread_mutex_unlock(&v->lock); return result;
+}
+
+int stream_viewer_request(struct stream_viewers *v, uint64_t id, int64_t position, unsigned video,
+                          int64_t audio_ahead, unsigned records) {
+    return stream_viewer_request_tracks(v, id, position, video, audio_ahead, records, 0);
 }
 
 int stream_viewer_set_notify(struct stream_viewers *v, uint64_t id, void (*notify)(void *), void *arg) {
@@ -424,6 +499,39 @@ struct stream_audio_meter *stream_viewer_audio_meter(struct stream_viewers *v, u
     pthread_mutex_lock(&v->lock);
     struct viewer *s = find(v, id);
     struct stream_audio_meter *meter = s && !s->stopping ? stream_media_audio_meter(s->handle) : NULL;
+    pthread_mutex_unlock(&v->lock);
+    return meter;
+}
+
+struct stream_video_output_meter *stream_viewer_video_output_meter(struct stream_viewers *v, uint64_t id) {
+    if (!v) return NULL;
+    pthread_mutex_lock(&v->lock);
+    struct viewer *s = find(v, id);
+    struct stream_video_output_meter *meter = s && !s->stopping ? stream_media_video_output_meter(s->handle) : NULL;
+    pthread_mutex_unlock(&v->lock);
+    return meter;
+}
+
+int stream_viewer_frame_meter_enable(struct stream_viewers *v, uint64_t id, int enable) {
+    if (!v) return -1;
+    pthread_mutex_lock(&v->lock);
+    struct viewer *s = find(v, id);
+    int result = s && !s->stopping ? 0 : -1;
+    if (!result && !enable) {
+        s->frame_meter_pending = 0; stream_frame_meter_release(s->frame_meter); s->frame_meter = NULL;
+    } else if (!result && !s->frame_meter && !s->frame_meter_pending) {
+        result = s->handle || s->opening ? schedule(v) : -1;
+        if (!result) s->frame_meter_pending = 1;
+    }
+    pthread_mutex_unlock(&v->lock);
+    return result;
+}
+
+struct stream_frame_meter *stream_viewer_frame_meter(struct stream_viewers *v, uint64_t id) {
+    if (!v) return NULL;
+    pthread_mutex_lock(&v->lock);
+    struct viewer *s = find(v, id);
+    struct stream_frame_meter *meter = s && !s->stopping ? stream_frame_meter_retain(s->frame_meter) : NULL;
     pthread_mutex_unlock(&v->lock);
     return meter;
 }
@@ -465,5 +573,19 @@ int stream_viewer_resync(struct stream_viewers *v, uint64_t id) {
         s->demand_us = get_time_us();
         s->resync = s->requested = 1; s->waiting = 0; s->position = -1; result = 0;
     }
+    pthread_mutex_unlock(&v->lock); return result;
+}
+
+int stream_viewer_seek_track(struct stream_viewers *v, uint64_t id, unsigned track, int64_t pts) {
+    if (!v || (track != STREAM_MEDIA_TRACK_VIDEO && track != STREAM_MEDIA_TRACK_AUDIO) || pts < -1) {
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "viewer seek invalid track=%u pts=%lld", track, (long long)pts); return -1;
+    }
+    pthread_mutex_lock(&v->lock);
+    struct viewer *s = find(v, id);
+    int result = -1;
+    if (s && s->handle && !s->stopping && schedule(v) == 0) {
+        discard_track(s, track); s->seek_tracks |= track; s->seek_pts[track == STREAM_MEDIA_TRACK_AUDIO] = pts;
+        s->requested = 1; s->waiting = 0; result = 0;
+    } else DEBUG_WARN(DEBUG_CATEGORY_STREAM, "viewer seek unavailable id=%llu track=%u", (unsigned long long)id, track);
     pthread_mutex_unlock(&v->lock); return result;
 }

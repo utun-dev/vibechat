@@ -312,6 +312,62 @@ static unsigned link_count(struct ETCP_CONN* conn) {
     return count;
 }
 
+/* Реальный UDP-линк и ссылка NCD на запись реестра. Готовность пира моделируем без сетевого обмена. */
+static struct ETCP_CONN* open_ready_node(struct TOPO_NODE* node, struct NODE_CONN_DIRECT** handle) {
+    CHECK(node_conn_direct_open(inst, node->node_id, NULL, NULL, handle, NULL) == NCD_NEW);
+    struct ETCP_CONN* conn = node_conn_direct_get_conn(*handle);
+    CHECK(conn && link_count(conn) == 1 && node->group_ref_count == 2);
+    queue_set_callback(conn->send_input_q, NULL, NULL);
+    conn->links->initialized = conn->links->link_status = 1;
+    etcp_conn_ready(conn);
+    CHECK(conn->state == 1 && conn->links_up);
+    return conn;
+}
+
+/* После CLOSE последнюю ссылку держит NCD. При destroy сокет вызовет DOWN уже после удаления топологии. */
+static void shutdown_fin_wait(void) {
+    setup(); local_socket();
+    struct TOPO_NODE* node = known_node(1);
+    struct NODE_CONN_DIRECT* handle = NULL;
+    struct ETCP_CONN* conn = open_ready_node(node, &handle);
+    node_conn_direct_close(handle);
+    CHECK(conn->fin_wait && !node_conn_direct_handle_count(conn) && node->group_ref_count == 2);
+    topo_node_registry_release(inst->topo_groups, node);
+    teardown();
+}
+
+static void shutdown_event(struct NODE_CONN_DIRECT* handle, enum ncd_event event, void* arg) {
+    changed(handle, event, arg);
+    if (event == NCD_EVENT_CLOSED) node_conn_direct_close(handle);
+}
+
+/* Первая очистка снимает только ссылки NCD, вторая сохраняет чужую ссылку и оба транспорта. */
+static void shutdown_refs(void) {
+    setup(); local_socket();
+    struct TOPO_NODE* active = known_node(1);
+    struct TOPO_NODE* waiting = known_node(1);
+    waiting->v4_addrs->port = 10;
+    uint64_t waiting_id = waiting->node_id;
+    struct NODE_CONN_DIRECT *owner = NULL, *last = NULL;
+    struct ETCP_CONN* live = open_ready_node(active, &owner);
+    struct ETCP_CONN* closing = open_ready_node(waiting, &last);
+    struct events events = {0};
+    node_conn_direct_set_callback(owner, shutdown_event, &events);
+    node_conn_direct_close(last);
+    topo_node_registry_release(inst->topo_groups, waiting);
+    for (unsigned pass = 0; pass < 2; pass++) {
+        ncd_release_node_refs(inst);
+        CHECK(!topo_node_registry_find(inst->topo_groups, waiting_id));
+        CHECK(topo_node_registry_find(inst->topo_groups, active->node_id) == active && active->group_ref_count == 1);
+        CHECK(closing->fin_wait && !closing->close_requested && !node_conn_direct_handle_count(closing));
+        CHECK(node_conn_direct_get_conn(owner) == live && live->links_up && !live->close_requested);
+        CHECK(!events.down && !events.closed);
+    }
+    topo_node_registry_release(inst->topo_groups, active);
+    teardown();
+    CHECK(events.down == 1 && events.closed == 1);
+}
+
 /* Ошибка каждого ресурса нового транспорта оставляет только исходную запись узла. */
 static void new_transport_failures(void) {
     for (unsigned stage = 0; stage < 3; stage++) {
@@ -467,6 +523,7 @@ int main(int argc, char** argv) {
         {"callback", callback_failure}, {"up", up_failure}, {"timer", timer_failure},
         {"fin_wait", fin_wait_failure}, {"nested", nested_events}, {"control", control_length}, {"identity", control_identity},
         {"hold", hold_transport}, {"merkle", merkle_ownership},
+        {"shutdown_fin_wait", shutdown_fin_wait}, {"shutdown_refs", shutdown_refs},
         {"new", new_transport_failures}, {"policy", candidate_policy}, {"capacity", socket_capacity},
         {"cancel", open_cancelled}, {"remove", nested_remove}, {"ipv6", ipv6_candidates},
         {"reality", missing_reality}, {"snapshot", snapshot_replaced}, {"send_close", synchronous_close}

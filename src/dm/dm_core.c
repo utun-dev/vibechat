@@ -9,6 +9,7 @@
  * Каноническое тело сообщения — см. dm_core.h (общее с dm_mailbox).
  */
 
+#include "../chat/chat_media_priv.h"
 #include "dm_core.h"
 #include "dm_store.h"
 #include "dm_crypto.h"
@@ -600,7 +601,7 @@ static void dm_receipt_cleanup(void* arg) {
     }
     u_free(job);
 }
-/* Notify может остановить DM; повторная проверка запрещает fanout старого результата после этого события. */
+/* Notify может остановить DM. В этом случае запрещаем публикацию результата старого владельца. */
 static void dm_receipt_done(void* arg, const struct db_async_result* result) {
     struct dm_receipt_job* job = arg; int failed = result->status || !dm_receipt_current(job);
     if (!failed && job->sql.update.present) {
@@ -719,11 +720,6 @@ static void dm_tick(void* arg) {
     dm_pump(dm);
 }
 
-/* Копии S удаляются только после durable применения ACK и проверки жизни исходного DM. */
-static void dm_receipt_forward(void* arg, int status, const uint8_t* receipt) {
-    if (!status) dm_mailbox_receipt(arg, receipt);
-}
-
 /* Маршрут входа остаётся разрешённым до SQL и после commit; stop обнуляет слабого owner. */
 static int dm_live_current(void* arg) {
     struct dm_live_job* job = arg;
@@ -734,7 +730,6 @@ static void dm_live_received(void* arg, const struct dm_receive_result* result) 
     struct dm_live_job* job = arg;
     if (!result->status && dm_live_current(job)) {
         dm_route_send(job->owner, job->group, job->source_ed, DM_SUBCMD_ACK, result->receipt, DM_RECEIPT_SIZE);
-        if (dm_live_current(job)) dm_mailbox_receipt(job->inst, result->receipt);
     }
     if (job->owner) {
         struct dm_live_job** slot = &job->owner->live;
@@ -787,7 +782,7 @@ static void dm_recv_cb(struct ETCP_CONN* conn, struct ll_entry* entry) {
             DEBUG_WARN(DEBUG_CATEGORY_DM, "DM live ACK rejected: recipient differs from router sender group=%llu peer=%s",
                        (unsigned long long)gid, sc_public_key_hex(source_ed, (char[65]){0})); goto done;
         }
-        dm_receipt_submit(dm->inst, p + 1, dm_receipt_forward, dm->inst);
+        dm_receipt_submit(dm->inst, p + 1, NULL, NULL);
     } else {
         DEBUG_WARN(DEBUG_CATEGORY_DM, "%s: invalid command=%u bytes=%zu", DM_ID, p[0], len);
     }
@@ -1778,6 +1773,7 @@ void dm_invite_trampoline(void* arg) {
 }
 
 void dm_cancel_pending_history(struct UTUN_INSTANCE* inst, const char* conv) {
+    chat_media_changed(inst, conv, NULL, 0, CHAT_MEDIA_MISSING);
     if (!chat_numeric_id(conv)) { DEBUG_ERROR(DEBUG_CATEGORY_DM, "DM history invalidation: invalid conversation ID"); return; }
     struct dm_state* dm = dm_of(inst);
     unsigned cancelled = 0;

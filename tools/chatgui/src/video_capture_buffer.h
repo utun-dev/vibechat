@@ -8,6 +8,7 @@
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #else
+#include <QStandardPaths>
 #include <QTemporaryFile>
 #include <memory>
 #endif
@@ -23,6 +24,7 @@ class VideoCaptureBuffer {
 #endif
     /* Запоминает причину, освобождает локальные ресурсы и возвращает false. */
     bool fail(const QString& error) { m_error = error; close(); return false; }
+
     /* Отображает согласованную ёмкость handle/файла; false освобождает ресурсы через fail. */
     bool map() {
 #ifdef Q_OS_WIN
@@ -40,25 +42,31 @@ public:
     VideoCaptureBuffer(const VideoCaptureBuffer&) = delete;
     VideoCaptureBuffer& operator=(const VideoCaptureBuffer&) = delete;
     ~VideoCaptureBuffer() { close(); }
+
     /* Закрывает прежний mapping и создаёт новый с уникальным именем/временным файлом.
      * true — data/name готовы; false — ресурсов нет, причина в errorString. Пиксели не инициализируются классом. */
-    bool create(quint32 capacity = VideoCaptureProtocol::FrameBytes) {
+    bool create(quint32 capacity = VideoCaptureProtocol::FrameBytes, const QString& tag = QStringLiteral("camera")) {
         close();
         if (!capacity || capacity > VideoCaptureProtocol::MaxFrameBytes) return fail(QStringLiteral("Invalid capture buffer capacity"));
         m_capacity = capacity;
 #ifdef Q_OS_WIN
-        m_name = QStringLiteral("Local\\vibechat-camera-") + QUuid::createUuid().toString(QUuid::Id128);
+        m_name = QStringLiteral("Local\\vibechat-") + tag + '-' + QUuid::createUuid().toString(QUuid::Id128);
         m_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, m_capacity,
             reinterpret_cast<const wchar_t*>(m_name.utf16()));
         const DWORD error = GetLastError();
         if (!m_mapping || error == ERROR_ALREADY_EXISTS) return fail(QStringLiteral("CreateFileMapping error=%1").arg(error));
 #else
         auto file = std::make_unique<QTemporaryFile>();
+        if (tag == QStringLiteral("obs")) {
+            const auto directory = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+            if (!directory.isEmpty()) file->setFileTemplate(directory + QStringLiteral("/vibechat-obs-XXXXXX"));
+        }
         if (!file->open() || !file->resize(m_capacity)) return fail(file->errorString());
         m_name = file->fileName(); m_file = std::move(file);
 #endif
         return map();
     }
+
     /* Закрывает прежний mapping и подключается к существующему name на запись/чтение.
      * На Unix проверяет точный размер файла; файл peer не удаляет. Результат/ошибка — как у create. */
     bool attach(const QString& name, quint32 capacity = VideoCaptureProtocol::FrameBytes) {
@@ -75,6 +83,7 @@ public:
 #endif
         return map();
     }
+
     /* Освобождает только местное отображение/handle; повтор безопасен. У создателя Unix удаляет временный файл,
      * уже подключённый peer сохраняет своё отображение. Ранее выданный этим объектом data становится недействительным. */
     void close() {
@@ -89,7 +98,10 @@ public:
 #endif
         m_data = nullptr;
     }
+
     uchar* data() const { return m_data; }        /* Адрес до close/create/attach; владение пикселями задаёт Frame/Ack. */
+
     QString name() const { return m_name; }       /* Имя для attach, действительно для подключения при живом mapping. */
+
     QString errorString() const { return m_error; } /* Последняя ошибка, может остаться после последующего успеха. */
 };

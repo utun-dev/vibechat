@@ -44,28 +44,37 @@ struct attachment_job {
 };
 /* Создать/проверить общие таблицы в caller WRITE; используется общим bootstrap. */
 int attachment_store_prepare_write(sqlite3* db);
+
 /* Зафиксировать PREPARING; точный повтор UUID/всех входов допустим, подмена — CONSTRAINT. */
 int attachment_store_begin_write(sqlite3* db, const struct attachment_job* job);
+
 /* После файлового I/O: зарегистрировать неизменяемый объект и PREPARING→READY одной WRITE.
  * path — готовый собственный файл, публикация/проверка файла уже выполнены caller. Повтор того же READY допустим. */
 int attachment_store_ready_write(sqlite3* db, const uint8_t job[16], const struct attachment_object* object, const char* path);
+
 /* В транзакции публикации сообщения: READY→PUBLISHED и ссылка атомарны с журналом модели.
  * Опубликованное задание разрешает только точный повтор того же сообщения/объекта. */
 int attachment_store_publish_write(sqlite3* db, const uint8_t job[16], const struct attachment_ref* reference);
+
 /* В caller WRITE зарегистрировать объект и его ссылку. Повтор не меняет локальный кеш.
  * Если conflict задан, при несовпадении существующего описания выставляет 1 и возвращает SQLITE_OK без записи ссылки.
  * При conflict=NULL несовпадение возвращает SQLITE_CONSTRAINT. Ошибки SQLite всегда возвращаются вызывающему. */
 int attachment_store_observe_write(sqlite3* db, const struct attachment_object* object, const struct attachment_ref* reference,
     int* conflict);
+
 /* Локальное освобождение ссылки; историю/файл не удаляет. GC отдельно учитывает остальные ссылки и active holds. */
 int attachment_store_release_write(sqlite3* db, const struct attachment_ref* reference);
+
 /* READ: SQLITE_OK для живой ссылки, SQLITE_NOTFOUND для удалённой/отсутствующей. */
 int attachment_store_live_reference_read(sqlite3* db, const struct attachment_ref* reference);
+
 /* READ: состояние задания и связанный ID сообщения. NOTFOUND при отсутствии, выходы обнулены при ошибке. */
 int attachment_store_job_read(sqlite3* db, const uint8_t job[16], enum attachment_job_state* state, uint8_t message[32]);
+
 /* READ перед новой публикацией: intent должен принадлежать автору/модели и текущему persistent-поколению адресата. */
 int attachment_store_authorize_read(sqlite3* db, const uint8_t job[16], enum attachment_owner owner,
     const char* space, const uint8_t author[32], const uint8_t namespace_token[32]);
+
 /* READ: GROUP-объект имеет committed ссылку проверенного сообщения —1, ещё не опубликован —0,
  * ошибка — отрицательный SQLite-код с логом. released не отзывает прежнюю сетевую публикацию. */
 int attachment_store_public_read(sqlite3* db, const char* space, const uint8_t object[16]);

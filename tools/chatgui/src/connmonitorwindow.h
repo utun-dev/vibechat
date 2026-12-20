@@ -23,6 +23,7 @@ public:
     // Применить полный список [count:uint16][entry:46B]* (count<=250), native endian.
     // Неверная длина не меняет список/выбор. data заимствован на время вызова.
     void onConnList(const uint8_t* data, int len);
+
     // Показать len байт UTF-8 без требования завершающего NUL, сохранив позицию прокрутки.
     // data заимствован на время вызова; без выбранного узла ответ игнорируется.
     void onConnMetrics(const uint8_t* data, int len);

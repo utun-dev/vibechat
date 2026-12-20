@@ -14,6 +14,7 @@ public:
     unsigned callbackFrames = 960; // Размер последнего callback из sample, фреймов на канал.
     /* Возвращает настроенный минимум и 10с пробный интервал, забывая историю starvation и callback. */
     void reset() { blocks = minimumBlocks; callbackFrames = 960; stableSince = 0; lastGrowth = 0; lastSample = 0; probeUs = 10000000; }
+
     /* nowUs — монотонные мкс; frames — полный размер выходного callback, missing — нехватка хотя бы одного PCM-фрейма.
      * Минимум — max(настройка, ceil(frames/960), ограниченное 1..4). При missing рост на блок не чаще 500мс;
      * каждая такая попытка удваивает интервал снижения с 10с до 300с. Стабильный вывод убирает по одному блоку

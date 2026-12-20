@@ -5,9 +5,15 @@
 #include "../../lib/debug_config.h"
 #include "../../lib/opus_codec.h"
 #include "voice_file.h"
+#include "media_async.h"
 
 int voice_file_encode(const int16_t* pcm, size_t count, int rate, int channels, int preset,
                        const char* path, struct attachment_info* info) {
+    return voice_file_encode_progress(pcm, count, rate, channels, preset, path, info, NULL);
+}
+
+int voice_file_encode_progress(const int16_t* pcm, size_t count, int rate, int channels, int preset,
+                               const char* path, struct attachment_info* info, struct ma_progress* progress) {
     static const int bitrates[] = {16000, 32000, 64000}, complexities[] = {2, 5, 10};
     static const char levels[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if (!pcm || !info || !path || (rate != 8000 && rate != 12000 && rate != 16000 && rate != 24000 && rate != 48000) ||
@@ -39,6 +45,7 @@ int voice_file_encode(const int16_t* pcm, size_t count, int rate, int channels, 
         if (n <= 0) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "voice_file: encode failed offset=%zu result=%d", offset, n); goto done; }
         uint16_t length = (uint16_t)n;
         if (fwrite(&length, 2, 1, file) != 1 || fwrite(packet, 1, (size_t)n, file) != (size_t)n) goto done;
+        ma_progress_set(progress, MA_VOICE, offset + frame, samples);
     }
     uint16_t end = 0;
     if (fwrite(&end, 2, 1, file) != 1 || fflush(file)) goto done;

@@ -61,13 +61,27 @@ def main():
         def create_sinks():
             for name in ("utun_test_main", "utun_test_voice"):
                 pactl("load-module", "module-null-sink", f"sink_name={name}")
-            pactl("set-default-sink", "utun_test_main")
-            pactl("set-default-source", "utun_test_main.monitor")
+            # Pulse уже отвечает на info, когда WirePlumber ещё не создал metadata с маршрутами по умолчанию.
+            for kind, name in (("sink", "utun_test_main"), ("source", "utun_test_main.monitor")):
+                def selected():
+                    if policy.poll() is not None:
+                        raise RuntimeError(f"WirePlumber exited before selecting {kind}={name}, code={policy.returncode}")
+                    result = subprocess.run(["pactl", f"set-default-{kind}", name], env=env, text=True, capture_output=True, timeout=5)
+                    if result.returncode:
+                        if not errors or errors[-1] != result.stderr:
+                            print(f"Waiting for private {kind}={name}: {result.stderr.strip()}", file=sys.stderr)
+                            errors.append(result.stderr)
+                        return False
+                    return pactl(f"get-default-{kind}").strip() == name
+
+                errors = []
+                wait_for(selected)
+                print(f"Private PulseAudio default {kind}={name}")
 
         try:
             launch(["pipewire"], "pipewire")
             wait_for(lambda: (directory / "pipewire-0").exists())
-            launch(["dbus-run-session", "--", "wireplumber"], "wireplumber")
+            policy = launch(["dbus-run-session", "--", "wireplumber"], "wireplumber")
             pulse = launch(["pipewire-pulse"], "pulse-before")
             wait_for(pulse_ready)
             create_sinks()

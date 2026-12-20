@@ -41,6 +41,7 @@ extern "C" {
  * Задачи прежних привязок не отправляют медиа и не меняют
  * её счётчик/позднюю статистику; uasync освобождает их после callback либо при destroy. 0 = успех, -1 = нет inst. */
 int  call_audio_init(struct UTUN_INSTANCE* inst);
+
 /* uasync-поток: снять регистрацию inst; текущий владелец также инвалидирует TX-привязку.
  * Поздний detach прежнего inst не затрагивает нового владельца. Codec/jitter освобождаются отдельно через stop/release. */
 void call_audio_destroy(struct UTUN_INSTANCE* inst);
@@ -51,6 +52,7 @@ void call_audio_destroy(struct UTUN_INSTANCE* inst);
  * AEC и stereo reference принадлежат VoiceAudioIo. Повтор активного ID сохраняет DSP;
  * смена raw/prepared для него отклоняется. До смены ID остановить оба I/O-направления. 0 = успех, -1 = ошибка. */
 int  call_audio_start(uint64_t call_id);
+
 /* Контракт start, но AEC принадлежит платформенному захвату; pull не подаёт собственный референс. */
 int call_audio_start_prepared(uint64_t call_id);
 
@@ -69,12 +71,22 @@ void call_audio_stop(void);
  * 0 = Opus поставлен в uasync, -1 = ошибка/отказ очереди; постановка не подтверждает доставку пиру.
  * Для mute использовать feed_pcm_muted с настоящим микрофоном, не занулять raw-вход до AEC/NS/AGC. */
 int call_audio_feed_pcm(uint64_t call_id, const int16_t* pcm, int count, int64_t capture_pts_us);
+
 /* Подготовленный PCM и обязательная маска mute (960 элементов); AEC/NS уже выполнены до этого API.
  * Маска применяется после core AGC, результат/PTS — как у feed_pcm. */
 int call_audio_feed_prepared_pcm(uint64_t call_id, const int16_t* pcm, const uint8_t* mute_mask, int64_t capture_pts_us);
+
+/* Как feed_prepared_pcm, с необязательным измерением до маски mute. levels[4] — два пика dBFS,
+ * усиление dB и признак речи. NULL полностью выключает сбор статистики. */
+int call_audio_feed_monitored_pcm(uint64_t call_id, const int16_t* pcm, const uint8_t* mute_mask, int64_t capture_pts_us, float levels[4]);
+
 /* Raw capture: AEC -> NS -> AGC получают настоящий PCM; muted!=0 зануляет только вход Opus после обработки.
  * Android передаёт исходный кадр и snapshot mute через JNI; результат/PTS — как у feed_pcm. */
 int call_audio_feed_pcm_muted(uint64_t call_id, const int16_t* pcm, int count, int muted, int64_t capture_pts_us);
+
+/* Микрофон со внешним AEC/NS в raw-сессии Android: только AGC, mute и кодирование.
+ * При смене маршрута на системный AudioRecord можно вернуться к feed_pcm_muted без нового звонка. */
+int call_audio_feed_conditioned_pcm(uint64_t call_id, const int16_t* pcm, int count, int muted, int64_t capture_pts_us);
 
 /* аудио-поток: выдать max_samples финального PCM (jitter + stretch + тоны + тишина).
  * Активный движок всегда выдаёт полный блок; 0 означает отсутствие движка/ошибку аргументов. */
@@ -82,12 +94,12 @@ int  call_audio_pull_pcm(uint64_t call_id, int16_t* out, int max_samples);
 
 /* Очередной адаптер использует render_pcm: до первого речевого PCM возвращается 0,
  * без продвижения PCM-шкалы. Адаптер готовит свою очередь перед разрешением вывода.
- * После старта блок полный, с маскирующей тишиной/тонами при паузе; speech_samples
- * отличает речь от заполнения. pull_pcm выше — непрерывный вывод (Android AudioTrack):
+ * После старта блок полный: lead_samples локальных сэмплов, speech_samples речи, затем локальный хвост.
+ * pull_pcm выше — непрерывный вывод (Android AudioTrack):
  * начальная тишина занимает реальные позиции устройства и учитывается в шкале.
  * Оба API принадлежат одному playback worker; смешивать их в одной сессии нельзя. */
 enum call_audio_render_phase { CALL_AUDIO_WAITING, CALL_AUDIO_SPEECH, CALL_AUDIO_RECOVERING, CALL_AUDIO_ENDING };
-struct call_audio_render { enum call_audio_render_phase phase; int speech_samples; };
+struct call_audio_render { enum call_audio_render_phase phase; int speech_samples, lead_samples; };
 int call_audio_render_pcm(uint64_t call_id, int16_t* out, int max_samples, struct call_audio_render* state);
 
 /* uasync-поток (из call.c): кадр текущего inst/активного DSP передаётся в call_jitter_push;
@@ -100,15 +112,20 @@ void call_audio_on_media(struct UTUN_INSTANCE* inst, uint64_t call_id,
  * now_us/at_us — локальные монотонные часы, та же база, что и callback аудиоустройства. */
 void call_audio_playback_progress(uint64_t call_id, uint64_t epoch, uint64_t position,
                                   int64_t at_us, int64_t now_us, int measured);
+
 int call_audio_get_clock(uint64_t call_id, int64_t now_us, struct call_clock_snapshot* out);
+
 /* Планировщик: 1 — снимок получен (valid может быть 0), 0 — одна из блокировок занята,
  * -1 — звонка нет. out обязателен. BUSY не означает invalid и не сдвигает видеорасписание. */
 int call_audio_try_clock(uint64_t call_id, int64_t now_us, struct call_clock_snapshot* out);
+
 /* Playback worker: старый аппаратный якорь недействителен до progress нового выхода. PCM/JB сохраняются. */
 void call_audio_suspend_device(uint64_t call_id, uint64_t epoch);
+
 /* Любой поток: диагностический снимок без потребления событий CALL_STATS.
  * out обязателен; 0 = снимок получен, -1 = нет DSP/выхода. При отсутствии DSP out обнуляется. */
 int call_audio_get_diagnostics(uint64_t call_id, struct call_jitter_diagnostics* out);
+
 /* UI, любой поток: снимок последних 30с и взвешенной гистограммы; не зависит от уровня логов.
  * 0 — получен, -1 — звонок уже завершён; out обязателен и обнуляется при отсутствии звонка. */
 int call_audio_get_history(uint64_t call_id, struct call_audio_history* out);
@@ -128,6 +145,7 @@ void call_audio_reset_io(uint64_t call_id, int playback);
 /* Core AEC для raw capture: Android — по спикерфону (route == SPEAKER).
  * Prepared capture не создаёт core AEC; desktop передаёт настройку в VoiceAudioIo. */
 void call_audio_set_aec_enabled(int enabled);
+
 /* Raw capture: сила NS -40..-1 dB, 0 уничтожает фильтр и убирает его задержку.
  * Выполняется под DSP mutex между кадрами; prepared capture уже очищен платформой. Возвращает 0/-1 с логом. */
 int call_audio_set_noise_suppression(int suppress_db);

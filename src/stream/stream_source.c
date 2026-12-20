@@ -113,16 +113,21 @@ int stream_source_create(struct stream_source **out, struct UASYNC *ua, const st
 }
 
 void stream_source_destroy(struct stream_source *source) {
-    if (!source) return;
-    if (source->busy) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "source destroy inside callback rejected"); return; }
+    stream_buffer_destroy(stream_source_destroy_detach(source));
+}
+
+struct stream_buffer *stream_source_destroy_detach(struct stream_source *source) {
+    if (!source) return NULL;
+    if (source->busy) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "source destroy inside callback rejected"); return NULL; }
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "source destroy source=%s batches=%llu bytes=%llu pending=%zu ended=%d failed=%d",
                STREAM_ADDRESS_TEXT(source->descriptor.source), (unsigned long long)source->next_seq,
                (unsigned long long)source->emitted_bytes, source->used, source->ended, source->failed);
     if (source->timer) uasync_cancel_timeout(source->ua, source->timer);
-    stream_buffer_destroy(source->buffer);
+    struct stream_buffer *buffer = source->buffer;
     stream_encoder_destroy(source->encoder);
     u_free(source->input);
     u_free(source);
+    return buffer;
 }
 
 size_t stream_source_input_capacity(const struct stream_source *source) {

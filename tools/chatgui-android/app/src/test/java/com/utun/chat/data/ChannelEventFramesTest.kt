@@ -28,16 +28,16 @@ class ChannelEventFramesTest {
     }
     @Test fun inviteDistinguishesExplicitFailureFromTruncatedSuccess() {
         val text = "utun://😀".toByteArray()
-        val bytes = frame(14 + text.size) { putLong(991); putInt(0); putShort(text.size.toShort()); put(text) }
-        assertEquals(ChannelEventFrames.Invite("42", 991, 0, "utun://😀"), ChannelEventFrames.invite(bytes))
+        val bytes = frame(46 + text.size) { putLong(991); putInt(0); putShort(text.size.toShort()); put(ByteArray(32) { 7 }); put(text) }
+        assertEquals(ChannelEventFrames.Invite("42", 991, 0, "utun://😀", "07".repeat(32)), ChannelEventFrames.invite(bytes))
         for (end in bytes.indices) rejected(bytes.copyOf(end)) { ChannelEventFrames.invite(it) }
         rejected(bytes + 0) { ChannelEventFrames.invite(it) }
         for (result in listOf(-1, -4)) {
-            val failure = frame(14) { putLong(991); putInt(result); putShort(0) }
-            assertEquals(ChannelEventFrames.Invite("42", 991, result, null), ChannelEventFrames.invite(failure))
+            val failure = frame(46) { putLong(991); putInt(result); putShort(0) }
+            assertEquals(ChannelEventFrames.Invite("42", 991, result, null, ""), ChannelEventFrames.invite(failure))
         }
-        rejected(frame(14) { putLong(991); putInt(0); putShort(0) }) { ChannelEventFrames.invite(it) }
-        rejected(frame(14 + text.size) { putLong(991); putInt(-4); putShort(text.size.toShort()); put(text) }) {
+        rejected(frame(46) { putLong(991); putInt(0); putShort(0) }) { ChannelEventFrames.invite(it) }
+        rejected(frame(46 + text.size) { putLong(991); putInt(-4); putShort(text.size.toShort()); put(ByteArray(32) { 7 }); put(text) }) {
             ChannelEventFrames.invite(it)
         }
     }

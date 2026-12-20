@@ -7,6 +7,7 @@
 static struct ETCP_ROUTER_CONN route;
 static uint8_t sdk_peer[32];
 static uint64_t sdk_node;
+static int requests, cancels;
 static int allow = 1, refused, total, immediate, oom;
 static char source[1024];
 static struct { file_transfer_lookup_ready_fn ready; void* request; uint8_t object[16]; } pending[64];
@@ -21,11 +22,13 @@ int __wrap_group_policy_member_keys(struct UTUN_INSTANCE* inst, const char* chan
     memcpy(ed, sdk_peer, 32); return 0;
 }
 int __wrap_etcp_router_conn_send(struct ETCP_ROUTER_CONN* conn, const uint8_t* data, size_t size, int mode) {
-    (void)conn; (void)mode; assert(size); if (data[0] == FT_REFUSE) refused++; return 0;
+    (void)conn; (void)mode; assert(size); if (data[0] == FT_REFUSE) refused++;
+    if (data[0] == FT_REQUEST) requests++;
+    if (data[0] == FT_CANCEL) cancels++;
+    return 0;
 }
 void __wrap_etcp_router_set_max_inflight(struct ETCP_ROUTER_CONN* conn, uint16_t value) { (void)conn; (void)value; }
-int __wrap_conn_mgr_open(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t peer[32], conn_mgr_cb_t cb, void* arg,
-    struct CONN_MGR_HANDLE** handle) { (void)inst; (void)group; (void)peer; (void)cb; (void)arg; *handle = NULL; return 0; }
+#include "media_cm_fixture.h"
 void* __real_u_calloc_impl(uint32_t, uint32_t, const char*);
 void* __wrap_u_calloc_impl(uint32_t count, uint32_t size, const char* where) {
     if (oom && strstr(where, "file_transfer.c:")) { oom = 0; return NULL; }
@@ -53,6 +56,11 @@ static void request(struct file_transfer* ft, int id, uint64_t offset) {
 static struct file_transfer* create(struct UTUN_INSTANCE* inst) {
     struct file_transfer* ft = file_transfer_create_service_async(inst, 59, lookup, allowed, NULL); assert(ft); return ft;
 }
+static void cancelled(void* arg, int status) {
+    assert(status == -2);
+    (*(int*)arg)++;
+}
+
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN); size_t allocated = u_get_allocated_count();
     uint8_t seed[32] = {43}, public_x[32], private_x[32];
@@ -65,9 +73,13 @@ int main(void) {
     struct UASYNC* ua = uasync_create(); assert(ua); struct UTUN_INSTANCE inst = {.ua=ua, .node_id=42};
     assert(!etcp_router_init(&inst)); route.send_q = queue_new(ua, 16, 0, 0, "lookup test queue"); assert(route.send_q);
     struct file_transfer* ft = create(&inst);
+    cm_hold = 1;
     request(ft, 1, 0); assert(total == 1 && ft->lookup_count == 1 && ft->lookup_slots == 1 && !ft->count);
     assert(pending[0].object[0] == 1); complete(0, 0); assert(ft->count == 1 && !ft->lookup_count && !ft->lookup_slots);
     assert(ft->ops->tid[0] == 1 && ft->ops->object[0] == 1 && !ft->ops->offset);
+    assert(!ft->ops->up && !ft->ops->pump);
+    cm_emit(cm_last,CONN_EVENT_UP);
+    assert(ft->ops->up && ft->ops->pump);
     request(ft, 1, 4); assert(total == 2 && ft->count == 1 && ft->lookup_count == 1 && !ft->lookup_slots);
     request(ft, 1, 7); assert(total == 2); complete(1, 0); assert(ft->count == 1 && ft->ops->offset == 7);
     request(ft, 1, 7); assert(total == 3); complete(2, -1); assert(!ft->count && refused == 1);
@@ -94,6 +106,27 @@ int main(void) {
     assert(!oom && total == before && !ft->lookup_count && !ft->count && refused == 4);
     request(ft, 32, 0); struct ft_lookup* terminal = ft->lookups; ft_lookup_cancel_tid(ft, 123, sdk_peer, terminal->request);
     assert(!ft->lookup_count); complete(total - 1, 0); assert(!ft->count);
+    cm_fail = 1;
+    request(ft,33,0); complete(total-1,0);
+    assert(!ft->count && refused == 5);
+    cm_fail = 0;
+    request(ft,34,0); complete(total-1,0);
+    cm_emit(cm_last,CONN_EVENT_UP);
+    cm_emit(cm_last,CONN_EVENT_DOWN);
+    assert(!ft->count);
+    char dest[1024]; snprintf(dest,sizeof(dest),"%s/target",directory);
+    int completed = 0;
+    struct file_transfer_op* op = file_transfer_pull(ft,123,sdk_peer,object,12,dest,cancelled,&completed);
+    assert(op && !requests);
+    cm_emit(cm_last,CONN_EVENT_UP);
+    assert(requests == 1);
+    uint8_t previous[16]; memcpy(previous,op->tid,16);
+    cm_emit(cm_last,CONN_EVENT_DOWN);
+    assert(!op->up && !op->request_tb && cancels == 1 && memcmp(previous,op->tid,16));
+    cm_emit(cm_last,CONN_EVENT_UP);
+    assert(requests == 2);
+    file_transfer_cancel(op);
+    assert(cancels == 2 && completed == 1 && !unlink(dest));
     file_transfer_destroy(ft);
     for (int n = 0; n < total; n++) assert(!pending[n].request);
     queue_free(route.send_q); route.send_q = NULL; etcp_router_destroy(&inst); uasync_destroy(ua, 0);

@@ -17,13 +17,14 @@ extern "C" {
 struct Pending {
     std::deque<AVPacket*> packets;
     unsigned inputs = 0, serial = 0;
-    bool draining = false;
+    bool draining = false, eofReceived = false;
 };
 static std::mutex lock;
 static std::map<AVCodecContext*, Pending> contexts;
 static QByteArray selected;
-static unsigned opened = 0, software = 0;
+static unsigned opened = 0, software = 0, amfClosedBeforeEof = 0;
 static int depth = 1;
+static bool amfStripeProbe = false;
 static bool burst = false, badReplacement = false, badProbe = false;
 struct DecodePending { std::deque<AVFrame*> frames; bool eos = false; unsigned inputs = 0, outputs = 0; };
 static std::map<AVCodecContext*, DecodePending> decoderContexts;
@@ -38,6 +39,15 @@ extern "C" const AVCodec* __wrap_avcodec_find_encoder_by_name(const char* name) 
     if (hardware) return requested == selected ? __real_avcodec_find_encoder_by_name(
         requested.startsWith("h264") ? "libx264" : "libx265") : nullptr;
     ++software; return __real_avcodec_find_encoder_by_name(name);
+}
+
+extern "C" const AVOption* __real_av_opt_find(void*, const char*, const char*, int, int);
+extern "C" const AVOption* __wrap_av_opt_find(void* object, const char* name, const char* unit, int flags, int search) {
+    if (amfStripeProbe && (!strcmp(name, "utun_async_output") || !strcmp(name, "forced_idr"))) {
+        static const AVOption supported{};
+        return &supported;
+    }
+    return __real_av_opt_find(object, name, unit, flags, search);
 }
 
 extern "C" int __real_avcodec_open2(AVCodecContext*, const AVCodec*, AVDictionary**);
@@ -61,6 +71,7 @@ extern "C" int __wrap_avcodec_open2(AVCodecContext* context, const AVCodec* code
     av_dict_set(options, "profile", h264 ? "baseline" : "main", 0);
     QByteArray parameters = h264 ? "scenecut=0:open-gop=0:ref=1:level=" :
         "pools=1:frame-threads=1:bframes=0:rc-lookahead=0:open-gop=0:ref=1:info=0:log-level=error:high-tier=0:level-idc=";
+    if (amfStripeProbe) context->level = 93;
     parameters += QByteArray::number(h264 || selected.endsWith("_qsv") ? context->level : context->level / 3);
     av_dict_set(options, h264 ? "x264-params" : "x265-params", parameters.constData(), 0);
     int result = __real_avcodec_open2(context, codec, options);
@@ -99,16 +110,21 @@ extern "C" int __wrap_avcodec_receive_packet(AVCodecContext* context, AVPacket* 
         state.packets.push_back(packet);
     } else av_packet_free(&packet);
     if (result < 0 && result != AVERROR(EAGAIN) && result != AVERROR_EOF) return result;
-    if (result == AVERROR_EOF && state.packets.empty()) return result;
+    if (result == AVERROR_EOF && state.packets.empty()) { state.eofReceived = true; return result; }
     bool ready = state.draining || (burst ? state.inputs % 3 == 0 : state.packets.size() > size_t(depth));
     if (!ready || state.packets.empty()) return AVERROR(EAGAIN);
+    if (amfStripeProbe && !state.draining) QThread::msleep(60);
     av_packet_move_ref(output, state.packets.front()); av_packet_free(&state.packets.front()); state.packets.pop_front(); return 0;
 }
 extern "C" void __real_avcodec_free_context(AVCodecContext**);
 extern "C" void __wrap_avcodec_free_context(AVCodecContext** context) {
     { std::lock_guard<std::mutex> guard(lock);
       auto it = contexts.find(*context);
-      if (it != contexts.end()) { for (auto* packet : it->second.packets) av_packet_free(&packet); contexts.erase(it); } }
+      if (it != contexts.end()) {
+          if (selected == "h264_amf" && it->second.inputs && !it->second.eofReceived) ++amfClosedBeforeEof;
+          for (auto* packet : it->second.packets) av_packet_free(&packet);
+          contexts.erase(it);
+      } }
     { std::lock_guard<std::mutex> guard(lock);
       auto it = decoderContexts.find(*context);
       if (it != decoderContexts.end()) { for (auto* frame : it->second.frames) av_frame_free(&frame); decoderContexts.erase(it); } }
@@ -143,11 +159,12 @@ class GpuTest : public QObject {
 private slots:
     void initTestCase() { debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN); av_log_set_level(AV_LOG_ERROR); }
     void init() {
-        selected.clear(); opened = software = 0; depth = 1; burst = badReplacement = badProbe = delayedDecoder = false;
+        amfStripeProbe = false;
+        selected.clear(); opened = software = amfClosedBeforeEof = 0; depth = 1; burst = badReplacement = badProbe = delayedDecoder = false;
         probeInputs = probeOutputs = probeMaxInputs = probeFirstInputs = 0;
         QVERIFY(contexts.empty()); QVERIFY(decoderContexts.empty());
     }
-    void cleanup() { QVERIFY(contexts.empty()); QVERIFY(decoderContexts.empty()); }
+    void cleanup() { QVERIFY(contexts.empty()); QVERIFY(decoderContexts.empty()); QCOMPARE(amfClosedBeforeEof, 0u); }
     void capabilityProbeDrainsFirstOutput() {
         // Реальный software decoder выдаёт первый кадр только после третьего input, затем хранит хвост до EOS.
         delayedDecoder = true;
@@ -213,6 +230,19 @@ private slots:
         QVERIFY(!encoder.open(format, 1000000, "hevc_amf"));
         QVERIFY2(encoder.error().contains("call bitstream contract"), qPrintable(encoder.error()));
         QCOMPARE(software, 0u);
+    }
+    void asyncAmfStripeProgress() {
+        selected = "hevc_amf"; amfStripeProbe = true; depth = 0;
+        LiveVideoConfig config; config.backend = "hevc_amf"; config.codec = 2; config.manualKeyframes = true;
+        config.width = 640; config.height = 272; config.fps = 60;
+        LiveVideoEncoder encoder;
+        // Шесть корректных выходов по 60 мс каждый. Суммарно дольше 250 мс, остановки нет.
+        QVERIFY2(encoder.open(config, LiveVideoEncoder::Backend::HardwareOnly), qPrintable(encoder.error()));
+        QVERIFY(encoder.asyncStripeOutput()); QCOMPARE(opened, 2u); QCOMPARE(encoder.pendingFrames(), 0u);
+        // Без выхода даже после заполнения конвейера проба должна завершиться ошибкой.
+        depth = LiveVideoEncoder::AsyncStripeFrames;
+        QVERIFY(!encoder.open(config, LiveVideoEncoder::Backend::HardwareOnly));
+        QVERIFY2(encoder.error().contains("timed out"), qPrintable(encoder.error())); QCOMPARE(software, 0u);
     }
     void drainsWithoutNewCapture() {
         selected = "h264_nvenc";

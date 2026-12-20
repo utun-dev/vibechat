@@ -9,6 +9,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -23,7 +24,9 @@ import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.TextSnippet
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.automirrored.filled.TextSnippet
+import androidx.compose.material.icons.filled.VideoFile
 import com.utun.chat.data.ClipboardExchange
 import kotlinx.coroutines.delay
 import androidx.compose.material3.*
@@ -78,6 +81,7 @@ fun ChannelListScreen(
     onLeaveGroup: (Channel) -> Unit,
     onSettings: () -> Unit,
     onLogs: () -> Unit,
+    onClipboardCamera: () -> Unit,
     onOwnStream: (String) -> Unit = {},
     onOpenLink: () -> Unit = {},
     onRefresh: () -> Unit = {}
@@ -148,29 +152,38 @@ fun ChannelListScreen(
             )
         },
         floatingActionButton = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onLogs) { Icon(Icons.Default.Build, stringResource(R.string.logs)) }
                 val clipboardBusy by ClipboardExchange.sending.collectAsState()
                 val receivedClipboard by ClipboardExchange.received.collectAsState()
+                val downloading by ClipboardExchange.downloading.collectAsState()
                 var clipboardFlash by remember { mutableStateOf(false) }
-                LaunchedEffect(receivedClipboard.second) {
-                    clipboardFlash = receivedClipboard.first != 0; delay(1500); clipboardFlash = false
+                LaunchedEffect(receivedClipboard) {
+                    clipboardFlash = receivedClipboard != null; delay(1500); clipboardFlash = false
                 }
-                if (receivedClipboard.first != 0) IconButton(onClick = ClipboardExchange::copyReceived,
-                    modifier = Modifier.background(if (clipboardFlash) MaterialTheme.colorScheme.primaryContainer else Color.Transparent, CircleShape)) {
-                    Icon(if (receivedClipboard.first == 1) Icons.Default.TextSnippet else Icons.Default.Image,
-                        stringResource(R.string.clipboard_received))
+                receivedClipboard?.let { item ->
+                    val highlight = clipboardFlash || item.needsDownload
+                    IconButton(onClick = ClipboardExchange::copyReceived, enabled = !item.needsDownload || !downloading,
+                        modifier = Modifier.background(if (highlight) MaterialTheme.colorScheme.primaryContainer else Color.Transparent, CircleShape)) {
+                        if (item.needsDownload && downloading) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                        else Icon(when (item.kind) {
+                            ClipboardExchange.TEXT -> Icons.AutoMirrored.Filled.TextSnippet
+                            ClipboardExchange.PNG -> Icons.Default.Image
+                            else -> Icons.Default.VideoFile
+                        }, stringResource(if (item.needsDownload) R.string.clipboard_download_video else R.string.clipboard_received))
+                    }
+                }
+                IconButton(onClick = onClipboardCamera, enabled = !clipboardBusy) {
+                    Icon(Icons.Default.PhotoCamera, stringResource(R.string.clipboard_camera))
                 }
                 IconButton(onClick = ClipboardExchange::send, enabled = !clipboardBusy) {
                     Icon(painterResource(R.drawable.ic_clipboard_send), stringResource(R.string.clipboard_send))
                 }
-                CpuLoadIndicator(cpuLoad, Modifier.padding(end = 12.dp))
-                Text(
-                    text = "v${BuildConfig.VERSION_NAME}",
-                    modifier = Modifier.padding(end = 16.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Column(Modifier.padding(horizontal = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    CpuLoadIndicator(cpuLoad)
+                    Text("v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 FloatingActionButton(onClick = { showCreateDialog = true }) {
                     Icon(Icons.Default.Add, stringResource(R.string.new_channel))
                 }
@@ -273,7 +286,7 @@ fun ChannelListScreen(
                                         val sender = clipboardMembers.entries.firstOrNull { it.key.group == offer.group && it.value.ed25519 == offer.peer }?.value?.name ?: ClipboardExchange.sender(offer)
                                         Column(Modifier.widthIn(max = 88.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                             IconButton(onClick = { memberClipboard = offer }) {
-                                                Icon(if (offer.kind == 1) Icons.Default.TextSnippet else Icons.Default.Image,
+                                                Icon(if (offer.kind == ClipboardExchange.TEXT) Icons.AutoMirrored.Filled.TextSnippet else Icons.Default.Image,
                                                     stringResource(R.string.clipboard_member_received), tint = Color(0xFFFFC107))
                                             }
                                             if (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 360)

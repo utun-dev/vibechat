@@ -23,7 +23,7 @@ kotlin {
             "com/utun/chat/data/RadioAutoSettings.kt", "com/utun/chat/data/RadioVadWindow.kt",
             "com/utun/chat/data/RadioHostEnvironment.kt", "com/utun/chat/data/MicrophonePermission.kt",
             "com/utun/chat/data/RadioCallController.kt", "com/utun/chat/data/RadioOverlayService.kt")
-        kotlin.include("com/utun/chat/data/CallAudioEngine.kt", "com/utun/chat/data/CallAudioOutput.kt",
+        kotlin.include("com/utun/chat/data/AudioPath.kt", "com/utun/chat/data/CallAudioEngine.kt", "com/utun/chat/data/CallAudioOutput.kt",
             "com/utun/chat/data/CallAudioTiming.kt", "com/utun/chat/data/CallAudioTrace.kt",
             "com/utun/chat/data/CallPlaybackBuffer.kt", "com/utun/chat/data/CallOutputRecovery.kt",
             "com/utun/chat/data/CallState.kt", "com/utun/chat/data/CallAudioHost.kt")

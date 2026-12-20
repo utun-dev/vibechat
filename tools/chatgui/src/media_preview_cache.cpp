@@ -1,4 +1,5 @@
 #include "media_preview_cache.h"
+#include "video_orientation.h"
 #include "debug_config.h"
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -12,14 +13,9 @@
 #include <QSaveFile>
 #include <QTemporaryDir>
 #include <QTransform>
-#include <cmath>
 #include <optional>
 extern "C" {
 #include "video/video.h"
-#ifdef HAVE_FFMPEG
-#include <libavformat/avformat.h>
-#include <libavutil/display.h>
-#endif
 }
 
 namespace MediaPreviewCache {
@@ -63,22 +59,9 @@ int videoRotation(const QString& path) {
     if (avformat_open_input(&format, path.toUtf8().constData(), nullptr, nullptr) < 0) {
         DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "preview cannot read video orientation source=%s", qPrintable(path)); return 0;
     }
-    int index = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0); int rotation = 0;
-    const uint8_t* matrix = nullptr; size_t size = 0;
-    if (index >= 0) {
-#if LIBAVFORMAT_VERSION_MAJOR >= 61
-        const auto* parameters = format->streams[index]->codecpar;
-        const auto* side = av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
-        if (side) { matrix = side->data; size = side->size; }
-#else
-        matrix = av_stream_get_side_data(format->streams[index], AV_PKT_DATA_DISPLAYMATRIX, &size);
-#endif
-    }
-    if (matrix && size >= 9 * sizeof(int32_t)) {
-        double angle = -av_display_rotation_get(reinterpret_cast<const int32_t*>(matrix));
-        if (std::isfinite(angle)) rotation = (int(std::lround(angle)) % 360 + 360) % 360;
-        else DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "preview invalid video orientation source=%s", qPrintable(path));
-    }
+    const int index = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (index < 0) DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "preview missing video stream source=%s", qPrintable(path));
+    const int rotation = index >= 0 ? video_stream_rotation(format->streams[index]) : 0;
     avformat_close_input(&format); return rotation;
 #else
     Q_UNUSED(path); return 0;

@@ -75,6 +75,28 @@ class CallAudioLifecycleTest {
     private fun stops() = NativeLib.callAudioCommands.count { it.first == "stop" }
     private fun rejected(block: () -> Unit) = assertThrows(IllegalStateException::class.java, block)
 
+    @Test fun anotherCallPausesCaptureAndPreservesManualMuteAndSharedOutput() {
+        Build.VERSION.SDK_INT = 36
+        val previous = AudioPath.current
+        AudioPath.current = previous.copy(output = AudioPath.Speaker.TRACK)
+        try { start() } finally { AudioPath.current = previous }
+        engine.setMuted(true)
+        val listener = manager.modeListeners.single()
+        listener.onModeChanged(AudioManager.MODE_RINGTONE)
+        assertFalse(AudioRecord.created.single().released)
+        listener.onModeChanged(AudioManager.MODE_IN_CALL)
+        await("microphone paused") { AudioRecord.created.single().released }
+        assertFalse(AudioTrack.created.single().released)
+        listener.onModeChanged(AudioManager.MODE_IN_COMMUNICATION)
+        await("microphone resumed") { NativeLib.callAudioCommands.contains("resetCapture" to 7L) }
+        assertEquals(2, AudioRecord.created.size)
+        assertTrue(engine.isMuted())
+        assertTrue(engine.isActive())
+        assertTrue(failures.isEmpty())
+        engine.stop()
+        assertTrue(manager.modeListeners.isEmpty())
+    }
+
     @Test fun bothFailedReleasesRetainOwnersAndBlockReplacementUntilAcknowledged() {
         start()
         val record = AudioRecord.created.single().also { it.failures = setOf("release") }

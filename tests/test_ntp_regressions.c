@@ -3,6 +3,7 @@
 #include "../src/utun_instance.h"
 #include "../src/ntp_time.h"
 #include "../src/ntp_node_time.h"
+#include "../src/stream/stream_latency.h"
 #include "../src/db_schema.h"
 #include "../src/transport_layer/etcp_api.h"
 #include "../src/transport_layer/etcp.h"
@@ -618,6 +619,20 @@ static void test_node_lifecycle(struct fixture* f) {
     }
 }
 
+static void test_latency_clock(struct fixture* f) {
+    f->inst.ntp.resync_interval_sec = 3600;
+    assert(ntp_time_record_offset(&f->inst, NTP_TIME_SERVER, 5000) >= 0);
+    struct stream_latency_clock clock = {0};
+    uint64_t mono = stream_latency_now();
+    assert(!stream_latency_unix(&f->inst, &clock, mono));
+    wall_us += 200000;
+    assert(stream_latency_unix(&f->inst, &clock, mono += 200000) == (uint64_t)wall_us - 5000);
+    wall_us += 225000; // Скачок системного времени на 25 мс.
+    assert(!stream_latency_unix(&f->inst, &clock, mono += 200000));
+    wall_us += 200000;
+    assert(stream_latency_unix(&f->inst, &clock, mono += 200000) == (uint64_t)wall_us - 5000);
+}
+
 int main(void) {
     debug_config_init();
     debug_set_level(DEBUG_LEVEL_WARN);
@@ -625,7 +640,7 @@ int main(void) {
     void (*tests[])(struct fixture*) = {test_offsets, test_retry_timestamp, test_async_dns_failure,
         test_immediate_dns_failure, test_udp_exhaustion, test_immediate_udp_failures, test_timer_failures,
         test_cancel, test_init_failures, test_peer_cache, test_sources, test_peer_fallback, test_peer_without_ntp, test_node_lifecycle,
-        test_saved_priorities, test_startup_deadline, test_peer_wire};
+        test_saved_priorities, test_startup_deadline, test_peer_wire, test_latency_clock};
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         size_t baseline = u_get_allocated_count();
         struct fixture f;

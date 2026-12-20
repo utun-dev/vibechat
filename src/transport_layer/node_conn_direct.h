@@ -30,11 +30,16 @@ extern "C" {
 
 struct UTUN_INSTANCE;
 struct ETCP_CONN;
+struct ETCP_LINK;
 struct TOPO_NODE;
 struct ETCP_SOCKET;
 
 // Привязать CLOSE/KEEP_ALIVE при запуске ядра, в том числе без исходящих handles; 0 — успех, -1 — ошибка.
 int node_conn_direct_init(struct UTUN_INSTANCE* inst);
+
+/* В uasync после удаления групп и до очистки node_registry снять все ссылки NCD на узлы inst.
+ * Повторный вызов безопасен. Транспорты, таймеры FIN_WAIT и handles продолжают работать. */
+void ncd_release_node_refs(struct UTUN_INSTANCE* inst);
 
 // Число локальных владельцев конкретного транспорта; внешние ETCP refs сюда не входят.
 int node_conn_direct_handle_count(const struct ETCP_CONN* conn);
@@ -55,6 +60,7 @@ struct NODE_CONN_DIRECT;
  * LAN TCP соблюдает глобальную SOCKS-политику: при включённом SOCKS прямые LAN TCP-пробы не создаются.
  * Возможность попытки не доказывает достижимость и не подтверждает готовность группы. */
 int node_conn_direct_compatible(struct UTUN_INSTANCE* inst, uint64_t node_id);
+
 /* Та же проверка прямого пути для точного Ed25519. */
 int node_conn_direct_compatible_key(struct UTUN_INSTANCE* inst, const uint8_t ed[32]);
 
@@ -133,8 +139,10 @@ void node_conn_direct_close(struct NODE_CONN_DIRECT* h);
  * Не создаёт соединение и не приобретает handle. Число новых линков, 0 при отсутствии записи/транспорта, -1 при ошибке.
  * Добавляет недостающие пары и обновляет TCP/REALITY; работающие линки по исчезнувшим адресам сохраняются. */
 int node_conn_direct_update_node(struct UTUN_INSTANCE* inst, uint64_t node_id);
+
 /* Точный вариант для NODEINFO/CONN_MGR с проверенным публичным X25519. */
 int node_conn_direct_update_node_key(struct UTUN_INSTANCE* inst, uint64_t node_id, const uint8_t* x);
+
 /* Применить текущие nonce-подтверждённые LAN-адреса к существующему NCD вне FIN_WAIT.
  * Не создаёт транспорт/handle, не меняет snapshot. Число новых линков либо -1; без транспорта — 0.
  * Неподтверждённые ETCP-пробы удаляются после истечения LAN-кандидата; работающие линки сохраняются. */
@@ -159,6 +167,7 @@ uint64_t node_conn_direct_node_id(const struct NODE_CONN_DIRECT* h);
 
 // Заимствованный транспорт, в том числе до UP; NULL после CLOSED. Не закрывать напрямую.
 struct ETCP_CONN* node_conn_direct_get_conn(struct NODE_CONN_DIRECT* h);
+
 /* Публичный X25519 ожидаемого или подключённого пира, заимствован до close; NULL пока ключ неизвестен. */
 const uint8_t* node_conn_direct_get_key(const struct NODE_CONN_DIRECT* h);
 
@@ -166,6 +175,8 @@ const uint8_t* node_conn_direct_get_key(const struct NODE_CONN_DIRECT* h);
 
 #define NCD_SUBCMD_CLOSE      0x01
 #define NCD_SUBCMD_KEEP_ALIVE 0x02
+#define NCD_SUBCMD_LINK_CLOSE 0x03
+#define NCD_SUBCMD_LINK_CLOSE_ACK 0x04
 
 #pragma pack(push, 1)
 struct ncd_control_msg {
@@ -176,6 +187,15 @@ struct ncd_control_msg {
 #pragma pack(pop)
 
 #define NCD_CONTROL_MSG_SIZE sizeof(struct ncd_control_msg)
+
+/* LINK_CLOSE и ACK адресуют экземпляр линка, а не ETCP_CONN. Оба числа big-endian. */
+struct ncd_path_control_msg {
+    struct ncd_control_msg header;
+    uint8_t epoch[8], tag[8];  /* Эпоха и тег инициатора закрытия; ACK отражает их. */
+};
+
+/* ETCP уведомляет о смене состояния физического линка; NCD только планирует отложенную работу. */
+void node_conn_direct_link_changed(struct ETCP_CONN *conn, struct ETCP_LINK *link, int old_state, int old_status);
 
 // ─── Управление линками на конкретном сокете ───
 /*

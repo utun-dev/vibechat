@@ -20,10 +20,16 @@ typedef void (*stream_source_ready_fn)(struct stream_source *source, uint64_t se
  * STREAM_OK либо отрицательная ошибка; при отказе out не публикуется. */
 int stream_source_create(struct stream_source **out, struct UASYNC *ua, const struct stream_descriptor *descriptor,
                          const uint8_t private_key[SC_PRIVKEY_SIZE], stream_source_ready_fn ready, void *arg);
+
 /* Отменить таймер и освободить источник; не выполняет finish и не публикует остаток. NULL допустим. */
 void stream_source_destroy(struct stream_source *source);
+
+/* Как destroy, но передаёт вызывающему владение кольцом. NULL, если кольца нет или source занят. */
+struct stream_buffer *stream_source_destroy_detach(struct stream_source *source);
+
 /* Максимальная порция write/block, включая после finish; NULL даёт 0 с диагностикой. */
 size_t stream_source_input_capacity(const struct stream_source *source);
+
 /* Только заимствованное чтение/decode; вставлять блоки/освобождать это кольцо должен сам источник. */
 struct stream_buffer *stream_source_buffer(struct stream_source *source);
 
@@ -32,9 +38,11 @@ struct stream_buffer *stream_source_buffer(struct stream_source *source);
  * Нулевой write допускает data=NULL и не выбирает режим, но требует живого незавершённого источника.
  * Ошибка публикации/таймера делает источник failed; его уничтожают, не повторяют принятую часть как новую трансляцию. */
 int stream_source_write(struct stream_source *source, const uint8_t *data, size_t length, size_t *accepted);
+
 /* Один непустой блок = одна немедленная FEC-пачка с минимальным размером частей, length <= input_capacity.
  * Режим выбирается первой непустой записью; побайтовый и блочный режимы не смешиваются. */
 int stream_source_write_block(struct stream_source *source, const uint8_t *data, size_t length);
+
 /* Сбросить остаток и остановить приём; повторный finish допустим, кольцо доступно до destroy.
  * Сам не создаёт подписанный сетевой END. STREAM_OK либо отрицательная ошибка; failed не восстанавливается. */
 int stream_source_finish(struct stream_source *source);

@@ -123,14 +123,18 @@ public:
         : m_db(db), m_dbPath(path.isEmpty() ? QStringLiteral(".") : path) {}
 
     bool    isOpen() const { return m_db != nullptr; }
+
     void    setDbPath(const QString& path) { m_dbPath = path.isEmpty() ? QStringLiteral(".") : path; }
+
     QString dbPath() const { return m_dbPath; }
+
     int sqlError() const { return m_sqliteCode; } // Первая ошибка этого представления; новый worker-запрос создаёт новый view.
 
     /* ── Каналы ── */
     NavigationSnapshot getNavigation() const; // Вызывать внутри READ: группы, превью, JPEG и PM принадлежат одному SQL-снимку.
     QString groupType(const QString& channelId) const; // Подписанный тип; пусто при неизвестном типе/ошибке.
     QList<ChannelRow> getChannels(ChannelSortMode sort = ChannelSortMode::Alphabetical) const; // Позиции read/scroll читает из ui_state.
+
     /* Читает BLOB аватара канала <=16 KiB. Возвращает самостоятельные байты; при ошибке/нет строки — пустой массив.
      * Необязательный ok отличает пустой BLOB (удаление) или NULL при version=0 (ещё не публиковался) от отказа.
      * bind/step/finalize проверяются, отказ не выдаёт успешные/частичные байты.
@@ -171,6 +175,7 @@ public:
     AccountRow getAccount(const QByteArray& ed) const;
 
     /* ── Чтение UI state из SQLite ── */
+    QVector<qint64> videoBookmarks(const QByteArray& hash) const; // Метки по SHA-256 файла, мс по возрастанию.
     QString getUiState(const QString& key) const;
     int     getUiStateInt(const QString& key, int defaultVal) const;
 
@@ -202,13 +207,18 @@ class DbManager : public QObject, public DbReadView {
 public:
     explicit DbManager(QObject* parent = nullptr);
     ~DbManager() override;
+
     void setDb(sqlite3* db) { if (m_db != db) { m_db = db; m_dbGeneration++; emit databaseChanged(); } }
+
     void setAsyncReader(GuiDbReadBackend reader) { m_asyncReader = reader; } // Только GUI; внешний backend живёт дольше менеджера.
+
     bool hasAsyncReader() const { return m_asyncReader != nullptr; }
+
     /* GUI: замораживает path и выполняет work с отдельным DbReadView в worker.
      * Work захватывает только собственные значения, закрывает statements и возвращает SQLITE_OK/ошибку.
      * Ошибка getter или смена БД отбрасывает результат; true — один GUI callback, пока context жив, false — callback не будет. */
     bool readAsync(QObject* context, std::function<int(DbReadView&, QVariant*)> work, GuiDbReadDone complete) const;
+
     /* GUI: quick/full в общем worker. true — результат придёт в GUI, пока context жив; false — callback не будет.
      * Work захватывает только full; не обращается к this/виджету/заимствованному handle.
      * Требует setAsyncReader; ошибка SQL/READ-транзакции/отмена возвращается как ok=false. */

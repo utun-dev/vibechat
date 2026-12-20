@@ -68,7 +68,7 @@ class CallAudioRouter {
     @Volatile var autoHeadset = false
         private set
 
-    /** Уведомление об изменении маршрута или доступности гарнитуры. */
+    /** Изменился маршрут или доступность гарнитуры / разговорного динамика. */
     @Volatile var onChanged: ((AudioRoute, Boolean) -> Unit)? = null
 
     /** Начало перестройки тракта: кратковременные underrun не характеризуют размер буфера. */
@@ -192,7 +192,6 @@ class CallAudioRouter {
             val devicesAt = SystemClock.elapsedRealtime()
             devices = am.getDevices(AudioManager.GET_DEVICES_ALL)
             val devicesMs = SystemClock.elapsedRealtime() - devicesAt
-            hasEarpiece = findBuiltinEarpiece() != null
             desiredRoute = if (autoHeadset) (if (isHeadsetConnected()) AudioRoute.HEADSET else fallbackRoute) else preferredRoute
             stageAt = SystemClock.elapsedRealtime()
             check(refresh(forceAuto = true)) { "Initial route request rejected: $desiredRoute" }
@@ -444,7 +443,6 @@ class CallAudioRouter {
             val current = devices?.map { "${it.id}/${it.type}/${it.isSink}/${it.isSource}" }?.sorted()
             if (previous != current) LogManager.addLog("INFO", "CallAudioRouter",
                 "devices changed id/type/output/input=$current telecomHeadset=${telecom?.headsetAvailable} route=$route")
-            hasEarpiece = findBuiltinEarpiece() != null
             // Замена descriptor требует нового запроса даже при прежней категории маршрута.
             refresh(forceAuto = force || previous != current || route == AudioRoute.HEADSET)
         } catch (e: Exception) {
@@ -453,6 +451,9 @@ class CallAudioRouter {
     }
 
     private fun refresh(forceAuto: Boolean = false): Boolean {
+        val previousEarpiece = hasEarpiece
+        hasEarpiece = telecom?.earpieceAvailable ?: (findBuiltinEarpiece() != null)
+        if (hasEarpiece != previousEarpiece) LogManager.addLog("INFO", "CallAudioRouter", "earpiece available=$hasEarpiece")
         val now = isHeadsetConnected()
         val prev = headsetAvailable
         headsetAvailable = now
@@ -480,11 +481,23 @@ class CallAudioRouter {
             }
         }
         val applied = if (forceAuto || desiredRoute != previousDesired || !routeApplied) applyRoute(desiredRoute) else true
-        if (applied && (now != prev || route == AudioRoute.HEADSET)) {
+        if (hasEarpiece != previousEarpiece || (applied && (now != prev || route == AudioRoute.HEADSET))) {
             onChanged?.invoke(route, now)
         }
         refreshInputDevices()
         return applied
+    }
+
+    /** Кнопка гарнитуры звонка выбирает Bluetooth раньше провода, как routeTo и applyRoute. */
+    @Synchronized fun headsetNeedsBluetoothPermission(): Boolean {
+        if (!headsetAvailable || hasBtConnectPermission()) return false
+        telecom?.bluetoothAvailable?.let { return it }
+        return try {
+            findBtScoDevice() != null
+        } catch (e: Exception) {
+            LogManager.addLog("WARN", "CallAudioRouter", "Cannot check Bluetooth call output: $e")
+            false
+        }
     }
 
     private fun isHeadsetConnected(): Boolean = telecom?.headsetAvailable

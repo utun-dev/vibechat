@@ -13,8 +13,8 @@ class CameraAccessException(val reason: Int) : Exception("camera access failure 
 }
 
 class HostStreamMap {
-    fun getOutputSizes(format: Int) = arrayOf(Size(640, 480))
-    fun getOutputSizes(type: Class<*>) = arrayOf(Size(640, 480))
+    fun getOutputSizes(format: Int) = if (format == android.graphics.ImageFormat.RAW_SENSOR) arrayOf(Size(3280, 2464)) else arrayOf(Size(640, 480))
+    fun getOutputSizes(type: Class<*>) = arrayOf(Size(640, 480), Size(1280, 720))
     fun getOutputMinFrameDuration(format: Int, size: Size) = 33_333_333L
 }
 class CameraCharacteristics {
@@ -32,18 +32,24 @@ class CameraCharacteristics {
         LENS_FACING to 1, SENSOR_INFO_TIMESTAMP_SOURCE to SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
     @Suppress("UNCHECKED_CAST") fun <T> get(key: Key<T>): T? = values[key] as T?
 }
-class CaptureRequest {
+class CaptureRequest(val values: Map<Key<*>, Any?> = emptyMap()) {
     class Key<T>
-    companion object { val CONTROL_AE_TARGET_FPS_RANGE = Key<Range<Int>>() }
+    companion object {
+        val CONTROL_AE_TARGET_FPS_RANGE = Key<Range<Int>>()
+        val CONTROL_AE_MODE = Key<Int>(); const val CONTROL_AE_MODE_OFF = 0
+        val SENSOR_FRAME_DURATION = Key<Long>(); val SENSOR_EXPOSURE_TIME = Key<Long>(); val SENSOR_SENSITIVITY = Key<Int>()
+    }
     class Builder {
         fun addTarget(surface: Surface) {}
-        fun <T> set(key: Key<T>, value: T) {}
-        fun build() = CaptureRequest()
+        private val values = mutableMapOf<Key<*>, Any?>()
+        fun <T> set(key: Key<T>, value: T) { values[key] = value }
+        fun build() = CaptureRequest(values.toMap())
     }
 }
 object CaptureResult {
     val CONTROL_AE_TARGET_FPS_RANGE = CameraCharacteristics.Key<Range<Int>>("ae range")
     val SENSOR_FRAME_DURATION = CameraCharacteristics.Key<Long>("frame duration")
+    val SENSOR_SENSITIVITY = CameraCharacteristics.Key<Int>("iso")
     val SENSOR_EXPOSURE_TIME = CameraCharacteristics.Key<Long>("exposure")
     val SENSOR_TIMESTAMP = CameraCharacteristics.Key<Long>("timestamp")
 }
@@ -102,6 +108,7 @@ class CameraDevice(val id: String, private val owner: CameraManager, private val
         check("session" !in failures) { "session creation failed" }
         val session = (if (highSpeed) CameraConstrainedHighSpeedCaptureSession(this, callback, delivery)
             else CameraCaptureSession(this, callback, delivery)).also { it.failures = owner.sessionFailures.poll() ?: owner.nextSessionFailures }
+        session.targets = targets
         owner.sessions.add(session)
         if (owner.autoConfigured) delivery.post {
             if ("configure" in session.failures || "session after" in failures) session.failConfiguration()
@@ -120,9 +127,12 @@ class CameraDevice(val id: String, private val owner: CameraManager, private val
     }
 }
 open class CameraCaptureSession(val device: CameraDevice, val callback: StateCallback, private val handler: Handler) {
+    var targets = emptyList<Surface>()
     open class CaptureCallback {
+        open fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long) {}
         open fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {}
         open fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failed: CaptureFailure) {}
+        open fun onCaptureBufferLost(session: CameraCaptureSession, request: CaptureRequest, target: Surface, frameNumber: Long) {}
     }
     abstract class StateCallback {
         abstract fun onConfigured(session: CameraCaptureSession)
@@ -146,7 +156,8 @@ open class CameraCaptureSession(val device: CameraDevice, val callback: StateCal
 }
 class CameraConstrainedHighSpeedCaptureSession(device: CameraDevice, callback: CameraCaptureSession.StateCallback, handler: Handler) :
     CameraCaptureSession(device, callback, handler) {
+    var burstRequest: CaptureRequest? = null
     fun createHighSpeedRequestList(request: CaptureRequest) = listOf(request)
     fun setRepeatingBurst(requests: List<CaptureRequest>, callback: CaptureCallback, handler: Handler) =
-        setRepeatingRequest(requests.first(), callback, handler)
+        setRepeatingRequest(requests.first().also { burstRequest = it }, callback, handler)
 }

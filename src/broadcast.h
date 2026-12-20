@@ -20,7 +20,8 @@ struct TOPO_GROUP;
 struct UTUN_INSTANCE;
 struct ETCP_CONN;
 
-#define BROADCAST_MAX_DATA 1600
+#define BROADCAST_MAX_FRAME 4096  // Вся кодограмма ETCP, включая команду и заголовок группы.
+#define BROADCAST_MAX_DATA (BROADCAST_MAX_FRAME - BROADCAST_HEADER_SIZE)
 #define BROADCAST_UUID_SIZE 16
 #define BROADCAST_GROUP_OFF 1
 #define BROADCAST_PAYLOAD_OFF (BROADCAST_GROUP_OFF + 32)
@@ -41,27 +42,34 @@ struct broadcast_ctx;
 
 // Создаёт кеш и таймер живой group с instance/ua; 0 — успех, -1 — NULL group, повторный init или ошибка ресурсов.
 int  broadcast_init(struct TOPO_GROUP* group);
+
 // Отменяет таймер/standby-ожидание, освобождает кеш и регистрации, но не arg подписчиков; NULL/нет контекста допустимы.
 void broadcast_destroy(struct TOPO_GROUP* group);
+
 // data не NULL даже при data_len=0; data_len <= BROADCAST_MAX_DATA, группа должна быть инициализирована.
-// 0 — данные сохранены в кеше и рассылка предпринята; -1 — аргументы/контекст/отсутствие CHAT-допуска/OOM кеша.
+// 0 — UUID сохранён в кеше и рассылка предпринята; -1 — аргументы/контекст/отсутствие CHAT-допуска/OOM кеша.
 // Ошибки выделения/отправки отдельным соседям не меняют 0; собственные recv-callbacks не вызываются.
 int  broadcast_send(struct TOPO_GROUP* group, const uint8_t* data, uint16_t data_len);
+
 // Для полезной нагрузки с подписанным UUID. Повтор UUID в кеше считается ошибкой.
 int  broadcast_send_uuid(struct TOPO_GROUP* group, const uint8_t uuid[BROADCAST_UUID_SIZE], const uint8_t* data, uint16_t data_len);
+
 // Добавляет fn(arg) в начало; дубликаты разрешены и вызываются отдельно. Возвращает 0 или -1.
 // arg должен жить до удаления регистрации или destroy; список не менять из recv-callback.
 int  broadcast_add_cbk(struct TOPO_GROUP* group, broadcast_recv_fn fn, void* arg);
+
 // Удаляет первое совпадение fn+arg (последнее добавленное); отсутствие совпадения ничего не меняет.
 void broadcast_remove_cbk(struct TOPO_GROUP* group, broadcast_recv_fn fn, void* arg);
 
 // Регистрирует диспетчер ETCP_ID_BROADCAST для instance; возвращает результат etcp_bind или -1 при NULL.
 int  broadcast_init_instance(struct UTUN_INSTANCE* instance);
+
 // Снимает общий диспетчер, но не уничтожает контексты отдельных групп; NULL допустим.
 void broadcast_destroy_instance(struct UTUN_INSTANCE* instance);
 
 /* Возобновляет или сбрасывает очередь соединения при смене фазы/политики. */
 void broadcast_peer_sleep_changed(struct ETCP_CONN* conn);
+
 /* Освобождает очередь до уничтожения send_input_q. */
 void broadcast_peer_close(struct ETCP_CONN* conn);
 

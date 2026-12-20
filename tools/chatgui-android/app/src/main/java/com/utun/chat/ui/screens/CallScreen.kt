@@ -3,12 +3,7 @@ package com.utun.chat.ui.screens
 import com.utun.chat.R
 import androidx.compose.ui.res.stringResource
 import android.Manifest
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
-import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -70,12 +65,6 @@ import com.utun.chat.data.CallController
 import com.utun.chat.data.CallVideoSettings
 import com.utun.chat.data.CallVideoEngine
 import kotlinx.coroutines.delay
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
 
 private fun fmtDuration(sec: Int): String {
     val m = sec / 60
@@ -223,24 +212,7 @@ fun CallScreen(
         }
     }
     // Геометрию видео меняет TextureView; Activity сохраняет ориентацию окна звонка.
-    DisposableEffect(context) {
-        val activity = context.findActivity(); val previous = activity?.requestedOrientation
-        try {
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
-            LogManager.addLog("INFO", "call", "call screen orientation locked; video rotates independently")
-        } catch (e: Exception) { LogManager.addLog("ERROR", "call", "Cannot lock call orientation: $e") }
-        onDispose {
-            if (activity != null && previous != null && activity.requestedOrientation != previous) {
-                try {
-                    activity.requestedOrientation = previous
-                    LogManager.addLog("INFO", "call", "video screen orientation restored=$previous")
-                } catch (e: Exception) { LogManager.addLog("ERROR", "call", "Cannot restore call orientation=$previous: $e") }
-            }
-        }
-    }
-    val hasBtPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
-        PackageManager.PERMISSION_GRANTED
+    LockCameraOrientation("call")
     var bluetoothCallId by rememberSaveable { mutableStateOf<Long?>(null) }
     val btPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -379,7 +351,7 @@ fun CallScreen(
                                 active = route == AudioRoute.HEADSET,
                                 showLabel = !viewingVideo,
                                 onClick = {
-                                    if (hasBtPermission) {
+                                    if (!viewModel.headsetNeedsBluetoothPermission()) {
                                         viewModel.setAudioRoute(AudioRoute.HEADSET)
                                     } else {
                                         bluetoothCallId = st?.callId

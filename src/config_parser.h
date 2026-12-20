@@ -66,6 +66,9 @@ struct CFG_SERVER {
     char name[MAX_CONN_NAME_LEN]; // имя [server:name], до 63 байт
     struct sockaddr_storage ip; // ip:port
     uint32_t netif_index;// if_nameindex, 0 - no interface specified
+#ifdef __ANDROID__
+    uint64_t android_network; // Network.getNetworkHandle() для этого интерфейса, 0 — маршрут ОС.
+#endif
     int so_mark;
     int fib;       // FreeBSD FIB (routing table), -1 = don't set
     uint8_t type;  // CFG_SERVER_TYPE_*; 0 если явно не задан
@@ -142,6 +145,7 @@ struct tcp_proxy_client_mapping_config {
 };
 
 struct global_config {
+    int router_crypto_threads; // Потоки SVC_ROUTE, общие для TX/RX, 1..64 (по умолчанию 4).
     int crypto_tx_threads;    // Шифровальщики: 0 — I/O и криптография в uasync, 1..64 — отдельный TX и пул.
     int crypto_rx_threads;    // Дешифровальщики: независимо от TX, по умолчанию 4.
     char name[MAX_CONN_NAME_LEN];     // Instance name
@@ -182,7 +186,7 @@ struct global_config {
     int keepalive_timeout;     // keepalive timeout in ms (default: 2000)
     int keepalive_interval;    // keepalive interval in ms (default: 200)
     int keepalive_adaptive;    // 1 = adaptive period (default), 0 = fixed interval
-    int bbr_max_cwnd;          // лимит DATA-окна одного линка, 8192..INT_MAX байтов; по умолчанию 1048576
+    int bbr_max_cwnd;          // Потолок DATA-окна одного линка, 32768..INT_MAX байтов; по умолчанию 8 МиБ.
 
     // Firewall configuration
     struct CFG_FIREWALL_RULE *firewall_rules;
@@ -288,6 +292,9 @@ struct utun_config {
     struct CFG_NETWORK* networks;
 };
 
+/* Записывает в path имя общей БД ядра и чата. Без config или db_path используется SQLite :memory:. */
+void config_db_filename(const struct utun_config* config, char path[512]);
+
 /* Непустой путь; результат освобождать free_config. NULL при ошибке открытия/чтения/закрытия,
  * памяти, формата или обработчика известной опции. Значения по умолчанию и полноту настройки
  * для конкретного сервиса дополнительно проверяет его start; ненулевой результат не гарантирует запуск.
@@ -295,13 +302,17 @@ struct utun_config {
  * До вызова требуется socket_platform_init (для getaddrinfo на Windows).
  * Причины отказа доступны через config_error_text() в текущем потоке, независимо от фильтров журнала. */
 struct utun_config* parse_config(const char *filename);
+
 /* buf — len байтов без завершающего NUL (NULL допустим при len=0), буфер не меняется.
  * filename — источник для диагностики, NULL означает <buffer>. Возврат как у parse_config. */
 struct utun_config* parse_config_from_buf(const char *buf, size_t len, const char *filename);
+
 // Освобождает модель и все собственные списки/массивы; заимствованные ссылки становятся недействительны; NULL допустим.
 void free_config(struct utun_config *config);
+
 // Пишет диагностический снимок в config/INFO; private/signing keys не выводятся; NULL — no-op.
 void print_config(const struct utun_config *config);
+
 // Устаревшее добавление [global] с двумя 32-byte HEX ключами в конец файла; 0/-1 с логом.
 // Не атомарно, частичная запись возможна. Для согласованной записи ключей использовать config_updater.
 int update_config_keys(const char *filename, const char *priv_key, const char *pub_key);

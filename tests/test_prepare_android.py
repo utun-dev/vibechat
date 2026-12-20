@@ -132,7 +132,7 @@ class AndroidPreparationTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "JDK 17–23"):
                     android.java_home()
 
-    def build_fixture(self, prepare_script, gradle_script):
+    def build_fixture(self, prepare_script, gradle_script, *args):
         for name in ("prepare_android.py", "prepare_dependencies.py"):
             shutil.copyfile(ROOT / "tools" / name, self.root / "tools" / name)
         shutil.copyfile(ROOT / "tools/chatgui-android/build.sh", self.project / "build.sh")
@@ -142,7 +142,29 @@ class AndroidPreparationTests(unittest.TestCase):
         wrapper.write_text(f"#!/bin/sh\n{gradle_script}\n")
         wrapper.chmod(0o755)
         env = {key: value for key, value in os.environ.items() if key not in ("ANDROID_HOME", "ANDROID_SDK_ROOT")}
-        return subprocess.run(["bash", str(self.project / "build.sh"), "noinstall"], env=env, text=True, capture_output=True)
+        return subprocess.run(["bash", str(self.project / "build.sh"), *args, "noinstall"], env=env, text=True, capture_output=True)
+
+    def test_build_modes(self):
+        self.touch(self.project / "signing/keystore.properties")
+        for variant in ("Debug", "Release"):
+            for full in (False, True):
+                with self.subTest(variant=variant, full=full):
+                    args = ["--release"] if variant == "Release" else []
+                    tasks = [":app:assemble" + variant]
+                    if full:
+                        args.append("--full")
+                        tasks.insert(0, ":app:clean")
+                    apk = f"app/build/outputs/apk/{variant.lower()}"
+                    result = self.build_fixture('test "$*" = "--if-needed" || exit 25',
+                        'printf "%s\\n" "$@" > gradle-arguments\n'
+                        f'mkdir -p {apk} && touch {apk}/app-{variant.lower()}.apk\n'
+                        'echo "45 actionable tasks: 4 executed, 41 up-to-date"', *args)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    actual = (self.project / "gradle-arguments").read_text().splitlines()
+                    self.assertEqual(actual, ["--console=plain", *tasks])
+                    self.assertIn("full" if full else "incremental", result.stdout)
+                    self.assertIn("Gradle completed in", result.stdout)
+                    self.assertIn("4 executed, 41 up-to-date", result.stdout)
 
     def test_build_uses_configured_sdk_without_environment(self):
         result = self.build_fixture('printf "%s" "$*" > prepared-arguments',

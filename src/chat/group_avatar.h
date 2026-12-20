@@ -38,16 +38,20 @@ typedef void (*group_avatar_done_fn)(void* arg, const struct group_avatar_result
 /* Uasync: снимок записи и can_edit одной READ; done ровно один раз, включая синхронный OOM/FULL/отказ.
  * inst/arg живут до callback и drain; NULL done допустим для внутренней загрузки кеша. */
 void group_avatar_submit(struct UTUN_INSTANCE* inst, uint64_t group, group_avatar_done_fn done, void* arg);
+
 /* Uasync: копирует data/record до возврата, выполняет полную проверку/подпись одной WRITE.
  * Публикация кеша/события после commit; lifetime/callback как у submit. size0=удаление картинки. */
 void group_avatar_set_submit(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t* data, size_t size,
     group_avatar_done_fn done, void* arg);
+
 void group_avatar_apply_submit(struct UTUN_INSTANCE* inst, uint64_t group, const struct group_avatar_record* record,
     group_avatar_done_fn done, void* arg);
+
 // ── Жизненный цикл модуля ──
 
 // После chat_core_init создать контекст, router-service и таймер; 0/-1. Повтор допустим, ошибка снимает новые регистрации.
 int group_avatar_init(struct UTUN_INSTANCE* inst);
+
 /* Uasync: только runtime/router/timer, без SQL. channels schema подготовлена worker до commit.
  * 0/-1; повтор допустим, используется FILE/RW startup вместо init. */
 int group_avatar_activate(struct UTUN_INSTANCE* inst);
@@ -57,6 +61,7 @@ void group_avatar_destroy(struct UTUN_INSTANCE* inst);
 
 // Отменить сборки/waiters/call_soon канала перед удалением группы; БД и router-сессия остаются у своих владельцев.
 void group_avatar_cancel_group(struct UTUN_INSTANCE* inst, uint64_t group);
+
 // После commit состава: снять сборки/waiters/call_soon отозванных участников только этого канала; БД сохраняется.
 void group_avatar_revalidate_members(struct UTUN_INSTANCE* inst, uint64_t group);
 

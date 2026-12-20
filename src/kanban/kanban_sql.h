@@ -34,6 +34,7 @@ int kanban_prepare_group_write(sqlite3* db, const char* group, const uint8_t sel
  * Не создаёт/не завершает транзакцию и не вызывает callbacks. При ошибке result=NULL;
  * caller обязан rollback, затем может сформировать UI-отказ из error. */
 int kanban_command_write(sqlite3* db, void* data);
+
 /* SQL-часть отзыва: подписать срез допустимой истории member/generation в транзакции caller.
  * writer — собственная копия ключей/времени; seal[65] меняется только при успехе.
  * 0/отрицательная ошибка; при отказе откатить всю внешнюю транзакцию. */

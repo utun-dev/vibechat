@@ -78,6 +78,7 @@ int invite_link_encode(const struct InviteData* data, char* out, size_t out_size
  * data должен содержать не больше INVITE_ADDR_MAX адресов и корректные NUL-строки.
  * Возврат: записанные байты либо -1 (нет аргумента/буфер мал); данные копируются в buf. */
 int invite_serialize_addrs(const struct InviteData* data, uint8_t* buf, size_t buf_size);
+
 /* Прочитать публичные адресные подсказки. При успехе меняет только адреса и REALITY. */
 int invite_deserialize_addrs(const uint8_t* buf, size_t len, struct InviteData* out);
 

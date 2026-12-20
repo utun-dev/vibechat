@@ -36,7 +36,8 @@ IP_STR ip = ip_to_string(0x0A000001);
 **`void etcp_dump_pkt_sections(struct ETCP_DGRAM* pkt, struct ETCP_LINK* link, int is_send)`** —
 читает секции из pkt->data без внешней SESSION_DATA-обёртки и выводит ACK
 (last_delivered, count, rx_dup_count, точку приёма bytes/time и общий ACKtime), TIMESTAMP,
-ACK_REQUEST и PAYLOAD (размер, seq, attempt_no). Направление: is_send!=0 — SEND, иначе RECV.
+ACK_REQUEST, GAP (первый `link_serial` и длина bitmap) и PAYLOAD (размер, `seq`, `attempt_no`, `link_serial`).
+Направление задаёт `is_send`.
 Пакет не изменяется; это диагностика после снятия защиты, а не проверка подлинности.
 Длинная строка безопасно усекается, неизвестная секция завершает разбор. Пример:
 ```

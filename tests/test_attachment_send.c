@@ -1,5 +1,6 @@
 /* Общая подготовка: закреплённый target, реальный Opus, отмена и собственный cache. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
 #include "../lib/mem.h"
@@ -20,6 +21,7 @@ struct test_state {
     pthread_t event_thread;
     char target[68];
     int released, release_in_worker, starts, ready, failed;
+    int video_updates, video_percent;
     int16_t pcm[48000];
 };
 static struct test_state test;
@@ -59,12 +61,21 @@ static void release_pcm(void* owner) {
 static void event(struct UTUN_INSTANCE* inst, int type, const uint8_t* data, int length) {
     (void)inst;
     if (type != CHAT_EVT_ATTACHMENT_PREPARATION) return;
-    if (length < 18 || length != 18 + data[0] || data[0] >= sizeof(test.target)) { test.failed++; return; }
+    if (length < CHAT_PREPARATION_OVERHEAD || length != CHAT_PREPARATION_OVERHEAD + data[0] || data[0] >= sizeof(test.target)) { test.failed++; return; }
     memcpy(test.target, data + 1, data[0]); test.target[data[0]] = 0;
     int state = data[length - 1];
     if (state == 0) test.starts++;
     else if (state == 1) test.ready++;
-    else test.failed++;
+    else if (state == 3) {
+        if (!pthread_equal(pthread_self(), test.event_thread)) test.failed++;
+        if (data[length - 3] == MA_VIDEO) {
+            int percent = data[length - 2];
+            if (percent > 99 || (test.video_updates && percent <= test.video_percent)) test.failed++;
+            printf("Attachment video progress target=%s percent=%d\n", test.target, percent);
+            test.video_percent = percent;
+            test.video_updates++;
+        }
+    } else test.failed++;
 }
 
 static int count(struct UTUN_INSTANCE* inst) {
@@ -145,6 +156,20 @@ int main(void) {
     REQUIRE(strstr(json, "\"content_type\":\"video/x-matroska\"") && strstr(json, "recording.mkv"));
     REQUIRE(strstr(json, "\"duration_ms\":1234") && strstr(json, "\"width\":1920,\"height\":1080"));
 
+    /* Необязательный длинный файл для полного прогона FFmpeg → события → зашифрованное PM. */
+    const char* video = getenv("UTUN_TEST_ATTACHMENT_VIDEO");
+    int expected_messages = 4;
+    if (video && *video) {
+        req = u_calloc(1, sizeof(*req)); REQUIRE(req && strlen(video) < sizeof(req->source));
+        req->inst = inst; req->is_dm = 1; req->info.kind = ATTACHMENT_VIDEO; req->transcode = 1;
+        strcpy(req->target, conv); strcpy(req->source, video);
+        attachment_send_trampoline(req);
+        uint64_t deadline = get_time_us() + 30000000;
+        while (get_time_us() < deadline && count(inst) == expected_messages && !test.failed) uasync_poll(ua, 100);
+        expected_messages++;
+        REQUIRE(count(inst) == expected_messages && !test.failed && test.video_updates > 1 && test.video_percent > 0);
+    }
+
     /* Остановка до poll завершает preparation с CANCELLED, без регистрации сообщения. */
     chat_core_create_channel_auto(inst, "encrypted cancel");
     sqlite3_stmt* channel_row = NULL;
@@ -200,7 +225,7 @@ int main(void) {
 #ifdef __linux__
     REQUIRE(!pthread_barrier_destroy(&prepared_barrier));
 #endif
-    REQUIRE(test.released == 2 && test.failed == 0 && count(inst) == 4);
+    REQUIRE(test.released == 2 && test.failed == 0 && count(inst) == expected_messages);
     sqlite3_stmt* cancelled_key = NULL;
     REQUIRE(!sqlite3_prepare_v2(inst->topo_sqlite_db, "SELECT count(*) FROM attachment_keys", -1, &cancelled_key, NULL));
     REQUIRE(sqlite3_step(cancelled_key) == SQLITE_ROW && sqlite3_column_int(cancelled_key, 0) == 0); sqlite3_finalize(cancelled_key);

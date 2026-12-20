@@ -1,8 +1,9 @@
-#include "flagpainter.h"
+#include "chat_style.h"
 #include "channeldelegate.h"
 #include "gui_theme.h"
 #include "debug_ui.h"
 #include <QPainter>
+#include <QDateTime>
 #include <QApplication>
 #include <QMouseEvent>
 
@@ -16,7 +17,7 @@ QRect ChannelDelegate::radioRect(const QStyleOptionViewItem& option, const QMode
 
 ChannelDelegate::ChannelDelegate(QObject *parent)
     : QStyledItemDelegate(parent) {
-    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "ChannelDelegate created: row=56 avatar=32 bounded single-line preview");
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "ChannelDelegate created: row=61 avatar=41 bounded single-line preview");
 }
 
 void ChannelDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option,
@@ -29,75 +30,51 @@ void ChannelDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
         painter->fillRect(option.rect, option.palette.window());
         painter->setPen(guiSecondaryText(option.palette));
         QFont f = option.font;
-        f.setBold(true);
+        f.setWeight(QFont::DemiBold); f.setPixelSize(11); f.setLetterSpacing(QFont::AbsoluteSpacing, 0.6);
         painter->setFont(f);
-        QRect tr = option.rect.adjusted(12, 0, -8, 0);
+        QRect tr = option.rect.adjusted(21, 0, -8, 0);
         painter->drawText(tr, Qt::AlignLeft | Qt::AlignVCenter,
-                          index.data(ChannelNameRole).toString());
+                          index.data(ChannelNameRole).toString().toUpper());
         painter->restore();
         return;
     }
 
-    const int barWidth = 4;
-    const int margin = 8;
-    const int iconSize = 32;
+    const int inset = option.rect.width() >= 230 ? 20 : 10;
+    const int margin = option.rect.width() >= 230 ? 12 : 7;
+    const int iconSize = 41;
 
     bool isDm = index.data(ChannelChannelIdRole).toString().startsWith(QStringLiteral("dm:"));
     bool dmOnline = index.data(ChannelDmOnlineRole).toBool();
     int peersOnline = index.data(ChannelPeersOnlineRole).toInt();
     int autoActive  = index.data(ChannelAutoConnectActiveRole).toInt();
 
-    /* ── background ── */
-    if (option.state & QStyle::State_Selected) {
-        painter->fillRect(option.rect, option.palette.highlight());
-    } else if (option.state & QStyle::State_MouseOver) {
-        painter->fillRect(option.rect, option.palette.light());
-    } else {
-        painter->fillRect(option.rect, option.palette.base());
+    painter->setRenderHint(QPainter::Antialiasing);
+    painter->fillRect(option.rect, option.palette.window());
+    if (option.state & (QStyle::State_Selected | QStyle::State_MouseOver)) {
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(option.state & QStyle::State_Selected ? option.palette.midlight() : option.palette.button());
+        painter->drawRoundedRect(option.rect.adjusted(9, 0, -9, 0), 12, 12);
     }
 
-    /* ── vertical status bar (left edge, over background) ── */
-    QColor barColor = Qt::transparent;
-    if (peersOnline > 0)                      barColor = QColor("#4CAF50");
-    else if (autoActive && peersOnline == 0)  barColor = QColor("#FFC107");
-    if (barColor.alpha() > 0) {
-        QRect barRect(option.rect.left(), option.rect.top(), barWidth, option.rect.height());
-        painter->fillRect(barRect, barColor);
-    }
-
-    QRect iconRect(option.rect.left() + margin + barWidth,
-                   option.rect.top() + (option.rect.height() - iconSize) / 2,
-                   iconSize, iconSize);
-
-    QIcon icon = qvariant_cast<QIcon>(index.data(ChannelIconRole));
-    if (!icon.isNull()) {
-        icon.paint(painter, iconRect);
-    }
-
-    /* ── online count badge (top-left of avatar, above it) ── */
-    if (isDm || peersOnline > 0) {
-        int badgeSize = 16;
-        QRect badgeRect(iconRect.left() - 4, iconRect.top() - 6, badgeSize, badgeSize);
-        painter->setRenderHint(QPainter::Antialiasing);
-        painter->setBrush(QColor(isDm && !dmOnline ? "#b42332" : "#226d38"));
-        painter->setPen(QPen(Qt::white, 1.5));
-        painter->drawEllipse(badgeRect);
-        QFont badgeFont = option.font;
-        badgeFont.setBold(true);
-        badgeFont.setPixelSize(10);
-        painter->setFont(badgeFont);
+    const QRect iconRect(option.rect.left() + inset, option.rect.center().y() - iconSize / 2, iconSize, iconSize);
+    const auto icon = qvariant_cast<QIcon>(index.data(ChannelIconRole));
+    if (!icon.isNull()) icon.paint(painter, iconRect);
+    // Цвет и число подключённых узлов остаются у аватара, не занимая место у названия.
+    if (!isDm && peersOnline > 0) {
+        const QRect badge(iconRect.right() - 13, iconRect.bottom() - 13, 16, 16);
+        painter->setPen(QPen(option.palette.window(), 2)); painter->setBrush(QColor("#226d57")); painter->drawEllipse(badge);
+        QFont f = option.font; f.setPixelSize(10); f.setBold(true); painter->setFont(f);
         painter->setPen(Qt::white);
-        QString num = QString::number(peersOnline);
-        if (peersOnline > 9) num = "9+";
-        if (!isDm) painter->drawText(badgeRect, Qt::AlignCenter, num);
+        painter->drawText(badge, Qt::AlignCenter, peersOnline > 9 ? QStringLiteral("9+") : QString::number(peersOnline));
+    } else if (isDm ? dmOnline : autoActive) {
+        ChatStyle::drawPresence(*painter, iconRect, isDm ? ChatStyle::live(option.palette) : QColor("#FFC107"), option.palette.window().color());
     }
 
-    QRect textRect(iconRect.right() + margin, option.rect.top() + margin,
-                   qMax(0, option.rect.right() - iconRect.right() - 2 * margin),
-                   qMax(0, option.rect.height() - 2 * margin));
+    QRect textRect = option.rect.adjusted(inset + iconSize + margin, 10, -inset, -8);
     const QRect radio = radioRect(option, index);
     if (!radio.isEmpty()) {
-        FlagPainter::drawRadio(painter, radio.left(), radio.top(), radio.width(), QColor(index.data(ChannelRadioTransmittingRole).toBool() ? "#4CAF50" : "#9E9E9E"));
+        ChatStyle::drawIcon(*painter, radio.adjusted(2, 2, -2, -2), ChatStyle::Radio,
+                            index.data(ChannelRadioTransmittingRole).toBool() ? ChatStyle::live(option.palette) : guiSecondaryText(option.palette));
         textRect.setRight(qMax(textRect.left() - 1, radio.left() - margin));
     }
     const QRect clipboard = clipboardRect(option, index);
@@ -108,7 +85,7 @@ void ChannelDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
         qvariant_cast<QIcon>(index.data(ChannelClipboardIconRole)).paint(painter, image);
         if (label) {
             QFont font = option.font; font.setPixelSize(10); painter->setFont(font);
-            painter->setPen(guiSecondaryText(option.palette, option.state & QStyle::State_Selected));
+            painter->setPen(guiSecondaryText(option.palette));
             painter->drawText(QRect(clipboard.left(), image.bottom() + 2, clipboard.width(), clipboard.height() - 26),
                 Qt::AlignHCenter | Qt::AlignTop | Qt::TextSingleLine,
                 QFontMetrics(font).elidedText(index.data(ChannelClipboardSenderRole).toString(), Qt::ElideRight, clipboard.width()));
@@ -117,14 +94,10 @@ void ChannelDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
 
     QString name = index.data(ChannelNameRole).toString();
     QFont nameFont = option.font;
-    nameFont.setBold(true);
-    if (nameFont.pointSizeF() > 0) nameFont.setPointSizeF(nameFont.pointSizeF() + 1);
-    else nameFont.setPixelSize(nameFont.pixelSize() + 1);
+    nameFont.setWeight(QFont::DemiBold); nameFont.setPixelSize(14);
     painter->setFont(nameFont);
 
-    QColor textColor = (option.state & QStyle::State_Selected)
-                       ? option.palette.highlightedText().color()
-                       : option.palette.text().color();
+    QColor textColor = option.palette.text().color();
     painter->setPen(textColor);
 
     QRect nameRect = textRect;
@@ -133,59 +106,47 @@ void ChannelDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
     QString unreadText = unread > 99 ? QStringLiteral("99+") : QString::number(unread);
     QFont unreadFont = option.font; unreadFont.setBold(true); unreadFont.setPixelSize(11);
     int unreadWidth = qMax(18, QFontMetrics(unreadFont).horizontalAdvance(unreadText) + 8);
-    if (unread > 0) nameRect.setWidth(qMax(0, nameRect.width() - unreadWidth - 6));
+    const qint64 last = index.data(ChannelLastMsgAtRole).toLongLong();
+    const bool showTime = last > 0 && textRect.width() >= 132;
+    if (showTime) {
+        const QDateTime dt = QDateTime::fromMSecsSinceEpoch(last);
+        const auto time = dt.toString(dt.date() == QDate::currentDate() ? "HH:mm" : "dd.MM");
+        QFont small = option.font; small.setPixelSize(11);
+        painter->setFont(small); painter->setPen(guiSecondaryText(option.palette));
+        painter->drawText(nameRect, Qt::AlignRight | Qt::AlignVCenter, time);
+        nameRect.adjust(0, 0, -QFontMetrics(small).horizontalAdvance(time) - 6, 0);
+        painter->setFont(nameFont); painter->setPen(textColor);
+    } else if (unread > 0) nameRect.setWidth(qMax(0, nameRect.width() - unreadWidth - 6));
     painter->drawText(nameRect, Qt::AlignLeft | Qt::AlignTop | Qt::TextSingleLine,
                       painter->fontMetrics().elidedText(name, Qt::ElideRight, nameRect.width()));
 
     QString lastMsg = index.data(ChannelLastMessageRole).toString();
+    if (isDm && lastMsg.isEmpty()) lastMsg = QCoreApplication::translate("ChatGui", dmOnline ? "Online" : "Offline");
     if (!lastMsg.isEmpty() && textRect.width() > 0) {
         QFont msgFont = option.font;
-        if (msgFont.pointSizeF() > 0) msgFont.setPointSizeF(qMax(1.0, msgFont.pointSizeF() - 1));
-        else msgFont.setPixelSize(qMax(1, msgFont.pixelSize() - 1));
-        QColor nickColor = option.palette.link().color();
-        const bool selected = option.state & QStyle::State_Selected;
-        const QColor msgColor = guiSecondaryText(option.palette, selected);
-        if (selected) nickColor = option.palette.highlightedText().color();
-
+        msgFont.setPixelSize(13);
+        const QColor msgColor = guiSecondaryText(option.palette);
         QRect msgRect(textRect.left(), nameRect.bottom() + 4,
-                      textRect.width(),
-                      qMax(0, option.rect.bottom() - nameRect.bottom() - margin));
+                      textRect.width() - (showTime && unread ? unreadWidth + 6 : 0),
+                      qMax(0, option.rect.bottom() - nameRect.bottom() - 3));
         QFontMetrics msgFm(msgFont);
 
-        int colon = lastMsg.indexOf(QString::fromUtf8(": "));
-        if (colon >= 0) {
-            QString nick = msgFm.elidedText(lastMsg.left(colon + 1), Qt::ElideRight, msgRect.width());
-            QString body = lastMsg.mid(colon + 2);
-
-            painter->setFont(msgFont);
-            painter->setPen(nickColor);
-            QRect nickRect = msgRect;
-            nickRect.setWidth(qMin(msgRect.width(), msgFm.horizontalAdvance(nick)));
-            painter->drawText(nickRect, Qt::AlignLeft | Qt::AlignTop | Qt::TextSingleLine, nick);
-
-            painter->setPen(msgColor);
-            QRect bodyRect(msgRect.left() + nickRect.width(), msgRect.top(),
-                           msgRect.width() - nickRect.width(), msgRect.height());
-            QString elidedBody = msgFm.elidedText(body, Qt::ElideRight, bodyRect.width());
-            painter->drawText(bodyRect, Qt::AlignLeft | Qt::AlignTop | Qt::TextSingleLine, elidedBody);
-        } else {
-            painter->setFont(msgFont);
-            painter->setPen(msgColor);
-            QString elided = msgFm.elidedText(lastMsg, Qt::ElideRight, msgRect.width());
-            painter->drawText(msgRect, Qt::AlignLeft | Qt::AlignTop | Qt::TextSingleLine, elided);
-        }
+        painter->setFont(msgFont);
+        painter->setPen(msgColor);
+        painter->drawText(msgRect, Qt::AlignLeft | Qt::AlignTop | Qt::TextSingleLine,
+                          msgFm.elidedText(lastMsg, Qt::ElideRight, qMax(0, msgRect.width())));
     }
 
     /* ── unread count badge (right of channel name) ── */
     if (unread > 0) {
         int badgeH = 18;
-        QRect badgeRect(textRect.right() - unreadWidth, nameRect.top(), unreadWidth, badgeH);
+        QRect badgeRect(textRect.right() - unreadWidth, showTime ? nameRect.bottom() + 3 : nameRect.top(), unreadWidth, badgeH);
         painter->setRenderHint(QPainter::Antialiasing);
-        painter->setBrush(QColor("#E53935"));
+        painter->setBrush(option.palette.highlight());
         painter->setPen(Qt::NoPen);
         painter->drawRoundedRect(badgeRect, badgeH / 2, badgeH / 2);
         painter->setFont(unreadFont);
-        painter->setPen(Qt::white);
+        painter->setPen(option.palette.highlightedText().color());
         painter->drawText(badgeRect, Qt::AlignCenter, unreadText);
     }
 
@@ -214,6 +175,5 @@ bool ChannelDelegate::editorEvent(QEvent* event, QAbstractItemModel* model, cons
 QSize ChannelDelegate::sizeHint(const QStyleOptionViewItem &option,
                                 const QModelIndex &index) const {
     Q_UNUSED(option);
-    Q_UNUSED(index);
-    return QSize(200, 56);
+    return QSize(200, index.data(ChannelIsSectionRole).toBool() ? 29 : 61);
 }

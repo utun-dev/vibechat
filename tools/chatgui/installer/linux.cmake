@@ -53,6 +53,12 @@ install(FILES "${CHATGUI_ICON_PNG}" DESTINATION usr/share/pixmaps
     RENAME org.utun.vibechat.png COMPONENT deb)
 install(FILES ${UTUN_LICENSE_FILES} DESTINATION usr/share/doc/vibechat COMPONENT deb)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE" DESTINATION usr/share/doc/vibechat RENAME copyright COMPONENT deb)
+if(CHATGUI_LC3PLUS_LIBRARY)
+    install(FILES "${CHATGUI_LC3PLUS_LIBRARY}" DESTINATION opt/vibechat/bin COMPONENT deb)
+endif()
+if(GUI_USB_CAMERA_ENABLED)
+    install(FILES installer/70-vibechat-uvc.rules DESTINATION usr/lib/udev/rules.d COMPONENT deb)
+endif()
 
 configure_file(installer/deploy_linux.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/deploy_linux.cmake.in" @ONLY)
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/deploy_linux.cmake"
@@ -76,6 +82,10 @@ set(CPACK_PRE_BUILD_SCRIPTS "${CMAKE_CURRENT_BINARY_DIR}/linux_dependencies.cmak
 # miniaudio загружает ALSA/PulseAudio динамически; драйверы и сертификаты остаются системными.
 set(CPACK_DEBIAN_PACKAGE_DEPENDS "ca-certificates, libasound2t64 | libasound2, libpulse0, libgl1, libegl1, fuse3")
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "fonts-dejavu-core, xdg-desktop-portal")
+if(TARGET vibechat-motion)
+    # ncnn загружает Vulkan динамически. Без драйвера остаётся воспроизведение оригиналов.
+    string(APPEND CPACK_DEBIAN_PACKAGE_RECOMMENDS ", libvulkan1")
+endif()
 set(CPACK_STRIP_FILES TRUE)
 include(CPack)
 message(STATUS "DEB packaging enabled: Release, private runtime in /opt/vibechat, user profile via XDG_DATA_HOME")

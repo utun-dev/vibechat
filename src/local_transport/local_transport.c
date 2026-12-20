@@ -16,7 +16,9 @@
 #define PENDING_MAX 8
 #define SEEN_MAX 128
 #define RX_PER_TICK 256
+#define RX_CALLBACK_US 750
 #define MESSAGES_PER_TICK 8
+#define ROUTE_ANNOUNCEMENT_MAX (LOCAL_HEADER_SIZE + LOCAL_ROUTE_HEADER_SIZE + LOCAL_ROUTE_SOCKETS_MAX * LOCAL_ROUTE_SOCKET_SIZE + LOCAL_ROUTE_SIGNATURE_SIZE)
 
 enum packet_drop {
     DROP_FOREIGN, DROP_NONLOCAL, DROP_HEADER, DROP_ANNOUNCE, DROP_IDENTITY,
@@ -30,6 +32,8 @@ struct local_socket {
     socket_t fd;
     void* handle;
     int present;
+    size_t route_announcement_size;
+    uint8_t route_announcement[ROUTE_ANNOUNCEMENT_MAX]; // Последнее подписанное объявление этого адреса.
 };
 struct local_endpoint {
     struct sockaddr_storage address;
@@ -50,6 +54,7 @@ struct pending_entry {
     uint8_t ed[32];
     size_t size;
     unsigned attempts;
+    uint32_t ifindex; /* 0 либо сеть проверенного посредника. */
     uint8_t data[LOCAL_TRANSPORT_DATA_MAX];
 };
 struct seen_entry { uint8_t ed[32]; uint64_t epoch, request, time; };
@@ -61,10 +66,11 @@ struct local_transport {
     struct local_transport_callbacks callbacks;
     void* arg;
     void* timer;
+    struct uasync_work start_work;       // Отложенная первичная сверка сокетов чат-сервиса.
     struct local_socket* sockets;
     uint32_t joined6[LOCAL_INTERFACE_MAX];
     size_t joined6_count;
-    struct peer_entry peers[LOCAL_TRANSPORT_PEERS_MAX];
+    struct peer_entry* peers[LOCAL_TRANSPORT_PEERS_MAX]; // Память маршрутов выделяется только обнаруженным устройствам.
     size_t peer_count;
     struct pending_entry pending[PENDING_MAX];
     struct seen_entry seen[SEEN_MAX];
@@ -121,7 +127,7 @@ static void reset_receive(struct local_transport* t) {
 }
 
 static struct peer_entry* find_peer(struct local_transport* t, const uint8_t ed[32]) {
-    for (size_t i = 0; i < t->peer_count; i++) if (!memcmp(t->peers[i].peer.address.ed, ed, 32)) return &t->peers[i];
+    for (size_t i = 0; i < t->peer_count; i++) if (!memcmp(t->peers[i]->peer.address.ed, ed, 32)) return t->peers[i];
     return NULL;
 }
 
@@ -150,9 +156,20 @@ static int send_packet(struct local_socket* s, const struct sockaddr_storage* ad
     if (len) memcpy(data + LOCAL_HEADER_SIZE, payload, len);
     if (type == LOCAL_ROUTE_ANNOUNCE || type == LOCAL_ROUTE_PROOF) {
         size_t signed_size = LOCAL_HEADER_SIZE + len - LOCAL_ROUTE_SIGNATURE_SIZE;
-        if (!t->callbacks.route_sign || t->callbacks.route_sign(t->arg, data, signed_size, data + signed_size)) {
-            DEBUG_ERROR(DEBUG_CATEGORY_DISCOVERY, "LAN route signing failed interface=%u type=%u", s->iface.index, type);
-            return -1;
+        /* Повторяем подпись только для побайтово одинакового объявления. PROOF содержит nonce получателя. */
+        if (type == LOCAL_ROUTE_ANNOUNCE && s->route_announcement_size == signed_size
+            && !memcmp(s->route_announcement, data, signed_size)) {
+            memcpy(data + signed_size, s->route_announcement + signed_size, LOCAL_ROUTE_SIGNATURE_SIZE);
+        } else {
+            if (!t->callbacks.route_sign || t->callbacks.route_sign(t->arg, data, signed_size, data + signed_size)) {
+                DEBUG_ERROR(DEBUG_CATEGORY_DISCOVERY, "LAN route signing failed interface=%u type=%u", s->iface.index, type);
+                return -1;
+            }
+            if (type == LOCAL_ROUTE_ANNOUNCE) {
+                s->route_announcement_size = signed_size;
+                memcpy(s->route_announcement, data, signed_size + LOCAL_ROUTE_SIGNATURE_SIZE);
+                DEBUG_TRACE(DEBUG_CATEGORY_DISCOVERY, "LAN route announcement signed interface=%u bytes=%zu", s->iface.index, signed_size);
+            }
         }
     }
     socklen_t address_len = address->ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
@@ -221,29 +238,31 @@ static void delivery(struct local_transport* t, struct pending_entry* p, int sta
 
 static void expire(struct local_transport* t, uint64_t now) {
     int changed = 0;
+    uint8_t routes_changed[LOCAL_TRANSPORT_PEERS_MAX][32]; size_t routes_count = 0;
     for (size_t i = 0; i < t->peer_count;) {
-        struct peer_entry* p = &t->peers[i];
+        struct peer_entry* p = t->peers[i]; int lost_routes = 0;
         for (size_t j = 0; j < p->count;) {
             struct local_endpoint* e = &p->endpoints[j];
             if (e->route_until && now >= e->route_until) {
                 e->route_until = 0; e->route_count = 0;
                 DEBUG_INFO(DEBUG_CATEGORY_DISCOVERY, "LAN routes expired peer=%s interface=%u",
                            sc_public_key_hex(p->peer.address.ed, (char[65]){0}), e->index);
-                if (t->callbacks.routes_changed) t->callbacks.routes_changed(t->arg, p->peer.address.ed);
+                lost_routes = 1;
             }
             if (now - e->seen < EXPIRE_TB && find_socket(t, &e->address, e->index)) { j++; continue; }
             DEBUG_DEBUG(DEBUG_CATEGORY_DISCOVERY, "endpoint expired peer=%s interface=%u address=%s age_ms=%llu",
                 sc_public_key_hex(p->peer.address.ed, (char[65]){0}), e->index, sockaddr_storage_to_str(&e->address).str,
                 (unsigned long long)((now - e->seen) / 10));
-            int had_routes = e->route_until != 0;
+            lost_routes |= e->route_until != 0;
             p->endpoints[j] = p->endpoints[--p->count];
-            if (had_routes && t->callbacks.routes_changed) t->callbacks.routes_changed(t->arg, p->peer.address.ed);
         }
+        if (lost_routes && t->callbacks.routes_changed) memcpy(routes_changed[routes_count++], p->peer.address.ed, 32);
         if (p->count) { i++; continue; }
         DEBUG_INFO(DEBUG_CATEGORY_DISCOVERY, "device expired peer=%s name=%s", sc_public_key_hex(p->peer.address.ed, (char[65]){0}), p->peer.name);
-        t->peers[i] = t->peers[--t->peer_count]; changed = 1;
+        t->peers[i] = t->peers[--t->peer_count]; u_free(p); changed = 1;
     }
     if (changed) peers_changed(t);
+    for (size_t i = 0; i < routes_count; i++) t->callbacks.routes_changed(t->arg, routes_changed[i]);
 }
 
 /* Проверка полного подписанного блока предшествует изменению кеша. Только nonce-ответ даёт адрес NCD. */
@@ -371,18 +390,18 @@ static void receive_packet(struct local_socket* s, struct sockaddr_storage* sour
         if (!local_address_empty(destination) || destination_epoch || request || !local_name_valid(payload, len)) {
             drop_packet(t, DROP_ANNOUNCE); return;
         }
-        int changed = !p;
+        int changed = !p, had_routes = 0;
         if (!p) {
             if (t->peer_count == LOCAL_TRANSPORT_PEERS_MAX) {
                 drop_packet(t, DROP_CAPACITY); return;
             }
-            p = &t->peers[t->peer_count++]; memset(p, 0, sizeof(*p)); memcpy(p->peer.address.ed, peer_id, 32);
+            p = u_calloc(1, sizeof(*p));
+            if (!p) { DEBUG_ERROR(DEBUG_CATEGORY_DISCOVERY, "local peer allocation failed count=%zu", t->peer_count); return; }
+            t->peers[t->peer_count++] = p; memcpy(p->peer.address.ed, peer_id, 32);
         }
         if (p->epoch != epoch) {
-            int had_routes = 0;
             for (size_t i = 0; i < p->count; i++) if (p->endpoints[i].route_until) had_routes = 1;
             p->epoch = epoch; p->count = 0; changed = 1;
-            if (had_routes && t->callbacks.routes_changed) t->callbacks.routes_changed(t->arg, peer_id);
         }
         if (strlen(p->peer.name) != len || memcmp(p->peer.name, payload, len)) {
             memcpy(p->peer.name, payload, len); p->peer.name[len] = 0; changed = 1;
@@ -403,6 +422,7 @@ static void receive_packet(struct local_socket* s, struct sockaddr_storage* sour
             DEBUG_DEBUG(DEBUG_CATEGORY_DISCOVERY, "device discovered/updated peer=%s name=%s endpoints=%zu",
                 sc_public_key_hex(peer_id ? peer_id : (const uint8_t[32]){0}, (char[65]){0}), p->peer.name, p->count); peers_changed(t);
         }
+        if (had_routes && t->callbacks.routes_changed) t->callbacks.routes_changed(t->arg, peer_id);
         if (new_endpoint) announce(s, source);
         return;
     }
@@ -454,13 +474,18 @@ static void socket_read(socket_t fd, void* arg) {
     struct local_socket* socket = arg;
     struct local_transport* t = socket->owner;
     if (t->rx_paused) return;
-    /* Ограничение burst не позволяет локальному трафику вытеснить остальные callbacks ядра. */
+    uint64_t deadline = get_time_us() + RX_CALLBACK_US;
+    /* Непрочитанные датаграммы снова дадут readiness. Бюджет всего tick сохраняется. */
     for (int i = 0; i < 32; i++) {
         if (!t->rx_left) {
             /* Выключаем readiness до tick: простое чтение с отбрасыванием всё равно занимало бы CPU под flood. */
             t->rx_paused = 1; drop_packet(t, DROP_LIMIT);
             for (struct local_socket* s = t->sockets; s; s = s->next)
                 if (uasync_set_socket_read(t->ua, s->handle, 0)) DEBUG_ERROR(DEBUG_CATEGORY_DISCOVERY, "UDP read pause failed");
+            return;
+        }
+        if (i && get_time_us() >= deadline) {
+            DEBUG_TRACE(DEBUG_CATEGORY_DISCOVERY, "UDP read yielded packets=%d remaining_tick=%u", i, t->rx_left);
             return;
         }
         uint8_t data[LOCAL_PACKET_MAX];
@@ -612,6 +637,7 @@ static void try_send(struct local_transport* t, struct pending_entry* p) {
     int sent = 0;
     for (size_t i = 0; i < peer->count; i++) {
         struct local_endpoint* e = &peer->endpoints[i];
+        if (p->ifindex && p->ifindex != e->index) continue;
         struct local_socket* s = find_socket(t, &e->address, e->index);
         if (s) {
             /* Получатель узнаёт отправителя и без его broadcast-объявлений. */
@@ -667,6 +693,7 @@ struct local_transport* local_transport_create(struct UASYNC* ua, const uint8_t 
 
 int local_transport_set_active(struct local_transport* t, int active) {
     if (!t) { DEBUG_ERROR(DEBUG_CATEGORY_DISCOVERY, "activity update without transport"); return -1; }
+    uasync_cancel_work(&t->start_work);
     if (t->active == !!active) return 0;
     t->active = !!active;
     DEBUG_INFO(DEBUG_CATEGORY_DISCOVERY, "local discovery %s node=%s port=%u",
@@ -676,14 +703,27 @@ int local_transport_set_active(struct local_transport* t, int active) {
     if (t->timer) { uasync_cancel_timeout(t->ua, t->timer); t->timer = NULL; }
     while (t->sockets) { struct local_socket* s = t->sockets; t->sockets = s->next; close_socket(s); }
     t->joined6_count = 0;
-    if (t->callbacks.routes_changed)
-        for (size_t i = 0; i < t->peer_count; i++)
-            if (!local_address_empty(t->peers[i].x)) t->callbacks.routes_changed(t->arg, t->peers[i].peer.address.ed);
+    size_t peers = t->peer_count; t->peer_count = 0;
+    for (size_t i = 0; i < peers; i++) {
+        struct peer_entry* peer = t->peers[i];
+        if (t->callbacks.routes_changed && !local_address_empty(peer->x)) t->callbacks.routes_changed(t->arg, peer->peer.address.ed);
+        u_free(peer);
+    }
     for (int i = 0; i < PENDING_MAX; i++) if (t->pending[i].request) delivery(t, &t->pending[i], 0);
     t->rx_paused = 0;
-    if (t->peer_count) { t->peer_count = 0; peers_changed(t); }
+    if (peers) peers_changed(t);
     flush_peers(t);
     return 0;
+}
+
+static void local_transport_deferred_start(void* arg) {
+    if (local_transport_set_active(arg, 1) < 0) DEBUG_ERROR(DEBUG_CATEGORY_DISCOVERY, "deferred local discovery activation failed");
+}
+
+void local_transport_start_soon(struct local_transport* t) {
+    if (!t || t->active) return;
+    uasync_schedule_work(t->ua, &t->start_work, local_transport_deferred_start, t);
+    DEBUG_DEBUG(DEBUG_CATEGORY_DISCOVERY, "local discovery activation queued");
 }
 
 void local_transport_destroy(struct local_transport* t) {
@@ -717,11 +757,32 @@ size_t local_transport_peers(struct local_transport* t, struct local_peer* out, 
     if (!t || !out) return 0;
     expire(t, get_time_tb());
     size_t count = t->peer_count < capacity ? t->peer_count : capacity;
-    for (size_t i = 0; i < count; i++) out[i] = t->peers[i].peer;
+    for (size_t i = 0; i < count; i++) out[i] = t->peers[i]->peer;
+    return count;
+}
+
+size_t local_transport_peer_interfaces(struct local_transport* t, const uint8_t ed[32], struct local_interface* out, size_t capacity) {
+    const struct peer_entry* peer = t && t->active ? find_peer(t, ed) : NULL;
+    if (!peer) return 0;
+    uint64_t now = get_time_tb();
+    size_t count = 0;
+    for (struct local_socket* s = t->sockets; s && count < capacity; s = s->next) {
+        for (size_t i = 0; i < peer->count; i++) {
+            const struct local_endpoint* e = &peer->endpoints[i];
+            if (now - e->seen >= EXPIRE_TB || e->index != s->iface.index || !find_socket(t, &e->address, e->index)) continue;
+            out[count++] = s->iface;
+            break;
+        }
+    }
     return count;
 }
 
 int local_transport_send(struct local_transport* t, const uint8_t peer_id[32], uint64_t request_id, const void* data, size_t len) {
+    return local_transport_send_on_interface(t, peer_id, request_id, data, len, 0);
+}
+
+int local_transport_send_on_interface(struct local_transport* t, const uint8_t peer_id[32], uint64_t request_id,
+                                      const void* data, size_t len, uint32_t ifindex) {
     if (!t || !t->active || local_address_empty(peer_id) || !request_id || !data || !len || len > LOCAL_TRANSPORT_DATA_MAX) {
         DEBUG_WARN(DEBUG_CATEGORY_DISCOVERY, "invalid local send peer=%s request=%llu bytes=%zu",
             sc_public_key_hex(peer_id ? peer_id : (const uint8_t[32]){0}, (char[65]){0}), (unsigned long long)request_id, len); return -1;
@@ -738,6 +799,7 @@ int local_transport_send(struct local_transport* t, const uint8_t peer_id[32], u
     }
     if (!pending) { DEBUG_WARN(DEBUG_CATEGORY_DISCOVERY, "local delivery queue full"); return -1; }
     pending->request = request_id; memcpy(pending->ed, peer_id, 32); pending->epoch = peer->epoch;
+    pending->ifindex = ifindex;
     pending->size = len; pending->attempts = 0; memcpy(pending->data, data, len);
     try_send(t, pending);
     return 0;
@@ -747,7 +809,7 @@ int local_transport_send(struct local_transport* t, const uint8_t peer_id[32], u
 static int peer_route(struct local_transport* t, const struct peer_entry* peer, size_t index, struct local_route* out) {
     uint64_t now = get_time_tb();
     for (size_t i = 0; i < peer->count; i++) {
-        struct local_endpoint* e = &peer->endpoints[i];
+        const struct local_endpoint* e = &peer->endpoints[i];
         struct local_socket* s = find_socket(t, &e->address, e->index);
         if (!s || !e->route_until || now >= e->route_until || now - e->seen >= EXPIRE_TB) continue;
         if (index >= e->route_count) { index -= e->route_count; continue; }
@@ -771,7 +833,7 @@ int local_transport_route_x(struct local_transport* t, const uint8_t x[32], size
     const struct peer_entry* found = NULL;
     struct local_route first;
     for (size_t i = 0; i < t->peer_count; i++) {
-        const struct peer_entry* p = &t->peers[i];
+        const struct peer_entry* p = t->peers[i];
         if (memcmp(p->x, x, 32) || !peer_route(t, p, 0, &first)) continue;
         if (found) {
             DEBUG_WARN(DEBUG_CATEGORY_DISCOVERY, "ambiguous LAN signers transport_key=%s", sc_public_key_hex(x, (char[65]){0}));
@@ -787,7 +849,7 @@ int local_transport_route_x_lookup(struct local_transport* t, uint64_t node_id, 
     const uint8_t* found = NULL;
     struct local_route route;
     for (size_t i = 0; i < t->peer_count; i++) {
-        const struct peer_entry* p = &t->peers[i];
+        const struct peer_entry* p = t->peers[i];
         if (local_address_empty(p->x) || sc_derive_node_id_from_pubkey(p->x) != node_id ||
             !peer_route(t, p, 0, &route)) continue;
         if (found) {

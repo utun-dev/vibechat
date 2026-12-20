@@ -195,6 +195,52 @@ static int test_waiter_rearm(int param) {
     dispose(q); uasync_destroy(ua, 0); return 0;
 }
 static void free_queue_cb(struct ll_queue* q, void* arg) { ++*(int*)arg; dispose(q); }
+
+static void fill_queue_cb(struct ll_queue* q, void* arg) {
+    ++*(int*)arg;
+    queue_data_put(q, new_entry(2, 1));
+}
+
+/* Вложенный get уже разбудил следующего. Проверку пустоты нужно делать после его callback. */
+static void refill_and_drain_cb(struct ll_queue* q, void* arg) {
+    fill_queue_cb(q,arg);
+    queue_entry_free(queue_data_get(q));
+}
+
+/* Один get, несколько отправителей. Одни уходят без записи, следующий
+ * занимает очередь, последний ждёт нового get. Callback вправе удалить q. */
+static int test_empty_turn(int param) {
+    struct UASYNC* ua = uasync_create(); CHECK(ua);
+    struct ll_queue* q = queue_new(ua, 0, 0, 0, "empty turn"); CHECK(q);
+    struct queue_waiter_handle h[4] = {0};
+    int calls[4] = {0};
+    queue_set_waiter_defer(q, 1);
+    CHECK_EQ(queue_data_put(q, new_entry(1, 1)), 0);
+    CHECK_EQ(queue_waiter_wait(q, &h[0], param == 2 ? free_queue_cb : count_cb, calls), 0);
+    CHECK_EQ(queue_waiter_wait(q, &h[1], param == 3 ? refill_and_drain_cb : count_cb, calls+1), 0);
+    CHECK_EQ(queue_waiter_wait(q, &h[2], fill_queue_cb, calls+2), 0);
+    CHECK_EQ(queue_waiter_wait(q, &h[3], count_cb, calls+3), 0);
+    queue_entry_free(queue_data_get(q));
+    CHECK(h[0].call_soon_id && h[1].internal && h[2].internal && h[3].internal);
+    if (param == 1) queue_waiter_cancel(q, &h[0]);
+    uasync_drain_immediate(ua);
+    CHECK_EQ(calls[0], param != 1);
+    CHECK_EQ(calls[1], param != 2);
+    CHECK_EQ(calls[2], param != 2);
+    CHECK_EQ(calls[3], 0);
+    if (param != 2) {
+        CHECK_EQ(q->count, 1);
+        CHECK(h[3].internal);
+        queue_entry_free(queue_data_get(q));
+        uasync_drain_immediate(ua);
+        CHECK_EQ(calls[3], 1);
+        dispose(q);
+    }
+    for (int i = 0; i < 4; i++) CHECK(!h[i].internal && !h[i].call_soon_id);
+    uasync_destroy(ua, 0);
+    return 0;
+}
+
 static int test_callback_free_queue(int param) {
     struct UASYNC* ua = uasync_create(); CHECK(ua);
     int which = param < 8 ? param & 3 : 0, deferred = param & 4;
@@ -417,6 +463,10 @@ int main(int argc, char** argv) {
         CASE("waiter/auto-free-pending", test_waiter_auto_teardown, 0),
         CASE("waiter/auto-free-busy", test_waiter_auto_teardown, 1),
         CASE("waiter/auto-free-released", test_waiter_auto_teardown, 2),
+        CASE("waiter/empty-turn-skip", test_empty_turn, 0),
+        CASE("waiter/empty-turn-cancel", test_empty_turn, 1),
+        CASE("waiter/empty-turn-free", test_empty_turn, 2),
+        CASE("waiter/empty-turn-nested-get", test_empty_turn, 3),
         CASE("waiter/rearm-pending", test_waiter_rearm, 0), CASE("waiter/rearm-busy", test_waiter_rearm, 1),
         CASE("callback/free-put", test_callback_free_queue, 0), CASE("callback/free-put-first", test_callback_free_queue, 1),
         CASE("callback/free-put-index", test_callback_free_queue, 2), CASE("callback/free-put-first-index", test_callback_free_queue, 3),

@@ -546,8 +546,7 @@ static int build_malicious_handshake(uint16_t padding_size, uint8_t *out) {
     uint8_t enc[STCP_HS_ENC_CLIENT];
     memcpy(enc, plain, STCP_HS_PLAIN_SIZE);
     uint32_t crc = crc32_calc(plain, STCP_HS_PLAIN_SIZE);
-    enc[47] = (uint8_t)(crc >> 0); enc[48] = (uint8_t)(crc >> 8);
-    enc[49] = (uint8_t)(crc >> 16); enc[50] = (uint8_t)(crc >> 24);
+    for (unsigned i = 0; i < 4; i++) enc[STCP_HS_PLAIN_SIZE + i] = (uint8_t)(crc >> (8 * i));
 
     struct secure_channel sc;
     sc_init_ctx(&sc, &c_keys);
@@ -899,6 +898,55 @@ static int test16_reality_allocation_failures(void) {
 
 // ======================= main =======================
 
+struct receive_cursor_test {
+    unsigned frames;
+    int failed;
+};
+
+static void receive_cursor_frame(struct stcp_conn *conn, uint8_t *data, size_t length) {
+    struct receive_cursor_test *test = conn->ready_arg;
+    unsigned frame = ++test->frames;
+    size_t expected = frame == 1 ? 6000 : frame == 2 ? 3000 : 16000;
+    if (length != expected) test->failed = 1;
+    for (size_t i = 0; i < length; i++) if (data[i] != frame) { test->failed = 1; break; }
+    if (frame == 2) conn->rx_paused = 1;
+}
+
+/* После короткого заголовка уплотняем буфер; после паузы растим его с непустым смещением. */
+static int test17_receive_cursor(void) {
+    uint8_t key[SC_SESSION_KEY_SIZE] = {0}, salt[SC_PUBKEY_ENC_SALT_SIZE] = {0};
+    struct stcp_conn tx = {0}, rx = {.sock = SOCKET_INVALID, .state = STCP_STATE_DATA};
+    struct receive_cursor_test test = {0}; rx.ready_arg = &test;
+    TASSERT(sc_stream_init(key, &tx.stream_send, 0, salt) == SC_OK);
+    TASSERT(sc_stream_init(key, &rx.stream_recv, 0, salt) == SC_OK);
+    stcp_recv_set(&rx, 0, 1, receive_cursor_frame);
+
+    uint8_t payload[16000], wire[25018]; size_t a, b, c;
+    memset(payload, 1, 6000); TASSERT(stcp_frame_encrypt(&tx, payload, 6000, wire, &a) == 0);
+    memset(payload, 2, 3000); TASSERT(stcp_frame_encrypt(&tx, payload, 3000, wire + a, &b) == 0);
+    memset(payload, 3, 16000); TASSERT(stcp_frame_encrypt(&tx, payload, 16000, wire + a + b, &c) == 0);
+    TASSERT(stcp_recv_append(&rx, wire, a + 1) == 0);
+    stcp_recv_try(&rx);
+    TASSERT(test.frames == 1 && rx.recv_buf_len == 1 && rx.recv_buf_offset == a);
+
+    TASSERT(stcp_recv_append(&rx, wire + a + 1, b + 1) == 0);
+    TASSERT(rx.recv_buf_offset == 0 && rx.recv_buf_cap == STCP_RECV_BUF_INIT);
+    stcp_recv_try(&rx);
+    TASSERT(test.frames == 2 && rx.rx_paused && rx.recv_buf_len == 2 && rx.recv_buf_offset == b);
+    stcp_recv_try(&rx);
+    TASSERT(rx.recv_in_meta);
+    rx.rx_paused = 0;
+    stcp_recv_try(&rx);
+    TASSERT(test.frames == 2 && !rx.recv_in_meta && rx.recv_buf_len == 2 && rx.recv_need == c);
+
+    TASSERT(stcp_recv_append(&rx, wire + a + b + 2, c - 2) == 0);
+    TASSERT(rx.recv_buf_offset == 0 && rx.recv_buf_cap > STCP_RECV_BUF_INIT);
+    stcp_recv_try(&rx);
+    TASSERT(test.frames == 3 && !test.failed && !rx.recv_buf_len && !rx.recv_buf_offset);
+    stcp_conn_free(&rx); sc_stream_cleanup(&tx.stream_send);
+    return 0;
+}
+
 int main(void) {
     debug_config_init();
     debug_set_level(DEBUG_LEVEL_INFO);
@@ -932,6 +980,7 @@ int main(void) {
 #ifdef __linux__
     TRUN(test16_reality_allocation_failures);
 #endif
+    TRUN(test17_receive_cursor);
 
     DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "============================================");
     DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "Results: %d/%d passed", tests_passed, tests_total);

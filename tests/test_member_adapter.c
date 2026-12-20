@@ -31,20 +31,39 @@ static int receive_page(struct UTUN_INSTANCE* inst, const uint8_t peer[32], uint
     member_abort_pull(inst, pull); return rc;
 }
 
-static void free_namespace(const uint8_t ed[32], const char* ns, void* arg) {
+static void free_namespace(const uint8_t ed[32], const char* ns, enum member_change change, void* arg) {
+    assert(change == MEMBER_CHANGE_COMMIT);
     assert(ed[0] == 1); assert(!strcmp(ns, TEST_CHANNEL)); char** owned = arg; u_free(*owned); *owned = NULL;
 }
-static void check_namespace(const uint8_t ed[32], const char* ns, void* arg) {
+static void check_namespace(const uint8_t ed[32], const char* ns, enum member_change change, void* arg) {
+    assert(change == MEMBER_CHANGE_COMMIT);
     assert(ed[0] == 1); (void)arg; assert(!strcmp(ns, TEST_CHANNEL));
 }
+static void count_change(const uint8_t ed[32], const char* ns, enum member_change change, void* arg) {
+    unsigned* counts = arg;
+    assert(!strcmp(ns, TEST_CHANNEL) && ed[0] == 1);
+    counts[change]++;
+}
+
 static void callback_lifetime(void) {
     size_t baseline = u_get_allocated_count(); struct UTUN_INSTANCE inst = {0};
     struct chat_core_ctx cc = {.inst = &inst}; inst.chat_core = &cc;
     uint8_t key[32] = {1};
+    struct TOPO_GROUP group = {.channel_id = TEST_CHANNEL};
+    unsigned changes[MEMBER_CHANGE_ROUTE_LOST + 1] = {0};
+    assert(!member_sync_add_props_cbk(&inst, count_change, changes));
+    _ms_on_bgp_node(&group, key, TOPO_NODE_EVENT_NEW, &inst);
+    _ms_on_bgp_node(&group, key, TOPO_NODE_EVENT_UPDATE, &inst);
+    _ms_on_bgp_node(&group, key, TOPO_NODE_EVENT_REMOVE, &inst);
+    group.stopping = 1;
+    _ms_on_bgp_node(&group, key, TOPO_NODE_EVENT_NEW, &inst);
+    assert(!changes[MEMBER_CHANGE_COMMIT] && changes[MEMBER_CHANGE_ROUTE] == 2 && changes[MEMBER_CHANGE_ROUTE_LOST] == 1);
     char* owned = u_strdup(TEST_CHANNEL); assert(owned);
     assert(!member_sync_add_props_cbk(&inst, check_namespace, &owned));
     assert(!member_sync_add_props_cbk(&inst, free_namespace, &owned));
     member_sync_notify_props(&inst, owned, key); assert(!owned);
+    assert(changes[MEMBER_CHANGE_COMMIT] == 1);
+    member_sync_remove_props_cbk(&inst, count_change, changes);
     member_sync_remove_props_cbk(&inst, check_namespace, &owned); member_sync_remove_props_cbk(&inst, free_namespace, &owned);
     assert(!cc.props_cbks && !cc.props_dispatch_depth && u_get_allocated_count() == baseline);
     puts("PASS: namespace owner freed during properties callback");

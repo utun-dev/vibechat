@@ -11,6 +11,7 @@ int stream_playback_clock_set_mode(struct stream_playback_clock *c, int mode) {
         DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "playback invalid mode=%d", mode); return -1;
     }
     if (c->mode == mode) return 0;
+    memset(&c->protection, 0, sizeof(c->protection));
     c->mode = mode; c->tempo_milli = 1000; c->ramp_remainder = 0;
     c->prefilling = mode == STREAM_PLAYBACK_LOW_GLITCHES;
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "playback mode id=%llu mode=%s history_ms=%d extra_guard_ms=%d",
@@ -20,7 +21,7 @@ int stream_playback_clock_set_mode(struct stream_playback_clock *c, int mode) {
 
 int stream_playback_clock_can_present(struct stream_playback_clock *c, int64_t reserve, int64_t guard, int ended) {
     if (!c) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "playback prefill: null clock"); return 0; }
-    if (ended || !c->mode || reserve >= guard + 500000) c->prefilling = 0;
+    if (ended || !c->mode || reserve >= guard + STREAM_PLAYBACK_LOW_GLITCHES_EXTRA_US) c->prefilling = 0;
     return !c->prefilling;
 }
 
@@ -103,8 +104,12 @@ int stream_playback_clock_update(struct stream_playback_clock *c, int64_t now, i
     minimum += c->correction_us;
     int64_t stable = now - c->last_bad_us;
     int complete = samples == STREAM_PLAYBACK_SHORT_HISTORY && now - c->first_us >= STREAM_PLAYBACK_SETTLE_US;
-    if (c->mode == STREAM_PLAYBACK_LOW_GLITCHES) guard += 500000;
-    int64_t removable = minimum - guard - pending_gain;
+    if (c->mode == STREAM_PLAYBACK_LOW_GLITCHES) guard += STREAM_PLAYBACK_LOW_GLITCHES_EXTRA_US;
+    const int64_t hold = stream_reserve_observe(&c->protection, now, ready, guard, guard,
+                                                c->mode == STREAM_PLAYBACK_LOW_GLITCHES, c->id, "shared");
+    /* Просадка уже есть в минимуме. Выбираем более строгое ограничение, не суммируем их. */
+    const int64_t safe = reserve - hold < minimum ? reserve - hold : minimum;
+    int64_t removable = safe - guard - pending_gain;
     if (removable < 0) removable = 0;
     /* Уже подготовленный PCM и тормозной путь не должны съесть защищённый запас. */
     int excess = c->tempo_milli - 1000;

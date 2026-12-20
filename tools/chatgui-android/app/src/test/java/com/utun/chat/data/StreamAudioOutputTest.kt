@@ -7,13 +7,16 @@ import java.util.ArrayDeque
 class StreamAudioOutputTest {
     private class Device(override val threshold: Int = 1) : StreamAudioOutput.Sink {
         override var routeChanging = false
-        override val bufferFrames = maxOf(960, threshold)
+        override var bufferFrames = maxOf(960, threshold)
+        override var fastOutput = false
+        override var underruns = 0
         override var head = 0L
         override val description: String get() = "fake threshold=$threshold"
         val samples = ArrayList<Short>()
         var limit = 960
         var calls = 0
         var paused = false
+        var firstPlayAfterSamples = -1
         var closed = false
         var failures = emptySet<String>()
         var closeCalls = 0
@@ -27,7 +30,11 @@ class StreamAudioOutputTest {
         }
         override fun pause() { paused = true }
         override fun initialize() { check("initialize" !in failures) { "initialization failed" } }
-        override fun play() { paused = false; check("play" !in failures) { "play failed" } }
+        override fun play() {
+            if (firstPlayAfterSamples < 0) firstPlayAfterSamples = samples.size
+            paused = false
+            check("play" !in failures) { "play failed" }
+        }
         override fun close() {
             closeCalls++; check("close" !in failures) { "close failed" }; closed = true
             check("close after" !in failures) { "close failed after effect" }
@@ -41,6 +48,95 @@ class StreamAudioOutputTest {
         var pulls = 0
         fun step(ms: Long, hold: Boolean = false) = output.step(ms * 1_000_000, hold,
             { pulls++; input.pollFirst() }, { finished && input.isEmpty() })
+    }
+
+    @Test fun confirmedFastOutputLimitsLeadAndRecoversCapacityWithoutDroppingSamples() {
+        val device = Device().apply { bufferFrames = 5760; fastOutput = true }
+        val warnings = ArrayList<String>()
+        val output = StreamAudioOutput({ device }, warn = { warnings.add(it) })
+        fun step(ms: Long, low: Boolean = true) = output.step(ms * 1_000_000, false, { ShortArray(960) }, { false }, low)
+        repeat(10) { step(it * 5L) }
+        assertEquals(1920, device.firstPlayAfterSamples)
+        assertEquals(30_000L, output.leadUs)
+        step(50, false)
+        assertEquals(40_000L, output.leadUs)
+        device.underruns = 1
+        repeat(10) { step(55 + it * 5L) }
+        assertEquals(120_000L, output.leadUs)
+        assertEquals(5760 * 2, device.samples.size)
+        assertTrue(warnings.single().contains("restoring 5760 frames"))
+    }
+
+    @Test fun coldOutputKeepsShortQueueWhileWaitingForPlaybackAndStillRecoversFromRealStalls() {
+        val device = Device().apply { bufferFrames = 5760; fastOutput = true }
+        val warnings = ArrayList<String>()
+        val output = StreamAudioOutput({ device }, warn = { warnings.add(it) })
+        fun step(ms: Long) = output.step(ms * 1_000_000, false, { ShortArray(960) }, { false }, true)
+        repeat(70) { step(it * 5L) }
+        assertEquals(30_000L, output.leadUs)
+        assertTrue(warnings.isEmpty())
+        device.head = 480
+        step(350)
+        assertEquals(30_000L, output.leadUs)
+        assertTrue(warnings.isEmpty())
+        step(455)
+        assertTrue(warnings.isEmpty())
+        repeat(9) { device.head += 480; step(465L + it * 10) }
+        assertEquals(30_000L, output.leadUs)
+        step(650)
+        assertTrue(warnings.single().contains("restoring 5760 frames"))
+    }
+
+    @Test fun warmupWaitDoesNotTriggerFallbackAndShortEofStartsTheTrack() {
+        val device = Device().apply { bufferFrames = 5760; fastOutput = true }
+        val output = StreamAudioOutput({ device }, warn = { fail(it) })
+        output.step(0, false, { ShortArray(960) }, { false }, true)
+        assertEquals(-1, device.firstPlayAfterSamples)
+        output.step(150_000_000, false, { null }, { true }, true)
+        assertEquals(480L, output.written)
+        assertEquals((480 + device.threshold) * 2, device.firstPlayAfterSamples) // Штатный хвост EOF не двигает PTS.
+        device.head = 480
+        output.step(155_000_000, false, { null }, { true }, true)
+        assertTrue(output.drained)
+    }
+
+    @Test fun regularOutputWithSmallThresholdStartsAtThirtyAndKeepsFortyMs() {
+        val device = Device().apply { bufferFrames = 5240 }
+        val warnings = ArrayList<String>()
+        val output = StreamAudioOutput({ device }, warn = { warnings.add(it) })
+        fun step(ms: Long) = output.step(ms * 1_000_000L, false, { ShortArray(960) }, { false }, true)
+        repeat(15) { step(it * 5L) }
+        assertEquals(2880, device.firstPlayAfterSamples)
+        assertEquals(40_000L, output.leadUs)
+        assertTrue(warnings.isEmpty())
+        device.underruns = 1
+        step(75)
+        assertEquals(1, output.trackUnderruns)
+        assertEquals(50_000L, output.leadUs)
+        assertTrue(warnings.single().contains("restoring 5240 frames"))
+    }
+
+    @Test fun largeStartThresholdKeepsTheDeviceReserve() {
+        for (fast in listOf(false, true)) {
+            val device = Device(3840).apply { bufferFrames = 3840; fastOutput = fast }
+            val output = StreamAudioOutput({ device })
+            repeat(10) { output.step(it * 5_000_000L, false, { ShortArray(960) }, { false }, true) }
+            assertEquals(80_000L, output.leadUs)
+        }
+    }
+
+    @Test fun firstHardwarePeriodsMayPrecedeColdStartPause() {
+        val device = Device().apply { bufferFrames = 5240 }
+        val output = StreamAudioOutput({ device }, warn = { fail(it) })
+        fun step(ms: Long) = output.step(ms * 1_000_000L, false, { ShortArray(960) }, { false }, true)
+        repeat(4) { step(it * 5L) }
+        device.head = 1044; step(20); step(25); step(30)
+        device.head = 2089; step(40); step(45); step(50)
+        step(220)
+        assertFalse(output.ready)
+        assertTrue(output.leadUs in 40000L..50000L)
+        device.head = 3133; step(230)
+        assertTrue(output.ready)
     }
 
     @Test fun slowStartupDoesNotBlockOtherPlayerWork() {

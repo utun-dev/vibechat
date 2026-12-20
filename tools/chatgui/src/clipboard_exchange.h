@@ -30,7 +30,9 @@ public:
     void send(); // Снимок системного clipboard по явному нажатию; выбранный канал не используется.
     void sendTo(const QString& group, const QByteArray& peer, const QString& name); // Адресный снимок участнику; права повторно проверяет ядро.
     void openMember(const QString& group); // Немодальное окно последнего буфера этой группы; системный clipboard меняется только по кнопке.
+
     void setNameResolver(std::function<QString(const QString&, const QByteArray&)> resolver) { m_nameResolver = std::move(resolver); }
+
     QString memberSender(const QString& group) const; // Имя последнего отправителя либо пусто; caller обновляет роли списка групп.
     int memberType(const QString& group) const; // TEXT/PNG/FILES/4=каталог;0 нет уведомления.
     static QIcon contentIcon(int type, const QColor& color); // Общие контурные значки содержимого для панели и строки группы.

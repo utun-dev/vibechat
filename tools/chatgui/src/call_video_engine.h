@@ -17,11 +17,13 @@ class CallVideoEngine : public QObject {
 public:
     explicit CallVideoEngine(QObject* parent = nullptr);
     ~CallVideoEngine() override;
+
     // Блокирующая подготовка только в worker: один общий кэш encoder/decoder на процесс, без камеры и сети.
     // running отменяет ожидание/пробу; частичный результат не кэшируется. nullptr — без отмены.
     static call_video_caps capabilities(const std::atomic<bool>* running = nullptr);
     void start(quint64 id); // Тот же работающий id — без изменений; другой id сначала останавливает прежний.
     void stop();
+
     // codec=0 — Auto; изменение режима асинхронно, результат/отказ сообщается statusChanged.
     void setVideo(bool enabled, const QByteArray& camera, int width, int height, int codec, int fps = 30);
     void setPresentationDriven(bool enabled); // GUI-поток: окно подтверждает рисование, иначе достаточно доставки signal.

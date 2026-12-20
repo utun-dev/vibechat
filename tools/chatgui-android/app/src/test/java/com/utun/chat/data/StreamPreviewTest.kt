@@ -17,6 +17,34 @@ class StreamPreviewTest {
         assertArrayEquals(rear.corners(90), front.corners(90), 0f)
     }
 
+    @Test fun hardwareBufferPreviewRotatesSensorAndMirrorsOnlyFrontCamera() {
+        val rear = StreamPreviewFormat(1280, 720, StreamPreviewCamera(90, false), gpu = true, sensorBuffer = true)
+        val front = rear.copy(camera = StreamPreviewCamera(270, true))
+        assertArrayEquals(floatArrayOf(1f, 0f, 1f, 1f, 0f, 1f, 0f, 0f), rear.corners(0), 0f)
+        assertArrayEquals(floatArrayOf(1f, 1f, 1f, 0f, 0f, 0f, 0f, 1f), front.corners(0), 0f)
+        assertArrayEquals(floatArrayOf(1f, 0f, 0f, 0f, 0f, 1f, 1f, 1f), front.corners(90), 0f)
+        assertArrayEquals(floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f), rear.corners(90), 0f)
+    }
+
+    @Test fun transposedDisplayMatchesEglForEveryCameraAndDisplayRotation() {
+        for (front in listOf(false, true)) for (sensor in listOf(0, 90, 180, 270)) for (display in listOf(0, 90, 180, 270)) {
+            val camera = StreamPreviewCamera(sensor, front)
+            val format = StreamPreviewFormat(1280, 720, camera, gpu = true, sensorBuffer = true)
+            val actual = mutableListOf<Float>()
+            for ((u, v) in listOf(0f to 0f, 1f to 0f, 1f to 1f, 0f to 1f)) {
+                var x = v
+                var y = if (front) u else 1f - u
+                repeat(camera.transposedRotation(display) / 90) {
+                    val oldX = x
+                    x = 1f - y
+                    y = oldX
+                }
+                actual.add(x); actual.add(y)
+            }
+            assertArrayEquals("camera=$camera display=$display", format.corners(display), actual.toFloatArray(), 0f)
+        }
+    }
+
     @Test fun textureViewNeverAppliesSensorRotationTwice() {
         for (front in listOf(false, true)) for (sensor in listOf(0, 90, 180, 270)) {
             val format = StreamPreviewFormat(1280, 720, StreamPreviewCamera(sensor, front))

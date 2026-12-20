@@ -2,8 +2,13 @@
  * Проверяем исчезновение endpoint, смену поколения, учёт синхронных отказов и teardown. */
 #include "nat_fixture.h"
 #include "test_clock.h"
+#include "routing_layer/conn_mgr_priv.h"
 #include "routing_layer/route_connectivity.h"
 #include "../lib/memory_pool.h"
+
+/* На реальные UDP-ответы оставляем запас при вытеснении теста планировщиком. */
+#define TEST_PROBE_MS 250
+#define TEST_PROBE_TB (TEST_PROBE_MS * 10)
 
 static struct UTUN_INSTANCE* owner;
 static struct TOPO_GROUP* group;
@@ -20,6 +25,8 @@ int __wrap_etcp_send_ping_to_socket(struct UTUN_INSTANCE* inst, struct ETCP_SOCK
     const struct sockaddr_storage* address, int timeout, etcp_ping_callback_t callback, void* arg,
     const uint8_t* data, size_t size, uint8_t flags) {
     if (inst == owner && !size && !flags) {
+        if (!arg) DEBUG_WARN(DEBUG_CATEGORY_BGP, "background ping overlaps probe target=%s socket=%u generation=%llx timeout_ms=%d",
+            sockaddr_storage_to_str(address).str, socket->sock_id, (unsigned long long)socket->generation, timeout);
         sends++;
         if (!first_socket) first_socket = socket;
         if (drop_first) { drop_fd = socket->fd; drop_first = 0; }
@@ -44,6 +51,8 @@ static void completed(struct TOPO_GROUP* notified_group, struct TOPO_GROUP_NODE*
     assert(node->connectivity.probe_status == PROBE_STATUS_DONE && !node->connectivity.pending_count);
     assert(!node->connectivity.probe_list);
     notifications++;
+    DEBUG_DEBUG(DEBUG_CATEGORY_BGP, "probe test notification=%d sends=%d pending_ping=%d min_rtt=%u",
+        notifications, sends, owner->pending_pings != NULL, node->connectivity.interface_min_rtt);
     if (remove_on_complete) { topo_nodeq_remove_node(group, node); node = NULL; }
 }
 
@@ -76,6 +85,12 @@ static void setup(struct nat_fixture* fixture, int two_candidates, int mixed, in
         "[server:v6]\naddr=[::1]:0\ntype=public\n[server:tcp]\naddr=127.0.0.3:0\ntype=public\ntransport=tcp\n");
     nat_detection_set_automatic(owner->nat_det, 0); nat_detection_set_automatic(peer->nat_det, 0);
     group = topo_groups_find(owner->topo_groups, TOPO_GROUP_UTUN); assert(group);
+    /* Через 100 мс conn_mgr сам пингует запись registry, в том числе через подменённый сокет.
+     * Он обновляет тот же RTT и оставляет собственный pending PING. В этой проверке нужен только route_connectivity. */
+    assert(group->conn_mgr && group->conn_mgr->bg_ping_timer);
+    uasync_cancel_timeout(fixture->ua, group->conn_mgr->bg_ping_timer);
+    group->conn_mgr->bg_ping_timer = NULL;
+    DEBUG_DEBUG(DEBUG_CATEGORY_BGP, "probe test: automatic registry pings disabled");
     struct TOPO_NODE* identity = u_calloc(1, sizeof(*identity)); assert(identity);
     identity->node_id = peer->node_id;
     memcpy(identity->public_key, peer->my_keys.public_key, 32);
@@ -99,9 +114,21 @@ static void start(void) {
     assert(node->connectivity.pending_count && node->connectivity.probe_status == PROBE_STATUS_IN_PROGRESS);
 }
 
-static void wait_done(struct nat_fixture* fixture) {
-    uint64_t deadline = get_time_tb() + 10000;
-    while (!notifications && get_time_tb() < deadline) test_clock_poll(fixture->ua, 10);
+/* Часы можно ускорять для заведомо отброшенных пакетов. Реальный PONG ждём без искусственных скачков времени. */
+static void wait_done(struct nat_fixture* fixture, int expect_pong) {
+    uint64_t deadline = get_time_tb() + (CONN_PROBE_COUNT + 2) * TEST_PROBE_TB;
+    while (!notifications && get_time_tb() < deadline) {
+        if (expect_pong) uasync_poll(fixture->ua, 10);
+        else test_clock_poll(fixture->ua, 10);
+    }
+    if (notifications != 1 || owner->pending_pings) {
+        DEBUG_ERROR(DEBUG_CATEGORY_BGP, "probe wait failed notifications=%d sends=%d status=%d pending=%u min_rtt=%u",
+            notifications, sends, node->connectivity.probe_status, node->connectivity.pending_count, node->connectivity.interface_min_rtt);
+        for (struct PING_CONTEXT* p = owner->pending_pings; p; p = p->next)
+            DEBUG_ERROR(DEBUG_CATEGORY_BGP, "pending ping target=%s socket=%u generation=%llx age_tb=%llu payload=%zu",
+                sockaddr_storage_to_str(&p->peer_addr).str, p->socket_id, (unsigned long long)p->socket_generation,
+                (unsigned long long)(get_time_tb() - p->send_time), p->user_data_len);
+    }
     assert(notifications == 1 && !owner->pending_pings);
     assert(node->connectivity.probe_status == PROBE_STATUS_DONE && !node->connectivity.pending_count);
 }
@@ -118,8 +145,8 @@ static void test_replaced_socket(int reuse_id, int partial_success) {
     else drop_fd = test_etcp_bound_socket(owner, "v6")->fd;
     start();
     if (partial_success) {
-        uint64_t deadline = get_time_tb() + 1000;
-        while (sends < 2 && get_time_tb() < deadline) test_clock_poll(fixture.ua, 1);
+        uint64_t deadline = get_time_tb() + TEST_PROBE_TB;
+        while (sends < 2 && get_time_tb() < deadline) uasync_poll(fixture.ua, 1);
         assert(sends == 2 && owner->pending_pings);
     }
     uint8_t id = first_socket->sock_id;
@@ -135,7 +162,7 @@ static void test_replaced_socket(int reuse_id, int partial_success) {
         struct ETCP_SOCKET* replacement = etcp_socket_add(owner, &server); assert(replacement);
         assert(replacement->sock_id == id && replacement->generation != generation);
     }
-    wait_done(&fixture);
+    wait_done(&fixture, 0);
     assert(sends == (partial_success ? 2 : 1));
     assert(node->connectivity.interface_status == PROBE_RESULT_UNKNOWN && node->connectivity.real_status == PROBE_RESULT_UNKNOWN);
     /* Общий PONG отдельно обновляет исторический RTT узла; отменённая серия не публикует результат/время пробы. */
@@ -152,7 +179,7 @@ static void test_changed_generation(int fallback) {
     drop_first = 1;
     start(); assert(first_socket && first_socket->fd == drop_fd);
     first_socket->generation++; // Та же память/ID, другая эпоха endpoint.
-    wait_done(&fixture);
+    wait_done(&fixture, fallback);
     assert(sends == (fallback ? 4 : 1));
     assert(node->connectivity.interface_status == (fallback ? PROBE_RESULT_REACHABLE : PROBE_RESULT_UNKNOWN));
     cleanup(&fixture);
@@ -164,7 +191,7 @@ static void test_future_candidate(void) {
     struct nat_fixture fixture; setup(&fixture, 1, 0, 0);
     drop_first = 1; start();
     etcp_socket_remove(test_etcp_bound_socket(owner, !strcmp(first_socket->name, "v6") ? "extra" : "v6"));
-    wait_done(&fixture);
+    wait_done(&fixture, 0);
     assert(sends == CONN_PROBE_COUNT && node->connectivity.interface_status == PROBE_RESULT_UNKNOWN);
     cleanup(&fixture);
     DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "PASS probe removed future candidate: incomplete failure stays UNKNOWN");
@@ -191,7 +218,7 @@ static void test_cancel(int tcp, int destroy_instance) {
     start();
     if (!destroy_instance) {
         topo_nodeq_remove_node(group, node); node = NULL;
-        test_clock_run_for(fixture.ua, 1000);
+        test_clock_run_for(fixture.ua, TEST_PROBE_TB + 1000);
         assert(!notifications && !owner->pending_pings);
     }
     cleanup(&fixture);
@@ -202,8 +229,9 @@ static void test_cancel(int tcp, int destroy_instance) {
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN);
     debug_set_category_level(DEBUG_CATEGORY_BGP, DEBUG_LEVEL_DEBUG);
+    debug_set_category_level(DEBUG_CATEGORY_ETCP, DEBUG_LEVEL_DEBUG);
     debug_set_category_level(DEBUG_CATEGORY_GENERAL, DEBUG_LEVEL_INFO);
-    test_clock_init(1000); route_connectivity_set_probe_timeout_ms(10);
+    test_clock_init(1000); route_connectivity_set_probe_timeout_ms(TEST_PROBE_MS);
     test_replaced_socket(0, 0); test_replaced_socket(1, 0); test_replaced_socket(1, 1);
     test_changed_generation(0); test_changed_generation(1); test_future_candidate();
     test_immediate_failure(0); test_immediate_failure(1);

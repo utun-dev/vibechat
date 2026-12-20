@@ -84,10 +84,58 @@ static void stop_callback(void* arg) {
     *ctx->stop_flag = 1;
 }
 
+struct absolute_timer_sample {
+    uint64_t deadline_us, fired_us;
+    unsigned* order;
+    unsigned position;
+};
+
+static void record_absolute_timer(void* arg) {
+    struct absolute_timer_sample* sample = arg;
+    sample->fired_us = get_time_us();
+    sample->position = ++*sample->order;
+}
+
+static int test_absolute_timers(void) {
+    struct UASYNC* ua = uasync_create();
+    if (!ua) return -1;
+    unsigned order = 0;
+    uint64_t due = ((get_time_us() + 20000) / 1000) * 1000 + 300;
+    struct absolute_timer_sample immediate = {.order = &order}, early = {.deadline_us = due, .order = &order};
+    struct absolute_timer_sample cancelled = {.deadline_us = due + 200, .order = &order};
+    struct absolute_timer_sample late = {.deadline_us = due + 400, .order = &order};
+    void* a = uasync_set_timeout_at_us(ua, late.deadline_us, &late, record_absolute_timer, "absolute_late");
+    void* b = uasync_set_timeout_at_us(ua, early.deadline_us, &early, record_absolute_timer, "absolute_early");
+    void* c = uasync_set_timeout_at_us(ua, cancelled.deadline_us, &cancelled, record_absolute_timer, "absolute_cancelled");
+    TimeoutEntry next;
+    int exact = !timeout_heap_peek(ua->timeout_heap, &next) && next.expiration == early.deadline_us;
+    void* d = uasync_set_timeout(ua, 0, &immediate, record_absolute_timer, "legacy_immediate");
+    int ok = a && b && c && d && exact && !order && uasync_cancel_timeout(ua, c) == ERR_OK;
+    if (ok) {
+        uasync_poll(ua, 0);
+        ok = immediate.position == 1;
+        uint64_t end = due + 1000000;
+        while (order < 3 && get_time_us() < end) uasync_poll(ua, 10);
+        ok = ok && early.position == 2 && late.position == 3 && !cancelled.position
+             && early.fired_us >= early.deadline_us && late.fired_us >= late.deadline_us
+             && ua->timer_alloc_count == ua->timer_free_count;
+    }
+    if (ok)
+        DEBUG_INFO(DEBUG_CATEGORY_TEST, "PASS absolute timers: exact order, cancellation and no early dispatch");
+    else
+        DEBUG_ERROR(DEBUG_CATEGORY_TEST, "absolute timer test failed: exact=%d order=%u/%u/%u/%u early=%llu/%llu late=%llu/%llu",
+            exact, immediate.position, early.position, cancelled.position, late.position,
+            (unsigned long long)early.fired_us, (unsigned long long)early.deadline_us,
+            (unsigned long long)late.fired_us, (unsigned long long)late.deadline_us);
+    uasync_destroy(ua, 0);
+    return ok ? 0 : -1;
+}
+
 int main(void) {
     debug_config_init();
     debug_set_level(DEBUG_LEVEL_INFO);
     debug_set_categories(DEBUG_CATEGORY_ALL);
+    if (test_absolute_timers() != 0) return 1;
     
     DEBUG_INFO(DEBUG_CATEGORY_TEST, "=== UASYNC Timeout Test ===");
     DEBUG_INFO(DEBUG_CATEGORY_TEST, "Timer count: %d, random delay 0-10ms, stop after 1s", TIMER_COUNT);

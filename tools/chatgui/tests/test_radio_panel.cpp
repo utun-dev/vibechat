@@ -9,16 +9,20 @@
 #include "../src/sound_manager.h"
 #include "../src/memberlistmodel.h"
 #include <QApplication>
+#include <QContextMenuEvent>
 #include <QPushButton>
 #include <QLabel>
+#include <QVBoxLayout>
 #include <QMenuBar>
 #include <QMenu>
 #include <QTemporaryDir>
+#include <QDir>
 #include <QFile>
 #include <QElapsedTimer>
 #include <QTest>
 #include <QSignalSpy>
 #include <algorithm>
+#include <array>
 #include <atomic>
 extern "C" {
 #include "utun_instance.h"
@@ -79,6 +83,9 @@ extern "C" void __wrap_silero_vad_reset(silero_vad_t*) {}
 extern "C" int __wrap_silero_vad_process(silero_vad_t*, const float*, float* result) { *result = probability.load(); return 0; }
 extern "C" ma_result __real_ma_context_init(const ma_backend*, ma_uint32, const ma_context_config*, ma_context*);
 extern "C" ma_result __real_ma_device_start(ma_device*);
+extern "C" int __wrap_audio_linux_system_capture_available(const ma_context* context) {
+    return context && context->backend == ma_backend_null;
+}
 extern "C" ma_result __wrap_ma_context_init(const ma_backend*, ma_uint32, const ma_context_config*, ma_context* context) {
     ma_backend backend = ma_backend_null;
     return __real_ma_context_init(&backend, 1, nullptr, context);
@@ -179,10 +186,14 @@ int main(int argc, char** argv) {
     engine->loadSettings(configPath);
     await([&]() { return engine->settingsReady() && !engine->settingsBusy(); });
     REQUIRE(!engine->autoEnabled() && engine->setting("radio_vad_compressor_max_gain_db") == 10);
+    // В колонке участников высота панели задаётся её содержимым, оставшееся место получает список.
+    QWidget column;
+    QVBoxLayout layout(&column); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0);
     RadioPanel panel;
     panel.setMembers(&members);
-    panel.resize(580, 50);
-    panel.show();
+    QWidget list;
+    layout.addWidget(&panel); layout.addWidget(&list, 1);
+    column.resize(267, 640); column.show();
     auto* vad = panel.findChild<QPushButton*>("radioAutoButton");
     auto* ptt = panel.findChild<QPushButton*>("radioPttButton");
     auto* status = panel.findChild<QLabel*>("radioStatus");
@@ -213,14 +224,44 @@ int main(int argc, char** argv) {
     QTest::keyClick(output->menu(), Qt::Key_Escape);
     REQUIRE(!input->menu()->isVisible() && !output->menu()->isVisible());
     qInfo("radio panel: native menu navigation by arrows, hover and Escape PASS");
-    REQUIRE(status->text().isEmpty() && status->toolTip().isEmpty());
+    auto* speakingMark = panel.findChild<QWidget*>("radioSpeakingMark");
+    REQUIRE(speakingMark && speakingMark->isHidden());
+    REQUIRE(status->text() == "Waiting for speech…" && status->toolTip().isEmpty());
+    auto* audio = panel.findChild<QPushButton*>("radioAudioSettings");
+    REQUIRE(audio && audio->isVisible() && !audio->icon().isNull() && audio->text().isEmpty());
+    REQUIRE(audio->toolTip() == "Sound and microphone" && audio->accessibleName() == audio->toolTip());
+    auto* shortcut = panel.findChild<QPushButton*>("radioShortcutButton");
+    REQUIRE(shortcut && ptt->width() == ptt->height() && ptt->text().isEmpty() && ptt->accessibleName() == "Hold to talk");
+    auto geometry = [&](const char* state) {
+        QApplication::processEvents();
+        layout.activate(); panel.layout()->activate();
+        qInfo("radio layout: %s panel=%dx%d ptt_y=%d devices_y=%d list_y=%d", state, panel.width(), panel.height(),
+              ptt->y(), devices->y(), list.y());
+        return std::array{panel.geometry(), ptt->geometry(), devices->geometry(), audio->geometry(), shortcut->geometry(), vad->geometry(), list.geometry()};
+    };
+    const auto idle = geometry("idle");
+    REQUIRE(qAbs(ptt->geometry().center().x() - panel.rect().center().x()) <= 1);
+    REQUIRE(ptt->mask().contains(ptt->rect().center()) && !ptt->mask().contains(QPoint(2, 2)));
+    QTest::mousePress(ptt, Qt::LeftButton, Qt::NoModifier, QPoint(2, 2));
+    REQUIRE(!engine->isTalking());
+    QTest::mouseRelease(ptt, Qt::LeftButton, Qt::NoModifier, QPoint(2, 2));
+    const QDir screenshots(qEnvironmentVariable("UTUN_THEME_SCREENSHOTS",QDir::tempPath()));
+    REQUIRE(panel.grab().save(screenshots.filePath("desktop-radio-idle.png")));
     const auto silentOutput = output->icon().pixmap(24).toImage();
     chat_member_display guest{}; guest.ed25519[31] = 2; guest.online = 1; snprintf(guest.name, sizeof(guest.name), "<b>Alice");
     chat_core_serialize_member(&guest, member); members.onMemberUpdated(channelKey(7), member);
     guest.ed25519[31] = 3; guest.flags = CHAT_MEMBER_FLAG_RADIO_MUTED; snprintf(guest.name, sizeof(guest.name), "Bob&");
     chat_core_serialize_member(&guest, member); members.onMemberUpdated(channelKey(7), member);
     members.onRadioTalk(channelKey(7), QByteArray(31, '\0') + char(2), true); members.onRadioTalk(channelKey(7), QByteArray(31, '\0') + char(3), true);
+    REQUIRE(geometry("multiple speakers") == idle);
     REQUIRE(status->text().contains("&lt;b&gt;Alice") && status->text().contains("Bob&amp;"));
+    REQUIRE(!speakingMark->isHidden() && engine->spectrum().accepts(false));
+    const auto baseline = speakingMark->grab().toImage();
+    std::array<int16_t, 960 * 2> pcm;
+    for (int i = 0; i < 960; ++i) pcm[2 * i] = pcm[2 * i + 1] = (i % 48 < 24) ? 8000 : -8000;
+    for (int i = 0; i < 2; ++i) engine->spectrum().push(false, pcm.data(), 960, 2, RadioSpectrum::nowUs());
+    await([&] { return engine->spectrum().windows() == 1; });
+    REQUIRE(speakingMark->grab().toImage() != baseline);
     REQUIRE(status->text().contains("#4CAF50") && status->text().contains("#EF5350"));
     REQUIRE(!status->text().contains("<b>Alice") && !status->toolTip().contains("<b>Alice"));
     const auto speakingOutput = output->icon().pixmap(24).toImage(); REQUIRE(speakingOutput != silentOutput);
@@ -230,16 +271,45 @@ int main(int argc, char** argv) {
         green = green || (color.alpha() > 200 && color.green() > color.red() + 50);
     }
     REQUIRE(green && devices->actionGeometry(input).right() < devices->actionGeometry(output).left());
-    REQUIRE(devices->geometry().right() < status->geometry().left());
-    REQUIRE(panel.grab().save("/tmp/desktop-radio-speakers.png"));
+    REQUIRE(status->geometry().bottom() < ptt->geometry().top());
+    REQUIRE(panel.grab().save(screenshots.filePath("desktop-radio-speakers.png")));
     members.onRadioTalk(channelKey(7), QByteArray(31, '\0') + char(2), false); REQUIRE(!status->text().contains("Alice") && status->text().contains("Bob&amp;"));
+    REQUIRE(geometry("muted") == idle);
+    REQUIRE(speakingMark->isHidden() && !engine->spectrum().accepts(false));
     REQUIRE(output->icon().pixmap(24).toImage() == speakingOutput); // Динамик остаётся активным при речи приглушённого участника.
     guest.flags = 0; chat_core_serialize_member(&guest, member); members.onMemberUpdated(channelKey(7), member);
+    REQUIRE(!speakingMark->isHidden());
     REQUIRE(!status->text().contains("#EF5350") && status->text().contains("Bob&amp;"));
+    REQUIRE(geometry("RX") == idle);
+    const auto face = members.index(0, 0).data(Qt::DecorationRole).value<QIcon>().pixmap(MemberListModel::kAvatarSize).toImage();
+    // Вдоль диагонали между фоном аватара и точкой должен оставаться прозрачный зазор.
+    const int edge = face.width();
+    REQUIRE(edge >= 12 && face.pixelColor(edge - 6, edge - 6).alpha() == 255);
+    REQUIRE(face.pixelColor(edge - 10, edge - 10).alpha() < 60 && face.pixelColor(edge - 12, edge - 12).alpha() == 255);
+    snprintf(guest.name, sizeof(guest.name), "A very long display name that cannot fit on a single line");
+    chat_core_serialize_member(&guest, member); members.onMemberUpdated(channelKey(7), member);
+    REQUIRE(geometry("long name") == idle);
+    REQUIRE(status->accessibleName() == QString::fromUtf8(guest.name));
     members.onMemberRemoved(channelKey(7), QByteArray(31, '\0') + char(3)); members.onMemberRemoved(channelKey(7), QByteArray(31, '\0') + char(2));
-    REQUIRE(status->text().isEmpty() && output->icon().pixmap(24).toImage() == silentOutput);
+    REQUIRE(status->text() == "Waiting for speech…" && output->icon().pixmap(24).toImage() == silentOutput);
     qInfo("radio panel: icon device menus, multiple speakers, mute colors, rename-safe HTML and stop/remove PASS");
-    REQUIRE(vad->geometry().right() < ptt->geometry().left());
+    REQUIRE(ptt->geometry().bottom() < vad->geometry().top());
+    REQUIRE(panel.width() == 267 && panel.rect().contains(vad->geometry()));
+    REQUIRE(devices->geometry().right() < audio->geometry().left());
+    REQUIRE(audio->geometry().right() < shortcut->geometry().left() && shortcut->geometry().right() < vad->geometry().left());
+    QSignalSpy audioSettings(&panel, &RadioPanel::audioSettingsRequested);
+    const int inputCount = inputs, outputCount = outputs;
+    QTest::mouseClick(audio, Qt::LeftButton);
+    REQUIRE(audioSettings.size() == 1 && !engine->isTalking() && !engine->autoEnabled());
+    REQUIRE(inputCount == inputs && outputCount == outputs && geometry("audio settings") == idle);
+    int shortcutRequests = 0;
+    QObject::connect(&panel, &RadioPanel::shortcutRequested, &panel, [&] { ++shortcutRequests; });
+    const auto wasTalking = engine->isTalking();
+    QContextMenuEvent rightClick(QContextMenuEvent::Mouse, ptt->rect().center(), ptt->mapToGlobal(ptt->rect().center()));
+    QApplication::sendEvent(ptt, &rightClick);
+    REQUIRE(shortcutRequests == 1 && wasTalking == engine->isTalking());
+    shortcut->click();
+    REQUIRE(shortcutRequests == 2 && wasTalking == engine->isTalking());
     int oldOutputs = outputs, oldInputs = inputs;
     vad->click();
     REQUIRE(engine->settingsBusy() && !vad->isEnabled());
@@ -320,7 +390,7 @@ int main(int argc, char** argv) {
     probability = 0.25f;
     await([&] { return quickProbability->text().contains("25.0%") && quickGain->text().contains("dB"); });
     REQUIRE(engine->vadCompressorEnabled() && engine->vadGain() > 0);
-    REQUIRE(popup->grab().save("/tmp/desktop-radio-activation-popup.png"));
+    REQUIRE(popup->grab().save(screenshots.filePath("desktop-radio-activation-popup.png")));
     quickThreshold->setValue(70);
     QTest::keyClick(popup, Qt::Key_Escape); REQUIRE(!popup->isVisible());
     await([&] { return !engine->settingsBusy() && engine->setting("radio_vad_threshold") == 70; });
@@ -334,9 +404,10 @@ int main(int argc, char** argv) {
     int previousPackets = packets;
     probability = 0.9f;
     await([&]() { return engine->isTransmitting() && begins == 1 && packets >= previousPackets + 30; });
+    REQUIRE(geometry("VAD TX") == idle);
     REQUIRE(!engine->isTalking() && ptt->property("transmitting").toBool() && begins == 1);
     REQUIRE(selfSpeaking()); // VAD включает собственный динамик без нажатой PTT.
-    REQUIRE(panel.grab().save("/tmp/desktop-radio-vad-meter.png"));
+    REQUIRE(panel.grab().save(screenshots.filePath("desktop-radio-vad-meter.png")));
     REQUIRE(packets >= previousPackets + 30);
     int beforeManual = begins;
     QTest::mousePress(ptt, Qt::LeftButton);
@@ -351,6 +422,7 @@ int main(int argc, char** argv) {
     await([&]() { return !engine->isTransmitting() && ends == 1; });
     REQUIRE(!ptt->property("transmitting").toBool() && ends == 1);
     REQUIRE(!selfSpeaking());
+    REQUIRE(geometry("VAD idle") == idle);
     qInfo("radio panel: automatic TX, 600ms prefetch, actual UI state and manual/hotkey handover PASS");
 
     engine->setHotkeyTalking(true);
@@ -363,16 +435,19 @@ int main(int argc, char** argv) {
     engine->setHotkeyTalking(false);
     await([&]() { return !engine->isTransmitting(); });
     REQUIRE(!selfSpeaking());
+    REQUIRE(geometry("manual idle") == idle);
     // Реальная последовательность double-click: первый click, второе нажатие DoubleClick, release.
     auto latchPtt = [&]() {
         QTest::mouseClick(ptt, Qt::LeftButton);
         QTest::mouseDClick(ptt, Qt::LeftButton);
         QTest::mouseRelease(ptt, Qt::LeftButton);
         REQUIRE(engine->isTalking() && engine->pttLatched());
-        REQUIRE(ptt->text().contains(QStringLiteral("\U0001F512")));
+        REQUIRE(ptt->property("latched").toBool());
         await([&]() { return engine->isTransmitting(); });
     };
     latchPtt();
+    REQUIRE(geometry("locked PTT") == idle);
+    REQUIRE(panel.grab().save(screenshots.filePath("desktop-radio-latched.png")));
     engine->setHotkeyTalking(true);
     engine->setHotkeyTalking(false);
     REQUIRE(engine->isTalking()); // Отпускание хоткея не снимает фиксацию кнопки.
@@ -384,7 +459,7 @@ int main(int argc, char** argv) {
     engine->setHotkeyTalking(true);
     QTest::mouseClick(ptt, Qt::LeftButton);
     REQUIRE(!engine->isTalking() && !engine->pttLatched()); // Общий unlock прекращает TX даже при ещё зажатом хоткее.
-    REQUIRE(ptt->text() == "PTT");
+    REQUIRE(!ptt->property("latched").toBool());
     engine->setHotkeyTalking(false);
     await([&]() { return !engine->isTransmitting(); });
     latchPtt();
@@ -423,8 +498,8 @@ int main(int argc, char** argv) {
             key(true); REQUIRE(engine->isTalking());
             key(false); REQUIRE(!engine->isTalking());
             key(true); key(false); REQUIRE(engine->isTalking() && engine->pttLatched());
-            REQUIRE(ptt->text().contains(QStringLiteral("\U0001F512")));
-            REQUIRE(ptt->toolTip() == "PTT locked. Click to release.");
+            REQUIRE(ptt->property("latched").toBool());
+            REQUIRE(ptt->toolTip() == "PTT locked. Click to release.\nRight-click to set the PTT shortcut.");
         };
         key(true); REQUIRE(engine->isTalking());
         key(true); key(false); REQUIRE(!engine->isTalking()); // Повтор keydown не фиксирует.
@@ -433,15 +508,15 @@ int main(int argc, char** argv) {
         key(true); REQUIRE(!engine->isTalking()); // Нажатие снимает фиксацию сразу.
         pump(40); REQUIRE(!engine->isTalking());
         key(false); REQUIRE(!engine->isTalking());
-        REQUIRE(!engine->pttLatched() && ptt->text() == "PTT");
+        REQUIRE(!engine->pttLatched() && !ptt->property("latched").toBool());
         lock();
         {
             RadioPanel anotherPanel; // Новая панель сразу видит существующий общий замок.
-            REQUIRE(anotherPanel.findChild<QPushButton*>("radioPttButton")->text().contains(QStringLiteral("\U0001F512")));
+            REQUIRE(anotherPanel.findChild<QPushButton*>("radioPttButton")->property("latched").toBool());
         }
         REQUIRE(engine->isTalking() && engine->pttLatched());
         QTest::mousePress(ptt, Qt::LeftButton);
-        REQUIRE(!engine->isTalking() && !engine->pttLatched() && ptt->text() == "PTT");
+        REQUIRE(!engine->isTalking() && !engine->pttLatched() && !ptt->property("latched").toBool());
         pump(50); REQUIRE(!engine->isTalking());
         QTest::mouseRelease(ptt, Qt::LeftButton);
         key(true); REQUIRE(engine->isTalking() && !engine->pttLatched()); // Unlock сбрасывает историю клавиатурной пары.
@@ -450,7 +525,7 @@ int main(int argc, char** argv) {
         key(true); key(false); key(true);
         REQUIRE(engine->isTalking() && engine->pttLatched());
         QTest::mouseClick(ptt, Qt::LeftButton); // Снимаем замок до отпускания второй клавиатурной кнопки.
-        pump(50); REQUIRE(!engine->isTalking() && !engine->pttLatched() && ptt->text() == "PTT");
+        pump(50); REQUIRE(!engine->isTalking() && !engine->pttLatched() && !ptt->property("latched").toBool());
         key(false); REQUIRE(!engine->isTalking());
         lock();
         hotkey->setDoublePressEnabled(false);
@@ -459,7 +534,7 @@ int main(int argc, char** argv) {
         REQUIRE(!engine->isTalking()); // Галочка выключена: только удержание.
         latchPtt();
         REQUIRE(engine->isTalking()); // Кнопочная фиксация доступна независимо от галочки.
-        key(true); REQUIRE(!engine->isTalking() && !engine->pttLatched() && ptt->text() == "PTT");
+        key(true); REQUIRE(!engine->isTalking() && !engine->pttLatched() && !ptt->property("latched").toBool());
         pump(50); REQUIRE(!engine->isTalking()); // Хоткей снимает мышиный замок даже при выключенной галочке.
         key(false); REQUIRE(!engine->isTalking());
         latchPtt();
@@ -497,6 +572,7 @@ int main(int argc, char** argv) {
     QTest::mousePress(ptt, Qt::LeftButton);
     await([&]() { return engine->isTransmitting(); });
     REQUIRE(selfSpeaking());
+    REQUIRE(geometry("manual TX, VAD unavailable") == idle);
     QTest::mouseRelease(ptt, Qt::LeftButton);
     await([&]() { return !engine->isTransmitting(); });
     REQUIRE(!selfSpeaking());
@@ -558,7 +634,7 @@ int main(int argc, char** argv) {
             chat_setting_get_int_state(&parsedLevel->global.chat_settings, "radio_level_on_dbfs", 0) == -50 &&
             chat_setting_get_int_state(&parsedLevel->global.chat_settings, "radio_level_off_dbfs", 0) == -60);
     free_config(parsedLevel);
-    REQUIRE(activation.grab().save("/tmp/desktop-radio-level-settings.png"));
+    REQUIRE(activation.grab().save(screenshots.filePath("desktop-radio-level-settings.png")));
     REQUIRE(settings.apply()); await([&] { return !engine->settingsBusy(); });
     REQUIRE(engine->autoMode() == 2 && engine->setting("radio_level_on_dbfs") == -50 && engine->setting("radio_level_off_dbfs") == -60);
     auto* combinedMode = activation.findChild<QPushButton*>("radioModeVadLevel");
@@ -623,7 +699,7 @@ int main(int argc, char** argv) {
     await([&]() { return !engine->settingsBusy(); });
     REQUIRE(engine->start(channelKey(10)) == 0 && engine->autoAvailable());
     pump(100);
-    REQUIRE(panel.grab().save("/tmp/desktop-radio-panel.png"));
+    REQUIRE(panel.grab().save(screenshots.filePath("desktop-radio-panel.png")));
     engine->stop();
     manager->shutdown();
     test_combined_capture();

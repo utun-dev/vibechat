@@ -44,6 +44,7 @@ struct ntp_time_offset {
     int valid, fresh;
     int64_t offset_us;          // local_time - reference_time, мкс
     int64_t received_us;        // часы ОС в момент получения; только диагностика, не сравнение источников
+    uint64_t received_tb;       // Монотонная метка этой поправки (0,1 мс); 0 для восстановленной из БД.
 };
 
 struct NTP_TIME {
@@ -81,6 +82,7 @@ int ntp_time_init(struct UTUN_INSTANCE* instance);
 // 1 — активное время изменилось, 0 — сохранён только резерв/значение прежнее, -1 — неверные аргументы.
 // Ошибка сохранения логируется; полученное время всё равно применяется в текущем запуске.
 int ntp_time_record_offset(struct UTUN_INSTANCE* instance, enum ntp_time_source source, int64_t offset_us);
+
 // Отменяет опрос/ожидание, отсоединяет поздний READ и освобождает серверы без ожидания БД.
 // Запись уже полученной поправки завершается независимо; поправку/reachable сохраняет, enabled сбрасывает. NULL допустим.
 void ntp_time_destroy(struct UTUN_INSTANCE* instance);
@@ -88,14 +90,17 @@ void ntp_time_destroy(struct UTUN_INSTANCE* instance);
 // После init, до первого poll задать IPv4-литерал ip и порт сервера; port=0 отключает подмену.
 // Неверный ip сбрасывает test_addr; NULL ntp/ip игнорируется. Требуется непустой список серверов в конфиге.
 void ntp_time_set_test_addr(struct NTP_TIME* ntp, const char* ip, uint16_t port);
+
 // После init, до poll задать IPv4-литерал ip, dns_port (0 отключает подмену DNS) и ntp_port (0 = 123).
 // Неверный ip сбрасывает test_dns и test_port; NULL ntp/ip игнорируется. test_addr имеет приоритет.
 void ntp_time_set_test_dns(struct NTP_TIME* ntp, const char* ip, uint16_t dns_port, uint16_t ntp_port);
 
 // Unix wall-clock в мкс: local - offset_us при synced, иначе локальное время; NULL возвращает локальное.
 int64_t ntp_time_get_us(struct UTUN_INSTANCE* instance);
+
 // То же время в целых секундах: get_us()/1000000 с приведением к time_t; NULL допустим.
 time_t ntp_time_get_seconds(struct UTUN_INSTANCE* instance);
+
 // Ненулевое значение, если есть поправка от NTP/пира (включая после destroy); для NULL — 0.
 int ntp_time_is_synced(struct UTUN_INSTANCE* instance);
 

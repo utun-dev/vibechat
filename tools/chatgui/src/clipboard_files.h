@@ -23,11 +23,15 @@ public:
     // Worker-only, NULL с error. cancel проверяется перед объектами и каждым блоком копирования 1 МиБ.
     static std::shared_ptr<PreparedClipboardFiles> prepare(const QStringList& paths, QString& error,
         std::shared_ptr<std::atomic<bool>> cancel = {});
+
     static std::shared_ptr<ClipboardFiles> receive(const QByteArray& manifest, const QByteArray& group, const QByteArray& peer, QString& error);
     bool publish(); // Публикует file promises в системный clipboard; не скачивает содержимое.
     void drag(QWidget* source); // Native copy drag; вызывается из GUI при удерживаемой левой кнопке.
+
     bool directory() const { return m_directory; } // Единственный каталог либо набор с каталогами.
+
     int roots() const { return int(m_tree->roots.size()); }
+
     bool active() const { return m_tree->users.load() != 0; } // Открытые handles проводника удерживают provider старого буфера.
 private:
     std::shared_ptr<QTemporaryDir> m_mount; // Объявлен раньше native: снимается после unmount.

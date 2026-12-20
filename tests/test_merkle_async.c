@@ -226,17 +226,17 @@ static int legacy_stage(void* ctx, void* pull, uint64_t prefix, int valid, const
     (void)ctx; (void)pull; (void)prefix; (void)valid; (void)after; (void)next; (void)more; (void)data; (void)size;
     assert(!"legacy stage in RW"); return MT_ERR_IO;
 }
-static int fetch(const void* pull, struct merkle_sync_dependency* dependency) {
+static const struct merkle_sync_dependency* fetch(const void* pull) {
+    static const struct merkle_sync_dependency request = {.length=1, .data={7}};
     assert(pull);
-    *dependency = (struct merkle_sync_dependency){.length=1, .data={7}};
-    return 0;
+    return &request;
 }
 static void dependency_queue_full(void) {
     struct fixture f; init(&f, 1); f.model.begin_pull = legacy_begin; f.model.commit_pull = legacy_commit;
     f.model.abort_pull = legacy_abort; f.model.stage_page = legacy_stage; f.model.dependency = fetch;
     struct ms_session* s = session(&f); int freed = freed_pulls;
     assert(!ms_pull_start(s)); wait_idle(&f); ms_discard_tx(s);
-    assert(s->pull && !fetch(s->pull, &s->fetch));
+    assert(s->pull);
     s->state = MS_APPLY_WAIT; s->depth = -1;
     entered = released = 0;
     db_async_run(f.inst.db_worker, &(struct db_async_task){.name="block", .mode=DB_ASYNC_READ, .work=block_work, .done=block_done});

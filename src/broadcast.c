@@ -15,14 +15,12 @@
 #include "topo_group.h"
 #include "broadcast.h"
 
+/* После пересылки нужны только время очистки и ключ дедупликации. */
 struct broadcast_msg {
-    uint64_t local_time_tb;     // offset 0
-    uint8_t  uuid[BROADCAST_UUID_SIZE]; // offset 8 — queue index key
-    uint16_t data_len;          // offset 24
-    uint8_t  data[];            // offset 26
-} __attribute__((packed));
+    uint64_t local_time_tb;
+    uint8_t uuid[BROADCAST_UUID_SIZE];
+};
 
-#define BMSG_UUID_OFFSET  8
 #define BROADCAST_OUTPUT_BYTES (256u * 1024u)
 
 struct broadcast_output {
@@ -51,7 +49,7 @@ int broadcast_init(struct TOPO_GROUP* group) {
     ctx->group = group;
     ctx->send_seq = 0;
 
-    ctx->messages = queue_new(group->instance->ua, 64, BMSG_UUID_OFFSET, BROADCAST_UUID_SIZE, "broadcast_msg");
+    ctx->messages = queue_new(group->instance->ua, 64, offsetof(struct broadcast_msg, uuid), BROADCAST_UUID_SIZE, "broadcast_msg");
     if (!ctx->messages) { u_free(ctx); DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast_init: queue_new failed"); return -1; }
 
     ctx->cleanup_timer = uasync_set_timeout(group->instance->ua, BROADCAST_CLEANUP_INTERVAL_TB, ctx, broadcast_cleanup_timer_cb, "broadcast_cleanup_timer");
@@ -188,6 +186,20 @@ static void broadcast_send_peer(struct TOPO_GROUP* group, struct ETCP_CONN* conn
     else DEBUG_DEBUG(DEBUG_CATEGORY_BGP, "broadcast: deferred peer=%s queued=%d", conn->log_name, output->queue->count);
 }
 
+static int broadcast_cache_uuid(struct broadcast_ctx* ctx, const uint8_t* uuid) {
+    struct ll_entry* e = queue_entry_new(sizeof(struct broadcast_msg));
+    if (!e) { DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast: UUID allocation failed"); return -1; }
+    struct broadcast_msg* msg = (void*)e->data;
+    msg->local_time_tb = get_time_tb();
+    memcpy(msg->uuid, uuid, BROADCAST_UUID_SIZE);
+    if (queue_data_put_with_index(ctx->messages, e)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast: cannot cache UUID"); return -1;
+    }
+    DEBUG_TRACE(DEBUG_CATEGORY_BGP, "broadcast: cached UUID group=%016llx count=%d",
+        (unsigned long long)ctx->group->group_id, ctx->messages->count);
+    return 0;
+}
+
 int broadcast_send_uuid(struct TOPO_GROUP* group, const uint8_t uuid[BROADCAST_UUID_SIZE], const uint8_t* data, uint16_t data_len) {
     if (!group || !group->broadcast || !uuid || !data || data_len > BROADCAST_MAX_DATA) {
         DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: invalid send bytes=%u", data_len); return -1;
@@ -201,19 +213,7 @@ int broadcast_send_uuid(struct TOPO_GROUP* group, const uint8_t uuid[BROADCAST_U
         DEBUG_WARN(DEBUG_CATEGORY_BGP, "broadcast: duplicate outgoing UUID group=%016llx", (unsigned long long)group->group_id); return -1;
     }
 
-    {
-        size_t sz = 26 + (size_t)data_len;  // 8(time) + 16(uuid) + 2(data_len) + data
-        struct ll_entry* e = queue_entry_new(sz);
-        if (!e) { DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast_send: alloc failed"); return -1; }
-        struct broadcast_msg* msg = (struct broadcast_msg*)e->data;
-        msg->local_time_tb = get_time_tb();
-        memcpy(msg->uuid, uuid, BROADCAST_UUID_SIZE);
-        msg->data_len = data_len;
-        memcpy(msg->data, data, data_len);
-        if (queue_data_put_with_index(ctx->messages, e)) {
-            DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast: cannot cache outgoing UUID"); return -1;
-        }
-    }
+    if (broadcast_cache_uuid(ctx, uuid)) return -1;
 
     if (group->senders_list) {
         struct ll_entry* se = group->senders_list->head;
@@ -322,19 +322,7 @@ void broadcast_recv(struct TOPO_GROUP* group, struct ETCP_CONN* from_conn, const
 
     if (queue_find_data_by_index(ctx->messages, uuid) != NULL) return;
 
-    {
-        size_t sz = 26 + (size_t)data_len;
-        struct ll_entry* e = queue_entry_new(sz);
-        if (!e) { DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast_recv: alloc failed"); return; }
-        struct broadcast_msg* msg = (struct broadcast_msg*)e->data;
-        msg->local_time_tb = get_time_tb();
-        memcpy(msg->uuid, uuid, BROADCAST_UUID_SIZE);
-        msg->data_len = data_len;
-        memcpy(msg->data, data, data_len);
-        if (queue_data_put_with_index(ctx->messages, e)) {
-            DEBUG_ERROR(DEBUG_CATEGORY_BGP, "broadcast: cannot cache received UUID"); return;
-        }
-    }
+    if (broadcast_cache_uuid(ctx, uuid)) return;
     if (from_conn) etcp_group_sleep_received(group->instance);
 
     if (group->senders_list) {

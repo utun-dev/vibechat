@@ -257,6 +257,30 @@ static void complete_join(struct fixture* f, int index) {
     assert(topo_group_peer_ready(f->group, f->ids[index]));
 }
 
+/* Транспорт вернулся до планового повтора. Второй участник DOWN не видел и молчит. */
+static void restore_ready_session(void) {
+    struct fixture f; create(&f, CLIENT_TYPE_DESKTOP, 0); start(&f);
+    up(&f, 0); up(&f, 1); complete_join(&f, 0);
+    uint64_t epoch = peer(&f, 0)->local_epoch;
+    down(&f, 0);
+    assert(!peer(&f, 0));
+    up(&f, 2);
+    assert(topo_group_connect_active_count(f.group) == 2);
+    test_clock_run_for(f.ua, 410);
+    struct TOPO_PEER_REQUEST* dial = NULL;
+    assert(topo_group_peer_open(f.group, f.ids[0], &dial) < 0 && !dial);
+    f.conns[0]->links_up = 1;
+    etcp_cbk_fire(f.conns[0], ETCP_CBK_EVENT_UP);
+    etcp_fire_conn_status(f.conns[0], ETCP_CONN_STATUS_UP); poll_events(&f);
+    assert(peer(&f, 0) && peer(&f, 0)->local_epoch != epoch && !peer(&f, 0)->requests);
+    epoch = peer(&f, 0)->local_epoch;
+    etcp_cbk_fire(f.conns[0], ETCP_CBK_EVENT_UP);
+    etcp_fire_conn_status(f.conns[0], ETCP_CONN_STATUS_UP); poll_events(&f);
+    assert(peer(&f, 0)->local_epoch == epoch);
+    complete_join(&f, 0);
+    destroy(&f);
+}
+
 /* История недоступности растёт при неудачах до UP и ограничена 30 секундами. */
 static void unavailable_retries(void) {
     struct fixture f; create(&f, CLIENT_TYPE_SERVER, 1); start(&f);
@@ -392,6 +416,7 @@ int main(void) {
     fallback(CLIENT_TYPE_MOBILE);
     all_supernodes();
     refreshed_priority();
+    restore_ready_session();
     unavailable_retries();
     delayed_admission();
     rejected_retries(0);

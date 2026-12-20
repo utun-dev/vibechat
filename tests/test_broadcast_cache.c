@@ -92,7 +92,10 @@ static void test_callbacks(struct TOPO_GROUP* group) {
     CHECK(broadcast_send(group, data, sizeof(data)) == 0 && calls == 6);
     CHECK(broadcast_send(group, data, 0) == 0 && calls == 6);
     CHECK(broadcast_send(group, NULL, 0) == -1);
-    CHECK(broadcast_send(group, data, BROADCAST_MAX_DATA + 1) == -1);
+    uint8_t boundary[BROADCAST_MAX_DATA + 1] = {0};
+    CHECK(BROADCAST_HEADER_SIZE + BROADCAST_MAX_DATA == 4096);
+    CHECK(broadcast_send(group, boundary, BROADCAST_MAX_DATA) == 0);
+    CHECK(broadcast_send(group, boundary, BROADCAST_MAX_DATA + 1) == -1);
     broadcast_destroy(group); broadcast_destroy(group);
     puts("PASS broadcast callbacks: duplicates, order, removal, no local echo");
 }

@@ -115,9 +115,14 @@ class RadioOverlayLifecycleTest {
                 index * 960L, generation = input.generation)))
         }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-        while (!radio.captureReady.value && System.nanoTime() < deadline) Thread.sleep(2)
+        // Capture worker меняет значение StateFlow до постановки коллектора в очередь main.
+        // Дожидаемся и самого кадра, и доставки уведомления в реальный обработчик кнопки.
+        while (System.nanoTime() < deadline) {
+            dispatcher.scheduler.runCurrent()
+            if (radio.captureReady.value && background.color == RadioOverlayService.COLOR_TALKING) break
+            Thread.sleep(2)
+        }
         assertTrue(radio.captureReady.value)
-        dispatcher.scheduler.runCurrent()
         assertEquals(RadioOverlayService.COLOR_TALKING, background.color)
         assertEquals(0, background.strokeWidth)
         touch(MotionEvent.ACTION_CANCEL); dispatcher.scheduler.runCurrent()

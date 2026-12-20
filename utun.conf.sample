@@ -184,7 +184,7 @@ allow=all
 #storage_total_size=500M         # общий лимит медиакеша; 0=безлимит (по умолчанию 1G)
 #storage_unit_size=50M           # лимит одного файла при автозагрузке; 0=безлимит (по умолчанию 100M)
 #storage_autoload=1              # автозагрузка медиавложений (0/1)
-#media_download_max_peers=3      # макс. одновременных пиров для загрузки
+#media_download_max_peers=4      # макс. одновременных пиров для загрузки
 #opus_codec_preset=1             # пресет Opus (0..4)
 #compressor_enabled=0            # компрессор голосовых сообщений (0/1)
 #compressor_max_gain_db=25       # макс. gain компрессора, дБ (1..60)

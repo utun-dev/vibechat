@@ -16,12 +16,46 @@ static int test_failed = 0;
     } \
 } while(0)
 
+static void check_x25519_vector(void) {
+    struct SC_MYKEYS keys = {0};
+    sc_context_t ctx;
+    uint8_t peer[SC_PUBKEY_SIZE] = {1}, expected[SC_SESSION_KEY_SIZE];
+    CHECK(!sc_hex_to_binary("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+        keys.private_key, sizeof(keys.private_key)), "decode X25519 private key");
+    CHECK(sc_init_ctx(&ctx, &keys) == SC_OK, "init X25519 vector context");
+    CHECK(sc_set_peer_public_key(&ctx, peer, SC_PEER_PUBKEY_BIN) == SC_ERR_CRYPTO && !ctx.session_ready, "reject low-order X25519 peer");
+    CHECK(!sc_hex_to_binary("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+        peer, sizeof(peer)), "decode X25519 peer key");
+    CHECK(!sc_hex_to_binary("43ad013e0fc51b272d1c76377c137bb6", expected, sizeof(expected)), "decode expected session key");
+    CHECK(sc_set_peer_public_key(&ctx, peer, SC_PEER_PUBKEY_BIN) == SC_OK && !memcmp(ctx.session_key, expected, sizeof(expected)),
+        "RFC 7748 X25519 and uTun session key vector");
+}
+
+static void check_ed25519_vector(void) {
+    uint8_t seed[32], public_key[32], signature[64], expected[64];
+    const uint8_t message[1] = {0};
+    CHECK(!sc_hex_to_binary("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", seed, sizeof(seed)),
+        "decode Ed25519 seed");
+    CHECK(!sc_hex_to_binary("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", public_key, sizeof(public_key)),
+        "decode Ed25519 public key");
+    CHECK(!sc_hex_to_binary("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", expected, sizeof(expected)),
+        "decode RFC 8032 Ed25519 signature");
+    CHECK(sc_ed25519_sign(seed, message, 0, signature) == SC_OK && !memcmp(signature, expected, sizeof(expected)),
+        "one-shot Ed25519 matches RFC 8032");
+    CHECK(sc_ed25519_verify(public_key, message, 0, expected) == SC_OK, "verify RFC 8032 Ed25519 signature");
+    expected[0] ^= 1;
+    CHECK(sc_ed25519_verify(public_key, message, 0, expected) == SC_ERR_AUTH_FAILED, "reject modified Ed25519 signature");
+}
+
 int main(void) {
     debug_config_init();
     debug_set_level(DEBUG_LEVEL_INFO);
     debug_set_categories(DEBUG_CATEGORY_CRYPTO);
 
     DEBUG_INFO(DEBUG_CATEGORY_CRYPTO, "=== Stream Cipher Test ===");
+    check_x25519_vector();
+    check_ed25519_vector();
 
     struct SC_MYKEYS keys_a, keys_b;
     CHECK(sc_generate_keypair(&keys_a) == SC_OK, "generate keypair A");

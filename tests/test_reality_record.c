@@ -22,6 +22,13 @@ static int vectors(void) {
     struct reality_traffic send = {0}, recv = {0};
     uint8_t secret[32], wire[REALITY_RECORD_MAX], plain[REALITY_INNER_MAX], expected[64], type;
     for (unsigned i = 0; i < 32; i++) secret[i] = i;
+    uint8_t salt[20], derived[42];
+    for (unsigned i = 0; i < sizeof(salt); i++) salt[i] = i + 20;
+    CHECK(!reality_kdf(secret, sizeof(secret), salt, sizeof(salt), "REALITY", derived, sizeof(derived)));
+    CHECK(unhex("0366472131f440e9e772675ab504a71f5fd0959ce1dc9c8e64a2805d6a8b57f5e796e8d093afbd9970b3", expected) == sizeof(derived)
+        && !memcmp(derived, expected, sizeof(derived)));
+    CHECK(!reality_kdf(NULL, 0, NULL, 0, "", derived, 32));
+    CHECK(unhex("eb70f01dede9afafa449eee1b1286504e1f62388b3f7dd4f956697b0e828fe18", expected) == 32 && !memcmp(derived, expected, 32));
     CHECK(!reality_traffic_init(&send, secret));
     CHECK(unhex("1519da96243cb6965fbfa3b28ae25a27", expected) == 16 && !memcmp(send.key, expected, 16));
     CHECK(unhex("16e5473250aa12b61fbacec7", expected) == 12 && !memcmp(send.iv, expected, 12));
@@ -81,6 +88,10 @@ static int hello_session(void) {
     sc.version[0] = 2; sc.short_id_count = 1; sc.time_window_sec = 30;
     uint8_t ch[REALITY_MAX_CH_SIZE], sh[REALITY_MAX_SH_SIZE], finished[32], check[32];
     size_t cn, sn;
+    struct reality_client_config low_order = cc;
+    memset(low_order.server_static_pubkey, 0, sizeof(low_order.server_static_pubkey));
+    low_order.server_static_pubkey[0] = 1;
+    CHECK(reality_client_hello_build_at(&low_order, 1000, ch, sizeof(ch), &cn) == REALITY_ERR_CRYPTO);
     CHECK(!reality_session_client_start(&client, &cc, 1000, ch, sizeof(ch), &cn));
     CHECK(!reality_session_server_start(&server, &sc, 1000, ch, cn, sh, sizeof(sh), &sn));
     const size_t offsets[] = {0, 4, 5, 8, 10, 43, 44, 76, 77, 78, 80, 84, 86, 88, 92, 94};

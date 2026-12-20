@@ -42,6 +42,7 @@ public:
         p.rendered_samples += samples; p.missing_samples += std::min(samples, missing);
         b.bins[std::min(CALL_HISTORY_BINS - 1, std::max(0, depth) / CALL_HISTORY_BIN_MS)] += samples;
     }
+
     // Все значения принадлежат одному снимку uasync. Скорость фиксируется здесь: уход старых
     // точек из видимого окна не должен менять секундное среднее уже записанных измерений.
     void transmit(const call_history_tx& p) {
@@ -66,11 +67,13 @@ public:
         if (first != index && current.at_ms > tx[first].at_ms)
             current.wire_bytes_per_sec = (current.wire_tx_bytes - tx[first].wire_tx_bytes) * 1000.0 / (current.at_ms - tx[first].at_ms);
     }
+
     // Сброс только интервала логгера; кольца UI и их гистограмма остаются нетронутыми.
     void take_log(call_history_interval& out, call_history_tx& latest) {
         out = interval; interval = {}; interval.last_pull_ms = out.last_pull_ms;
         latest = txUsed ? tx[(txNext + CALL_HISTORY_POINTS - 1) % CALL_HISTORY_POINTS] : call_history_tx{};
     }
+
     // out — независимая копия. Пустые/старые участки не интерполируются и не становятся нулевыми измерениями.
     void snapshot(uint64_t now, call_audio_history& out) const {
         out = {}; out.now_ms = now;

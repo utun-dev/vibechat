@@ -263,13 +263,16 @@ struct TOPO_GROUP_NODE {
 
 /* Вычислить short31 для 32 байт Ed25519 в сетевом порядке. 0/-1; ноль допустим как адрес. */
 int topo_address_short(const uint8_t ed[SC_PUBKEY_SIZE], uint32_t* short31);
+
 /* Добавить проверенную идентичность узла в индекс группы; short31 получен topo_address_short().
  * Повторный анонс того же узла идемпотентен. Удалить из индекса перед освобождением узла. */
 void topo_address_attach(struct TOPO_GROUP* group, struct TOPO_GROUP_NODE* node, const uint8_t ed[SC_PUBKEY_SIZE], uint32_t short31);
 void topo_address_detach(struct TOPO_GROUP* group, struct TOPO_GROUP_NODE* node);
+
 /* Найти активный узел группы по short31; ed=NULL требует однозначного адреса.
  * При заданном ed сверяет все 32 байта. Результат заимствован, неизвестный/неоднозначный адрес даёт NULL. */
 struct TOPO_GROUP_NODE* topo_address_find(const struct TOPO_GROUP* group, uint32_t short31, const uint8_t* ed);
+
 /* Найти маршрут к точному Ed25519 среди узлов группы. NULL, если запись отсутствует. */
 struct TOPO_GROUP_NODE* topo_node_find_by_ed(const struct TOPO_GROUP* group, const uint8_t ed[SC_PUBKEY_SIZE]);
 
@@ -285,6 +288,7 @@ struct topo_wire_address {
  * Возвращает число записанных байтов или -1, при ошибке буфер сохраняется. */
 int topo_address_write(uint8_t* buf, size_t size, const struct TOPO_GROUP* group, const uint8_t ed[SC_PUBKEY_SIZE],
                        enum topo_address_format format);
+
 /* Прочитать одно поле из buf, проверить маркер, длину и каноничность полного ключа.
  * Число потреблённых байтов либо -1. При ошибке out сохраняется. */
 int topo_address_read(const uint8_t* buf, size_t size, enum topo_address_format format, struct topo_wire_address* out);
@@ -292,46 +296,59 @@ int topo_address_read(const uint8_t* buf, size_t size, enum topo_address_format 
 // API — глобальный реестр TOPO_NODE
 /* Заимствованный указатель; ref нужен, если запись должна пережить удаление из группы. */
 struct TOPO_NODE* topo_node_registry_find(struct TOPO_GROUPS* groups, uint64_t node_id);
+
 /* Найти заимствованную запись по полному X25519 и его node_id. При x=NULL требуется однозначный ID. */
 struct TOPO_NODE* topo_node_registry_lookup(struct TOPO_GROUPS* groups, uint64_t node_id, const uint8_t* x);
+
 /* Удержать уже найденную запись реестра. NULL допустим. */
 void topo_node_ref(struct TOPO_NODE* node);
+
 /* Снять ссылку на конкретную запись, полученную из реестра. NULL допустим. */
 void topo_node_registry_release(struct TOPO_GROUPS* groups, struct TOPO_NODE* node);
+
 /* Принять ni и вернуть запись с одной новой ссылкой. При NULL входной ni остаётся у вызывающего.
  * Более свежий подписанный снимок заменяет содержимое целиком, сохраняя адрес существующего объекта.
  * Старый/равный вход поглощается, возвращается прежняя запись; при двух timestamp=0 сливаются непустые bootstrap-списки.
  * Новая запись может быть заменена более свежим снимком SQLite перед регистрацией. */
 struct TOPO_NODE* topo_node_registry_store(struct TOPO_GROUPS* groups, struct TOPO_NODE* ni);
+
 /* Uasync, без SQL: принять уже сверенный с сохранённым снимком узел и вернуть одну registry ref.
  * На успехе ni потребляется (может заменить/дополнить существующий объект); на отказе остаётся caller.
  * Для результата async-загрузки использовать put; обычный store пока синхронно читает прежний snapshot. */
 struct TOPO_NODE* topo_node_registry_put(struct TOPO_GROUPS* groups, struct TOPO_NODE* ni);
+
 /* Добавить/снять ссылку; последняя unref удаляет запись из реестра и освобождает её. */
 void topo_node_registry_ref(struct TOPO_GROUPS* groups, uint64_t node_id);
 void topo_node_registry_unref(struct TOPO_GROUPS* groups, uint64_t node_id);
+
 /* Освободить отдельную запись и её списки; зарегистрированную запись отпускать через unref. */
 void topo_node_destroy(struct TOPO_GROUPS* groups, struct TOPO_NODE* ni);
 
 // API — per-group
 /* Заимствованный узел группы, NULL если не найден. */
 struct TOPO_GROUP_NODE* topo_node_find_by_id(struct TOPO_GROUP* group, uint64_t node_id);
+
 /* Найти узел по полному X25519, включая временную запись до индексации short31. */
 struct TOPO_GROUP_NODE* topo_node_find_by_transport(struct TOPO_GROUP* group, uint64_t id, const uint8_t x[32]);
+
 /* Отпустить ссылку реестра и подсети; nq и paths не освобождает. */
 void topo_nodeq_free_group_fields(struct TOPO_GROUPS* groups, struct TOPO_GROUP_NODE* nq);
+
 /* Освободить принадлежащие узлу записи путей и их контейнер; ETCP-соединения заимствованы. */
 void topo_nodeq_clear_paths(struct TOPO_GROUP_NODE* nq);
+
 /* Полное удаление узла из group->nodes: отменяет пробы, освобождает paths/subnets,
  * убирает из очереди и освобождает nq. local_node освобождает владелец группы отдельно. */
 void topo_nodeq_remove_node(struct TOPO_GROUP* group, struct TOPO_GROUP_NODE* nq);
 
 /* Размер переменной части NODEINFO или -1 при NULL/счётчиках подсетей без TOPO_FLAG_SEND_SUBNETS. */
 int topo_node_dyn_size(const struct TOPOMSG_NODE* msg);
+
 /* Собрать NODEINFO в out[out_max]; длина или -1. Входные структуры остаются у вызывающего.
  * Без TOPO_FLAG_SEND_SUBNETS обе секции подсетей отсутствуют, их счётчики равны 0. */
 int topo_node_serialize(struct TOPO_NODE* ni, struct TOPO_GROUP_NODE* nq, uint8_t flags,
                         uint8_t* out, size_t out_max, uint16_t cumulative_rtt);
+
 /* Разобрать ровно len байт NODEINFO; 0/-1. group->instance->topo_groups содержит пулы списков.
  * out_ni обязателен, остальные выходы независимы и необязательны. Отсутствие выхода не меняет обход/проверки секций.
  * Перед разбором все переданные выходы обнуляются, прежние объекты не освобождаются.
@@ -341,40 +358,62 @@ int topo_node_serialize(struct TOPO_NODE* ni, struct TOPO_GROUP_NODE* nq, uint8_
 int topo_node_deserialize(struct TOPO_GROUP* group, const uint8_t* data, size_t len, struct TOPO_NODE** out_ni, struct TOPO_NODESUBNETS** out_subnets,
                           struct topo_hop** out_hop_list, uint8_t* out_hop_count,
                           uint16_t* out_cumulative_rtt);
+
 /* Заимствованный список hops выбранного живого пути nq: минимум переходов, затем ID соседа.
  * out_count обязателен; out_rtt необязателен и получает RTT цепочки без локального линка (0.1 ms).
  * Если живого пути нет, возвращает NULL и обнуляет выходные значения. Память списка не освобождать. */
 const struct topo_hop* topo_node_best_hop_list(struct TOPO_GROUP_NODE* nq, uint8_t* out_count, uint16_t* out_rtt);
+
 /* Лучший живой путь: минимум переходов, затем ID соседа. Указатель заимствованный. */
 struct TOPO_NODEPATH* topo_node_best_path(const struct TOPO_GROUP_NODE* nq);
+
+/* Лучший путь с соседом вне visited (count последовательных Ed25519 по 32 байта).
+ * Результат заимствован у nq, NULL при отсутствии допустимого выхода. */
+struct TOPO_NODEPATH* topo_node_unvisited_path(const struct TOPO_GROUP_NODE* nq, const uint8_t* visited, unsigned count);
+
+/* Для отправителя local_id выбирает кратчайший живой путь к nq. При одном посреднике
+ * распределяет пары по равным путям. Возвращает заимствованный путь либо NULL. */
+struct TOPO_NODEPATH* topo_node_pair_path(const struct TOPO_GROUP_NODE* nq, uint64_t local_id);
+
+/* RTT пути p с первым линком в 0.1 мс. Нет замера или переполнение — UINT16_MAX. */
+uint16_t topo_path_rtt(const struct TOPO_NODEPATH* p);
 
 /* Подготовить и опубликовать local_node с актуальными подсетями/состоянием; число IPv4-подсетей или -1.
  * Учитывает адреса и префиксы, а не только счётчики; CHAT не анонсирует подсети и возвращает 0.
  * При отказе подготовки/подписи или конфликте IPv4 сохраняет прежние local_node и маршруты.
  * Вызывает обновление общей подписанной записи; рассылку NODEINFO выполняет вызывающий. */
 int topo_group_update_my_nodeinfo(struct UTUN_INSTANCE* instance, struct TOPO_GROUP* group);
+
 /* Создать подписанную локальную идентичность с отдельной ссылкой ядра. 0/-1. */
 int topo_node_init_self(struct UTUN_INSTANCE* instance);
+
 /* Пересобрать общие адреса из рабочих UDP/TCP-сокетов; 1=изменились, 0=прежние, -1=ошибка.
  * Новая запись подписывается/сохраняется перед заменой, затем рассылается во все группы.
  * Ошибка SQL-проекции даёт -1 и после применённого изменения; при неизменных адресах проекция также обновляется. */
 int  topo_node_update_my_addresses(struct UTUN_INSTANCE* instance);
+
 /* Обработчик изменений локального сокета: обновляет адреса узла. */
 void topo_node_on_socket_changed(struct ETCP_SOCKET* sock, int event, void* arg);
+
 /* Вывести group->nodes в лог категории BGP на уровне INFO; отдельный local_node не добавляется. */
 void topo_node_dump_all(struct TOPO_GROUP* group);
+
 /* Записать дамп в buf: длина без NUL или -1 при ошибке форматирования. Ёмкость ограничена INT_MAX.
  * При усечении завершает запись сразу, заменяет хвост доступной частью "\n[TRUNCATED]\n" и возвращает реальную длину.
  * При buf != NULL и buf_size > 0 строка всегда завершена NUL. Некорректные аргументы дают 0 и пустую строку, если есть буфер. */
 int  topo_node_format_all(struct TOPO_GROUP* group, char* buf, size_t buf_size);
+
 /* 1, если хотя бы в одной группе пора повторить ping этого узла; иначе 0. */
 int  topo_node_ping_request_cbk(struct TOPO_GROUPS* groups, uint64_t node_id);
+
 /* Uasync: обновить время ping/минимальные RTT проб во всех группах и уведомить подписчиков.
  * Только runtime, без SQL; rtt в единицах 0.1 ms. Сохранение выполняет topo_node_rtt. */
 void topo_node_ping_update_rtt(struct TOPO_GROUPS* groups, const uint8_t x[32], uint16_t rtt);
+
 /* Суммарный RTT выбранного живого пути nq: RTT локального соединения + RTT оставшейся цепочки (0.1 ms).
  * Путь выбирается по числу переходов и ID соседа. UINT16_MAX — нет пути, неизвестен локальный RTT или сумма насыщена. */
 uint16_t topo_get_chain_rtt(struct TOPO_GROUP_NODE* nq);
+
 /* Опубликованное среднее RTT выбранного пути за 300 мс, 0.1 мс. Только uasync, чтение не добавляет замеров.
  * Без накопления/после смены пути возвращает первый текущий RTT; неизвестность — UINT16_MAX, как у мгновенного RTT. */
 uint16_t topo_get_chain_rtt_avg(struct TOPO_GROUP_NODE* nq);
@@ -392,23 +431,32 @@ int topo_node_build_sig_msg(struct TOPO_NODE* ni, uint8_t* buf, size_t buf_size)
  * guard может освежить timestamp и committed name/devgroup перед dispatch. Кандидат не публиковать вручную до done.
  * Остальные изменённые caller поля при ошибке не откатываются. */
 int topo_node_sign_self(struct UTUN_INSTANCE* instance, struct TOPO_NODE* ni);
+
 /* Uasync: опубликовать статус телефона и подписку рации каждой CHAT-группы с новой версией NODEINFO.
  * При RW SQLite рассылка следует за commit; повторный вызов при прежнем статусе бесплатен. */
 void topo_node_update_chat_status(struct UTUN_INSTANCE* instance);
+
 /* Скопировать только самостоятельные данные node (без pool/ref/runtime связей), в том числе списки.
  * Результат пригоден для SQL worker; NULL при аргументах/OOM. Не регистрировать в runtime/pool.
  * node_name у копии — собственный буфер64 байта. Передавать владение между потоками, не использовать одновременно. */
 struct TOPO_NODE* topo_node_freeze(const struct TOPO_NODE* node);
+
 /* Освободить только результат freeze; NULL допустим. Сигнатура пригодна для db_async cleanup. */
 void topo_node_frozen_free(void* node);
+
 /* Uasync: заранее создать проверенную pool-копию signed node для публикации после commit.
  * Возврат незарегистрированного узла либо NULL; освобождать topo_node_destroy(groups,node).
  * Не выполняет SQL; заранее резервирует все списки/имя, worker не получает эту копию. */
 struct TOPO_NODE* topo_node_clone(struct TOPO_GROUPS* groups, const struct TOPO_NODE* node);
+
+/* Равенство сетевых кандидатов и параметров их сокетов, без имени, RTT и времени NODEINFO. */
+int topo_node_endpoints_equal(const struct TOPO_NODE* a, const struct TOPO_NODE* b);
+
 /* Uasync после durable commit: установить заранее подготовленный self snapshot и разослать NODEINFO.
  * SQL/аллокаций нет; own registry уже должен существовать.0 принимает владение prepared,
  * -1 оставляет его caller. Обновляет committed/reserved timestamp и local_node всех групп. */
 int topo_node_publish_self(struct UTUN_INSTANCE* instance, struct TOPO_NODE* prepared);
+
 /* Uasync: заморозить подписанный узел и сохранить snapshot/адреса/классификацию одной WRITE-работой.
  * channel_id необязателен: для CHAT добавляет только неподписанный BGP-плейсхолдер.
  * from — необязательное соединение, передавшее NODEINFO. Для диагностики копируются его публичный ключ и node_id.
@@ -416,18 +464,25 @@ int topo_node_publish_self(struct UTUN_INSTANCE* instance, struct TOPO_NODE* pre
  * Собственный NODEINFO разрешается рассылать только после local_snapshot_committed; done запускает рассылку.
  * RAM-fixtures без worker используют синхронную запись; файловая БД требует RW worker. */
 int topo_node_persist(struct UTUN_INSTANCE* instance, const struct TOPO_NODE* node, const char* channel_id, const struct ETCP_CONN* from);
+
 /* Uasync: асинхронно пересчитать SQL-классификацию node_id после смены связи/результатов проб.
  * Runtime не передаётся worker;0=принято,-1=отказ с логом. Нет frontend-события до durable commit. */
 int topo_node_mark_dirty(struct UTUN_INSTANCE* instance, const uint8_t x[32]);
+
 /* Проверить 0 < timestamp <= INT64_MAX, node_id=derive(X25519) и подпись предоставленным Ed25519-ключом. 0/-1. */
 int topo_node_verify(const struct TOPO_NODE* ni);
 
 /* Заимствованные списки: ni обязателен; подсетевые аксессоры допускают r=NULL. */
 static inline const struct TOPO_SOCKMETA4* topo_v4_sock_meta(const struct TOPO_NODE* ni) { return ni->v4_sock_meta; }
+
 static inline const struct TOPO_ADDR4*     topo_v4_addrs(const struct TOPO_NODE* ni)      { return ni->v4_addrs; }
+
 static inline const struct TOPO_SOCKMETA6* topo_v6_sock_meta(const struct TOPO_NODE* ni) { return ni->v6_sock_meta; }
+
 static inline const struct TOPO_ADDR6*     topo_v6_addrs(const struct TOPO_NODE* ni)      { return ni->v6_addrs; }
+
 static inline const struct TOPO_SUBNET4*   topo_v4_subnets(const struct TOPO_NODESUBNETS* r) { return r ? r->v4_subnets : NULL; }
+
 static inline const struct TOPO_SUBNET6*   topo_v6_subnets(const struct TOPO_NODESUBNETS* r) { return r ? r->v6_subnets : NULL; }
 
 /* Найти reality-инфо сокета по socket_id (NULL, если сокет без reality). */
@@ -435,6 +490,7 @@ const struct TOPO_REALITY_SOCK* topo_node_find_reality_sock(const struct TOPO_NO
 
 /* Скопировать REALITY-параметры пира rs в cfg и задать fingerprint OPENSSL; оба указателя обязательны. Возврата нет. */
 void topo_node_reality_config(struct reality_client_config *cfg, const struct TOPO_REALITY_SOCK *rs);
+
 /* Заполнить link->reality из rs и установить link->reality_set=1; при NULL аргументе ничего не делает. Возврата нет. */
 void topo_node_apply_reality(struct ETCP_LINK* link, const struct TOPO_REALITY_SOCK* rs);
 

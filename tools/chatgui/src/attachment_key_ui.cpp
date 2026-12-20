@@ -22,7 +22,7 @@ extern "C" {
 /* Счётчик и список строятся из durable таблицы, включая уже принятые решения. */
 void MessageList::refreshKeyRequests() {
     const bool group = !m_currentChannelId.isEmpty() && !isDmChannel(m_currentChannelId);
-    if (!group || !m_db || !m_db->isOpen()) { m_keyRequestsButton->hide(); return; }
+    if (!group || !m_db || !m_db->isOpen()) { setOptionalHeaderAction(m_keyRequestsButton, false); return; }
     const QByteArray channel = m_currentChannelId.toUtf8();
     sqlite3_stmt* st = m_db->prepareOrNull("SELECT count(*) FROM attachment_key_requests WHERE channel=? AND incoming=1 AND state=0");
     int count = 0;
@@ -33,13 +33,12 @@ void MessageList::refreshKeyRequests() {
         else GUI_ERROR("attachment keys: request count read failed channel=%s rc=%d", channel.constData(), rc);
         sqlite3_finalize(st);
     }
-    const bool visible = count > 0;
-    if (m_keyRequestsButton->isHidden() == visible)
-        GUI_DEBUG("attachment keys: request button channel=%s pending=%d visible=%d", channel.constData(), count, visible);
-    m_keyRequestsButton->setVisible(visible);
     QString title = QCoreApplication::translate("ChatGui", "Decryption requests");
-    m_keyRequestsButton->setText(count ? title + QStringLiteral(" · %1").arg(count) : title);
-    m_keyRequestsButton->setAccessibleName(m_keyRequestsButton->text());
+    if (count) title += QStringLiteral(" · %1").arg(count);
+    m_keyRequestsButton->setText(count ? QString::number(count) : QString());
+    m_keyRequestsButton->setAccessibleName(title);
+    m_keyRequestsButton->setToolTip(title);
+    setOptionalHeaderAction(m_keyRequestsButton, count > 0);
     if (!m_keyRequestsDialog || !m_keyRequestsList) return;
     m_keyRequestsList->clear();
     st = m_db->prepareOrNull("SELECT r.message_id,r.peer,r.state,r.created_at,a.info FROM attachment_key_requests r"

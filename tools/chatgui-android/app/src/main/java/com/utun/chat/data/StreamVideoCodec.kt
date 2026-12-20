@@ -24,7 +24,12 @@ enum class StreamVideoCodec(val id: Int, val label: String, val mime: String, va
         require(bytes.isNotEmpty() && bytes.size <= H264AnnexB.MAX_FRAME)
         return if (annexB) H264AnnexB.normalize(bytes) else bytes.copyOf()
     }
-    fun encoderProfile(available: IntArray): Int? = profile?.takeIf { it in available } ?: available.firstOrNull()
+    fun encoderProfile(available: IntArray): Int? {
+        // VAAPI может поддерживать только Constrained Baseline из двух вариантов Baseline.
+        val constrained = MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline
+        if (this == H264 && constrained in available) return constrained
+        return profile?.takeIf { it in available } ?: available.firstOrNull()
+    }
     /** Объединить CODEC_CONFIG одного запуска encoder, исключив одинаковые NAL bytes.
      * Caller сбрасывает previous при новой revision/encoder; для VP9/AV1 новый config заменяет прежний. */
     fun mergeConfig(previous: ByteArray, update: ByteArray): ByteArray {
@@ -37,37 +42,60 @@ enum class StreamVideoCodec(val id: Int, val label: String, val mime: String, va
         require(result.size <= MAX_CONFIG)
         return result
     }
-    private fun nalTypes(bytes: ByteArray): Set<Int> = H264AnnexB.nals(bytes).map { (_, nal) ->
-        val at = if (nal[2] == 1.toByte()) 3 else 4
-        when (this) {
-            H264 -> nal[at].toInt() and 31
-            H265 -> { require(nal.size > at + 1); (nal[at].toInt() ushr 1) and 63 }
-            H266 -> { require(nal.size > at + 1); (nal[at + 1].toInt() ushr 3) and 31 }
-            else -> error("NAL format expected")
-        }
-    }.toSet()
+    /** Выход кодировщика уже принадлежит вызывающему. Повторно копировать готовый AU не нужно. */
+    internal fun normalizeOwned(bytes: ByteArray): ByteArray {
+        require(bytes.size in 1..H264AnnexB.MAX_FRAME)
+        return if (annexB) H264AnnexB.normalizeOwned(bytes) else bytes
+    }
 
-    fun keyFrame(frame: ByteArray, config: ByteArray): ByteArray {
+    private fun nalTypes(bytes: ByteArray, from: Int = 0, end: Int = bytes.size): Set<Int> = buildSet {
+        H264AnnexB.scan(bytes, from, end) { at, _, limit ->
+            add(when (this@StreamVideoCodec) {
+                H264 -> bytes[at].toInt() and 31
+                H265 -> { require(limit > at + 1); (bytes[at].toInt() ushr 1) and 63 }
+                H266 -> { require(limit > at + 1); (bytes[at + 1].toInt() ushr 3) and 31 }
+                else -> error("NAL format expected")
+            })
+        }
+    }
+
+    private fun checkConfig(types: Set<Int>) {
+        if (this == H264) require(types.containsAll(setOf(5, 7, 8))) { "AVC KEY missing configuration" }
+        if (this == H265) require(types.containsAll(setOf(32, 33, 34))) { "HEVC KEY missing configuration" }
+    }
+
+    fun keyFrame(frame: ByteArray, config: ByteArray, checkStream: Boolean = false): ByteArray {
         require(config.size <= MAX_CONFIG)
-        val data = normalize(frame)
-        if (this == H264) require(5 in nalTypes(data)) { "AVC KEY missing IDR" }
-        if (this == H265) require(nalTypes(data).any { it in 16..21 }) { "HEVC KEY missing random access picture" }
-        if (this == H266) require(nalTypes(data).any { it in 7..9 }) { "VVC KEY missing random access picture" }
+        val data = normalizeOwned(frame)
         require(data.size + config.size + 4 <= H264AnnexB.MAX_FRAME)
+        if (annexB) {
+            val types = nalTypes(data)
+            if (this == H264) require(5 in types) { "AVC KEY missing IDR" }
+            if (this == H265) require(types.any { it in 16..21 }) { "HEVC KEY missing random access picture" }
+            if (this == H266) require(types.any { it in 7..9 }) { "VVC KEY missing random access picture" }
+            if (checkStream) checkConfig(types + nalTypes(config))
+        }
         return ByteBuffer.allocate(4 + config.size + data.size).order(ByteOrder.BIG_ENDIAN)
             .putInt(config.size).put(config).put(data).array()
     }
 
-    /** Конфигурация KEY отделена от access unit и может быть пустой для самодостаточного потока. */
-    fun unpackKey(bytes: ByteArray): Pair<ByteArray, ByteArray> {
-        require(bytes.size in 5..H264AnnexB.MAX_FRAME)
-        val b = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+    /** Оставляет позицию на первом байте AU. Только короткая конфигурация живёт отдельно от пачки. */
+    internal fun readKeyConfig(b: ByteBuffer): ByteArray {
+        require(b.remaining() in 5..H264AnnexB.MAX_FRAME)
         val count = b.int
         require(count in 0..MAX_CONFIG && count < b.remaining())
-        val config = ByteArray(count).also { b.get(it) }; val frame = ByteArray(b.remaining()).also { b.get(it) }
-        if (this == H264) require(nalTypes(config + frame).containsAll(setOf(5, 7, 8))) { "AVC KEY missing configuration" }
-        if (this == H265) require(nalTypes(config + frame).containsAll(setOf(32, 33, 34))) { "HEVC KEY missing configuration" }
-        return config to frame
+        val config = ByteArray(count).also { b.get(it) }
+        if (this == H264 || this == H265) {
+            val offset = b.arrayOffset()
+            checkConfig(nalTypes(config) + nalTypes(b.array(), offset + b.position(), offset + b.limit()))
+        }
+        return config
+    }
+
+    fun unpackKey(bytes: ByteArray): Pair<ByteArray, ByteArray> {
+        val b = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+        val config = readKeyConfig(b)
+        return config to ByteArray(b.remaining()).also { b.get(it) }
     }
 
     fun decoderFormat(width: Int, height: Int, rotation: Int, config: ByteArray): MediaFormat =

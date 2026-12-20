@@ -273,6 +273,16 @@ static void test_page_size_and_cursor(void) {
     struct fixture f; t_init(&f);
     struct ms_session* s = t_session(&f); s->state = MS_SERVE;
     uint8_t query[MS_QUERY_SIZE] = { MT_MAX_LEVEL };
+    query[9] = 4;
+    assert(ms_serve_query(s, 1, query, sizeof(query)) == MT_ERR_PROTOCOL);
+    query[9] = MS_QUERY_RANGE;
+    assert(ms_serve_query(s, 1, query, sizeof(query)) == MT_ERR_PROTOCOL); /* Диапазон для листа. */
+    query[0] = 1;
+    assert(ms_serve_query(s, 1, query, sizeof(query)) == MT_ERR_PROTOCOL); /* У модели нет get_range. */
+    query[9] = 1;
+    assert(ms_serve_query(s, 1, query, sizeof(query)) == MT_ERR_PROTOCOL); /* Курсор для HASHES. */
+    query[0] = MT_MAX_LEVEL;
+    query[9] = 0;
     assert(ms_serve_query(s, 1, query, sizeof(query)) == 0);
     assert(s->tx && s->tx->len == MT_PAGE_SIZE);
     ms_discard_tx(s);
@@ -758,10 +768,10 @@ static void test_async_model_application(void) {
     puts("PASS async model application: normal and receive-only rounds wait for tails, resume once, cancel safely");
 }
 
-static int t_dependency(const void* pull, struct merkle_sync_dependency* fetch) {
+static const struct merkle_sync_dependency* t_dependency(const void* pull) {
+    static const struct merkle_sync_dependency fetch = {.length=1, .data={0xa1}};
     assert(pull);
-    *fetch = (struct merkle_sync_dependency){.length=1, .data={0xa1}};
-    return MT_OK;
+    return &fetch;
 }
 static int t_dependency_work(void* ctx, struct merkle_sync_sql_request* request) {
     struct fixture* f = ctx;
@@ -811,6 +821,54 @@ static void test_dependency_requests(void) {
     puts("PASS: dependency replies bind both tokens and request ID; stale dependency starts a fresh round");
 }
 
+static int t_unexpected_range(void* ctx, struct merkle_sync_sql_request* r) {
+    (void)ctx; (void)r;
+    assert(!"wrong response must be rejected before reaching the model");
+    return MT_ERR_DATA;
+}
+
+/* Любой запрос однозначно задаёт тип ответа. Проверяем выбор на тех же хешах
+ * для пустого, частично заполненного и уже совпадающего дерева. */
+static void test_range_requests(void) {
+    struct fixture f; t_init(&f);
+    struct merkle_sync_data_ops ops = t_ops;
+    ops.get_range = t_unexpected_range;
+    ops.stage_page_request = t_unexpected_range;
+    ops.begin_pull = t_begin_pull; ops.commit_pull = t_commit_pull; ops.abort_pull = t_abort_pull;
+    ops.range_level = 2;
+    f.inst.msync->datasets[MT_DATA_MEMBERS].ops = &ops;
+    struct ms_session* s = t_session(&f);
+    uint8_t hashes[MT_BUCKETS * MT_HASH_SIZE] = {1};
+    uint8_t local[sizeof(hashes)] = {0};
+    uint8_t page[MS_PAGE_HEADER] = {0};
+    assert(!ms_compare_hashes(s, local, hashes));
+    assert(s->depth == 0 && s->tx->dgram[MS_HEADER + 9] == MS_QUERY_RANGE);
+    assert(ms_receive_hashes(s, s->request_id, hashes, sizeof(hashes)) == MT_ERR_PROTOCOL);
+    t_destroy(&f);
+
+    t_init(&f);
+    f.inst.msync->datasets[MT_DATA_MEMBERS].ops = &ops;
+    s = t_session(&f);
+    local[0] = 2;
+    local[MT_HASH_SIZE] = 3; /* У источника вторая ветвь пуста. */
+    assert(!ms_compare_hashes(s, local, hashes));
+    assert(s->depth == 1 && !s->stack[0].children && !s->tx->dgram[MS_HEADER + 9]);
+    assert(ms_receive_page(s, s->request_id, page, sizeof(page)) == MT_ERR_PROTOCOL);
+    ms_discard_tx(s);
+    assert(!ms_compare_hashes(s, local, hashes));
+    assert(s->depth == 2 && s->tx->dgram[MS_HEADER + 9] == MS_QUERY_RANGE);
+    assert(ms_receive_hashes(s, s->request_id, hashes, sizeof(hashes)) == MT_ERR_PROTOCOL);
+    t_destroy(&f);
+
+    t_init(&f);
+    f.inst.msync->datasets[MT_DATA_MEMBERS].ops = &ops;
+    s = t_session(&f);
+    assert(!ms_compare_hashes(s, hashes, hashes));
+    assert(s->tx->dgram[MS_TYPE_OFF] == MS_TURN && !s->range_pages);
+    t_destroy(&f);
+    puts("PASS: range selection, empty remote branch, equal roots and unambiguous response types");
+}
+
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_ERROR);
     size_t baseline = u_get_allocated_count();
@@ -821,7 +879,7 @@ int main(void) {
     test_error_handoff(); test_blocked_error_timeout(); test_pull_lifecycle();
     test_dataset_isolation(); test_full_cursor(); test_permission_rounds(); test_model_policy(); test_reattach_tokens(); test_handshake_failures();
     test_receive_only(); test_receive_only_source_change(); test_receive_only_boundaries(); test_initial_time_wait();
-    test_async_model_application(); test_dependency_requests();
+    test_async_model_application(); test_dependency_requests(); test_range_requests();
     assert(u_get_allocated_count() == baseline);
     puts("ALL PASS: protocol regressions, no tracked allocations leaked");
     return 0;

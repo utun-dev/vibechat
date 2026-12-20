@@ -30,6 +30,7 @@ void member_files_destroy(struct UTUN_INSTANCE* inst);
 
 // Отменить свои запросы/передачи одной группы перед её удалением; дерево storage этим не удаляется.
 void member_files_cancel_group(struct UTUN_INSTANCE* inst, uint64_t group);
+
 // После commit состава/ролей: отменить утратившие права запросы, задания и передачи только указанной группы.
 void member_files_revalidate_members(struct UTUN_INSTANCE* inst, uint64_t group);
 

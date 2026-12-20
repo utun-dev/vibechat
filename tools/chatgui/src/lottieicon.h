@@ -21,12 +21,19 @@ public:
     static constexpr int MaxJsonBytes = 16 * 1024 * 1024; // бюджет распакованного JSON, не ограничение формата TGS
 
     bool isValid() const { return m_valid; }
+
     QSize originalSize() const { return m_valid ? QSize((int)m_w, (int)m_h) : QSize(0, 0); } // canvas, либо 0x0 для невалидного
+
     int frameCount() const { return m_totalFrames; } // положительный при isValid()
+
     double frameRate() const { return m_frameRate; } // метаданные; AnimTimer использует общий период 33 мс
+
     int currentFrame() const { return m_currentFrame; }
+
     int tgsSize() const { return m_tgsSize; }
+
     void setTgsSize(int sz) { m_tgsSize = sz; }
+
     void logWarnings() const; // вывести сохранённые предупреждения парсера после настройки logger
 
     // Независимый ARGB32 premultiplied, номер циклический, включая отрицательные; пустой QImage при ошибке/размере <=0.

@@ -1,10 +1,13 @@
 /* Реальный stereo Opus/SoundTouch: высота тонов, баланс каналов и отображение услышанных кадров в исходный PTS. */
 #include "../../../tests/stream_address_fixture.h"
 #include <cmath>
+#include <algorithm>
+#include "../../../src/call/voice_gap.h"
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
 #include <thread>
+#include <atomic>
 #include <deque>
 
 extern "C" {
@@ -386,10 +389,149 @@ static void test_late_audio_start() {
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] late audio: 428ms startup gap, bounded 80ms priming, real Opus/SoundTouch clock advances and reset repeats");
 }
 
+static void test_output_gap() {
+    // Заменяем только выходной PCM, поэтому следующий настоящий стереокадр сравнивается напрямую.
+    unsigned losses = 0;
+    auto decode = [](void* state, const uint8_t* packet, size_t, int16_t* pcm) {
+        if (!packet) ++*static_cast<unsigned*>(state);
+        for (unsigned i = 0; i < 960; ++i) {
+            pcm[2 * i] = packet ? packet[0] * 100 + (int)(i % 240) : 0;
+            pcm[2 * i + 1] = -pcm[2 * i];
+        }
+        return 960;
+    };
+    auto* a = stream_playback_audio_create_direct(0, 20, 960, &losses, decode, [](void*) {});
+    CHECK(a);
+    uint8_t first = 60, next = 80;
+    stream_playback_audio_render s{};
+    int16_t pcm[1000 * 2];
+    CHECK(!stream_playback_audio_render_block(a, pcm, 480, 1, &s) && !s.media && !s.tail && !s.underrun);
+    CHECK(!stream_playback_audio_feed(a, 0, &first, 1));
+    CHECK(!stream_playback_audio_render_block(a, pcm, 1000, 1, &s));
+    CHECK(s.media == 960 && s.tail == 40 && s.underrun && !s.lead);
+    const uint64_t mediaEnd = stream_playback_audio_last_media_frame(a);
+    CHECK(stream_playback_audio_position(a, mediaEnd + 20) == 20000);
+    for (unsigned i = 0; i < 7; ++i) CHECK(!stream_playback_audio_render_block(a, pcm, 480, 1, &s));
+    CHECK(s.media == 0 && s.tail == 480 && !s.underrun);
+    for (unsigned i = 7; i < 121; ++i) CHECK(!stream_playback_audio_render_block(a, pcm, 480, 1, &s));
+    CHECK(!s.media && !s.tail && !s.underrun && pcm[0] == 0);
+    CHECK(!stream_playback_audio_feed(a, 20000, &next, 1));
+    uint64_t before = stream_playback_audio_written(a);
+    CHECK(!stream_playback_audio_render_block(a, pcm, 480, 1, &s) && s.lead == 480 && !s.media);
+    CHECK(stream_playback_audio_position(a, before + 480) == 20000);
+    CHECK(!stream_playback_audio_render_block(a, pcm, 480, 1, &s) && s.lead == 240 && s.media == 240 && !s.tail);
+    CHECK(stream_playback_audio_position(a, before + 720) == 20000);
+    for (unsigned i = 0; i < s.media; ++i) {
+        CHECK(pcm[(s.lead + i) * 2] == 8000 + (int)i);
+        CHECK(pcm[(s.lead + i) * 2 + 1] == -(8000 + (int)i));
+    }
+    CHECK(losses == 0 && stream_playback_audio_buffered(a) == 720);
+    stream_playback_audio_finish(a);
+    CHECK(!stream_playback_audio_render_block(a, pcm, 1000, 1, &s) && s.media == 720 && !s.lead && !s.tail);
+    CHECK(stream_playback_audio_last_media_frame(a) + 280 == stream_playback_audio_written(a));
+    stream_playback_audio_destroy(a);
+}
+
+static void test_stretch_blocks() {
+    int16_t input[4096 * 2];
+    for (int i = 0; i < 4096; ++i) {
+        input[2*i] = int16_t(8000 * std::sin(i * 6.283185307 * 440 / 48000));
+        input[2*i+1] = -input[2*i];
+    }
+    auto render = [&](unsigned chunk) {
+        voice_gap g{};
+        voice_gap_init(&g, 2);
+        voice_gap_history(&g, input, 4096);
+        voice_gap_begin(&g);
+        std::vector<int16_t> pcm(57600 * 2);
+        unsigned done = 0;
+        while (done < 57600) {
+            unsigned n = voice_gap_peek(&g, pcm.data() + 2*done, chunk);
+            CHECK(n);
+            int16_t first[2];
+            CHECK(voice_gap_peek(&g, first, 1) == 1 && first[0] == pcm[done*2]);
+            n = std::min(n, chunk == 777 ? 137u : chunk);
+            voice_gap_commit(&g, n);
+            done += n;
+            float expected = done == 57600 ? 0.f : std::pow(10.f, -3.f * std::max(0, int(done) - 19201) / 38399);
+            CHECK(std::abs(g.gain - expected) < 1e-6f);
+        }
+        CHECK(voice_gap_peek(&g, input, 1) == 0);
+        CHECK(pcm.front() == input[8190]);
+        for (int i = 1; i < 57600; ++i) {
+            CHECK(pcm[2*i] == -pcm[2*i+1]);
+            CHECK(std::abs(pcm[2*i] - pcm[2*i-2]) < 2000);
+        }
+        CHECK(std::abs(pcm.back()) <= 33);
+        CHECK(*std::max_element(pcm.begin()+10000, pcm.begin()+30000) > 4000);
+        int16_t next[2] = {22000, -22000}, lead[1440];
+        voice_gap_resume(&g, next);
+        CHECK(voice_gap_peek(&g, lead, 720) == 720);
+        CHECK(lead[0] == pcm[pcm.size()-2] && lead[1438] == next[0]);
+        voice_gap_destroy(&g);
+        return pcm;
+    };
+    CHECK(render(8192) == render(777));
+    for (unsigned duration : {137u, 19200u, 38400u}) {
+        for (bool live : {false, true}) {
+            voice_gap g{};
+            voice_gap_init(&g, 2);
+            voice_gap_history(&g, input, 4096);
+            voice_gap_begin(&g);
+            int16_t block[1440];
+            for (unsigned at = 0; at < duration; ) {
+                unsigned n = voice_gap_peek(&g, block, 480);
+                CHECK(n);
+                n = std::min(n, duration - at);
+                voice_gap_commit(&g, n);
+                at += n;
+            }
+            int16_t edge = g.edge[0];
+            std::fill_n(block, 1440, -16000);
+            if (live) {
+                voice_gap_live(&g, block, 23);
+                voice_gap_live(&g, block + 46, 457);
+            } else {
+                voice_gap_resume(&g, block);
+                unsigned count = 0;
+                while (unsigned n = voice_gap_peek(&g, block + 2*count, 23)) {
+                    voice_gap_commit(&g, n);
+                    count += n;
+                }
+                CHECK(count == g.length);
+            }
+            CHECK(block[0] == edge && block[live ? 958 : 2*g.length - 2] == -16000);
+            voice_gap_destroy(&g);
+        }
+    }
+}
+
+// Снятие статистики одновременно с выводом не должно разделять один квант между интервалами.
+static void test_meter_concurrent() {
+    auto* meter = stream_audio_meter_create();
+    CHECK(meter);
+    stream_audio_meter_ready(meter, 1000);
+    std::atomic<bool> done{false};
+    constexpr unsigned count = 100000;
+    std::thread consumer([&] {
+        for (unsigned i = 0; i < count; ++i) stream_audio_meter_output(meter, 1000, 48, 48, 1);
+        done = true;
+    });
+    stream_stat_sample stats{};
+    do {
+        stream_audio_meter_collect(meter, &stats, 1);
+        CHECK(stats.v[ST_AUDIO_OBSERVED] == 2 * stats.v[ST_PAUSE_MS] && stats.v[ST_PAUSES] == stats.v[ST_PAUSE_MS]);
+    } while (!done);
+    consumer.join();
+    stream_audio_meter_collect(meter, &stats, 1);
+    CHECK(stats.v[ST_AUDIO_OBSERVED] == 2 * count && stats.v[ST_PAUSES] == count && stats.v[ST_PAUSE_MAX] == 1);
+    stream_audio_meter_release(meter);
+}
+
 int main() {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_ERROR); debug_set_category_level(DEBUG_CATEGORY_STREAM, DEBUG_LEVEL_INFO);
     size_t allocations = u_get_allocated_count();
-    test_bursty_pcm_delivery(); test_pcm_recovery_and_short_eof();
+    test_meter_concurrent(); test_stretch_blocks(); test_bursty_pcm_delivery(); test_pcm_recovery_and_short_eof(); test_output_gap();
     test_live_prefill_policy(); test_stereo_tempo(); test_silence_clock(); test_pcm_buffer(); test_pcm_concurrent(); test_prepared_tempo_changes(); test_late_audio_start();
     CHECK(u_get_allocated_count() == allocations);
     return 0;

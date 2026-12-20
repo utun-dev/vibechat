@@ -33,6 +33,7 @@ struct stream_member_state {
     size_t count;                    // Число заполненных subscriptions
     uint64_t version;                // Подписанный update_ts из load; после parse равен 0
     int published;                   // Непустая корректная опция stream_source
+    struct etcp_rs_limits rs_limits; // Потолок транспортного RS, обновляется в прежней эпохе.
     int audio_enabled;               // Переключатель звука источника в профиле, может меняться внутри эпохи
 };
 
@@ -40,10 +41,12 @@ struct stream_member_state {
  * IDs/epoch — ровно 16 строчных hex, числа без ведущих нулей; stream-ключи не повторяются.
  * Подписи не проверяются; отсутствие обеих опций допустимо. OK/ERR_ARGUMENT/ERR_FORMAT. */
 int stream_member_parse(uint64_t group_id, struct stream_address member, const char *userinfo, struct stream_member_state *state);
+
 /* Сформировать два значения опций, без JSON; вызывающий затем обновляет подписанный профиль.
  * Буферы не перекрываются, каждый MS_USERINFO_MAX+1; OK/ERR_ARGUMENT, выходы меняются только вместе. */
 int stream_member_format(const struct stream_member_state *state, char source[MS_USERINFO_MAX + 1],
                          char subscriptions[MS_USERINFO_MAX + 1]);
+
 /* 1 — найдена пара source/epoch любого relay_only; 0 — отсутствует либо state недопустим. */
 int stream_member_has_subscription(const struct stream_member_state *state, struct stream_address source, uint64_t epoch);
 
@@ -54,9 +57,11 @@ int stream_member_has_subscription(const struct stream_member_state *state, stru
  * незавершённые SQL-изменения не видны. */
 int stream_member_load(struct UTUN_INSTANCE *inst, uint64_t group_id, struct stream_address member,
                        struct stream_member_state *state, uint8_t public_key[SC_PUBKEY_SIZE]);
+
 /* 1 — у удалённого узла есть живой BGP-путь этой CHAT-группы; для себя нужны core_started и local_node.
  * 0 — пути/работающей группы нет. Подпись профиля и deleted эта функция не проверяет. */
 int stream_member_online(struct UTUN_INSTANCE *inst, uint64_t group_id, struct stream_address member);
+
 /* supernode=yes из подтверждённого снимка прав группы: только допущенный проверенный участник.
  * Подпись проверена до публикации; файлового SQL здесь нет. 0 — нет роли/CHAT-группы, 1 — роль задана,
  * -1 — неверный ID/namespace либо ошибка автономного RAM fallback. */

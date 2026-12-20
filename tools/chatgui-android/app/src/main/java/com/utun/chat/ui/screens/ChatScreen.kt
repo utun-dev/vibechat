@@ -2,6 +2,8 @@ package com.utun.chat.ui.screens
 
 import com.utun.chat.data.NativeLib
 
+import androidx.compose.ui.draw.drawWithContent
+import com.utun.chat.data.chatTiming
 import com.utun.chat.R
 import androidx.compose.ui.res.stringResource
 import android.os.SystemClock
@@ -104,6 +106,16 @@ fun ChatScreen(
     onWatchStream: (StreamSource) -> Unit = {},
     onWatchAllStreams: () -> Unit = {}
 ) {
+    val timing = if (com.utun.chat.BuildConfig.CHAT_PROFILE) remember(channel.id, messages) {
+        var pending = true
+        Modifier.drawWithContent {
+            drawContent()
+            if (pending) {
+                pending = false
+                chatTiming { "draw ch=${channel.id} n=${messages.size} files=${messages.count { it.filePath.isNotEmpty() }}" }
+            }
+        }
+    } else Modifier
     val listState = key(channel.id) { rememberLazyListState() }
     val context = LocalContext.current
     val view = LocalView.current
@@ -141,6 +153,7 @@ fun ChatScreen(
         viewModel.leaveGroup(channel.id)
     }, onDismiss = { confirmLeave = false })
     val streams by viewModel.streamSources.collectAsState()
+    val members by viewModel.members.collectAsState()
     val watchSources = streams.filterNot { it.self }
     var chooseStream by remember(channel.id) { mutableStateOf(false) }
     LaunchedEffect(channel.id, watchSources.size, streams.size) {
@@ -158,7 +171,7 @@ fun ChatScreen(
                 }
                 watchSources.forEach { source ->
                     TextButton(onClick = { chooseStream = false; onWatchStream(source) }) {
-                        Text("${source.displayName} · ${source.id.toULong()}")
+                        Text(source.displayName)
                     }
                 }
             }
@@ -245,6 +258,9 @@ fun ChatScreen(
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) }
             },
             actions = {
+                GroupMp3ListenerButton(channel.id)
+                GroupMp3RemoteButton(channel.id, members)
+                GroupVideoRemoteButton(channel.id, members)
                 if (watchSources.isNotEmpty()) Box(
                     modifier = Modifier.size(48.dp).clip(CircleShape).combinedClickable(
                         role = Role.Button,
@@ -328,7 +344,7 @@ fun ChatScreen(
         }) {
             ConversationMessages(
                 target = ConversationTarget.Channel(channel.id), messages = messages, state = listState,
-                playbackState = playbackState, modifier = Modifier.fillMaxSize(),
+                playbackState = playbackState, modifier = Modifier.fillMaxSize().then(timing),
                 onPlayVoice = { path, duration -> viewModel.playVoiceMessage(path, duration) },
                 onSeekVoice = { path, position, duration -> viewModel.seekVoice(path, position, duration) },
                 onDownloadFile = { viewModel.downloadAttachment(it) },
@@ -370,6 +386,8 @@ fun ChatScreen(
             ChatPostAccess.NotMember -> R.string.post_not_member
             ChatPostAccess.Joining -> R.string.post_joining
             ChatPostAccess.Review -> R.string.post_review
+            ChatPostAccess.Syncing -> R.string.post_syncing
+            ChatPostAccess.Conflict -> R.string.post_conflict
             ChatPostAccess.Denied -> R.string.post_denied
             ChatPostAccess.Unavailable -> R.string.post_unavailable
             null -> R.string.post_checking

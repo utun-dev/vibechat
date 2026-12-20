@@ -25,6 +25,7 @@ package_deb_create() (
     architecture=$(dpkg --print-architecture)
     name="vibechat_${version}_${architecture}.deb"
     artifact="$build_dir/installer/$name"
+    if [[ ${POSE:-off} != off ]]; then artifact="${artifact%.deb}-pose-$POSE.deb"; fi
     mkdir -p -- "$build_dir/installer"
     staging=$(mktemp -d "$build_dir/installer/.deb.XXXXXXXX")
     trap 'rm -rf -- "$staging"' EXIT

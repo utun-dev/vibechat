@@ -17,7 +17,7 @@ static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
 static int pause_parse, pause_query, pause_start, entered, released;
 static int parser_sql(const char* sql) { return sql && strstr(sql, "END,key,type,value FROM json_each(?1)"); }
 static int listing_sql(const char* sql) {
-    return sql && (!strncmp(sql, "SELECT c.channel_id", 19) || !strncmp(sql, "SELECT n.x25519_pubkey,n.name", sizeof("SELECT n.x25519_pubkey,n.name") - 1) ||
+    return sql && (strstr(sql, "SELECT h.message_id,h.accepted_key") || !strncmp(sql, "SELECT c.channel_id", 19) || !strncmp(sql, "SELECT n.x25519_pubkey,n.name", sizeof("SELECT n.x25519_pubkey,n.name") - 1) ||
         !strncmp(sql, "SELECT json_object('id',m.id", 27));
 }
 int __real_sqlite3_prepare_v2(sqlite3*, const char*, int, sqlite3_stmt**, const char**);
@@ -146,6 +146,20 @@ static void query_cases(struct UTUN_INSTANCE* inst, socket_t* current) {
     DEBUG_DEBUG(DEBUG_CATEGORY_HEADLESS, "headless list fixture response=%s", response);
     assert(strstr(response, "\"peers\":2,\"msgs\":1,\"online\":1") && strstr(response, "Имя\\n\\\"") &&
         strstr(response, "\"ip\":\"127.0.0.1\"") && strstr(response, "\"content_type\":\"text\""));
+    /* Снимок API в worker, отписка и разрыв второго клиента во время чтения. */
+    const char* watch = "{\"id\":72,\"cmd\":\"media_watch\",\"ch\":\"" GROUP_KEY "\",\"message_id\":\"" GROUP_KEY "\"}\n";
+    send_line(fd, watch);
+    receive_lines(ua, fd, 2, response, sizeof(response)); idle(inst);
+    assert(strstr(response, "\"watch\":72") && strstr(response, "\"event\":\"media\"") && strstr(response, "\"reason\":\"missing\""));
+    send_line(fd, "{\"id\":73,\"cmd\":\"media_unwatch\",\"watch\":72}\n");
+    receive_lines(ua, fd, 1, response, sizeof(response)); idle(inst);
+    assert(strstr(response, "\"ok\":true") && !inst->chat_core->media_watches);
+    socket_t observing = peer(inst);
+    arm_query_pause(); send_line(observing, watch); wait_paused(inst);
+    assert(inst->chat_core->media_watches);
+    hc_close_client(hc_of(inst)->clients); collect(hc_of(inst)); socket_close_wrapper(observing);
+    assert(!inst->chat_core->media_watches);
+    unpause(); idle(inst);
     arm_query_pause(); send_line(fd, "{\"id\":33,\"cmd\":\"members\",\"ch\":\"" GROUP_KEY "\"}\n{\"id\":34,\"cmd\":\"ping\"}\n");
     wait_paused(inst); struct headless_control* hc = hc_of(inst); struct headless_client* cli = hc->clients;
     assert(cli->query && !cli->parser && cli->recv_len && cli->refs == 2);

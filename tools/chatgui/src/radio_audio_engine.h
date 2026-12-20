@@ -13,6 +13,7 @@
 #include "audio_capture.h"
 #include "audio_capture_lease.h"
 #include "voice_audio_io.h"
+#include "radio_spectrum.h"
 #include <QTimer>
 #include <QMap>
 #include <array>
@@ -22,6 +23,7 @@ struct ma_device;
 class RadioAudioEngine : public QObject {
     Q_OBJECT
 public:
+    RadioSpectrum& spectrum() { return m_spectrum; } // GUI: watch при показе и скрытии панели, updateLevels по монотонному времени.
     static RadioAudioEngine* instance(); // Заимствованный singleton; первый вызов — в GUI при живом SoundManager.
 
     /* Запускает DSP/RX и recovery для groupId: 0 — сессия запущена, -1 — core/worker/закрывающийся capture мешают запуску.
@@ -30,6 +32,7 @@ public:
 
     /* Идемпотентно останавливает аудиосессию, удержания и общую фиксацию PTT; настройки сохраняются. */
     void stop();
+
     bool released() const { return !m_active.load() && !m_capture.closing(); } // Последняя общая Session закрыта.
 
     /* Кнопочный владелец PTT, без счётчика вложенности: повтор безопасен. Begin требует активную рацию без captureError.
@@ -37,9 +40,11 @@ public:
     void talkBegin();
     void talkEnd();
     void setHotkeyTalking(bool pressed); // независимый владелец PTT — глобальная клавиатура
+
     /* Общая фиксация кнопки и хоткея; true требует готового capture. Смена снимает оба прежних удержания.
      * reason заимствуется на вызов для лога; false прекращает ручную передачу до нового нажатия. */
     void setPttLatched(bool latched, const char* reason);
+
     bool pttLatched() const { return m_pttLatched; } // GUI-поток: единственный источник состояния замка PTT.
 
     /* GUI-поток: начать новое чтение настроек из ядра, в том числе после DB_READY.
@@ -47,32 +52,51 @@ public:
      * Снимает прежнее ожидание, даже если ядро удалило задачу без callback; поздний результат прежнего поколения игнорируется.
      * Уже стоящие задачи живого ядра не отменяются; новое чтение следует за ними. */
     void loadSettings(const QString& configPath);
+
     /* values — подмножество девяти поддержанных radio_* настроек; проверяет имена/диапазоны и level_off < level_on.
      * Изменения сначала атомарно сохраняются в INI (если configPath непустой), затем применяются по одному в uasync;
      * общей транзакции INI/core нет. true — принято в очередь либо значения совпадают при выключенной рации.
      * После подтверждения GUI перезапускает только capture; готовность/ошибка приходят через stateChanged. */
     bool applySettings(const QMap<QString, int>& values);
     int setting(const QString& name) const; // Последний снимок; неизвестное имя логируется и возвращает 0.
+
     bool settingsReady() const { return m_settingsReady; } // Получен снимок текущего поколения, не гарантия отсутствия settingsError.
+
     bool settingsBusy() const { return m_settingsBusy; } // Ожидание GUI completion текущего поколения.
+
     bool autoEnabled() const { return m_settings[0] != 0; } // Запрошенное включение автоматики, независимо от готовности capture.
+
     int autoMode() const { return m_settings[6]; } // Запрошенный режим: 1=VAD, 2=уровень сигнала; выключение — через autoEnabled.
+
     /* Последние измерения: уровень dBFS, вероятность речи 0..1 и усиление VAD в dB; проверять соответствующий Valid. */
     float inputLevel() const { return m_inputLevel; }
+
     bool inputLevelValid() const { return m_inputLevelValid; }
+
     float vadProbability() const { return m_vadProbability; }
+
     bool vadValid() const { return m_vadValid; }
+
     float vadGain() const { return m_vadGain; }
+
     bool vadCompressorEnabled() const { return m_vadCompressorEnabled; }
+
     bool autoBlocked() const { return m_autoBlocked; } // Детектор временно заблокирован занятым каналом при готовом capture.
+
     bool autoAvailable() const { return m_autoAvailable; } // Core auto mode активен при готовом capture, включая режим уровня.
+
     bool captureAvailable() const { return m_captureAvailable; } // Работают и AudioCapture, и capture worker.
+
     bool isTransmitting() const { return m_transmitting; } // Последний фактический TX ядра, включая автоматику.
+
     QString settingsError() const { return m_settingsError; }
+
     QString captureError() const { return m_captureError; }
 
     bool isTalking() const { return m_talking.load(); } // Суммарный ручной запрос кнопки/хоткея, не фактический TX.
+
     bool isActive() const { return m_active.load(); } // Аудиосессия, независимо от наличия устройств.
+
     QString groupId() const { return m_groupKey; } // Ed25519 активной группы, пустая строка после stop.
 
     /* Заимствованный Frame аппаратного callback: синхронно копирует PCM/время/route/missing в ограниченную очередь, без DSP. */
@@ -116,6 +140,7 @@ private:
 
     AudioCapture m_capture; // GUI-подписка на общую с трансляцией capture-сессию.
     AudioCaptureLease m_microphone{AudioCaptureLease::Mode::Radio}; // Radio не участвует в блокировке publisher/call/recorder.
+    RadioSpectrum m_spectrum; // Очередь живёт дольше обоих производителей в m_voice.
     VoiceAudioIo m_voice; // Capture/RX workers и ограниченные очереди.
     bool m_outputAttached = false; // Источник зарегистрирован в SoundManager, не гарантия готовности выхода.
     QTimer m_recoveryTimer; // Опрос/восстановление и обновление снимков каждые 100мс при активной сессии.

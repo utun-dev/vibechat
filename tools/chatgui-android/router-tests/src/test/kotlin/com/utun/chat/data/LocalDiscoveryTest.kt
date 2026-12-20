@@ -21,7 +21,7 @@ class LocalDiscoveryTest {
     private fun row(id: Long, name: ByteArray): ByteArray = ByteBuffer.allocate(34 + name.size)
         .put(address(id)).put(name.size.toByte()).put(name).array()
     private fun devices(vararg rows: ByteArray): ByteArray =
-        ByteBuffer.allocate(2).order(ByteOrder.BIG_ENDIAN).putShort(rows.size.toShort()).array() + rows.fold(byteArrayOf()) { a, b -> a + b }
+        ByteBuffer.allocate(10).order(ByteOrder.BIG_ENDIAN).putLong(0).putShort(rows.size.toShort()).array() + rows.fold(byteArrayOf()) { a, b -> a + b }
     private fun invite(id: Long = -1L, name: ByteArray = device.name.toByteArray(), text: ByteArray = link.toByteArray()) =
         row(id, name) + text
     private fun result(request: Long, peer: Long = -1L, status: Int = 1) =
@@ -49,7 +49,22 @@ class LocalDiscoveryTest {
     @Test fun devicesPreserveFullAddressesAndUtf8AndSortByLabel() {
         LocalDiscovery.onEvent(61, devices(row(-1L, device.name.toByteArray()), row(2, "A".toByteArray())))
         assertEquals(listOf(2L, -1L).map { address(it).toHexString() }, LocalDiscovery.devices.value.map { it.address })
-        assertEquals("Телефон 😀 [ffffff]", LocalDiscovery.devices.value.last().label)
+        assertEquals("Телефон 😀 [ffffff] · LAN", LocalDiscovery.devices.value.last().label)
+    }
+
+    @Test fun deviceSnapshotsBelongToInviteWindow() {
+        val frame = devices(row(1, "peer".toByteArray()))
+        LocalDiscovery.bindWindow(12, clear = true)
+        try {
+            LocalDiscovery.onEvent(61, frame)
+            assertTrue(LocalDiscovery.devices.value.isEmpty())
+            ByteBuffer.wrap(frame).putLong(12)
+            LocalDiscovery.onEvent(61, frame)
+            assertEquals("peer", LocalDiscovery.devices.value.single().name)
+            LocalDiscovery.bindWindow(13, clear = true)
+            LocalDiscovery.onEvent(61, frame)
+            assertTrue(LocalDiscovery.devices.value.isEmpty())
+        } finally { LocalDiscovery.bindWindow(0, clear = true) }
     }
 
     @Test fun malformedDeviceFramesPreservePreviousSnapshot() {

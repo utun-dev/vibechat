@@ -1,4 +1,5 @@
 // utun_instance.c - Root instance implementation
+#include "chat/chat_media_priv.h"
 #include "group/group_protocol.h"
 #include "group/member_log.h"
 #include "kanban/kanban.h"
@@ -14,6 +15,7 @@
 #include "chat/chat_local.h"
 #include "chat/chat_devgroup.h"
 #include "chat/chat_clipboard.h"
+#include "chat/chat_mp3.h"
 #include "stream/stream.h"
 #include "stream/stream_member.h"
 #include "etcp_router.h"
@@ -33,6 +35,7 @@
 #include "transport_layer/stun_nat.h"
 #include "etcp_connections.h"
 #include "etcp.h"
+#include "etcp_rs.h"
 #include "conn_mgr.h"
 #include "chat/db_sync.h"
 #include "chat/chat_core.h"
@@ -565,7 +568,8 @@ struct UTUN_INSTANCE* utun_instance_create_from_config_async(struct UASYNC* ua, 
     memcpy(job->private_key, inst->my_ed25519_privkey, 32);
     snprintf(job->node.connection_order, sizeof(job->node.connection_order), "%s",
         config->global.connection_order[0] ? config->global.connection_order : CONNECTION_ORDER_DEFAULT);
-    char file[512]; snprintf(file, sizeof(file), "%s/chats.db", config->global.db_path);
+    char file[512];
+    config_db_filename(config, file);
     const struct db_async_open_options options = {.limit=256, .create=1, .check=instance_db_preflight, .idle=db_changes_flush};
     inst->db_worker = db_async_open(ua, file, &options, instance_db_opened, job);
     if (!inst->db_worker) {
@@ -631,6 +635,7 @@ static void instance_destroy(struct UTUN_INSTANCE* instance, int owns_config) {
     /* Оба детектора остановить до callbacks закрываемых сервисов и транспорта. */
     if (instance->nat_det) { nat_detection_destroy(instance->nat_det); instance->nat_det = NULL; }
     etcp_padding_stop(&instance->padding);
+    etcp_rs_instance_stop(instance);
     DEBUG_INFO(DEBUG_CATEGORY_SYS, "[DESTROY] A done — diagnose complete");
 
     /* Phase B: NTP */
@@ -1156,7 +1161,7 @@ static void group_start_submit(struct UTUN_INSTANCE* inst, int content, db_async
     job->prepare_members = !inst->msync; job->prepare_attachments = !inst->attachments; job->content = content;
     job->generation = ++inst->chat_start_generation; inst->chat_starting = 1;
     snprintf(job->name, sizeof(job->name), "%s", inst->name);
-    snprintf(job->path, sizeof(job->path), "%s/chats.db", inst->config->global.db_path);
+    config_db_filename(inst->config, job->path);
     job->input = (struct chat_core_bootstrap_input){.node_id=inst->node_id, .now_sec=ntp_time_get_seconds(inst),
         .name=job->name, .db_path=job->path};
     memcpy(job->input.x25519, inst->my_keys.public_key, 32); memcpy(job->input.ed25519, inst->my_ed25519_pubkey, 32);
@@ -1205,7 +1210,7 @@ static int chat_service_activate(struct UTUN_INSTANCE* instance, const struct ch
     sqlite3_free_table(groups);
     if (!channels_prepared) goto fail;
     }
-    if (chat_devgroup_init(instance) < 0 || chat_clipboard_init(instance) < 0 || stream_service_init(instance) < 0) goto fail;
+    if (chat_devgroup_init(instance) < 0 || chat_clipboard_init(instance) < 0 || chat_mp3_init(instance) < 0 || stream_service_init(instance) < 0) goto fail;
     /* Имя из конфига публикуем подписанным member-блоком после восстановления Merkle. */
     if (!prepared && instance->config->global.chatserver_enabled) chat_core_update_my_member(instance);
     instance->media_async = media_async_create();
@@ -1248,7 +1253,7 @@ static int chat_service_activate(struct UTUN_INSTANCE* instance, const struct ch
     }
     
 
-    if (chat_local_start(instance) < 0) goto fail;
+    if ((prepared ? chat_local_start_deferred(instance) : chat_local_start(instance)) < 0) goto fail;
     attachment_service_set_owner(instance, ATTACHMENT_OWNER_CHAT, 1);
     attachment_service_set_owner(instance, ATTACHMENT_OWNER_DM, 1);
     instance->chat_started = 1;
@@ -1277,6 +1282,7 @@ void chat_service_stop(struct UTUN_INSTANCE* instance) {
     chat_local_stop(instance);
     radio_call_destroy(instance);
     chat_headless_control_destroy(instance);
+    chat_media_stop(instance);
     call_headless_destroy(instance); radio_headless_destroy(instance);
     stream_service_destroy(instance);
     chat_media_startup_backfill_destroy(instance);

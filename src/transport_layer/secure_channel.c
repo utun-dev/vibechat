@@ -1,4 +1,4 @@
-/* secure_channel.c - Secure Channel library using X25519 + AES-128-CCM (OpenSSL) */
+/* secure_channel.c - Secure Channel library using X25519 + AES-128-CCM */
 
 #ifdef HAVE_CONFIG_H
 #include <config.h>
@@ -347,35 +347,12 @@ sc_status_t sc_set_peer_public_key(sc_context_t *ctx, const uint8_t *peer_public
     if (sc_validate_key(peer_public_key) != 0) { DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "invalid key"); return SC_ERR_INVALID_ARG; }
     if (!ctx->pk) { DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "no private key"); return SC_ERR_NOT_INITIALIZED; }
 
-    ETCP_PROFILE_INIT_STAGE(ETCP_PROF_INIT_PRIVATE_KEY);
-    EVP_PKEY *my_pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, ctx->pk->private_key, SC_PRIVKEY_SIZE);
-    if (!my_pkey) { DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "EVP_PKEY_new_raw_private_key failed"); return SC_ERR_CRYPTO; }
-    ETCP_PROFILE_INIT_STAGE(ETCP_PROF_INIT_PUBLIC_KEY);
-    EVP_PKEY *peer_pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, peer_public_key, SC_PUBKEY_SIZE);
-    if (!peer_pkey) { EVP_PKEY_free(my_pkey); DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "EVP_PKEY_new_raw_public_key failed"); return SC_ERR_CRYPTO; }
-
-    ETCP_PROFILE_INIT_STAGE(ETCP_PROF_INIT_DERIVE_CONTEXT);
-    EVP_PKEY_CTX *derive_ctx = EVP_PKEY_CTX_new(my_pkey, NULL);
-    if (!derive_ctx) { EVP_PKEY_free(my_pkey); EVP_PKEY_free(peer_pkey); return SC_ERR_CRYPTO; }
-    ETCP_PROFILE_INIT_STAGE(ETCP_PROF_INIT_DERIVE_SETUP);
-    if (EVP_PKEY_derive_init(derive_ctx) <= 0) {
-        EVP_PKEY_CTX_free(derive_ctx); EVP_PKEY_free(my_pkey); EVP_PKEY_free(peer_pkey);
-        DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "EVP_PKEY_derive_init failed");
-        return SC_ERR_CRYPTO;
-    }
-    ETCP_PROFILE_INIT_STAGE(ETCP_PROF_INIT_SET_PEER);
-    if (EVP_PKEY_derive_set_peer(derive_ctx, peer_pkey) <= 0) {
-        EVP_PKEY_CTX_free(derive_ctx); EVP_PKEY_free(my_pkey); EVP_PKEY_free(peer_pkey);
-        DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "EVP_PKEY_derive_set_peer failed");
-        return SC_ERR_CRYPTO;
-    }
-
-    uint8_t shared_secret[SC_SHARED_SECRET_SIZE];
-    size_t secret_len = SC_SHARED_SECRET_SIZE;
     ETCP_PROFILE_INIT_STAGE(ETCP_PROF_INIT_X25519);
-    if (EVP_PKEY_derive(derive_ctx, shared_secret, &secret_len) <= 0 || secret_len != SC_SHARED_SECRET_SIZE) {
-        EVP_PKEY_CTX_free(derive_ctx); EVP_PKEY_free(my_pkey); EVP_PKEY_free(peer_pkey);
-        DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "X25519 derive failed secret_len=%zu", secret_len);
+    if (sodium_init() < 0) { DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "X25519 initialization failed"); return SC_ERR_CRYPTO; }
+    uint8_t shared_secret[SC_SHARED_SECRET_SIZE];
+    if (crypto_scalarmult_curve25519(shared_secret, ctx->pk->private_key, peer_public_key) != 0) {
+        sodium_memzero(shared_secret, sizeof(shared_secret));
+        DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "X25519 derive failed");
         return SC_ERR_CRYPTO;
     }
 
@@ -386,10 +363,6 @@ sc_status_t sc_set_peer_public_key(sc_context_t *ctx, const uint8_t *peer_public
     ctx->peer_key_set = 1;
     ctx->session_ready = 1;
 
-    ETCP_PROFILE_INIT_STAGE(ETCP_PROF_INIT_FREE);
-    EVP_PKEY_CTX_free(derive_ctx);
-    EVP_PKEY_free(my_pkey);
-    EVP_PKEY_free(peer_pkey);
     DEBUG_DEBUG(DEBUG_CATEGORY_CRYPTO, "X25519 key exchange complete");
     return SC_OK;
 }
@@ -706,22 +679,16 @@ void sc_stream_sign_cleanup(struct sc_stream_sign_state *state) {
 
 sc_status_t sc_ed25519_sign(const uint8_t privkey[32], const uint8_t* msg, size_t msg_len, uint8_t sig_out[64])
 {
-    if (!privkey || !msg || !sig_out) return SC_ERR_INVALID_ARG;
-    EVP_PKEY* pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, privkey, 32);
-    if (!pkey) { DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "EVP_PKEY_new_raw_private_key failed"); return SC_ERR_CRYPTO; }
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    int rc = SC_ERR_CRYPTO;
-    if (ctx) {
-        size_t slen = 64;
-        if (EVP_DigestSignInit(ctx, NULL, NULL, NULL, pkey) == 1
-            && EVP_DigestSign(ctx, sig_out, &slen, msg, msg_len) == 1)
-            rc = SC_OK;
-        else
-            DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "EVP_DigestSign failed");
-        EVP_MD_CTX_free(ctx);
+    if (!privkey || !msg || !sig_out) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "Ed25519 sign: invalid arguments"); return SC_ERR_INVALID_ARG;
     }
-    EVP_PKEY_free(pkey);
-    return rc;
+    if (sodium_init() < 0) { DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "Ed25519 sign: initialization failed"); return SC_ERR_CRYPTO; }
+    uint8_t public_key[crypto_sign_ed25519_PUBLICKEYBYTES], secret_key[crypto_sign_ed25519_SECRETKEYBYTES];
+    int rc = crypto_sign_ed25519_seed_keypair(public_key, secret_key, privkey);
+    if (!rc) rc = crypto_sign_ed25519_detached(sig_out, NULL, msg, msg_len, secret_key);
+    sodium_memzero(secret_key, sizeof(secret_key));
+    if (rc) { DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "Ed25519 sign: operation failed rc=%d", rc); return SC_ERR_CRYPTO; }
+    return SC_OK;
 }
 
 sc_status_t sc_ed25519_verify(const uint8_t pubkey[32], const uint8_t* msg, size_t msg_len, const uint8_t sig[64])
@@ -729,23 +696,11 @@ sc_status_t sc_ed25519_verify(const uint8_t pubkey[32], const uint8_t* msg, size
     if (!pubkey || !msg || !sig) {
         DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "Ed25519 verify: invalid arguments"); return SC_ERR_INVALID_ARG;
     }
-    EVP_PKEY* pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, pubkey, 32);
-    if (!pkey) { DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "EVP_PKEY_new_raw_public_key failed"); return SC_ERR_CRYPTO; }
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    int rc = SC_ERR_CRYPTO;
-    if (!ctx) DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "Ed25519 verify: context allocation failed");
-    else if (EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, pkey) != 1)
-        DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "Ed25519 verify: initialization failed");
-    else {
-        int verified = EVP_DigestVerify(ctx, sig, 64, msg, msg_len);
-        if (verified == 1) rc = SC_OK;
-        else if (verified == 0) {
-            DEBUG_WARN(DEBUG_CATEGORY_CRYPTO, "Ed25519 verify: signature mismatch"); rc = SC_ERR_AUTH_FAILED;
-        } else DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "Ed25519 verify: operation failed rc=%d", verified);
+    if (sodium_init() < 0) { DEBUG_ERROR(DEBUG_CATEGORY_CRYPTO, "Ed25519 verify: initialization failed"); return SC_ERR_CRYPTO; }
+    if (crypto_sign_ed25519_verify_detached(sig, msg, msg_len, pubkey)) {
+        DEBUG_WARN(DEBUG_CATEGORY_CRYPTO, "Ed25519 verify: signature mismatch"); return SC_ERR_AUTH_FAILED;
     }
-    EVP_MD_CTX_free(ctx);
-    EVP_PKEY_free(pkey);
-    return rc;
+    return SC_OK;
 }
 
 // --- Common crypto utilities ---

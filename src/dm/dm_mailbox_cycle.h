@@ -85,10 +85,12 @@ extern const char* const dm_media_release_job_sql[2];
  * SQLITE_OK и found=0: работы нет; SQLITE_OK и found=1: результат готов к следующему шагу/commit.
  * При ошибке возвращает код SQLite, caller делает rollback и clear. SQL statements всегда закрыты. */
 int dm_mailbox_cycle_read(sqlite3* db, struct dm_mailbox_cycle* cycle);
+
 /* После read в той же транзакции закрепить выбранное хранилище и создать случайный ID назначения.
  * db — то же соединение; cycle должен иметь needs_holder=1 и chosen!=0.
  * SQLITE_OK: назначение подготовлено, отправлять STORE можно после commit; иначе код ошибки SQLite/криптографии. */
 int dm_mailbox_cycle_assign(sqlite3* db, struct dm_mailbox_cycle* cycle);
+
 /* Освободить массивы candidates/notices и обнулить всю структуру; вызывать после успеха и после ошибки. NULL допустим. */
 void dm_mailbox_cycle_clear(struct dm_mailbox_cycle* cycle);
 #endif

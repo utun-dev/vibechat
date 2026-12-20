@@ -45,7 +45,7 @@ static void work(void* arg) {
         rewind(source); rewind(cipher);
         /* Каждый новый шифротекст получает отдельный media_id. */
         memcpy(id, &t->encryptions, sizeof(t->encryptions));
-        if (media_encrypt_stream(key, (const uint8_t[32]){42}, id, source, cipher, &size, hash)) goto done;
+        if (media_encrypt_stream(key, (const uint8_t[32]){42}, id, source, cipher, &size, hash, NULL, 0)) goto done;
         t->encryptions++;
     } while (get_time_tb() < until);
     rewind(cipher);

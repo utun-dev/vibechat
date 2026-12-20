@@ -7,6 +7,7 @@
 #include "../src/stream/stream_source.h"
 #include "../src/stream/stream_metrics.h"
 #include "../src/stream/stream_load.h"
+#include "../src/stream/stream_rs_budget.h"
 #include "../src/stream/stream_optimizer.h"
 #include "../src/stream/stream_network.h"
 #include "../lib/debug_config.h"
@@ -63,6 +64,105 @@ static void test_load(void) {
           && output.lag_ms == input.lag_ms && output.source_rate_bytes_sec == input.source_rate_bytes_sec && output.stopped);
     wire[0] |= 128; CHECK(stream_metric_read(wire, &output, &valid) == STREAM_ERR_FORMAT);
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] load: A/D/X/Q, growth before drops, 500ms boundary, glitches, revisions, interval/window and wide metrics");
+}
+
+/* На каждом шаге 10 кбайт новых DATA. Счётчики накопительные, такт ровно 100 мс. */
+static enum stream_rs_decision budget_step(struct stream_rs_budget *b, struct stream_rs_sample *s, unsigned pending, unsigned parity) {
+    s->now_ms += 100; s->tx.sent.fresh += 10000; s->tx.sent.fresh_data += 10000; s->tx.sent.parity += parity;
+    s->pending = pending; s->oldest_ms = pending / 100; s->blocked = !!pending;
+    return stream_rs_budget_update(b, s);
+}
+
+/* Видео нигде не блокируется. Чужая очередь не должна усиливать реакцию на рост в сети. */
+static void test_rs_forward(void) {
+    enum { RISING, FILE_QUEUE, LARGE, STEP, NOISE, REPEATED, NEW_LINK, RESET, IDLE };
+    for (unsigned kind = RISING; kind <= IDLE; kind++) {
+        struct stream_rs_budget b = {0};
+        struct stream_rs_sample s = {0};
+        for (unsigned i = 0; i < 6; i++) {
+            if (kind != IDLE) s.sent += 10000;
+            if (kind == FILE_QUEUE) s.tx.queued = 50000;
+            s.tx.forward = (struct etcp_forward_queue){.path_id = 1, .ack_us = (i + 1) * 100000, .delay_us = 10000 * i};
+            if (kind == LARGE) s.tx.forward.delay_us *= 4;
+            if (kind == STEP && i >= 4) s.tx.forward.delay_us = 50000;
+            if (kind == NOISE) s.tx.forward.jitter_us = 6000;
+            if (kind == REPEATED && i == 5) s.tx.forward.ack_us -= 100000;
+            if (kind == NEW_LINK && i == 5) s.tx.forward.path_id++;
+            if (kind == RESET && i == 5) s.tx.forward.epoch++;
+            enum stream_rs_decision d = budget_step(&b, &s, 0, 4000);
+            CHECK(d == (i == 5 && kind <= LARGE ? STREAM_RS_REDUCE : STREAM_RS_KEEP));
+        }
+        CHECK(b.limit.limited == (kind <= LARGE) && b.limit.parity_Bps == (kind <= FILE_QUEUE ? 20000 : 0));
+    }
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] RS forward growth, plateau, noise, duplicate, new path, reset and idle");
+}
+
+static void test_rs_budget(void) {
+    // Заголовки добавляют 10%. Ожидание тех же DATA сохраняется, для разгрузки нужно на 10% больше полосы.
+    struct stream_rs_budget line = {0};
+    struct stream_rs_sample sample = {0};
+    for (unsigned i = 0; i < 6; i++) {
+        sample.sent += 10000;
+        sample.tx.sent.fresh += 1000;
+        CHECK(budget_step(&line, &sample, 5000 + i * 1000, 4000) == (i == 5 ? STREAM_RS_REDUCE : STREAM_RS_KEEP));
+    }
+    CHECK(line.limit.limited && line.limit.parity_Bps == 20200 && line.wait_ms == 80 && line.growth_Bps == 10000);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] RS queue in DATA, line rate with 10%% overhead");
+    struct stream_rs_budget b = {0};
+    struct stream_rs_sample s = {0};
+    for (unsigned i = 0; i < 6; i++) {
+        s.sent += 10000;
+        CHECK(budget_step(&b, &s, 5000 + i * 1000, 4000) == (i == 5 ? STREAM_RS_REDUCE : STREAM_RS_KEEP));
+    }
+    CHECK(b.limit.limited && b.limit.parity_Bps == 22000 && b.wait_ms == 80 && b.growth_Bps == 10000);
+    // Пустой поток не разрешает восстановить защиту даже при передаче файла.
+    for (unsigned i = 0; i < 40; i++) CHECK(budget_step(&b, &s, 0, 0) == STREAM_RS_KEEP);
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned delay = i ? 4000 : 2000;
+        CHECK(b.hold_ms == delay);
+        unsigned previous = b.limit.parity_Bps;
+        for (unsigned j = 0; j < delay + 1000; j += 100) {
+            s.sent += 10000;
+            enum stream_rs_decision d = budget_step(&b, &s, 0, previous / 10);
+            if (d == STREAM_RS_PROBE) { CHECK(j >= delay); break; }
+            CHECK(d == STREAM_RS_KEEP);
+        }
+        CHECK(b.probe_ms && b.limit.parity_Bps > previous);
+        for (unsigned j = 0; j < 6; j++) {
+            s.sent += 10000;
+            CHECK(budget_step(&b, &s, 20000 + j * 2000, b.limit.parity_Bps / 10) == (j == 5 ? STREAM_RS_ROLLBACK : STREAM_RS_KEEP));
+        }
+        CHECK(b.limit.limited && !b.limit.parity_Bps && !b.probe_ms);
+    }
+    CHECK(b.hold_ms == 8000);
+    struct stream_rs_budget recovery = b;
+    struct stream_rs_sample load = s;
+    for (unsigned i = 0; i < 110 && recovery.hold_ms != 2000; i++) {
+        load.sent += 10000;
+        enum stream_rs_decision d = budget_step(&recovery, &load, 0, recovery.limit.parity_Bps / 10);
+        if (d || recovery.hold_ms == 2000) DEBUG_INFO(DEBUG_CATEGORY_STREAM,
+            "RS recovery after %u ms action=%d parity_Bps=%llu limit_Bps=%u hold_ms=%u probe=%llu",
+            (i + 1) * 100, d, (unsigned long long)recovery.parity_Bps, recovery.limit.parity_Bps,
+            recovery.hold_ms, (unsigned long long)recovery.probe_ms);
+        if (d == STREAM_RS_PROBE) CHECK(i >= 80);
+        else CHECK(d == STREAM_RS_KEEP);
+    }
+    CHECK(recovery.limit.parity_Bps && recovery.hold_ms == 2000 && !recovery.probe_ms);
+    load.tx.safe_Bps = 200000;
+    for (unsigned i = 0; i < 180; i++) {
+        load.sent += 10000;
+        enum stream_rs_decision d = budget_step(&recovery, &load, 0, 0);
+        CHECK(d == STREAM_RS_KEEP || d == STREAM_RS_PROBE || d == STREAM_RS_RELEASE);
+    }
+    CHECK(!recovery.limit.limited && !recovery.probe_ms);
+    s.tx.reset_id++;
+    CHECK(budget_step(&b, &s, 0, 0) == STREAM_RS_RELEASE && !b.limit.limited);
+    for (unsigned i = 0; i < 20; i++) {
+        s.tx.queued += 5000; s.sent += 500;
+        CHECK(budget_step(&b, &s, i == 5 ? 50000 : 0, 2000) == STREAM_RS_KEEP);
+    }
+    CHECK(!b.limit.limited);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] RS queue budget, pause, 2/4/8 s backoff, epoch, file queue and one frame");
 }
 
 /* Воспроизводимые данные, не совпадающие с zero-padding и проверочными кодограммами. */
@@ -302,6 +402,14 @@ static void test_rejected_batches(void) {
         uint64_t seq = variant == 3 ? 11 : 10;
         for (unsigned sub = 0; sub < 6; sub++) CHECK(stream_buffer_put(buffer, parts[sub], size) == STREAM_OK);
         size_t length = 999; memset(output, 0xcc, sizeof(output));
+        if (variant == 1) {
+            struct stream_buffer_verification *verification = NULL; size_t bytes = 0;
+            CHECK(stream_buffer_decode_verified(buffer, seq, output, sizeof(output), &length) == STREAM_LOCAL_BUSY && length == 999);
+            CHECK(stream_buffer_prepare_verification(buffer, seq, &verification, &bytes) == STREAM_OK && bytes > sizeof(input));
+            stream_buffer_verify(verification);
+            CHECK(stream_buffer_apply_verification(buffer, verification) == STREAM_REJECTED);
+            u_free(verification);
+        }
         CHECK(stream_buffer_decode(buffer, seq, output, sizeof(output), &length) == STREAM_REJECTED && length == 999);
         CHECK(stream_buffer_decode(buffer, seq, output, sizeof(output), &length) == STREAM_REJECTED);
         for (unsigned i = 0; i < sizeof(output); i++) CHECK(output[i] == 0xcc);
@@ -331,6 +439,45 @@ static void test_rejected_batches(void) {
     CHECK(stream_batch_verify(&descriptor, stream_encoder_public_key(encoder), &view.batch, decoded, decoded_size) == STREAM_ERR_FORMAT);
     rs_free(rs); stream_encoder_destroy(encoder);
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] rejected batches: payload/signature, signed time/index, wrong key, padding, unchanged output and recovery");
+}
+
+static void test_verification_snapshot(void) {
+    struct stream_encoder *encoder = NULL;
+    struct stream_buffer *buffer = NULL;
+    struct stream_buffer_verification *verification = NULL;
+    const uint8_t *blocks[RS_MAX_BLOCKS];
+    uint8_t input[1024], output[1024]; pattern(input, sizeof(input));
+    size_t size = 0, bytes = 0, length = 0;
+    CHECK(stream_encoder_create(&encoder, &descriptor, private_key) == STREAM_OK);
+    CHECK(stream_buffer_create(&buffer, &descriptor, stream_encoder_public_key(encoder), 16 * 1300) == STREAM_OK);
+    CHECK(stream_encoder_encode(encoder, 1, 42, 0, input, sizeof(input), blocks, &size) == STREAM_OK);
+    for (unsigned i = 2; i < descriptor.n; i++) CHECK(stream_buffer_put(buffer, blocks[i], size) == STREAM_OK);
+    CHECK(stream_buffer_prepare_verification(buffer, 1, &verification, &bytes) == STREAM_OK);
+    uint8_t late[1300]; memcpy(late, blocks[0], size); late[STREAM_BLOCK_RS_OFF + RS_HEADER_SIZE] ^= 1;
+    CHECK(stream_buffer_put(buffer, late, size) == STREAM_OK);
+    stream_buffer_verify(verification);
+    CHECK(stream_buffer_apply_verification(buffer, verification) == STREAM_OK);
+    CHECK(stream_buffer_decode_verified(buffer, 1, output, sizeof(output), &length) == STREAM_OK);
+    CHECK(length == sizeof(input) && !memcmp(input, output, length));
+    u_free(verification); stream_buffer_destroy(buffer); stream_encoder_destroy(encoder);
+
+    struct stream_descriptor direct = descriptor; direct.n = 1; direct.r = 0; direct.block_size = STREAM_DIRECT_SIZE;
+    enum { SLOTS = 20 }; /* Пересекаем границу сегмента, включая неполный последний сегмент. */
+    encoder = NULL; buffer = NULL; verification = NULL;
+    CHECK(stream_encoder_create(&encoder, &direct, private_key) == STREAM_OK);
+    CHECK(stream_buffer_create(&buffer, &direct, stream_encoder_public_key(encoder), SLOTS * stream_block_capacity(&direct)) == STREAM_OK);
+    CHECK(stream_encoder_encode(encoder, 0, 0, 0, input, sizeof(input), blocks, &size) == STREAM_OK);
+    CHECK(stream_buffer_put(buffer, blocks[0], size) == STREAM_OK);
+    CHECK(stream_buffer_prepare_verification(buffer, 0, &verification, &bytes) == STREAM_OK);
+    for (unsigned seq = 1; seq <= SLOTS; seq++) {
+        CHECK(stream_encoder_encode(encoder, seq, seq, 0, input, sizeof(input), blocks, &size) == STREAM_OK);
+        CHECK(stream_buffer_put(buffer, blocks[0], size) == STREAM_OK);
+    }
+    stream_buffer_verify(verification);
+    CHECK(stream_buffer_apply_verification(buffer, verification) == STREAM_EXPIRED);
+    CHECK(stream_buffer_decode_verified(buffer, SLOTS, output, sizeof(output), &length) == STREAM_LOCAL_BUSY);
+    u_free(verification); stream_buffer_destroy(buffer); stream_encoder_destroy(encoder);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] verification snapshot survives late FEC parts; expired result cannot authorize reused slot");
 }
 
 /* Сохранять части подписанной пачки до повторного использования буферов encoder. */
@@ -590,8 +737,8 @@ static void test_buffer_telemetry(void) {
     CHECK(stream_buffer_create(&buffer, &descriptor, stream_encoder_public_key(encoder), 64 * 1300) == STREAM_OK);
     struct stream_frame_timing timings[] = {
         {.valid = 1, .video = 1, .started = 1, .first_frame = 1, .last_frame = 1,
-         .first_pts = 1000000, .last_pts = 1000000, .period_us = 33333, .audio_us = 20000},
-        {.valid = 1, .video = 1, .continuation = 1, .first_frame = 1, .last_frame = 1,
+         .first_pts = 1000000, .last_pts = 1000000, .audio_us = 20000},
+        {.valid = 1, .video = 1, .low_latency = 1, .continuation = 1, .first_frame = 1, .last_frame = 1,
          .first_pts = 1000000, .last_pts = 1000000, .period_us = 33333, .audio_us = 20000},
         {.valid = 1, .video = 1, .started = 1, .first_frame = 2, .last_frame = 2,
          .first_pts = 1040000, .last_pts = 1040000, .period_us = 40000, .audio_us = 20000},
@@ -601,25 +748,40 @@ static void test_buffer_telemetry(void) {
     struct stream_buffer_delay delay;
     for (unsigned i = 0; i < 4; i++) {
         put_batch(encoder, buffer, i, 255);
-        if (!i) CHECK(stream_buffer_get_delay(buffer, 0, 0, &delay) == STREAM_OK && !delay.known);
+        if (!i) CHECK(stream_buffer_get_delay(buffer, 0, 0, &delay) == STREAM_OK && !delay.known && !delay.frames_known);
         uint8_t wire[STREAM_FRAME_TIMING_SIZE]; struct stream_frame_timing timing;
         stream_frame_timing_write(wire, &timings[i]);
         CHECK(stream_frame_timing_read(wire, sizeof(wire), &timing) == STREAM_OK);
+        CHECK(timing.low_latency == timings[i].low_latency);
         CHECK(stream_buffer_set_timing(buffer, i, &timing) == STREAM_OK);
+        if (!i) CHECK(stream_buffer_get_delay(buffer, 0, 0, &delay) == STREAM_OK && !delay.known && delay.frames_known && delay.frames == 1);
         wire[45] = 1; CHECK(stream_frame_timing_read(wire, sizeof(wire), &timing) == STREAM_ERR_FORMAT);
     }
-    CHECK(stream_buffer_get_delay(buffer, 0, 0, &delay) == STREAM_OK && delay.known && delay.frames == 3);
+    uint8_t invalid[STREAM_FRAME_TIMING_SIZE] = {0};
+    struct stream_frame_timing decoded;
+    invalid[44] = 1 | 8; // Признак Low Latency без видео.
+    CHECK(stream_frame_timing_read(invalid, sizeof(invalid), &decoded) == STREAM_ERR_FORMAT);
+    invalid[44] = 1 | 16;
+    CHECK(stream_frame_timing_read(invalid, sizeof(invalid), &decoded) == STREAM_ERR_FORMAT);
+    CHECK(stream_buffer_get_delay(buffer, 0, 0, &delay) == STREAM_OK && delay.known && delay.frames_known && delay.frames == 3);
     CHECK(delay.video_us == 140000 && delay.audio_us == 80000);
     CHECK(stream_buffer_get_delay(buffer, 1, 0, &delay) == STREAM_OK && delay.frames == 3 && delay.video_us == 140000);
     CHECK(stream_buffer_get_delay(buffer, 2, 0, &delay) == STREAM_OK && delay.frames == 2 && delay.video_us == 100000);
-    CHECK(stream_buffer_get_delay(buffer, 4, 0, &delay) == STREAM_OK && delay.known && !delay.frames && !delay.video_us);
+    CHECK(stream_buffer_get_delay(buffer, 4, 0, &delay) == STREAM_OK && delay.known && delay.frames_known && !delay.frames && !delay.video_us);
+    const unsigned known = STREAM_TELEMETRY_KNOWN | STREAM_TELEMETRY_FRAMES_KNOWN;
     struct stream_telemetry t = {.count = 2, .received_ms = 100,
-        .rows = {{.node = STREAM_TEST_ADDR(1), .buffered_us = 600000, .frames = 18, .sample = 4, .flags = STREAM_TELEMETRY_KNOWN},
-                 {.node = STREAM_TEST_ADDR(2), .buffered_us = 500000, .frames = 15, .sample = 8, .flags = STREAM_TELEMETRY_KNOWN}}};
+        .rows = {{.node = STREAM_TEST_ADDR(1), .buffered_us = 600000, .frames = 18, .sample = 4, .flags = known},
+                 {.node = STREAM_TEST_ADDR(2), .buffered_us = 500000, .frames = 15, .sample = 8, .flags = known}}};
     uint8_t wire[1 + STREAM_PATH_MAX * STREAM_TELEMETRY_ROW_SIZE];
     size_t length = stream_telemetry_write(wire, &t); struct stream_telemetry parsed;
     CHECK(stream_telemetry_read(wire, length, &parsed) == STREAM_OK && stream_telemetry_total(&parsed) == 1100000);
     CHECK(stream_telemetry_read(wire, length - 1, &parsed) == STREAM_ERR_FORMAT);
+    struct stream_telemetry frames_only = {.count = 1, .rows = {{.node = STREAM_TEST_ADDR(1), .frames = 4, .sample = 5,
+        .flags = STREAM_TELEMETRY_FRAMES_KNOWN}}};
+    CHECK(stream_telemetry_read(wire, stream_telemetry_write(wire, &frames_only), &parsed) == STREAM_OK && parsed.rows[0].frames == 4);
+    frames_only.rows[0].flags = 0;
+    CHECK(stream_telemetry_read(wire, stream_telemetry_write(wire, &frames_only), &parsed) == STREAM_ERR_FORMAT);
+    CHECK(stream_telemetry_read(wire, stream_telemetry_write(wire, &t), &parsed) == STREAM_OK);
     parsed.received_ms = 100; stream_telemetry_age(&parsed, 499);
     CHECK(parsed.rows[0].age_ms == 399 && !(parsed.rows[0].flags & STREAM_TELEMETRY_STALE));
     CHECK(stream_buffer_set_telemetry(buffer, 0, &parsed) == STREAM_OK);
@@ -647,11 +809,14 @@ int main(void) {
     test_signed_blocks(); CHECK(u_get_allocated_count() == allocations);
     test_wire(); CHECK(u_get_allocated_count() == allocations);
     test_load(); CHECK(u_get_allocated_count() == allocations);
+    test_rs_budget(); CHECK(u_get_allocated_count() == allocations);
+    test_rs_forward(); CHECK(u_get_allocated_count() == allocations);
     test_probe_schedule(); CHECK(u_get_allocated_count() == allocations);
     test_supplier_score(); CHECK(u_get_allocated_count() == allocations);
     test_fec_and_padding(); CHECK(u_get_allocated_count() == allocations);
     test_variable_batches(); CHECK(u_get_allocated_count() == allocations);
     test_rejected_batches(); CHECK(u_get_allocated_count() == allocations);
+    test_verification_snapshot(); CHECK(u_get_allocated_count() == allocations);
     test_ring_and_conflicts(); CHECK(u_get_allocated_count() == allocations);
     test_buffer_telemetry(); CHECK(u_get_allocated_count() == allocations);
     test_relative_metrics(); CHECK(u_get_allocated_count() == allocations);

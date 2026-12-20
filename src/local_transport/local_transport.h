@@ -95,25 +95,39 @@ struct local_transport_callbacks {
  * Возвращает владельческий handle либо NULL с ошибкой в логе. */
 struct local_transport* local_transport_create(struct UASYNC* ua, const uint8_t ed[LOCAL_ADDRESS_KEY_SIZE], const char* name,
                                                const struct local_transport_callbacks* callbacks, void* arg);
+
 /* Закрыть сокеты, отменить таймеры, завершить pending через delivery(FAILED) и освободить handle.
  * Может синхронно вызывать callbacks выключения; NULL допустим. ua/arg не освобождаются. */
 void local_transport_destroy(struct local_transport* transport);
+
 /* Ненулевой active включает сокеты и tick; выключение завершает доставки FAILED, очищает peers/routes.
  * Повтор допустим; эпоха и кеш принятых сообщений сохраняются до destroy, настройки имени/broadcasts тоже.
  * Возвращает 0/-1. Отказы интерфейсов/сокетов логируются и повторяются при сверке, но не отменяют активацию;
  * отказ tick-таймера выключает транспорт и даёт -1. NULL transport — -1. */
 int local_transport_set_active(struct local_transport* transport, int active);
+
+/* Поставить включение неактивного транспорта в очередь ua. Повтор объединяется, set_active/destroy отменяют. */
+void local_transport_start_soon(struct local_transport* transport);
+
 /* Разрешить периодические broadcast/multicast-объявления (по умолчанию включены).
  * Unicast-объявления, приём, сверка интерфейсов и TTL сохраняются; это не запрет видимости устройства.
  * При смене на enabled != 0 активный транспорт сразу объявляется. Возвращает 0; NULL transport — -1. */
 int local_transport_set_broadcasts(struct local_transport* transport, int enabled);
+
 /* Обновить ник (ограничения create); при изменении объявить, если active и broadcasts включены.
  * При том же имени ничего не отправляет. Возвращает 0/-1; ошибка оставляет прежний ник. */
 int local_transport_set_name(struct local_transport* transport, const char* name);
+
 /* Скопировать не более capacity живых устройств в out; возвращает количество скопированных, без общего размера.
  * Перед копированием удаляет просроченные endpoints/routes: возможен синхронный routes_changed.
  * peers_changed откладывается до tick. NULL transport/out — 0, без очистки; out обязан вмещать capacity элементов. */
 size_t local_transport_peers(struct local_transport* transport, struct local_peer* out, size_t capacity);
+
+struct local_interface;
+/* Скопировать до capacity действующих интерфейсов, где недавно видели ed. Возвращает число копий.
+ * Только выбор сети для последующей аутентифицированной пробы, объявление не подтверждает личность. */
+size_t local_transport_peer_interfaces(struct local_transport* t, const uint8_t ed[32], struct local_interface* out, size_t capacity);
+
 /* Скопировать 1..DATA_MAX байтов data для ed из текущей таблицы. request_id != 0, уникален среди pending.
  * До 8 pending всего. 0 = запрос принят, -1 = callback для него не будет; нужна активность и известный живой peer.
  * Первая попытка сразу, до 2 повторов по tick на всех endpoints; первый ACK, потеря peer/эпохи, timeout или stop завершают запрос.
@@ -123,6 +137,11 @@ size_t local_transport_peers(struct local_transport* transport, struct local_pee
  * Может вызвать routes_changed при очистке TTL. */
 int local_transport_send(struct local_transport* transport, const uint8_t ed[LOCAL_ADDRESS_KEY_SIZE], uint64_t request_id,
                          const void* data, size_t len);
+
+/* Как send, но при ifindex != 0 все попытки идут только через указанный интерфейс обнаружения. */
+int local_transport_send_on_interface(struct local_transport* transport, const uint8_t ed[32], uint64_t request_id,
+                                      const void* data, size_t len, uint32_t ifindex);
+
 /* Скопировать проверенный живой LAN-кандидат с порядковым номером index (с 0); 1/0.
  * Кандидат требует nonce-PROOF за 3с и действует до 30с, пока живы endpoint и локальный интерфейс.
  * Без callbacks/продления TTL и без повторного offline-gate; NULL/неактивный транспорт/нет адреса дают 0, out не меняется. */
@@ -130,6 +149,7 @@ int local_transport_route(struct local_transport* transport, const uint8_t ed[LO
 
 /* Подтверждённые кандидаты для полного ключа ETCP. */
 int local_transport_route_x(struct local_transport* transport, const uint8_t x[32], size_t index, struct local_route* out);
+
 /* Разрешить числовой запрос старого API NCD в единственный X25519 с живым LAN-адресом. */
 int local_transport_route_x_lookup(struct local_transport* transport, uint64_t node_id, uint8_t x[32]);
 

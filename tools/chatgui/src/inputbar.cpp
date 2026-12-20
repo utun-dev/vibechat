@@ -7,7 +7,7 @@
 #include "audiorecorder.h"
 #include "voicemessageencoder.h"
 #include "debug_ui.h"
-#include "outline_icon.h"
+#include "chat_style.h"
 #include <QDebug>
 #include <QTextEdit>
 #include <QPushButton>
@@ -25,6 +25,7 @@
 #include <QDir>
 #include <QDateTime>
 #include <QProgressBar>
+#include <algorithm>
 #include <QIcon>
 #include <QTimer>
 #include <QFileInfo>
@@ -207,7 +208,7 @@ static bool isVideoFile(const QString& suffix) {
 static QPushButton *makeIconBtn(const QIcon& icon, const QString &tooltip, QWidget *parent) {
     auto *btn = new QPushButton(parent);
     btn->setIcon(icon);
-    btn->setIconSize(QSize(20, 20));
+    btn->setIconSize(QSize(21, 21));
     btn->setFixedSize(34, 34);
     btn->setCursor(Qt::PointingHandCursor);
     btn->setToolTip(tooltip);
@@ -249,7 +250,8 @@ InputBar::InputBar(EmojiPanel *emojiPanel, FormattingPanel *formattingPanel, Aud
 {
     m_clipboardPool.setMaxThreadCount(1);
     auto *mainLayout = new QVBoxLayout(this);
-    mainLayout->setContentsMargins(8, 4, 8, 0);
+    setAutoFillBackground(true); setBackgroundRole(QPalette::Base);
+    mainLayout->setContentsMargins(20, 6, 20, 18);
     mainLayout->setSpacing(2);
     m_replyPreview = new QWidget(this);
     auto* replyLayout = new QHBoxLayout(m_replyPreview); replyLayout->setContentsMargins(6, 4, 6, 4);
@@ -312,19 +314,30 @@ InputBar::InputBar(EmojiPanel *emojiPanel, FormattingPanel *formattingPanel, Aud
     m_preparationLabel = new QLabel(this);
     m_preparationLabel->setObjectName("mediaPreparationStatus");
     m_preparationLabel->hide();
-    mainLayout->addWidget(m_preparationLabel);
+    m_preparationBar = new QProgressBar(this);
+    m_preparationBar->setObjectName("mediaPreparationProgress");
+    m_preparationBar->setTextVisible(false);
+    m_preparationBar->setFixedHeight(6);
+    m_preparationBar->setStyleSheet("QProgressBar { background: palette(midlight); border: none; border-radius: 3px; }"
+                                   "QProgressBar::chunk { background: palette(highlight); border-radius: 3px; }");
+    m_preparationBar->hide();
+    auto* preparation = new QHBoxLayout;
+    preparation->addWidget(m_preparationLabel);
+    preparation->addWidget(m_preparationBar, 1);
+    mainLayout->addLayout(preparation);
 
-    auto *layout = new QHBoxLayout();
-    layout->setSpacing(4);
-
-    m_attachBtn = makeIconBtn(attachmentIcon(palette()),
+    auto* composer = new QWidget(this);
+    composer->setObjectName("composerRow");
+    composer->setStyleSheet("QWidget#composerRow { border: 1px solid palette(mid); background: palette(button); border-radius: 17px; }");
+    auto *layout = new QHBoxLayout(composer);
+    layout->setContentsMargins(12, 10, 10, 10); layout->setSpacing(5);
+    const auto ink = palette().color(QPalette::PlaceholderText);
+    m_attachBtn = makeIconBtn(ChatStyle::icon(ChatStyle::Paperclip, ink, 21),
                               QCoreApplication::translate("ChatGui", "Attach"), this);
     connect(m_attachBtn, &QPushButton::clicked, this, &InputBar::onAttachClicked);
     layout->addWidget(wrapBottomBtn(m_attachBtn, 3), 0, Qt::AlignBottom);
 
-    QPainterPath camera; camera.addRoundedRect(QRectF(2, 5, 14, 14), 2, 2);
-    camera.moveTo(16, 9); camera.lineTo(22, 6); camera.lineTo(22, 18); camera.lineTo(16, 15);
-    m_videoRecordBtn = makeIconBtn(outlineIcon(camera, palette().color(QPalette::ButtonText)),
+    m_videoRecordBtn = makeIconBtn(ChatStyle::icon(ChatStyle::Video, ink, 21),
         QCoreApplication::translate("ChatGui", "Record video"), this);
     m_videoRecordBtn->setObjectName("recordVideoButton"); m_videoRecordBtn->setEnabled(false);
     connect(m_videoRecordBtn, &QPushButton::clicked, this, [this] {
@@ -333,18 +346,19 @@ InputBar::InputBar(EmojiPanel *emojiPanel, FormattingPanel *formattingPanel, Aud
     });
     layout->addWidget(wrapBottomBtn(m_videoRecordBtn, 3), 0, Qt::AlignBottom);
 
+    auto* divider = new QFrame(composer);
+    divider->setFixedSize(1, 21); divider->setStyleSheet("background: palette(mid);");
+    layout->addWidget(divider, 0, Qt::AlignVCenter);
+    m_input->setPlaceholderText(QCoreApplication::translate("ChatGui", "Write a message…"));
     m_input->setAcceptRichText(false);
     m_input->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_input->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_input->setTabChangesFocus(true);
     setFocusProxy(m_input);
-    m_input->setStyleSheet(
-        "QTextEdit { border: 1px solid palette(mid); border-radius: 6px;"
-        " padding: 4px 8px; background: palette(base); }"
-    );
+    m_input->setStyleSheet("QTextEdit { border: none; font-size: 15px; padding: 4px 8px; background: palette(button); }");
     m_input->installEventFilter(this);
     QFontMetrics fm(m_input->font());
-    m_input->setFixedHeight(fm.lineSpacing() + 12);
+    m_input->setFixedHeight(qMax(40, fm.lineSpacing() + 12));
     m_composerField = new QStackedWidget(this);
     m_composerField->addWidget(m_input);
     m_postNotice = new QLabel(m_composerField);
@@ -357,29 +371,30 @@ InputBar::InputBar(EmojiPanel *emojiPanel, FormattingPanel *formattingPanel, Aud
     m_composerField->setFixedHeight(m_input->height());
     layout->addWidget(m_composerField, 1);
 
-    m_formattingBtn = makeIconBtn(QIcon(), QCoreApplication::translate("ChatGui", "Message formatting"), this);
+    m_formattingBtn = makeIconBtn(ChatStyle::icon(ChatStyle::Format, ink, 21),
+                                  QCoreApplication::translate("ChatGui", "Message formatting"), this);
     m_formattingBtn->setObjectName(QStringLiteral("messageFormattingHelpButton"));
-    m_formattingBtn->setText(QStringLiteral("?"));
     m_formattingBtn->setAccessibleName(m_formattingBtn->toolTip());
-    m_formattingBtn->setStyleSheet(m_formattingBtn->styleSheet() + "QPushButton { font-size: 20px; font-weight: bold; }");
     m_formattingBtn->setVisible(m_formattingPanel != nullptr);
     layout->addWidget(wrapBottomBtn(m_formattingBtn, 3), 0, Qt::AlignBottom);
 
-    m_emojiBtn = makeIconBtn(smileIcon(palette()),
+    m_emojiBtn = makeIconBtn(ChatStyle::icon(ChatStyle::Smile, ink, 21),
                              QCoreApplication::translate("ChatGui", "Emoji"), this);
     m_emojiBtn->setObjectName(QStringLiteral("emojiButton"));
     layout->addWidget(wrapBottomBtn(m_emojiBtn, 3), 0, Qt::AlignBottom);
 
-    m_pttBtn = makeIconBtn(outlineIcon(microphoneOutline(), palette().color(QPalette::ButtonText)),
+    m_pttBtn = makeIconBtn(ChatStyle::icon(ChatStyle::Mic, ink, 21),
                            QCoreApplication::translate("ChatGui", "Voice message (hold)"), this);
-    GUI_DEBUG("composer: attachment, emoji, formatting and voice buttons initialized icons=vector icon_px=20 stroke=1.8 HiDPI=1x..4x");
+    GUI_DEBUG("composer: unified input row, icons=Lucide size=21px stroke=1.8 HiDPI=1x..4x");
     layout->addWidget(wrapBottomBtn(m_pttBtn, 3), 0, Qt::AlignBottom);
 
-    auto *sendBtn = makeIconBtn(QIcon(":/icons/send.png"),
+    auto *sendBtn = makeIconBtn(ChatStyle::icon(ChatStyle::Send, palette().highlightedText().color(), 22),
                                 QCoreApplication::translate("ChatGui", "Send"), this);
     m_sendBtn = sendBtn;
-    sendBtn->setStyleSheet(sendBtn->styleSheet() +
-        "QPushButton { border: 1px solid palette(highlight); }");
+    sendBtn->setFixedSize(40, 40); sendBtn->setIconSize(QSize(22, 22));
+    sendBtn->setStyleSheet("QPushButton { background: palette(highlight); border: none; border-radius: 10px; }"
+                           "QPushButton:hover { border: 1px solid palette(link); }"
+                           "QPushButton:disabled { background: palette(mid); }");
     layout->addWidget(sendBtn, 0, Qt::AlignBottom);
 
     connect(m_input, &QTextEdit::textChanged, this, &InputBar::adjustInputHeight);
@@ -410,7 +425,7 @@ InputBar::InputBar(EmojiPanel *emojiPanel, FormattingPanel *formattingPanel, Aud
     }
 
     /* Recording overlay — appears over the text input during recording */
-    m_recordOverlay = new QWidget(this);
+    m_recordOverlay = new QWidget(composer);
     m_recordOverlay->setObjectName(QStringLiteral("recordOverlay"));
     m_recordOverlay->setStyleSheet("#recordOverlay { background: palette(base); border: 1px solid palette(bright-text); border-radius: 6px; }");
     m_recordOverlay->hide();
@@ -450,7 +465,7 @@ InputBar::InputBar(EmojiPanel *emojiPanel, FormattingPanel *formattingPanel, Aud
         connect(recorder, &AudioRecorder::durationChanged, this, &InputBar::updateRecordingUI);
     }
 
-    mainLayout->addLayout(layout);
+    mainLayout->addWidget(composer);
     installFileDropTarget(this);
     installFileDropTarget(m_input->viewport());
     connect(this, &InputBar::attachmentRejected, this, [this](const QString& reason) {
@@ -770,7 +785,7 @@ void InputBar::adjustInputHeight() {
     int lineSpacing = m_input->fontMetrics().lineSpacing();
     int docH = (int)m_input->document()->size().height() + 12;
     int maxH = 12 * lineSpacing + 12;
-    int h = qBound(lineSpacing + 12, docH, maxH);
+    int h = qBound(qMax(40, lineSpacing + 12), docH, maxH);
     m_input->setFixedHeight(h);
     if (m_composerField->currentWidget() == m_input) m_composerField->setFixedHeight(h);
 
@@ -941,7 +956,7 @@ void InputBar::setRecordingContext(const QString& mediaDirBase, const QString& c
 
 /* Старое завершение worker не должно вернуть ошибку/индикатор в повторно открытый PM. */
 void InputBar::forgetDmHistory(const QString& target, quint64 generation) {
-    m_discardedPreparations.unite(m_preparations.take(target));
+    for (const auto& job : m_preparations.take(target)) m_discardedPreparations.insert(job.id);
     m_preparationErrors.remove(target);
     if (m_recordTarget == target && m_recordDmGeneration == generation) {
         m_pttActive = false;
@@ -1156,27 +1171,65 @@ void InputBar::clearPendingAttachment() {
     m_attachPreview->hide();
 }
 
-void InputBar::updatePreparation(const QString& target, const QByteArray& job, int state) {
+void InputBar::preparationEvent(const uint8_t* data, int length) {
+    if (!data || length < CHAT_PREPARATION_OVERHEAD || !data[0] || data[0] > 67 || length != CHAT_PREPARATION_OVERHEAD + data[0] ||
+        data[length - 1] > 3 || data[length - 3] > MA_SIGN || (data[length - 2] > 99 && data[length - 2] != 255)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "Invalid attachment preparation event bytes=%d", length);
+        return;
+    }
+    const auto* payload = reinterpret_cast<const char*>(data + 1);
+    updatePreparation(QString::fromUtf8(payload, data[0]), QByteArray(payload + data[0], 16), data[length - 1],
+                      data[length - 3], data[length - 2] == 255 ? -1 : data[length - 2]);
+}
+
+void InputBar::updatePreparation(const QString& target, const QByteArray& job, int state, int stage, int percent) {
+    const bool finished = state == 1 || state == 2;
     if (m_discardedPreparations.contains(job)) {
-        if (state) m_discardedPreparations.remove(job);
+        if (finished) m_discardedPreparations.remove(job);
         GUI_DEBUG("PM preparation discarded after deletion: target=%s job=%s state=%d", qPrintable(target), job.toHex().constData(), state);
         return;
     }
-    if (state == 0) { m_preparations[target].insert(job); m_preparationErrors.remove(target); }
-    else {
-        m_preparations[target].remove(job);
-        if (m_preparations[target].isEmpty()) m_preparations.remove(target);
+    if (state == 3 && !m_preparations.contains(target)) return;
+    auto& jobs = m_preparations[target];
+    auto found = std::find_if(jobs.begin(), jobs.end(), [&](const Preparation& item) { return item.id == job; });
+    if (finished) {
+        if (found != jobs.end()) jobs.erase(found);
+        if (jobs.isEmpty()) m_preparations.remove(target);
         if (state == 2) m_preparationErrors.insert(target);
-    }
-    showPreparation();
+    } else if (found != jobs.end()) {
+        *found = {job, stage, percent};
+    } else if (state == 0) {
+        jobs.append(Preparation{job, stage, percent});
+        m_preparationErrors.remove(target);
+    } else return;
+    if (target == m_channelIdForRecord) showPreparation();
 }
 
 void InputBar::showPreparation() {
     QString status;
     m_clipboardFormats->setEnabled(!m_clipboardPreparing && canAttachFile());
-    if (m_clipboardPreparing || !m_preparations.value(m_channelIdForRecord).isEmpty())
-        status = QCoreApplication::translate("ChatGui", "Preparing media…");
-    else if (m_preparationErrors.contains(m_channelIdForRecord)) status = QCoreApplication::translate("ChatGui", "Failed to prepare attachment");
+    const auto jobs = m_preparations.value(m_channelIdForRecord);
+    const bool busy = m_clipboardPreparing || !jobs.isEmpty();
+    if (busy) {
+        const auto item = jobs.isEmpty() ? Preparation{{}, MA_PREPARING, -1} : jobs.first();
+        switch (item.stage) {
+        case MA_COPY: status = QCoreApplication::translate("ChatGui", "Copying attachment…"); break;
+        case MA_VIDEO: status = QCoreApplication::translate("ChatGui", "Preparing video…"); break;
+        case MA_VOICE: status = QCoreApplication::translate("ChatGui", "Encoding audio…"); break;
+        case MA_ENCRYPT: status = QCoreApplication::translate("ChatGui", "Encrypting attachment…"); break;
+        case MA_HASH: status = QCoreApplication::translate("ChatGui", "Calculating checksum…"); break;
+        case MA_SIGN: status = QCoreApplication::translate("ChatGui", "Signing blocks…"); break;
+        default: status = QCoreApplication::translate("ChatGui", "Preparing media…"); break;
+        }
+        m_preparationBar->setAccessibleName(status);
+        m_preparationBar->setRange(0, item.percent < 0 ? 0 : 100);
+        if (item.percent >= 0) {
+            status += QString(" %1%").arg(item.percent);
+            m_preparationBar->setValue(item.percent);
+        }
+        if (jobs.size() > 1) status += QString(" (+%1)").arg(jobs.size() - 1);
+    } else if (m_preparationErrors.contains(m_channelIdForRecord)) status = QCoreApplication::translate("ChatGui", "Failed to prepare attachment");
+    m_preparationBar->setVisible(busy);
     m_preparationLabel->setText(status);
     m_preparationLabel->setVisible(!status.isEmpty());
 }
@@ -1227,13 +1280,12 @@ void InputBar::updateRecordingUI(int ms) {
 void InputBar::changeEvent(QEvent* event) {
     QWidget::changeEvent(event);
     if (event->type() != QEvent::PaletteChange) return;
-    if (m_attachBtn) m_attachBtn->setIcon(attachmentIcon(palette()));
-    if (m_videoRecordBtn) {
-        QPainterPath camera; camera.addRoundedRect(QRectF(2, 5, 14, 14), 2, 2);
-        camera.moveTo(16, 9); camera.lineTo(22, 6); camera.lineTo(22, 18); camera.lineTo(16, 15);
-        m_videoRecordBtn->setIcon(outlineIcon(camera, palette().color(QPalette::ButtonText)));
-    }
-    if (m_emojiBtn) m_emojiBtn->setIcon(smileIcon(palette()));
-    if (m_pttBtn) m_pttBtn->setIcon(outlineIcon(microphoneOutline(), palette().color(QPalette::ButtonText)));
-    GUI_DEBUG("Composer: palette changed, icon color=%s", qPrintable(palette().buttonText().color().name()));
+    const auto ink = palette().color(QPalette::PlaceholderText);
+    if (m_attachBtn) m_attachBtn->setIcon(ChatStyle::icon(ChatStyle::Paperclip, ink, 21));
+    if (m_videoRecordBtn) m_videoRecordBtn->setIcon(ChatStyle::icon(ChatStyle::Video, ink, 21));
+    if (m_sendBtn) m_sendBtn->setIcon(ChatStyle::icon(ChatStyle::Send, palette().highlightedText().color(), 22));
+    if (m_formattingBtn) m_formattingBtn->setIcon(ChatStyle::icon(ChatStyle::Format, ink, 21));
+    if (m_emojiBtn) m_emojiBtn->setIcon(ChatStyle::icon(ChatStyle::Smile, ink, 21));
+    if (m_pttBtn) m_pttBtn->setIcon(ChatStyle::icon(ChatStyle::Mic, ink, 21));
+    GUI_DEBUG("Composer: palette changed, icon color=%s", qPrintable(ink.name()));
 }

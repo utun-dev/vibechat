@@ -285,7 +285,7 @@ struct stcp_link *stcp_link_connect(struct ETCP_LINK *etcp_link,
 
     link->cli = stcp_client_connect(inst->ua, addr_str, rport, &inst->my_keys, pubkey,
                                      inst->my_ed25519_pubkey,
-                                     etcp->got_initial_pkt, etcp,
+                                     etcp->got_initial_pkt, etcp_link,
                                      inst->client_type, inst->keepalive_interval,
                                      0,
                                      client_ready_cb, link, NULL, NULL, NULL, NULL, local_addr, 0, reality, socks, inst);
@@ -487,6 +487,10 @@ const uint8_t *stcp_link_get_peer_ed25519_pubkey(struct stcp_link *link) {
 
 uint64_t stcp_link_get_peer_reset_id(struct stcp_link *link) {
     return link ? link->peer_reset_id : 0;
+}
+
+uint64_t stcp_link_get_peer_path_tag(struct stcp_link *link) {
+    return link && link->conn && link->conn->is_server ? link->conn->path_tag : 0;
 }
 
 uint8_t stcp_link_get_peer_device_type(struct stcp_link *link) {

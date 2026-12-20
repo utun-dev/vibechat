@@ -34,14 +34,20 @@ public:
 
     // Запускает сервисы по INI configPath; ждёт готовности. false — ошибка/уже запущен; см. startupError.
     bool start(const QString& configPath);
+
     // Причина последнего отказа start; читается в GUI-потоке после возврата start.
     QString startupError() const { return m_startupError; }
+
     // GUI после отказа start: отличие схемы подтверждено, можно предложить пересоздание базы.
     bool startupConfigFailed() const { return m_startupConfigFailed; }
+
     bool startupDatabaseIncompatible() const { return m_startupDatabaseIncompatible; }
+
     bool startupIdentityCompromised() const { return m_startupIdentityCompromised; }
+
     void requestStop(); // Попросить выход из poll и разбудить его; не ждёт уничтожения ядра.
     void stop(); // Идемпотентно запросить остановку, join worker и очистить опубликованное состояние.
+
     // true от начала start до stop/отката; самостоятельный выход worker сначала сообщает stopped.
     bool isRunning() const { return m_running; }
 
@@ -51,6 +57,7 @@ public:
     void setDebugCategories(const QString& categories); // Overrides cat=level,... поверх sys=info,bgp=info.
 
     struct UTUN_INSTANCE* instance() const { return m_instance.load(); }
+
     /* GUI: открыть/заимствовать собственное READONLY-соединение, живое до stopping.
      * SQL этого reader допускается только в GUI; service worker использует своё соединение.
      * Слот stopping снимает handle без stop/join, затем UtunNode закрывает reader в GUI. */
@@ -76,6 +83,7 @@ signals:
 private:
     void runLoop(std::promise<QString> startup);
     void finalize(); // Только GUI после join: сброс моста, уничтожение uasync, очистка копии состояния.
+    void logShutdown(const char* phase); // Контрольная точка остановки из GUI или worker вне m_guiStopMutex.
     void detachGuiReaders(); // GUI: stopping и подтверждение worker; идемпотентно в пределах запуска.
     void updateSnapshot(const UTUN_INSTANCE* inst); // uasync читает ядро; NULL сбрасывает копию при finalize.
 

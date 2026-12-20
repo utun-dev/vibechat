@@ -39,6 +39,11 @@ static void vc_progress_set(int v) { __atomic_store_n(&g_progress_permille, v, _
 static int vc_active_get(void)     { return __atomic_load_n(&g_transcode_active, __ATOMIC_ACQUIRE); }
 static void vc_active_set(int v)   { __atomic_store_n(&g_transcode_active, v, __ATOMIC_RELEASE); }
 
+int video_transcode_start(struct media_async* owner, struct UASYNC* ua, const char* src, const char* dst,
+                          void (*done)(void*, int, const struct video_info*), void* arg) {
+    return video_transcode_start_progress(owner, ua, src, dst, done, arg, NULL);
+}
+
 int video_transcode_get_progress(void) { return vc_progress_get(); }
 int video_transcode_is_active(void)    { return vc_active_get(); }
 
@@ -93,8 +98,9 @@ int video_probe(const char* path) { (void)path; return 0; }
 int video_get_info(const char* path, struct video_info* out) { (void)path; if (out) memset(out, 0, sizeof(*out)); return -1; }
 int video_needs_transcode(const struct video_info* info) { (void)info; return 1; }
 
-int video_transcode_start(struct media_async* owner, struct UASYNC* ua, const char* src, const char* dst,
-                          void (*done)(void* arg, int err, const struct video_info* info), void* arg) {
+int video_transcode_start_progress(struct media_async* owner, struct UASYNC* ua, const char* src, const char* dst,
+                                   void (*done)(void*, int, const struct video_info*), void* arg, struct ma_progress* progress) {
+    (void)progress;
     (void)owner; (void)ua; (void)src; (void)dst; (void)done; (void)arg;
     DEBUG_ERROR(DEBUG_CATEGORY_VIDEO, "video: built without FFmpeg (HAVE_FFMPEG undefined)");
     return -1;
@@ -245,9 +251,12 @@ int video_needs_transcode(const struct video_info* info) {
         info->height > VIDEO_TARGET_MAX_HEIGHT || info->bitrate <= 0 || info->bitrate > VIDEO_TARGET_MAX_BITRATE) return 1;
     /* Эти demuxers предоставляют AVC/AAC codec configuration для прямой записи MP4 без дополнительных BSF. */
     if (!strstr(info->container, "mov") && !strstr(info->container, "matroska")) return 1;
-    if (info->has_audio && (strcmp(info->audio_codec, "aac") ||
-        info->audio_bitrate <= 0 || info->audio_bitrate > VIDEO_TARGET_AUDIO_BITRATE)) return 1;
-    return 0;
+    if (!info->has_audio) return 0;
+    if (strcmp(info->audio_codec, "aac") || info->audio_bitrate <= 0) return 1;
+    int transcode = info->audio_bitrate > VIDEO_REMUX_MAX_AUDIO_BITRATE;
+    DEBUG_DEBUG(DEBUG_CATEGORY_VIDEO, "AAC average=%lld bit/s target=%d remux_limit=%d mode=%s",
+                (long long)info->audio_bitrate, VIDEO_TARGET_AUDIO_BITRATE, VIDEO_REMUX_MAX_AUDIO_BITRATE, transcode ? "transcode" : "remux");
+    return transcode;
 }
 
 
@@ -266,6 +275,7 @@ struct vc_stream {
 };
 
 struct vc_ctx {
+    struct ma_progress* progress; // Счётчик владельца, отдельный для каждого запуска.
     char source[VIDEO_PATH_MAX], destination[VIDEO_PATH_MAX];
     struct file_io_temp file;
     void (*done)(void*, int, const struct video_info*);
@@ -685,7 +695,6 @@ static int vc_run(struct vc_ctx* ctx) {
         struct vc_stream* stream = packet->stream_index == ctx->video.index ? &ctx->video :
             packet->stream_index == ctx->audio.index ? &ctx->audio : NULL;
         bytes += packet->size;
-        if (ctx->source_size > 0) vc_progress_set((int)FFMIN(990, av_rescale(bytes, 990, ctx->source_size)));
         ctx->phase = stream == &ctx->audio ? "process audio packet" : "process video packet";
         if (packet->flags & AV_PKT_FLAG_CORRUPT) error = AVERROR_INVALIDDATA;
         else if (stream && ctx->remux) {
@@ -699,10 +708,13 @@ static int vc_run(struct vc_ctx* ctx) {
         } else if (stream) error = vc_decode_send(ctx, stream, packet);
         av_packet_unref(packet);
         if (error < 0) break;
+        if (ctx->source_size > 0) vc_progress_set((int)FFMIN(990, av_rescale(bytes, 990, ctx->source_size)));
+        ma_progress_set(ctx->progress, MA_VIDEO, bytes, ctx->source_size);
         ctx->phase = "read packet";
     }
     av_packet_free(&packet);
     if (error != AVERROR_EOF) return error < 0 ? error : AVERROR_INVALIDDATA;
+    ma_progress_set(ctx->progress, MA_VIDEO, 99, 100);
     if (!ctx->remux) {
         ctx->phase = "drain video decoder";
         if ((error = vc_decode_send(ctx, &ctx->video, NULL)) < 0) return error;
@@ -758,8 +770,8 @@ static void vc_done_trampoline(void* raw, int error) {
     u_free(ctx);
 }
 
-int video_transcode_start(struct media_async* owner, struct UASYNC* ua, const char* src, const char* dst,
-                          void (*done)(void*, int, const struct video_info*), void* arg) {
+int video_transcode_start_progress(struct media_async* owner, struct UASYNC* ua, const char* src, const char* dst,
+                                   void (*done)(void*, int, const struct video_info*), void* arg, struct ma_progress* progress) {
     if (!owner || !ua || !src || !dst || !*src || !*dst || !done ||
         strlen(src) >= VIDEO_PATH_MAX || strlen(dst) >= VIDEO_PATH_MAX) {
         DEBUG_ERROR(DEBUG_CATEGORY_VIDEO, "video start invalid owner/loop/callback/path"); return -1;
@@ -772,6 +784,8 @@ int video_transcode_start(struct media_async* owner, struct UASYNC* ua, const ch
     }
     memcpy(ctx->source, src, strlen(src) + 1); memcpy(ctx->destination, dst, strlen(dst) + 1);
     ctx->done = done; ctx->arg = arg; ctx->audio.index = -1;
+    ctx->progress = progress;
+    ma_progress_set(progress, MA_VIDEO, 0, 1);
     vc_progress_set(0);
     media_async_submit(owner, ua, vc_thread_entry, ctx, vc_done_trampoline, ctx);
     return 0; /* submit мог синхронно вызвать done и освободить ctx. */

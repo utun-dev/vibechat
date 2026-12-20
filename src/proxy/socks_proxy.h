@@ -89,6 +89,7 @@ struct listen_ctx* socks_proxy_init_listen(struct UASYNC* ua, const char* addr_s
 // Закрыть listener и освободить ctx в том же ua. NULL ctx допустим; активные клиенты сохраняются.
 // Если sock_out задан, в него записывается SOCKET_INVALID: сокет уже закрыт.
 void socks_proxy_close_listen(struct UASYNC* ua, struct listen_ctx* ctx, socket_t* sock_out);
+
 // Фактический порт активного listener (IP:0 выбирает ОС); 0 при ошибке.
 uint16_t socks_proxy_get_port(const struct listen_ctx* ctx);
 

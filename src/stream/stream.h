@@ -49,13 +49,15 @@ void stream_limits_get(struct UTUN_INSTANCE *inst, struct stream_limits *out);
 struct stream_parameters {
     uint8_t n, r;       // n — всего RS-частей, r — проверочных; 1<=n<=255, r<n; n-r<=настроенного regular.
     uint16_t block_size; // Максимум RS-кодограммы без внешнего заголовка; параметры проверяет stream_descriptor_validate.
+    struct etcp_rs_limits rs_limits; // 0/0 — использовать стандартный транспортный предел 64/3.
 };
 
 enum stream_event_type { STREAM_EVENT_DATA, STREAM_EVENT_GAP, STREAM_EVENT_END, STREAM_EVENT_CLOSED, STREAM_EVENT_AVAILABLE };
 enum stream_close_reason {
     STREAM_CLOSE_STOPPED, STREAM_CLOSE_GROUP, STREAM_CLOSE_SERVICE, STREAM_CLOSE_SOURCE_CHANGED,
     STREAM_CLOSE_MEMBER, STREAM_CLOSE_FAILED, STREAM_CLOSE_OFFLINE, // Новый viewer не открыт: у источника нет BGP-пути группы.
-    STREAM_CLOSE_CAPACITY // Формат требует больше постоянных сетевых слотов, чем поддерживается; повтор сам по себе не поможет.
+    STREAM_CLOSE_CAPACITY, // Формат требует больше постоянных сетевых слотов, чем поддерживается.
+    STREAM_CLOSE_UNSUPPORTED // Локальный плеер не поддерживает формат публикации.
 };
 
 struct stream_event {
@@ -141,6 +143,7 @@ void stream_sources_read(struct UTUN_INSTANCE* inst, uint64_t group_id, stream_s
 
 /* Разрешает Ed25519 CHAT-группы во внутренний маршрут. Только uasync. 0 — группа недоступна. */
 uint64_t stream_group_route(struct UTUN_INSTANCE *inst, struct stream_address group);
+
 /* Независимое наблюдение owner: начальный снимок и изменения через CHAT_EVT_STREAM_SOURCES.
  * group_id=0 снимает только этого owner; owner=0 разрешён для выбранного канала frontend.
  * Недоступный каталог имеет valid=0 и не означает завершение источников.
@@ -168,6 +171,9 @@ int stream_publish_open(struct UTUN_INSTANCE *inst, uint64_t group_id, const str
                         struct STREAM_HANDLE **out);
 
 // Меняет подписанное состояние звука, не формат медиатреков. Только uasync; raw publisher начинает с 0.
+/* uasync: подписать новое ограничение для текущей эпохи и обновить выдачи источника. */
+int stream_publish_set_rs_limits(struct STREAM_HANDLE *h, struct etcp_rs_limits limits);
+
 int stream_publish_set_audio_enabled(struct STREAM_HANDLE *handle, int enabled);
 
 /* Параметры берутся из подписанного профиля источника; дубликаты локальных владельцев делят один буфер.
@@ -220,6 +226,9 @@ int stream_media_open(struct UTUN_INSTANCE *inst, uint64_t group_id, struct stre
 struct stream_audio_meter;
 /* Получить свою ссылку на счётчик плеера, NULL без аудиокурсора. Handle жив до возврата; release через stream_audio_meter_release. */
 struct stream_audio_meter *stream_media_audio_meter(struct STREAM_HANDLE *handle);
+struct stream_video_output_meter;
+/* Своя ссылка на счётчик вывода видео, NULL без видео или при ошибке создания. */
+struct stream_video_output_meter *stream_media_video_output_meter(struct STREAM_HANDLE *handle);
 
 /* Прочитать ближайшую медиазапись: want_video=1 разрешает видео, звук ограничен position_us+audio_ahead_us.
  * position_us<0 — прогрев перед KEY; audio_ahead_us=-1 выключает чтение звука, иначе 0..60000000 мкс.
@@ -231,9 +240,15 @@ int stream_media_read(struct STREAM_HANDLE *handle, int64_t position_us, int wan
 
 // Снимок курсора с текущим звуком источника: при No audio audio_enabled=0, ready_us ограничен только видео. OK/ERR_*.
 int stream_media_get_status(struct STREAM_HANDLE *handle, struct stream_media_status *status);
+struct stream_frame_meter;
+/* Поток ядра: лениво подключить счётчик сессии, вернуть отдельную ссылку либо NULL. */
+struct stream_frame_meter *stream_media_frame_meter(struct STREAM_HANDLE *handle);
 
 // Сбросить только свой медиакурсор для поиска новой точки KEY; STREAM_OK или STREAM_ERR_STATE.
 int stream_media_resync(struct STREAM_HANDLE *handle);
+
+/* Поток ядра. Переставить один трек cursor без сброса подписки, см. stream_media_cursor_seek_track. */
+int stream_media_seek_track(struct STREAM_HANDLE *handle, unsigned track, int64_t pts, int64_t *first_audio_pts);
 
 // ── Публикация байтового потока ──
 
@@ -257,6 +272,7 @@ int stream_publish_finish(struct STREAM_HANDLE *handle);
 
 /* Проверенные online-поставщики этой группы/эпохи: подписка либо подтверждённая relay-помощь.
  * Мобильный промежуточный узел допускается только с подписанной ролью supernode; сам источник допускается.
+ * Узлы с неизвестным типом не отсекаются. При явном выборе поставщика через API тип не проверяется.
  * Relay-only сессия не выбирает другие relay-only узлы. out заранее NULL, count обязателен; массив освобождается u_free().
  * При пустом результате out=NULL/count=0. Наличие кандидата не гарантирует совместимый прямой транспорт. */
 int stream_get_candidates(const struct STREAM_HANDLE *handle, struct stream_candidate **out, size_t *count);

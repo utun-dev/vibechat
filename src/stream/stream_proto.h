@@ -1,10 +1,10 @@
 /* Общие форматы и результаты stream; числовые wire-поля — big-endian, без native-структур.
- * Части RS имеют непроверенный внешний заголовок; подписанная пачка находится внутри RS.
+ * За внешним заголовком темы следуют seq и index. При n=1, r=0 далее идёт подписанная пачка, иначе часть RS.
  * Данные ETCP-выдачи (handle/сессия/путь) добавляются снаружи и в подпись не входят.
  * seq/subblock берутся из 9-байтного заголовка RS; seq повторяется в подписанной пачке и сверяется после decode.
- * stream_part1 и stream_batch занимают по 12 байтов без NUL. Внешние поля до RS — 95 байт,
+ * stream_part2 и stream_batch занимают по 12 байтов без NUL. Внешние поля до RS — 95 байт,
  * подписанный batch-header — 103, затем содержимое, Ed25519(64) и нулевое RS-дополнение.
- * block_size в descriptor — максимум только RS; полный размер части дополнительно включает 95 байт. */
+ * block_size в descriptor — максимум DATA после внешнего заголовка (95 байт). */
 #ifndef STREAM_PROTO_H
 #define STREAM_PROTO_H
 
@@ -14,6 +14,7 @@
 
 #include "../../lib/reed_solomon.h"
 #include "../transport_layer/secure_channel.h"
+#include "../transport_layer/etcp_rs.h"
 
 #define STREAM_BLOCK_DOMAIN "stream_part2"
 #define STREAM_BLOCK_DOMAIN_SIZE 12
@@ -40,7 +41,8 @@
 #define STREAM_DEFAULT_R 0
 #define STREAM_DEFAULT_INPUT_CAPACITY \
     ((STREAM_DEFAULT_N - STREAM_DEFAULT_R) * (STREAM_RS_DEFAULT_SIZE - RS_HEADER_SIZE) - STREAM_BATCH_OVERHEAD)
-#define STREAM_BLOCK_MAX_SIZE (RS_MAX_BLOCK_SIZE + STREAM_BLOCK_OVERHEAD)
+#define STREAM_DIRECT_SIZE (14u * 1024u) /* Одна кодограмма ETCP даже при максимальном пути relay. */
+#define STREAM_BLOCK_MAX_SIZE (STREAM_DIRECT_SIZE + STREAM_BLOCK_OVERHEAD)
 #define STREAM_BLOCK_TIME_RESET 0x01
 #define STREAM_BUFFER_BYTES (32u * 1024u * 1024u)
 #define STREAM_SOURCE_FLUSH_TB 1000 /* 100 мс, timebase 0.1 мс */
@@ -84,6 +86,9 @@ struct stream_descriptor {
     uint8_t r;              /* Проверочных частей 0..n-1; нужны любые n-r различных частей. */
 };
 
+/* При одной части подписанная пачка передаётся напрямую, с прежним заголовком seq/index=0. */
+static inline int stream_direct(const struct stream_descriptor *d) { return d->n == 1 && !d->r; }
+
 enum stream_result {
     STREAM_OK = 0,
     STREAM_DUPLICATE = 1,
@@ -102,7 +107,8 @@ enum stream_result {
     STREAM_ERR_CRYPTO = -7,
     STREAM_ERR_FEC = -8,
     STREAM_ERR_NOT_MEMBER = -9,
-    STREAM_ERR_CAPACITY = -10 /* k=n-r превышает общий предел постоянных сетевых слотов; это не временная занятость. */
+    STREAM_ERR_CAPACITY = -10, /* k=n-r превышает общий предел постоянных сетевых слотов; это не временная занятость. */
+    STREAM_ERR_MEDIA_VERSION = -11 /* Медиаблок семейства uAV с неподдерживаемой версией. */
 };
 
 /* Читать bytes (1..8) доступных байтов BE; проверки указателя/длины нет, выравнивание не требуется. */

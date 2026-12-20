@@ -15,6 +15,11 @@
 extern "C" {
 #endif
 
+#ifdef _WIN32
+/* QPC WASAPI в единицах 100 нс → микросекунды std::chrono::steady_clock. */
+int64_t audio_wasapi_qpc_us(uint64_t qpc100ns);
+#endif
+
 /* Только метаданные: PCM и содержимое сообщений не записываются. */
 enum audio_diag_stage {
     AUDIO_DIAG_LOOP, AUDIO_DIAG_READ, AUDIO_DIAG_WRITE, AUDIO_DIAG_MAP,
@@ -61,19 +66,24 @@ struct audio_wasapi_timing {
  * Следующий start очищает статистику и очередь. Не вызывать stop из reporter. */
 void audio_diag_start(void);
 void audio_diag_stop(void);
+
 /* kind — ENTER..ERROR; LABEL/LOG/CLOCK передавать специализированными функциями.
  * ENTER/LEAVE требуют stage=0..STAGE_COUNT-1; остальные события могут использовать -1.
  * value/detail — backend-метрики: ENTER value=frames, OPEN value=тип/detail=частота;
  * для аномалий value даёт max(value,1) в счётчик. Неверные kind/stage дают ERROR-событие. */
 void audio_diag_event(const void* device, int kind, int stage, int64_t value, int64_t detail);
+
 /* Метка ресурса; id без интерпретации, NULL name означает пустую строку. */
 void audio_diag_label(const void* device, uint64_t id, const char* name);
+
 /* miniaudio level 1/2/3/остальные -> ERROR/WARN/DEBUG/TRACE; NULL message — пустая строка.
  * Строки с Hole. подавляются: число hole-кадров собирает отдельное событие. */
 void audio_diag_log(const void* log, unsigned int level, const char* message);
+
 /* Снимки из потока устройства; timing обязателен, NULL даёт ERROR-событие без снимка. */
 void audio_diag_capture_clock(const void* device, const struct audio_capture_timing* timing);
 void audio_diag_playback_clock(const void* device, const struct audio_playback_timing* timing);
+
 /* Снимок перед заполнением playback buffer; timing обязателен, NULL даёт ERROR-событие.
  * Только shared padding с успешным HRESULT и device_rate>0 даёт оценку очереди;
  * stream latency учитывается отдельно, даже в exclusive mode. */

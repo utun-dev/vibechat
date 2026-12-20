@@ -24,6 +24,42 @@ class MicrophoneCaptureTest {
         error("Capture frame timeout")
     }
 
+    @Test fun lowLatencyReceivesEachHalfWhileRadioKeepsFullFramesAndPttBoundaries() {
+        val device = Device(); val capture = MicrophoneCapture(device, { _, _ -> })
+        val radio = capture.subscribe("radio")
+        val stream = capture.subscribe("stream", lowLatency = true)
+        fun feed(index: Int, generation: Long = 1) {
+            val block = MicrophoneCapture.Frame(ShortArray(960) { index.toShort() }, 1000L + index * 10_000_000L,
+                index * 480L, generation = generation, prepared = true)
+            device.input.add(block)
+            val fast = frame(stream)
+            assertEquals(block.sequence, fast.sequence)
+            assertArrayEquals(block.pcm, fast.pcm)
+            fast.pcm.fill(-1)
+        }
+        try {
+            assertTrue(capture.shortBlocks)
+            feed(1)
+            assertFalse(radio.framePending)
+            feed(2)
+            val first = frame(radio)
+            assertEquals(480L, first.sequence)
+            assertArrayEquals(ShortArray(960) { 1 } + ShortArray(960) { 2 }, first.pcm)
+            assertTrue(first.prepared)
+            feed(3)
+            assertTrue(radio.ptt(true))
+            feed(4); feed(5, 2); feed(6, 2)
+            assertEquals(MicrophoneCapture.Ptt(true), radio.poll())
+            val second = frame(radio)
+            assertEquals(5 * 480L, second.sequence)
+            assertArrayEquals(ShortArray(960) { 5 } + ShortArray(960) { 6 }, second.pcm)
+            stream.close()
+            assertTrue(capture.shortBlocks)
+            repeat(2) { device.input.add(MicrophoneCapture.Frame(ShortArray(960), 1, (7 + it) * 480L, generation = 2)) }
+            assertEquals(1920, frame(radio).pcm.size)
+        } finally { radio.close(); stream.close() }
+    }
+
     @Test fun consumersShareCaptureFormatAndTimeButOwnTheirSamples() {
         val device = Device(); val capture = MicrophoneCapture(device, { _, _ -> })
         val stream = capture.subscribe("stream"); val radio = capture.subscribe("radio")

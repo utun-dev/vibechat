@@ -30,19 +30,25 @@ public:
     enum Mode { Upload, Download, Remove };
     // Неизменные CHAT-группа, storage и UID владельца; parent владеет объектом по правилам QObject.
     MemberFileBatch(const QByteArray& group, const QByteArray& server, const QByteArray& owner, Mode mode, QObject* parent);
+
     // Запросить отмену оставшихся операций и дождаться локального worker; finished здесь не вызывается.
     ~MemberFileBatch() override;
+
     // Upload: абсолютные sources; destination — серверный каталог, пустая строка означает корень owner.
     // Полная локальная проверка дерева предшествует первой команде сервера; symlink не принимается.
     void upload(const QStringList& sources, const QString& destination);
+
     // Download/Remove: выбранные корни со снимками version; повторяющиеся/вложенные корни исключает вызывающий.
     // Download дополняет пустой local именем remote внутри destination; temporary создаёт там отдельный каталог.
     // Remove не использует destination/temporary и удаляет каталоги после их содержимого.
     void start(const QList<MemberFileEntry>& entries, const QString& destination = {}, bool temporary = false);
+
     // Заимствованный декодированный ответ нужной группы/storage: true, если совпал активный request_id.
     bool response(const mf_message& message);
+
     // Заимствованное 51-байтное TRANSFER-событие bridge; true при совпадении активного ID, иначе false.
     bool transfer(const uint8_t* data, int length);
+
     // Идемпотентный запрос отмены; объект должен жить до finished, если вызывающему нужен итог/очистка экспорта.
     void cancel();
     // Обязательный callback GUI-потока: статус и прогресс 0..1000; -1 означает неопределённую длительность.

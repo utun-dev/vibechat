@@ -21,6 +21,7 @@ extern "C" {
 #include <QFileInfo>
 #include <QFileDialog>
 #include <QLabel>
+#include <QProgressBar>
 #include <QTimer>
 #include <QUrl>
 #include <QMessageBox>
@@ -551,6 +552,37 @@ private slots:
         QCOMPARE(editor->textCursor().position(), 6 + emoji.size());
     }
 
+    void preparationProgressFollowsTargetAndJob() {
+        InputBar input(nullptr, nullptr, nullptr);
+        input.setRecordingContext(".", "123"); input.show();
+        auto* bar = input.findChild<QProgressBar*>("mediaPreparationProgress");
+        auto* label = input.findChild<QLabel*>("mediaPreparationStatus");
+        QVERIFY(bar && label && !bar->isVisible());
+        auto event = [&](char job, int state, int stage, int percent) {
+            QByteArray packet(1, char(3));
+            packet += "123"; packet += QByteArray(16, job);
+            packet += char(stage); packet += char(percent); packet += char(state);
+            input.preparationEvent(reinterpret_cast<const uint8_t*>(packet.constData()), packet.size());
+        };
+        event('a', 0, MA_PREPARING, 255);
+        QVERIFY(bar->isVisible()); QCOMPARE(bar->maximum(), 0);
+        event('a', 3, MA_VIDEO, 37);
+        QCOMPARE(bar->maximum(), 100); QCOMPARE(bar->value(), 37);
+        QCOMPARE(label->text(), QString("Preparing video… 37%"));
+        event('b', 0, MA_COPY, 13);
+        event('b', 3, MA_COPY, 52);
+        QCOMPARE(bar->value(), 37); QVERIFY(label->text().endsWith("(+1)"));
+        input.setRecordingContext(".", "456"); QVERIFY(!bar->isVisible());
+        event('a', 1, 0, 255);
+        input.setRecordingContext(".", "123"); QCOMPARE(bar->value(), 52);
+        event('b', 3, MA_ENCRYPT, 9);
+        QCOMPARE(label->text(), QString("Encrypting attachment… 9%"));
+        event('b', 3, MA_COPY, 150); QCOMPARE(bar->value(), 9);
+        event('b', 2, 0, 255); QVERIFY(!bar->isVisible());
+        event('b', 3, MA_COPY, 70); QVERIFY(!bar->isVisible());
+        QCOMPARE(label->text(), QString("Failed to prepare attachment"));
+    }
+
     void deletedPmDropsDraftAndLatePreparation() {
         QTemporaryDir source; QVERIFY(source.isValid());
         const QString path = makeFile(source, "private.txt"); QVERIFY(!path.isEmpty());
@@ -568,6 +600,7 @@ private slots:
         QVERIFY(statusVisible("Preparing media…"));
         input.forgetDmHistory("dm:42", 1);
         input.setRecordingContext(source.path(), "dm:42", 2);
+        input.updatePreparation("dm:42", oldJob, 3, MA_VIDEO, 42);
         input.updatePreparation("dm:42", oldJob, 2);
         QVERIFY(editor->toPlainText().isEmpty()); QVERIFY(QFileInfo::exists(path));
         QVERIFY(!statusVisible("Preparing media…")); QVERIFY(!statusVisible("Failed to prepare attachment"));

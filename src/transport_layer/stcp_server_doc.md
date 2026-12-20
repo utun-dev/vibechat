@@ -32,7 +32,7 @@ stcp_server_destroy(srv);
 - Сервер принимает клиентский pubkey+salt (обфусцированный), извлекает pubkey через `sc_obfuscate_pubkey`, выполняет ECDH.
 - Отправляет ответ: открытый блок salt/pubkey, зашифрованное тело handshake с CRC32 и зашифрованный padding.
 - Handshake, padding и последующие кадры DATA используют непрерывный AES-128-CTR stream каждого направления.
-- `server_hs_phase1_cb` разбирает обязательные 91 байт, `server_hs_phase2_cb` принимает padding и формирует ответ.
+- `server_hs_phase1_cb` разбирает обязательные 99 байт, `server_hs_phase2_cb` принимает padding и формирует ответ.
 - Флаг `STCP_HANDSHAKE_FLAG_PING` вызывает ответ и мягкое закрытие пробы без `connect_cb` и DATA-сессии.
 - `stcp_server_set_reality` включает внешний REALITY-handshake и relay неавторизованных клиентов; параметры — `reality_config`.
 
@@ -49,15 +49,16 @@ stcp_server_destroy(srv);
 - `stcp_server_destroy(srv)` — закрыть listener и все принятые conn, включая вызовы их close callbacks, затем освободить сервер.
 
 ### Протокол рукопожатия (серверная сторона)
-1. Сервер читает `SC_PUBKEY_ENC_SIZE + STCP_HS_ENC_CLIENT` байт (открытый salt/pubkey и 51 байт зашифрованного тела).
+1. Сервер читает `SC_PUBKEY_ENC_SIZE + STCP_HS_ENC_CLIENT` байт (открытый salt/pubkey и 59 байт зашифрованного тела).
 2. Деобфусцирует 32-байтный клиентский pubkey через XOR с `SHA256(salt || server_pubkey)`.
 3. Выполняет ECDH (`sc_init_ctx` + `sc_set_peer_public_key`) → получает `session_key`, запускает `stream_recv` с клиентской солью. Для ответа генерирует собственную соль и запускает `stream_send` с ней; соль входит в вывод CTR IV вместе с ключом и направлением.
 4. Расшифровывает тело, проверяет CRC32 и границы padding_size, затем принимает и расшифровывает padding.
-5. Формирует ответ: открытые salt2(8) + обфусцированный pubkey(32), затем зашифрованные 51 байт handshake и нулевой padding случайной длины. Диапазон берётся у существующего ETCP_CONN, иначе у instance. Приём padding продвигает CTR; при длине 0 handshake завершается сразу.
+5. Формирует ответ: открытые salt2(8) + обфусцированный pubkey(32), затем зашифрованные 59 байт handshake и нулевой padding случайной длины. Диапазон берётся у существующего ETCP_CONN, иначе у instance. Приём padding продвигает CTR; при длине 0 handshake завершается сразу.
 6. Для обычного соединения переходит в `STCP_STATE_DATA` и вызывает `connect_cb`; для PING завершает пробу.
 
-47 байт тела handshake: Ed25519 pubkey(32), got_initial_pkt(1), reset_id(8 BE),
-padding_size(2 LE), device_type(1), keepalive_interval(2 BE), flags(1).
+55 байт тела handshake: Ed25519 pubkey(32), got_initial_pkt(1), reset_id(8 BE),
+padding_size(2 LE), device_type(1), keepalive_interval(2 BE), flags(1), path_tag(8 BE).
 CRC32(4 LE) считается по этому телу и шифруется вместе с ним. Размер обязательной
-части каждого направления — 40 + 47 + 4 = 91 байт; padding не входит в CRC тела handshake.
+части каждого направления — 40 + 55 + 4 = 99 байт; padding не входит в CRC тела handshake.
 `reset_id` — собственная эпоха отправителя, подтверждение новой ETCP-сессии выполняет `etcp_session`.
+`path_tag` идентифицирует попытку TCP/REALITY-клиента для LINK_CLOSE. Сервер отражает его без изменений.

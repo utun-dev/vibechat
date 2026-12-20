@@ -7,10 +7,12 @@
  */
 #include "invite_build.h"
 #include "invite_link.h"
+#include "invite_lan.h"
 #include "../member_files/protocol.h"
 #include "chat_core_priv.h"
 #include "chat_event.h"
 #include "chat_join.h"
+#include "chat_local.h"
 #include "group_policy.h"
 
 #include "../routing_layer/topo_group.h"
@@ -51,7 +53,8 @@ static int node_has_both_public(sqlite3* db, const uint8_t ed[32]) {
     sqlite3_stmt* st = NULL;
     char sql[256];
     snprintf(sql, sizeof(sql),
-        "SELECT family FROM node_addresses WHERE node_x=(SELECT x25519_pubkey FROM nodes WHERE ed25519_pubkey=?) AND addr_type=%d AND port>0", ADDR_TYPE_DIRECT);
+        "SELECT family FROM node_addresses WHERE node_x=(SELECT x25519_pubkey FROM nodes WHERE ed25519_pubkey=?)"
+        " AND addr_type=%d AND port>0 AND address!=zeroblob(length(address))", ADDR_TYPE_DIRECT);
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, ed, 32, SQLITE_STATIC);
     if (rc == SQLITE_OK) while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
@@ -70,23 +73,24 @@ static int node_has_both_public(sqlite3* db, const uint8_t ed[32]) {
 }
 
 /* Один SQL-снимок всех eligible мемберов; BGP/topology используются только после READ в uasync. */
-struct invite_node { uint8_t ed[32]; int type; };
 struct invite_nodes { struct invite_node* rows; size_t count; };
 struct invite_selection {
     uint8_t (*ids)[32];
     int capacity, count;
     const uint8_t* wanted;
     uint8_t best[32];
-    int priority, found;
+    int priority, found, self, usable_self;
 };
 
 static int invite_nodes_read(sqlite3* db, const char* channel, struct invite_nodes* out) {
-    char sql[256]; sqlite3_stmt* st = NULL; size_t capacity = 0; struct invite_nodes result = {0};
-    snprintf(sql, sizeof(sql), "SELECT ed25519_pubkey,node_type FROM peers_%s"
-        " WHERE record_state=0 AND source=0 AND deleted=0 AND admitted=1 ORDER BY ed25519_pubkey", channel);
+    char sql[640]; sqlite3_stmt* st = NULL; size_t capacity = 0; struct invite_nodes result = {0};
+    snprintf(sql, sizeof(sql), "SELECT p.ed25519_pubkey, (SELECT max(a.addr_type=%d) FROM node_addresses a"
+        " WHERE a.node_x=p.x25519_pubkey AND a.port>0 AND a.address!=zeroblob(length(a.address)))"
+        " FROM peers_%s p WHERE p.record_state=0 AND p.source=0 AND p.deleted=0 AND p.admitted=1 ORDER BY p.ed25519_pubkey",
+        ADDR_TYPE_DIRECT, channel);
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
     if (!rc) while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-        if (sqlite3_column_type(st, 0) != SQLITE_BLOB || sqlite3_column_bytes(st, 0) != 32 || sqlite3_column_type(st, 1) != SQLITE_INTEGER || sqlite3_column_int(st, 1) < 0 || sqlite3_column_int(st, 1) > 4) { rc = SQLITE_CORRUPT; break; }
+        if (sqlite3_column_type(st, 0) != SQLITE_BLOB || sqlite3_column_bytes(st, 0) != 32) { rc = SQLITE_CORRUPT; break; }
         if (result.count == capacity) {
             size_t next = capacity ? capacity * 2 : 16;
             if (next > UINT32_MAX / sizeof(*result.rows)) { rc = SQLITE_TOOBIG; break; }
@@ -96,7 +100,9 @@ static int invite_nodes_read(sqlite3* db, const char* channel, struct invite_nod
         const void* ed = sqlite3_column_blob(st, 0);
         if (!ed) { rc = SQLITE_NOMEM; break; }
         struct invite_node* row = &result.rows[result.count++];
-        memcpy(row->ed, ed, 32); row->type = sqlite3_column_int(st, 1);
+        memcpy(row->ed, ed, 32);
+        row->usable = sqlite3_column_type(st, 1) != SQLITE_NULL;
+        row->direct = sqlite3_column_int(st, 1);
     }
     if (rc == SQLITE_DONE) rc = SQLITE_OK;
     int final = sqlite3_finalize(st); if (!rc) rc = final;
@@ -107,16 +113,44 @@ static int invite_nodes_read(sqlite3* db, const char* channel, struct invite_nod
     *out = result; return SQLITE_OK;
 }
 
-static void select_live(struct UTUN_INSTANCE* inst, struct TOPO_GROUP* group, const struct invite_nodes* nodes,
+/* Меньше — лучше. Точный тип берём из подписанного снимка, роль — из прав этой группы. */
+static int invite_priority(int supernode, int type, int direct) {
+    if (supernode) return 1;
+    if (type == CLIENT_TYPE_DESKTOP || type == CLIENT_TYPE_SERVER) return direct ? 2 : 3;
+    return type == CLIENT_TYPE_MOBILE ? 4 : 5;
+}
+
+static void select_live(struct UTUN_INSTANCE* inst, struct TOPO_GROUP* group, struct invite_nodes* nodes,
     struct invite_selection* result) {
-    result->priority = 4;
+    result->priority = 6;
+    int hidden = inst->config && inst->config->global.hide_my_sockets;
     for (size_t i = 0; i < nodes->count; i++) {
-        const struct invite_node* node = &nodes->rows[i];
-        if (!node_is_alive(inst, group, node->ed)) continue;
+        struct invite_node* node = &nodes->rows[i];
+        node->priority = 0;
+        int self = !memcmp(node->ed, inst->my_ed25519_pubkey, 32);
+        struct TOPO_GROUP_NODE* peer = self ? NULL : topo_node_find_by_ed(group, node->ed);
+        if (!self && !topo_node_best_path(peer)) continue;
         if (result->count < result->capacity) memcpy(result->ids[result->count++], node->ed, 32);
+        else if (self && result->capacity) memcpy(result->ids[result->capacity - 1], node->ed, 32);
         if (result->wanted && !memcmp(node->ed, result->wanted, 32)) result->found = 1;
-        int priority = node->type == 4 ? 1 : !memcmp(node->ed, inst->my_ed25519_pubkey, 32) ? 3 : 2;
-        if (priority < result->priority) { memcpy(result->best, node->ed, 32); result->priority = priority; }
+        if (self) {
+            result->self = 1;
+            result->usable_self = node->usable && !hidden;
+        }
+        if (!node->usable || (self && hidden)) {
+            DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "invite skip auto node=%s endpoints=%d hidden=%d",
+                sc_public_key_hex(node->ed, (char[65]){0}), node->usable, self && hidden);
+            continue;
+        }
+        const struct TOPO_NODE* identity = self ? NULL : peer->identity;
+        int type = self ? inst->client_type : identity && identity->timestamp ? identity->client_type : -1;
+        int supernode = group_policy_member_role_key(inst, group->channel_id, node->ed, GROUP_MEMBER_SUPERNODE) == 1;
+        node->priority = invite_priority(supernode, type, node->direct);
+        DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "invite candidate=%s type=%d supernode=%d direct=%d self=%d priority=%d",
+            sc_public_key_hex(node->ed, (char[65]){0}), type, supernode, node->direct, self, node->priority);
+        if (node->priority < result->priority || (node->priority == result->priority && self)) {
+            memcpy(result->best, node->ed, 32); result->priority = node->priority;
+        }
     }
 }
 
@@ -135,15 +169,15 @@ static int select_nodes(struct UTUN_INSTANCE* inst, uint64_t channel, struct inv
     return 0;
 }
 
-/* Адреса self/пира из общей проекции NODEINFO;port=0 и unspecified IP остаются только hints. */
-
+/* Адреса с нулевым IP или портом пропускаем. Подтверждённый LAN-адрес идёт первым даже при наличии двух публичных семейств. */
 static int collect_node_addrs_from_db(sqlite3* db, const uint8_t ed[32], struct InviteAddr* out, int max_cnt, int dir_only,
-                                      struct InviteReality* reality) {
+                                      struct InviteReality* reality, const struct InviteAddr* preferred) {
     char sql[384];
-    snprintf(sql, sizeof(sql), "SELECT family,socket_id,protocol,address,port,options FROM node_addresses"
+    snprintf(sql, sizeof(sql), "SELECT family,socket_id,protocol,address,port,options,addr_type FROM node_addresses"
         " WHERE node_x=(SELECT x25519_pubkey FROM nodes WHERE ed25519_pubkey=?) AND (%d=0 OR addr_type=%d) ORDER BY family,protocol,socket_id,address_kind,address,port",
-        dir_only, ADDR_TYPE_DIRECT);
+        dir_only && !preferred, ADDR_TYPE_DIRECT);
     sqlite3_stmt* st = NULL; int count = 0; struct InviteReality parameters = {0};
+    int preferred_found = 0;
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_bind_blob(st, 1, ed, 32, SQLITE_STATIC);
     if (rc == SQLITE_OK) while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
@@ -161,6 +195,9 @@ static int collect_node_addrs_from_db(sqlite3* db, const uint8_t ed[32], struct 
             DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "invite_build: skip address hint node=%s family=%d socket=%d port=%d",
                 sc_public_key_hex(ed, (char[65]){0}), family, socket, port); continue;
         }
+        int first = preferred && family == preferred->family && socket == preferred->socketId && proto == preferred->proto &&
+            port == preferred->port && !memcmp(address, preferred->address, (size_t)bytes);
+        if (!first && dir_only && sqlite3_column_int(st, 6) != ADDR_TYPE_DIRECT) continue;
         if (proto & INVITE_PROTO_REALITY) {
             struct TOPO_ADDR_REALITY_OPTS options;
             int options_type = sqlite3_column_type(st, 5);
@@ -177,7 +214,13 @@ static int collect_node_addrs_from_db(sqlite3* db, const uint8_t ed[32], struct 
             if (parameters.has && memcmp(&parameters, &current, sizeof(current))) { rc = SQLITE_CORRUPT; break; }
             parameters = current;
         }
-        if (count < max_cnt) {
+        if (first) {
+            if (preferred_found) continue;
+            preferred_found = 1;
+            if (count == max_cnt) count--;
+            memmove(out + 1, out, (size_t)count * sizeof(*out));
+            out[0] = *preferred; count++;
+        } else if (count < max_cnt) {
             out[count] = (struct InviteAddr){.family = family, .socketId = (uint8_t)socket, .proto = (uint8_t)proto, .port = (uint16_t)port};
             memcpy(out[count++].address, address, (size_t)bytes);
         }
@@ -186,6 +229,10 @@ static int collect_node_addrs_from_db(sqlite3* db, const uint8_t ed[32], struct 
     if (rc != SQLITE_DONE || final != SQLITE_OK) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "invite_build: addresses node=%s count=%d rc=%d finalize=%d: %s",
             sc_public_key_hex(ed, (char[65]){0}), count, rc, final, sqlite3_errmsg(db)); return -(rc != SQLITE_DONE ? rc : final);
+    }
+    if (preferred && !preferred_found) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "verified invite endpoint disappeared node=%s", sc_public_key_hex(ed, (char[65]){0}));
+        return -SQLITE_NOTFOUND;
     }
     if (reality) *reality = parameters;
     return count;
@@ -202,7 +249,7 @@ int chat_server_link_build(struct UTUN_INSTANCE* inst, char* link, size_t capaci
     struct InviteData data = {.kind = INVITE_KIND_SERVER};
     memcpy(data.pubkey, inst->my_keys.public_key, sizeof(data.pubkey));
     memcpy(data.add_key, inst->config->global.chatserver_add_key, sizeof(data.add_key));
-    int count = collect_node_addrs_from_db(cc->db, inst->my_ed25519_pubkey, data.addrs, INVITE_ADDR_MAX, 0, &data.reality);
+    int count = collect_node_addrs_from_db(cc->db, inst->my_ed25519_pubkey, data.addrs, INVITE_ADDR_MAX, 0, &data.reality, NULL);
     if (count <= 0) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "server link has no published endpoints count=%d", count); return -1; }
     data.addrCount = (uint8_t)count;
     int result = invite_link_encode(&data, link, capacity);
@@ -237,11 +284,20 @@ static int prepare_link(struct UTUN_INSTANCE* inst, uint64_t channel_id, const u
 
     struct invite_selection selection = {.wanted = wanted};
     int automatic = !invite_ed_set(wanted);
-    if (select_nodes(inst, channel_id, &selection) || (automatic ? !invite_ed_set(selection.best) : !selection.found)) {
+    if (select_nodes(inst, channel_id, &selection)) return -1;
+    if (automatic && !invite_ed_set(selection.best) && selection.self) {
+        memcpy(target, inst->my_ed25519_pubkey, 32);
+        return invite_no_endpoints(inst, channel_id, target);
+    }
+    if ((automatic && !invite_ed_set(selection.best)) || (!automatic && !selection.found)) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "invite_build: no eligible target ch=%llu wanted=%s",
             (unsigned long long)channel_id, sc_public_key_hex(wanted, (char[65]){0})); return -1;
     }
     const uint8_t* ed = automatic ? selection.best : wanted;
+    if (!memcmp(ed, inst->my_ed25519_pubkey, 32) && !selection.usable_self) {
+        memcpy(target, ed, 32);
+        return invite_no_endpoints(inst, channel_id, ed);
+    }
     int has_both_public = node_has_both_public(cc->db, ed);
     if (has_both_public < 0) return -1;
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "invite_build: selected ch=%llu node=%s auto=%d both=%d",
@@ -259,7 +315,7 @@ static int prepare_link(struct UTUN_INSTANCE* inst, uint64_t channel_id, const u
     if (sc_identity_public_x("invite target", ed, data.pubkey) != SC_OK) return -1;
 
     /* Общая проекция NODEINFO уже исключает private/probe сокеты и содержит NAT/REALITY. */
-    int count = collect_node_addrs_from_db(cc->db, ed, data.addrs, INVITE_ADDR_MAX, has_both_public, &data.reality);
+    int count = collect_node_addrs_from_db(cc->db, ed, data.addrs, INVITE_ADDR_MAX, has_both_public, &data.reality, NULL);
     if (count < 0) return -1;
     memcpy(target, ed, 32);
     if (!count) return invite_no_endpoints(inst, channel_id, ed);
@@ -304,6 +360,11 @@ struct chat_invite_build {
     uint64_t channel;
     uint64_t window_request; /* Ненулевой для ссылки, которой владеет окно. */
     uint8_t self_key[32], wanted[32], selected[32], best[32];
+    struct local_device_address recipient;
+    struct invite_lan* lan;
+    struct InviteAddr preferred;
+    uint32_t ifindex;
+    uint8_t previous[32]; /* Повторная отправка через тот же узел сохраняет ключ окна. */
     struct invite_nodes nodes; /* Собственный SQL-результат первого READ. */
     uint8_t (*ids)[32]; unsigned capacity; size_t count;
     struct InviteData data; /* Frozen public keys/add_key и собственные endpoints второго READ. */
@@ -343,6 +404,7 @@ static int invite_current(void* arg) {
 static void invite_finish(struct chat_invite_build* req, int result) {
     if (req->completed) return;
     req->completed = 1;
+    invite_lan_cancel(req->lan); req->lan = NULL;
     if (req->timer) { uasync_cancel_timeout(req->inst->ua, req->timer); req->timer = NULL; }
     invite_unlink(req);
     chat_invite_ready_fn callback = req->callback; chat_invite_candidates_fn candidates = req->candidates_callback;
@@ -354,8 +416,17 @@ static void invite_finish(struct chat_invite_build* req, int result) {
     else if (callback) callback(req->arg, result, result == CHAT_JOIN_OK ? req->link : NULL);
     if (!req->sql_active) invite_free(req);
 }
+static int local_request(const struct chat_invite_build* req) {
+    return invite_ed_set(req->recipient.ed) || invite_ed_set(req->recipient.ble_x);
+}
+
 static void invite_publish(struct chat_invite_build* req) {
     if (!invite_current(req)) { invite_finish(req, CHAT_JOIN_CANCELLED); return; }
+    if (local_request(req) && (!chat_local_recipient_available(req->inst, req->channel, &req->recipient) ||
+        (req->ifindex && !invite_lan_present(req->inst, req->recipient.ed, req->ifindex, &req->preferred)))) {
+        DEBUG_WARN(DEBUG_CATEGORY_DISCOVERY, "local invite cancelled: recipient or network changed");
+        invite_finish(req, CHAT_JOIN_CANCELLED); return;
+    }
     int rc = req->window_request ? chat_join_store_window_key(req->inst, req->channel, req->data.join_key, req->window_request)
         : chat_join_store_local_key(req->inst, req->channel, req->data.join_key);
     invite_finish(req, rc ? CHAT_JOIN_ERROR : CHAT_JOIN_OK);
@@ -366,7 +437,9 @@ static int invite_read_work(sqlite3* db, void* arg) {
     int direct = req->kind == INVITE_BUILD_SERVER ? 0 : node_has_both_public(db, req->selected);
     if (direct < 0) return -direct;
     if (sc_identity_public_x("invite target", req->selected, req->data.pubkey) != SC_OK) return SQLITE_AUTH;
-    int count = collect_node_addrs_from_db(db, req->selected, req->data.addrs, INVITE_ADDR_MAX, direct, &req->data.reality);
+    if (invite_ed_set(req->recipient.ed) && !memcmp(req->selected, req->self_key, 32)) direct = 0;
+    int count = collect_node_addrs_from_db(db, req->selected, req->data.addrs, INVITE_ADDR_MAX, direct,
+        &req->data.reality, req->preferred.family ? &req->preferred : NULL);
     if (count < 0) return -count;
     req->data.addrCount = (uint8_t)count; return SQLITE_OK;
 }
@@ -383,6 +456,29 @@ static void invite_dispatch(struct chat_invite_build* req) {
     if (rc) DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "invite RAM read channel=%llu rc=%d", (unsigned long long)req->channel, rc);
     invite_read_done(req, &result);
 }
+static void invite_read_addresses(struct chat_invite_build* req) {
+    if (!invite_current(req)) { invite_finish(req, CHAT_JOIN_CANCELLED); return; }
+    DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "invite selected ch=%s node=%s mode=%s ifindex=%u", req->channel_key,
+        sc_public_key_hex(req->selected, (char[65]){0}), invite_ed_set(req->wanted) ? "manual" :
+        invite_ed_set(req->recipient.ed) ? "LAN" : invite_ed_set(req->recipient.ble_x) ? "Bluetooth" : "auto", req->ifindex);
+    memcpy(req->data.inviter_pubkey, req->self_key, sizeof(req->self_key));
+    if (req->data.join_key && memcmp(req->previous, req->selected, 32)) {
+        chat_join_revoke_window_key(req->inst, req->window_request);
+        req->data.join_key = 0;
+    }
+    if (!req->data.join_key && (RAND_bytes((uint8_t*)&req->data.join_key, sizeof(req->data.join_key)) != 1 || !req->data.join_key)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "invite join-key generation failed"); invite_finish(req, CHAT_JOIN_ERROR); return;
+    }
+    req->addresses = 1; invite_dispatch(req);
+}
+
+static void invite_lan_ready(void* arg, const uint8_t ed[32], const struct InviteAddr* addr, uint32_t ifindex) {
+    struct chat_invite_build* req = arg;
+    req->lan = NULL;
+    if (ed) { memcpy(req->selected, ed, 32); req->preferred = *addr; req->ifindex = ifindex; }
+    invite_read_addresses(req);
+}
+
 static void invite_read_done(void* arg, const struct db_async_result* result) {
     struct chat_invite_build* req = arg; req->sql_active = 0;
     if (req->completed) { invite_free(req); return; }
@@ -393,21 +489,34 @@ static void invite_read_done(void* arg, const struct db_async_result* result) {
     }
     if (!req->addresses) {
         struct invite_selection selection = {.ids=req->ids, .capacity=(int)req->capacity, .wanted=req->wanted};
-        select_live(req->inst, resolve_chat_group(req->inst, req->channel), &req->nodes, &selection);
-        u_free(req->nodes.rows); req->nodes = (struct invite_nodes){0};
+        struct TOPO_GROUP* group = resolve_chat_group(req->inst, req->channel);
+        select_live(req->inst, group, &req->nodes, &selection);
         memcpy(req->best, selection.best, 32); req->count = (size_t)selection.count;
         if (req->kind == INVITE_BUILD_CANDIDATES) { invite_finish(req, CHAT_JOIN_OK); return; }
         int automatic = !invite_ed_set(req->wanted);
-        memcpy(req->selected, automatic ? selection.best : req->wanted, 32);
-        if (!invite_ed_set(req->selected) || (!automatic && !selection.found)) {
+        int local = automatic && local_request(req);
+        if (local && !chat_local_recipient_available(req->inst, req->channel, &req->recipient)) {
+            DEBUG_WARN(DEBUG_CATEGORY_DISCOVERY, "invite recipient unavailable before selection");
+            invite_finish(req, CHAT_JOIN_CANCELLED); return;
+        }
+        const uint8_t* selected = automatic ? selection.best : req->wanted;
+        if (local && selection.usable_self) selected = req->self_key;
+        if (selection.self && ((!invite_ed_set(selected) && automatic) ||
+            (!memcmp(selected, req->self_key, 32) && !selection.usable_self))) {
+            memcpy(req->selected, req->self_key, 32);
+            invite_finish(req, invite_no_endpoints(req->inst, req->channel, req->selected)); return;
+        }
+        if (!invite_ed_set(selected) || (!automatic && !selection.found)) {
             DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "invite no reachable target channel=%llu wanted=%s",
                 (unsigned long long)req->channel, sc_public_key_hex(req->wanted, (char[65]){0})); invite_finish(req, CHAT_JOIN_ERROR); return;
         }
-        memcpy(req->data.inviter_pubkey, req->self_key, sizeof(req->self_key));
-        if (RAND_bytes((uint8_t*)&req->data.join_key, sizeof(req->data.join_key)) != 1 || !req->data.join_key) {
-            DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "invite join-key generation failed"); invite_finish(req, CHAT_JOIN_ERROR); return;
+        memcpy(req->selected, selected, 32);
+        if (local && invite_ed_set(req->recipient.ed) && req->inst->config && req->inst->config->global.hide_my_sockets) {
+            req->lan = invite_lan_start(group, req->recipient.ed, req->nodes.rows, req->nodes.count, invite_lan_ready, req);
+            if (req->lan) return;
+            DEBUG_DEBUG(DEBUG_CATEGORY_DISCOVERY, "LAN invite no probes available, using main priority");
         }
-        req->addresses = 1; invite_dispatch(req); return;
+        invite_read_addresses(req); return;
     }
     if (!req->data.addrCount) {
         invite_finish(req, invite_no_endpoints(req->inst, req->channel, req->selected)); return;
@@ -417,6 +526,14 @@ static void invite_read_done(void* arg, const struct db_async_result* result) {
             (unsigned long long)req->channel); invite_finish(req, CHAT_JOIN_ERROR); return;
     }
     if (req->kind == INVITE_BUILD_SERVER) { invite_finish(req, CHAT_JOIN_OK); return; }
+    /* Ссылка окна должна помещаться в LAN/BT и при ручном выборе узла, когда повторной сборки нет. */
+    while (req->window_request && strlen(req->link) > LOCAL_TRANSPORT_DATA_MAX && req->data.addrCount > 1) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_DISCOVERY, "trim invite for local delivery bytes=%zu addresses=%u", strlen(req->link), req->data.addrCount);
+        req->data.addrCount--;
+        if (invite_link_encode(&req->data, req->link, sizeof(req->link)) < 0) {
+            DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "local invite encoding failed"); invite_finish(req, CHAT_JOIN_ERROR); return;
+        }
+    }
     invite_publish(req);
 }
 static void invite_kick(void* arg) {
@@ -507,6 +624,11 @@ static void gui_candidates_ready(void* arg, int result, const uint8_t best[32], 
     if (result == CHAT_JOIN_OK) {
         size_t length = strlen(req->ch_id); uint8_t event[1 + 64 + 32 + 2 + INVITE_ADDR_MAX * 32];
         uint16_t count = (uint16_t)n;
+        /* Окно должно получить причину отсутствия адресов и предложить снять скрытие. */
+        if (!invite_ed_set(best)) {
+            for (size_t i = 0; i < n; i++)
+                if (!memcmp(ids[i], req->inst->my_ed25519_pubkey, 32)) best = ids[i];
+        }
         event[0] = (uint8_t)length; memcpy(event + 1, req->ch_id, length); memcpy(event + 1 + length, best, 32);
         event[33 + length] = (uint8_t)count; event[34 + length] = (uint8_t)(count >> 8);
         if (count) memcpy(event + 35 + length, ids, (size_t)count * 32);
@@ -528,7 +650,13 @@ void chat_invite_candidates_trampoline(void* arg) {
 static void gui_invite_ready(void* arg, int result, const char* link) {
     struct chat_invite_build_req* req = arg;
     if (req->inst->invite_gui_request != req) { u_free(req); return; }
-    req->inst->invite_gui_request = NULL;
+    struct UTUN_INSTANCE* inst = req->inst;
+    if (req->pending) {
+        memcpy(req->target, req->pending->selected, 32);
+        req->lan_ifindex = req->pending->ifindex;
+    }
+    req->pending = NULL;
+    if (result != CHAT_JOIN_OK) chat_join_revoke_window_key(inst, req->request_id);
     size_t ch_len = strlen(req->ch_id);
     size_t link_len = result == CHAT_JOIN_OK && link ? strlen(link) : 0;
     size_t evt_sz = 1 + ch_len + CHAT_INVITE_LINK_RESULT_HEADER_SIZE + link_len;
@@ -540,10 +668,11 @@ static void gui_invite_ready(void* arg, int result, const char* link) {
     for (unsigned i = 0; i < 4; i++) payload[8 + i] = (uint8_t)((uint32_t)result >> (8 * i));
     payload[12] = (uint8_t)link_len;
     payload[13] = (uint8_t)(link_len >> 8);
+    memcpy(payload + 14, req->target, 32);
     if (link_len) memcpy(payload + CHAT_INVITE_LINK_RESULT_HEADER_SIZE, link, link_len);
     chat_event_post(req->inst, CHAT_EVT_INVITE_LINK_READY, evt, (int)evt_sz);
     OPENSSL_cleanse(evt, evt_sz);
-    u_free(req);
+    if (inst->invite_gui_request == req) chat_local_peers_trampoline(inst);
 }
 
 /* Ключ и незавершённая сборка принадлежат одному запросу окна. */
@@ -553,7 +682,8 @@ void chat_invite_cancel_window(struct UTUN_INSTANCE* inst, uint64_t request) {
         DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "cancel window link build group=%s request=%llu", pending->ch_id,
             (unsigned long long)pending->request_id);
         inst->invite_gui_request = NULL;
-        chat_invite_build_cancel(pending->pending);
+        if (pending->pending) chat_invite_build_cancel(pending->pending);
+        else u_free(pending);
     }
     chat_join_revoke_window_key(inst, request);
 }
@@ -572,10 +702,31 @@ void chat_invite_build_link_trampoline(void* arg) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "invite_build: invalid GUI request");
         u_free(req); return;
     }
-    chat_invite_cancel_window(req->inst, 0);
-    req->inst->invite_gui_request = req;
-    req->pending = chat_invite_build_link(req->inst, topo_groups_channel_slot(req->inst->topo_groups, req->ch_id), req->target,
-                                         gui_invite_ready, req);
+    struct UTUN_INSTANCE* inst = req->inst;
+    int lan = invite_ed_set(req->recipient.ed), bt = invite_ed_set(req->recipient.ble_x);
+    int local = lan || bt;
+    if ((lan && bt) || (local && invite_ed_set(req->target))) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "invalid local invite mode request=%llu", (unsigned long long)req->request_id);
+        u_free(req); return;
+    }
+    struct chat_invite_build_req* old = inst->invite_gui_request;
+    uint8_t previous[32] = {0};
+    uint64_t key = 0;
+    if (local && old && !old->pending && !strcmp(req->ch_id, old->ch_id)) {
+        memcpy(previous, old->target, 32);
+        key = chat_join_window_key(inst, old->request_id, req->request_id);
+        chat_invite_cancel_window(inst, old->request_id);
+    } else chat_invite_cancel_window(inst, 0);
+    inst->invite_gui_request = req;
+    uint64_t channel = topo_groups_channel_slot(inst->topo_groups, req->ch_id);
+    req->pending = invite_alloc(inst, channel, INVITE_BUILD_LINK, gui_invite_ready, NULL, req);
+    if (req->pending) {
+        req->pending->window_request = req->request_id;
+        memcpy(req->pending->wanted, req->target, 32);
+        memcpy(req->pending->previous, previous, 32);
+        req->pending->data.join_key = key;
+        if (local) req->pending->recipient = req->recipient;
+        req->pending = invite_start_read(req->pending);
+    }
     if (!req->pending) gui_invite_ready(req, CHAT_JOIN_ERROR, NULL);
-    else req->pending->window_request = req->request_id;
 }

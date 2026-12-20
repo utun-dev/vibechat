@@ -2,6 +2,11 @@
 #include <QPushButton>
 #include <QCoreApplication>
 #include "accountlist.h"
+#include "membernetworkpanel.h"
+#include "chat_style.h"
+#include <QtEndian>
+#include "group_menu.h"
+#include <QHBoxLayout>
 #include "addressprofiletext.h"
 #include "accountdelegate.h"
 #include "memberlistmodel.h"
@@ -60,11 +65,14 @@ static void memberDetailCb(const uint8_t* data, int len) {
 class MemberRowsView final : public QListView {
 public:
     MemberRowsView(bool mainList, QWidget* parent) : QListView(parent), m_mainList(mainList) {
+        setUniformItemSizes(true);
         connect(this, &QListView::pressed, this, [this](const QModelIndex& index) {
             const auto target = rowId(index);
             if (m_pressButton == Qt::RightButton) {
                 m_menuTarget = target;
-                if (m_mainList) choose(target, "right press");
+                if (index.data(GroupedMemberModel::TargetedRole).toBool())
+                    m_menuTarget = {MemberRowId::Kind::Member, index.data(GroupedMemberModel::ActionPeerRole).toByteArray()};
+                if (m_mainList) choose(m_menuTarget, "right press");
             } else if (m_pressButton == Qt::LeftButton) {
                 if (m_mainList) choose(target, "left press");
                 else m_pressedDevice = target;
@@ -83,6 +91,11 @@ public:
     void cancelGestures() { m_menuTarget = {}; m_pressedDevice = {}; }
 
 protected:
+    void dataChanged(const QModelIndex& first, const QModelIndex& last, const QVector<int>& roles) override {
+        // AccountDelegate возвращает постоянный sizeHint. Обновление значений не требует раскладки QListView.
+        QAbstractItemView::dataChanged(first, last, roles);
+    }
+
     void mousePressEvent(QMouseEvent* event) override {
         cancelGestures();
         m_pressButton = event->button();
@@ -143,7 +156,7 @@ QString AccountList::relativeTimeStr(qint64 timestamp) {
     return QCoreApplication::translate("ChatGui", "%1d").arg(diff / 86400);
 }
 
-AccountList::AccountList(DbManager* db, QWidget *parent)
+AccountList::AccountList(DbManager* db, QWidget *parent, QWidget* networkHost)
     : QWidget(parent)
     , m_listView(new MemberRowsView(true, this))
     , m_model(new MemberListModel(this))
@@ -156,9 +169,25 @@ AccountList::AccountList(DbManager* db, QWidget *parent)
     layout->setSpacing(0);
 
     m_header = new QLabel(QCoreApplication::translate("ChatGui", "Members"), this);
-    m_header->setAlignment(Qt::AlignCenter);
-    m_header->setStyleSheet("font-weight: bold; padding: 8px; background: palette(window);");
-    layout->addWidget(m_header);
+    auto* heading = new QHBoxLayout; heading->setContentsMargins(21, 14, 13, 9); heading->setSpacing(8);
+    m_header->setStyleSheet("font-weight: 600; font-size: 16px;");
+    m_header->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    m_count = new QLabel(QStringLiteral("0"), this);
+    m_count->setStyleSheet("font-size: 14px; color: palette(placeholder-text);");
+    m_addMember = new QPushButton(ChatStyle::icon(ChatStyle::Invite, palette().link().color()), QString(), this);
+    m_addMember->setIconSize(QSize(20, 20)); m_addMember->setObjectName("inviteGroupMember"); m_addMember->setFixedSize(32, 32);
+    m_addMember->setToolTip(QCoreApplication::translate("ChatGui", "Invite to group"));
+    m_addMember->setAccessibleName(m_addMember->toolTip()); m_addMember->hide();
+    m_addMember->setStyleSheet("QPushButton { border: none; border-radius: 8px; } QPushButton:hover { background: palette(button); }");
+    connect(m_addMember, &QPushButton::clicked, this, [this] {
+        if (m_channelId.size() == 64) emit inviteGroupRequested(m_channelId);
+    });
+    heading->addWidget(m_header); heading->addWidget(m_count); heading->addStretch(); heading->addWidget(m_addMember);
+    layout->addLayout(heading);
+    m_presence = new QLabel(this); m_presence->setObjectName("memberPresence");
+    m_presence->setStyleSheet("font-size: 11px; font-weight: 600; color: palette(placeholder-text); padding: 1px 5px 5px 24px;");
+    m_presence->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_presence->hide(); layout->addWidget(m_presence);
 
     m_dmDevices = new QTreeWidget(this); m_dmDevices->setObjectName("dmDevices");
     m_dmDevices->setStyleSheet("QTreeWidget#dmDevices { border: none; border-top: 1px solid palette(mid); }");
@@ -175,7 +204,7 @@ AccountList::AccountList(DbManager* db, QWidget *parent)
     m_listView->setModel(m_grouped);
     connect(m_grouped, &QAbstractItemModel::modelReset, this, &AccountList::restoreMemberViewport);
     m_listView->setObjectName(QStringLiteral("memberItems"));
-    m_listView->setStyleSheet("QListView#memberItems { border: none; border-top: 1px solid palette(mid); }");
+    m_listView->setStyleSheet("QListView#memberItems { border: none; background: palette(window); }");
     auto* delegate = new AccountDelegate(m_listView);
     auto* devicesDelegate = new AccountDelegate(this);
     m_listView->setItemDelegate(delegate);
@@ -195,28 +224,8 @@ AccountList::AccountList(DbManager* db, QWidget *parent)
         connect(actions, &AccountDelegate::avatarRequested, this, [this](const QModelIndex& index) {
             showAvatarGallery(m_channelId, index.data(MemberListModel::AvatarEdRole).toByteArray());
         });
-        connect(actions, &AccountDelegate::radioCallRequested, this, [this](const QModelIndex& index) {
-            const QByteArray peer = QByteArray::fromHex(index.data(MemberListModel::Ed25519Role).toByteArray());
-            const auto member = m_model->member(peer);
-            const bool devices = index.data(GroupedMemberModel::GroupHeaderRole).toBool();
-            if (!member || (!devices && member->is_self) || !member->online) {
-                DEBUG_WARN(DEBUG_CATEGORY_RADIO, "member radio call ignored: peer=%s online=%d",
-                           peer.toHex().constData(), member && member->online); return;
-            }
-            DEBUG_INFO(DEBUG_CATEGORY_RADIO, "member radio call clicked ch=%s peer=%s", qPrintable(m_channelId), peer.toHex().constData());
-            emit radioCallRequested(m_channelId, peer, devices);
-        });
-        connect(actions, &AccountDelegate::callRequested, this, [this](const QModelIndex& index) {
-            const QByteArray peer = QByteArray::fromHex(index.data(MemberListModel::Ed25519Role).toByteArray());
-            const auto member = m_model->member(peer);
-            const bool devices = index.data(GroupedMemberModel::GroupHeaderRole).toBool();
-            if (!member || (!devices && member->is_self) || !member->online) {
-                DEBUG_WARN(DEBUG_CATEGORY_CALL, "member call ignored: peer=%s online=%d",
-                           peer.toHex().constData(), member && member->online); return;
-            }
-            DEBUG_INFO(DEBUG_CATEGORY_CALL, "member call clicked ch=%s peer=%s", qPrintable(m_channelId), peer.toHex().constData());
-            emit callRequested(m_channelId, peer, devices ? index.data(Qt::DisplayRole).toString() : QString::fromUtf8(member->name), devices);
-        });
+        connect(actions, &AccountDelegate::radioCallRequested, this, [this](const QModelIndex& index) { callMember(index, true); });
+        connect(actions, &AccountDelegate::callRequested, this, [this](const QModelIndex& index) { callMember(index, false); });
     }
     m_listView->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_listView->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -231,16 +240,41 @@ AccountList::AccountList(DbManager* db, QWidget *parent)
 
     m_detailHeader = new QLabel(QCoreApplication::translate("ChatGui", "Select a member"), m_detailPanel);
     m_detailHeader->setObjectName("memberDetailHeader");
-    m_detailHeader->setWordWrap(true);
+    m_detailHeader->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_detailHeader->setStyleSheet("font-weight: bold; padding: 4px 8px; background: palette(window);");
-    detailLayout->addWidget(m_detailHeader);
+    auto* detailHeading = new QHBoxLayout;
+    m_pathCount = new QLabel(m_detailPanel);
+    m_pathCount->setStyleSheet("color:palette(placeholder-text); padding-right:10px;");
+    m_pathCount->hide();
+    m_deviceIcon = new QLabel(m_detailPanel);
+    m_deviceIcon->setContentsMargins(10, 7, 0, 7);
+    m_deviceIcon->hide();
+    detailHeading->addWidget(m_deviceIcon);
+    detailHeading->addWidget(m_detailHeader, 1);
+    detailHeading->addWidget(m_pathCount);
+    detailLayout->addLayout(detailHeading);
 
-    m_detailText = new QTextEdit(m_detailPanel);
-    m_detailText->setObjectName("memberDetailText");
-    m_detailText->setReadOnly(true);
-    m_detailText->setFont(QFont("monospace", 9));
-    m_detailText->setStyleSheet("QTextEdit { border: none; padding: 4px; background: palette(base); }");
-    detailLayout->addWidget(m_detailText, 1);
+    m_route = new MemberRouteWidget(m_detailPanel);
+    detailLayout->addWidget(m_route, 1);
+    m_interfaces = new DeviceInterfaces(m_detailPanel);
+    m_interfaces->hide();
+    detailLayout->addWidget(m_interfaces, 1);
+    m_network = new MemberNetworkPanel(networkHost ? networkHost : this);
+    m_showNetwork = new QPushButton(QCoreApplication::translate("ChatGui", "Addresses and connections"), m_detailPanel);
+    m_showNetwork->setObjectName("showMemberNetwork");
+    m_showNetwork->setCheckable(true);
+    m_showNetwork->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_showNetwork->setCursor(Qt::PointingHandCursor);
+    m_showNetwork->setStyleSheet("QPushButton {text-align:left; color:palette(link); border:1px solid palette(midlight);"
+        "border-radius:8px; padding:7px; margin:4px 6px;} QPushButton:hover,QPushButton:checked {background:palette(alternate-base);}");
+    detailLayout->addWidget(m_showNetwork);
+    connect(m_route, &QAbstractButton::clicked, this, [this] {
+        if (m_network) { m_network->toggle(true); m_showNetwork->setChecked(m_network->isVisible()); }
+    });
+    connect(m_showNetwork, &QPushButton::clicked, this, [this] {
+        if (m_network) { m_network->toggle(false); m_showNetwork->setChecked(m_network->isVisible()); }
+    });
+    connect(m_network, &MemberNetworkPanel::closed, this, [this] { m_showNetwork->setChecked(false); });
 
     auto *memberSplitter = new QSplitter(Qt::Vertical, this);
     memberSplitter->setObjectName(QStringLiteral("memberSections"));
@@ -252,6 +286,24 @@ AccountList::AccountList(DbManager* db, QWidget *parent)
     memberSplitter->setStretchFactor(1, 2);
     memberSplitter->setSizes({360, 240});
     layout->addWidget(memberSplitter, 1);
+    m_detailPanel->hide();
+    auto* monitor = new QPushButton(this); monitor->setObjectName("connectionsButton");
+    monitor->setCursor(Qt::PointingHandCursor);
+    monitor->setStyleSheet("QPushButton { border: none; border-top: 1px solid palette(mid); } QPushButton:hover { background: palette(button); }");
+    monitor->setFixedHeight(46);
+    auto* monitorRow = new QHBoxLayout(monitor); monitorRow->setContentsMargins(16, 8, 16, 8); monitorRow->setSpacing(9);
+    auto* label = new QLabel(QCoreApplication::translate("ChatGui", "Connections"), monitor);
+    label->setStyleSheet("font-weight: 500; color: palette(placeholder-text);");
+    auto* pulse = new QLabel(monitor); pulse->setObjectName("connectionsIcon"); monitorRow->addWidget(pulse);
+    monitor->setAccessibleName(label->text());
+    m_connections = new QLabel(QStringLiteral("0"), monitor); m_connections->setObjectName("connectionCount");
+    m_connections->setAlignment(Qt::AlignCenter); m_connections->setMinimumWidth(22); m_connections->setFixedHeight(22);
+    m_connections->setStyleSheet("border-radius: 11px; padding: 0 5px; background: palette(midlight); color: palette(link); font-weight: 600;");
+    monitorRow->addWidget(label); monitorRow->addWidget(m_connections); monitorRow->addStretch();
+    auto* arrow = new QLabel(monitor); arrow->setObjectName("connectionsArrow");
+    updatePanelIcons();
+    monitorRow->addWidget(arrow); layout->addWidget(monitor);
+    connect(monitor, &QPushButton::clicked, this, &AccountList::connectionsRequested);
     DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "Member panel: single 1px separators, list side frames removed, detail divider=1px");
 
     m_groupDevicesModel = new QSortFilterProxyModel(this); m_groupDevicesModel->setSourceModel(m_model);
@@ -270,6 +322,17 @@ AccountList::AccountList(DbManager* db, QWidget *parent)
         return index.isValid() ? MemberRowId{MemberRowId::Kind::Member, index.data(MemberListModel::AvatarEdRole).toByteArray()} : MemberRowId{};
     };
     for (auto* view : {m_listView, m_groupDevices}) {
+        auto* actions = static_cast<AccountDelegate*>(view->itemDelegate());
+        connect(actions, &AccountDelegate::menuRequested, this, [this, view](const QModelIndex& index, const QPoint& pos) {
+            auto target = view->rowId(index);
+            if (index.data(GroupedMemberModel::TargetedRole).toBool())
+                target = {MemberRowId::Kind::Member, index.data(GroupedMemberModel::ActionPeerRole).toByteArray()};
+            DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "Member options menu: row=%d kind=%d", index.row(), int(target.kind));
+            // QMenu::exec запускает вложенный цикл. Сначала завершаем доставку release в QListView.
+            QTimer::singleShot(0, view, [this, view, target, pos, channel = m_channelId] {
+                if (channel == m_channelId) showMemberContextMenu(view, target, pos);
+            });
+        });
         view->choose = [this](const MemberRowId& target, const char* source) { selectTarget(target, source); };
         view->openMenu = [this, view](const MemberRowId& target, const QPoint& pos) { showMemberContextMenu(view, target, pos); };
         connect(view, &QListView::doubleClicked, this, &AccountList::onMemberDoubleClicked);
@@ -313,11 +376,78 @@ QSize AccountList::minimumSizeHint() const {
 
 AccountList::~AccountList() {
     clearMemberDetail();
+    delete m_network.data();
     g_detailTargets.erase(std::remove_if(g_detailTargets.begin(), g_detailTargets.end(), [this](const auto& target) {
         return !target || target.data() == this;
     }), g_detailTargets.end());
     if (g_detailTargets.isEmpty()) { gui_bridge_set_radio_mute_result_cb(nullptr); gui_bridge_set_member_detail_cb(nullptr); }
     DEBUG_DEBUG(DEBUG_CATEGORY_CONNECTION, "member detail panel removed remaining=%lld", (long long)g_detailTargets.size());
+}
+
+void AccountList::updatePanelIcons() {
+    const auto ink = palette().color(QPalette::PlaceholderText);
+    QPixmap device(30, 30);
+    device.fill(Qt::transparent);
+    QPainter painter(&device);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(palette().alternateBase());
+    painter.drawEllipse(0, 0, 29, 29);
+    ChatStyle::drawIcon(painter, {5, 5, 19, 19}, ChatStyle::Desktop, palette().link().color());
+    painter.setPen(QPen(palette().window(), 2));
+    painter.setBrush(ChatStyle::live(palette()));
+    painter.drawEllipse(19, 19, 10, 10);
+    painter.end();
+    m_deviceIcon->setPixmap(device);
+    m_showNetwork->setIcon(ChatStyle::icon(ChatStyle::Network, palette().link().color()));
+    m_addMember->setIcon(ChatStyle::icon(ChatStyle::Invite, ink, 20));
+    findChild<QLabel*>("connectionsIcon")->setPixmap(ChatStyle::icon(ChatStyle::Pulse, ink).pixmap(18, 18));
+    findChild<QLabel*>("connectionsArrow")->setPixmap(ChatStyle::icon(ChatStyle::Next, ink, 17).pixmap(17, 17));
+    DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "Participant panel: updated invite and connection icons, color=%s", qPrintable(ink.name()));
+}
+
+void AccountList::changeEvent(QEvent* event) {
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange && findChild<QLabel*>("connectionsArrow")) updatePanelIcons();
+}
+
+void AccountList::setConnectionCount(int count) {
+    const auto value = QString::number(count);
+    if (m_connections->text() == value) return;
+    m_connections->setText(value); m_connections->parentWidget()->setAccessibleDescription(value);
+}
+
+void AccountList::updateMemberCount() {
+    int active = 0, online = 0;
+    for (int i = 0; i < m_model->rowCount(); ++i) {
+        const auto row = m_model->index(i);
+        if (row.data(Qt::UserRole + 3).toInt() & CHAT_MEMBER_FLAG_DELETED) continue;
+        ++active;
+        if (row.data(MemberListModel::OnlineRole).toBool()) ++online;
+    }
+    m_count->setText(QString::number(active));
+    m_presence->setVisible(!m_dmGeneration && active > 0);
+    m_presence->setText(QCoreApplication::translate("ChatGui", "Online · %1     Offline · %2").arg(online).arg(active - online).toUpper());
+    emit memberCountChanged(active, online);
+}
+
+void AccountList::setDeviceButtons(bool enabled) {
+    m_deviceButtons = enabled;
+    m_grouped->setCallTarget(selectedMemberKey(), enabled);
+}
+
+void AccountList::callMember(const QModelIndex& index, bool radio) {
+    const QByteArray peer = QByteArray::fromHex(index.data(MemberListModel::Ed25519Role).toByteArray());
+    const bool devices = index.data(GroupedMemberModel::GroupHeaderRole).toBool() && !index.data(GroupedMemberModel::TargetedRole).toBool();
+    const auto member = m_model->member(peer);
+    if (!member || !member->online || (!devices && member->is_self) || (member->flags & CHAT_MEMBER_FLAG_DELETED) ||
+        (devices && !index.data(GroupedMemberModel::CallAvailableRole).toBool())) {
+        DEBUG_WARN(DEBUG_CATEGORY_CALL, "Call target unavailable: radio=%d group=%d peer=%s", radio, devices, peer.toHex().constData());
+        return;
+    }
+    DEBUG_INFO(DEBUG_CATEGORY_CALL, "Member call: radio=%d group=%d peer=%s", radio, devices, peer.toHex().constData());
+    if (radio) emit radioCallRequested(m_channelId, peer, devices);
+    else emit callRequested(m_channelId, peer, devices ? index.data(Qt::DisplayRole).toString() : QString::fromUtf8(member->name), devices);
 }
 
 void AccountList::setChannel(const QString& channelId, quint64 dmGeneration) {
@@ -339,7 +469,10 @@ void AccountList::setChannel(const QString& channelId, quint64 dmGeneration) {
     m_dmGeneration = channelId.startsWith("dm:") ? dmGeneration : 0;
     m_dmDevices->setVisible(m_dmGeneration != 0);
     m_listView->parentWidget()->setVisible(!m_dmGeneration); // Общий splitter списка/карточки не занимает место в режиме PM.
-    m_listView->setVisible(!m_dmGeneration); m_detailPanel->setVisible(!m_dmGeneration && m_detailsEnabled);
+    m_listView->setVisible(!m_dmGeneration);
+    m_count->setVisible(!m_dmGeneration);
+    if (m_dmGeneration) m_presence->hide();
+    m_addMember->setVisible(channelId.size() == 64);
     if (m_dmGeneration && isVisible()) m_dmTimer->start(); else m_dmTimer->stop();
 
     bool isOwner = false;
@@ -431,6 +564,7 @@ void AccountList::selectTarget(const MemberRowId& target, const char* source) {
     if (!(target == m_selection)) {
         clearMemberDetail();
         m_selection = target;
+        m_grouped->setCallTarget(selectedMemberKey(), m_deviceButtons);
         DEBUG_TRACE(DEBUG_CATEGORY_CONNECTION, "member selection channel=%s kind=%d key=%s source=%s",
             qPrintable(m_channelId), int(target.kind), target.key.toHex().constData(), source);
         showSelectedDetail();
@@ -476,11 +610,14 @@ QByteArray AccountList::selectedMemberKey() const {
 }
 
 void AccountList::showSelectedDetail() {
+    m_detailPanel->setVisible(m_detailsEnabled && !m_dmGeneration &&
+        (m_selection.kind == MemberRowId::Kind::DeviceGroup || m_selection.kind == MemberRowId::Kind::Member));
     if (!m_detailsEnabled) return;
     if (m_selection.kind == MemberRowId::Kind::DeviceGroup) {
         m_groupDevicesModel->setFilterFixedString(QString::fromLatin1(m_selection.key.toHex()));
+        m_deviceIcon->hide(); m_interfaces->hide(); m_pathCount->hide();
         m_detailHeader->clear(); m_detailHeader->hide();
-        m_detailText->hide(); m_groupDevices->show();
+        m_route->hide(); m_showNetwork->hide(); m_groupDevices->show();
     } else if (m_selection.kind == MemberRowId::Kind::Member) {
         readDetailMetadata(); updateDetailDisplay();
         if (isVisible()) { m_detailTimer->start(); requestMemberDetail(); }
@@ -491,9 +628,14 @@ void AccountList::setDetailsEnabled(bool enabled) {
     if (m_detailsEnabled == enabled) return;
     m_detailsEnabled = enabled;
     clearMemberDetail();
-    m_detailPanel->setVisible(enabled && !m_dmGeneration);
+
     showSelectedDetail();
     DEBUG_DEBUG(DEBUG_CATEGORY_KANBAN, "member details enabled=%d channel=%s", enabled, qPrintable(m_channelId));
+}
+
+void AccountList::resetRoute() {
+    m_detailHops.clear(); m_snapLinks.clear(); m_snapSocks.clear();
+    m_connectionId = m_bestLink = 0; m_chainRtt = UINT16_MAX;
 }
 
 void AccountList::clearMemberDetail() {
@@ -501,10 +643,14 @@ void AccountList::clearMemberDetail() {
         "member detail cleared channel=%s peer=%s request=%llu", qPrintable(m_channelId),
         selectedMemberKey().toHex().constData(), (unsigned long long)m_detailRequest);
     m_detailTimer->stop(); m_detailRequest = 0; m_detailDirty = false;
-    m_detailHops.clear(); m_snapLinks.clear(); m_snapSocks.clear(); m_detailAddrs.clear();
+    resetRoute(); m_detailAddrs.clear();
+    if (m_network) { m_network->hide(); m_network->setContent({}, {}, {}); }
     m_detailLastSeen = 0; m_detailCreated = 0; m_detailConnectionOrder.clear();
-    m_detailHeader->setText(QCoreApplication::translate("ChatGui", "Select a member")); m_detailText->clear();
-    m_groupDevices->cancelGestures(); m_groupDevices->hide(); m_detailHeader->show(); m_detailText->show();
+    m_pathCount->hide();
+    m_detailHeader->setText(QCoreApplication::translate("ChatGui", "Select a member"));
+    m_deviceIcon->hide(); m_interfaces->hide();
+    m_route->setRoute({});
+    m_groupDevices->cancelGestures(); m_groupDevices->hide(); m_detailHeader->show(); m_route->show(); m_showNetwork->show();
 }
 
 QByteArray AccountList::ownGroupNode(const QString& group) const {
@@ -546,30 +692,38 @@ void AccountList::showEvent(QShowEvent* event) {
     DEBUG_DEBUG(DEBUG_CATEGORY_CHAT, "Member panel shown: width=%d minimum_width=%d layout_minimum_width=%d",
         width(), minimumSizeHint().width(), QWidget::minimumSizeHint().width());
     if (m_dmGeneration) { m_dmTimer->start(); refresh(); }
-    if (m_detailsEnabled && m_selection.kind == MemberRowId::Kind::Member) { m_detailTimer->start(); requestMemberDetail(); }
+    if (m_detailsEnabled && m_selection.kind == MemberRowId::Kind::Member) {
+        updateDetailDisplay();
+        m_detailTimer->start();
+        requestMemberDetail();
+    }
 }
 
 void AccountList::hideEvent(QHideEvent* event) {
     m_dmTimer->stop();
-    m_detailTimer->stop(); m_detailRequest = 0; m_detailHops.clear();
+    m_detailTimer->stop(); m_detailRequest = 0; resetRoute();
+    if (m_network) m_network->hide();
     m_listView->cancelGestures(); m_groupDevices->cancelGestures();
     QWidget::hideEvent(event);
 }
 
 void AccountList::onSnapshotChanged(const QByteArray& ed) {
     using Kind = MemberRowId::Kind;
+    updateMemberCount();
     if (m_selection.kind != Kind::Member) {
         if (m_selection.kind != Kind::None && !m_grouped->indexForId(m_selection).isValid()) selectTarget({}, "header removed");
         return;
     }
     if (!ed.isEmpty() && ed != m_selection.key) {
         const auto changed = m_model->member(ed);
-        if (m_detailsEnabled && changed && changed->is_self) updateDetailDisplay();
+        if (m_detailsEnabled && ((changed && changed->is_self) || m_detailHops.contains(ed))) updateDetailDisplay();
         return;
     }
-    if (!m_model->member(m_selection.key)) { selectTarget({}, "member removed"); return; }
+    const auto selected = m_model->member(m_selection.key);
+    if (!selected) { selectTarget({}, "member removed"); return; }
     if (!m_detailsEnabled) return;
-    m_detailDirty = true; m_detailHops.clear();
+    m_detailDirty = true;
+    if (!selected->online || (!m_detailHops.isEmpty() && selected->intermediaries + 1 != m_detailHops.size())) resetRoute();
     updateDetailDisplay();
     requestMemberDetail();
 }
@@ -644,12 +798,17 @@ void AccountList::requestMemberDetail() {
     if (!gui_bridge_is_uasync_ready()) {
         if (m_detailRequest) DEBUG_DEBUG(DEBUG_CATEGORY_CONNECTION, "member detail request abandoned: core unavailable request=%llu",
                                        (unsigned long long)m_detailRequest);
-        m_detailRequest = 0; return;
+        m_detailRequest = 0;
+        if (!m_detailHops.isEmpty() || !m_snapLinks.isEmpty() || !m_snapSocks.isEmpty()) { resetRoute(); updateDetailDisplay(); }
+        return;
     }
     const qint64 now = m_detailClock.elapsed();
     if (m_detailRequest && now - m_detailRequestedAt < 5000) return;
-    if (m_detailRequest) DEBUG_WARN(DEBUG_CATEGORY_CONNECTION, "member detail timeout channel=%s peer=%s request=%llu",
-        qPrintable(m_channelId), peer.toHex().constData(), (unsigned long long)m_detailRequest);
+    if (m_detailRequest) {
+        DEBUG_WARN(DEBUG_CATEGORY_CONNECTION, "member detail timeout channel=%s peer=%s request=%llu",
+            qPrintable(m_channelId), peer.toHex().constData(), (unsigned long long)m_detailRequest);
+        resetRoute(); updateDetailDisplay();
+    }
     auto* req = (chat_member_detail_req*)u_calloc(1, sizeof(chat_member_detail_req));
     if (!req) { DEBUG_ERROR(DEBUG_CATEGORY_CONNECTION, "member detail request allocation failed"); m_detailRequest = 0; return; }
     req->inst = gui_bridge_get_inst(); sc_hex_to_binary(m_channelId.toLatin1().constData(), req->group, sizeof(req->group));
@@ -680,7 +839,7 @@ void AccountList::onMemberDetailData(const uint8_t* data, int len) {
     if (view.result != CHAT_MEMBER_DETAIL_OK) {
         DEBUG_WARN(DEBUG_CATEGORY_CONNECTION, "member detail failed channel=%s peer=%s request=%llu result=%u",
             qPrintable(m_channelId), peer.toHex().constData(), (unsigned long long)view.request_id, view.result);
-        m_detailHops.clear(); m_snapLinks.clear(); m_snapSocks.clear(); updateDetailDisplay(); return;
+        resetRoute(); updateDetailDisplay(); return;
     }
     if (m_detailDirty) { requestMemberDetail(); return; }
     QVector<MemberLinkSnap> links;
@@ -692,7 +851,13 @@ void AccountList::onMemberDetailData(const uint8_t* data, int len) {
         lk.localPort = (uint16_t)p[21] | ((uint16_t)p[22] << 8);
         lk.family = p[23]; lk.addr = QByteArray((const char*)p + 24, 16);
         lk.port = (uint16_t)p[40] | ((uint16_t)p[41] << 8);
-        memcpy(lk.sockName, p + 42, 20); lk.protocol = QString::fromUtf8((const char*)p + 62); links.append(lk);
+        memcpy(lk.sockName, p + 42, 20); lk.protocol = QString::fromUtf8((const char*)p + 62);
+        lk.ipHint = p[CHAT_MEMBER_DETAIL_IP_HINT_OFF];
+        const auto* metrics = p + CHAT_MEMBER_DETAIL_QUALITY_OFF;
+        lk.quality = {qFromLittleEndian<quint64>(metrics), lk.protocol, QString::fromUtf8(lk.sockName),
+            qFromLittleEndian<quint16>(metrics + 8), qFromLittleEndian<quint16>(metrics + 10),
+            qFromLittleEndian<quint16>(metrics + 12), lk.linkState == 3 && lk.linkStatus == 1};
+        links.append(lk);
     }
     QVector<MemberSockSnap> socks;
     for (int i = 0; i < view.sock_count; i++) {
@@ -701,10 +866,19 @@ void AccountList::onMemberDetailData(const uint8_t* data, int len) {
         uint32_t id = 0; for (int j = 0; j < 4; j++) id |= (uint32_t)p[j] << (8 * j);
         s.sockId = id; s.port = (uint16_t)p[4] | ((uint16_t)p[5] << 8);
         s.linksUp = (uint16_t)p[6] | ((uint16_t)p[7] << 8); s.linksDown = (uint16_t)p[8] | ((uint16_t)p[9] << 8);
-        s.ifname = QString::fromUtf8((const char*)p + 10); socks.append(s);
+        s.ifname = QString::fromUtf8((const char*)p + 10);
+        s.index = qFromLittleEndian<quint32>(p + CHAT_MEMBER_DETAIL_SOCK_INDEX_OFF);
+        s.protocol = p[CHAT_MEMBER_DETAIL_SOCK_PROTO_OFF];
+        const auto* ip = p + CHAT_MEMBER_DETAIL_SOCK_ADDR_OFF;
+        if (p[CHAT_MEMBER_DETAIL_SOCK_FAMILY_OFF] == 6) s.address.setAddress(ip);
+        else s.address.setAddress(qFromBigEndian<quint32>(ip));
+        socks.append(s);
     }
     QVector<QByteArray> hops;
     for (int i = 0; i < view.hop_count; i++) hops.append(QByteArray(reinterpret_cast<const char*>(view.hops + i * 32), 32));
+    if (view.connection_id != m_connectionId) m_bestLink = 0;
+    m_connectionId = view.connection_id;
+    m_chainRtt = view.chain_rtt;
     m_snapLinks = links; m_snapSocks = socks; m_detailHops = hops;
     readDetailMetadata();
     /* Снимок сокетов локальный; socket_id другого узла относится к другому пространству ID. */
@@ -712,6 +886,8 @@ void AccountList::onMemberDetailData(const uint8_t* data, int len) {
     const bool isSelf = member && member->is_self;
     int namedAddresses = 0;
     if (isSelf) {
+        m_detailConnectionOrder = QString::fromLatin1(view.order);
+        m_interfaces->setSnapshot(m_snapSocks, m_detailConnectionOrder);
         for (auto& a : m_detailAddrs) {
             for (const auto& s : m_snapSocks) {
                 if (s.sockId == a.socket_id) { a.ifname = s.ifname; namedAddresses += !a.ifname.isEmpty(); break; }
@@ -742,15 +918,79 @@ void AccountList::updateDetailDisplay() {
     const bool isSelf = member->is_self != 0;
 
     /* ── Header ── */
+    const auto peerName = detailNodeLabel(peer, member->name);
     QString dotColor = member->online ? "#4CAF50" : "#9E9E9E";
     QStringList hdr;
     hdr.append(QString("<span style='color:%1;'>●</span> %2")
-        .arg(dotColor, detailNodeLabel(peer, member->name).toHtmlEscaped()));
+        .arg(dotColor, peerName.toHtmlEscaped()));
     if (m_detailLastSeen > 0)
         hdr.append(QCoreApplication::translate("ChatGui", "seen %1").arg(relativeTimeStr(m_detailLastSeen)));
     if (m_detailCreated > 0)
         hdr.append(QCoreApplication::translate("ChatGui", "created %1").arg(relativeTimeStr(m_detailCreated)));
-    m_detailHeader->setText(hdr.join("  "));
+    m_deviceIcon->setVisible(isSelf);
+    m_interfaces->setVisible(isSelf);
+    m_route->setVisible(!isSelf);
+    if (isSelf && m_snapSocks.isEmpty()) m_interfaces->setSnapshot(m_snapSocks, m_detailConnectionOrder);
+    m_detailHeader->setText(isSelf ? QCoreApplication::translate("ChatGui", "This device") : hdr.first());
+    m_detailHeader->setToolTip(hdr.join("  "));
+
+    MemberRoute route;
+    route.peer = {peerName, {}, member->nat_type};
+    route.self.name = MemberRouteWidget::tr("You");
+    route.rtt = m_chainRtt ? m_chainRtt : member->rtt;
+    if (isSelf) route.status = QCoreApplication::translate("ChatGui", "This device");
+    else if (!member->online) route.status = QCoreApplication::translate("ChatGui", "offline");
+    else if (m_detailHops.isEmpty()) route.status = QCoreApplication::translate("ChatGui", "Route unavailable");
+    QHash<QByteArray, QIcon> avatars;
+    for (int i = 0; i < m_model->rowCount(); ++i) {
+        const auto index = m_model->index(i);
+        const auto key = m_model->memberKeyAt(i);
+        if (index.data(Qt::UserRole + 2).toBool()) {
+            route.self.avatar = QIcon(m_model->routeAvatarAt(i));
+            route.self.nat = m_model->member(key)->nat_type;
+        }
+        if (key == peer || m_detailHops.contains(key)) avatars.insert(key, QIcon(m_model->routeAvatarAt(i)));
+    }
+    route.peer.avatar = avatars.value(peer);
+    for (int i = 1; i < m_detailHops.size(); ++i) {
+        const auto& key = m_detailHops.at(i);
+        const auto hop = m_model->member(key);
+        route.via.append({detailNodeLabel(key, hop ? hop->name : nullptr), avatars.value(key)});
+    }
+    QVector<RouteLink> metrics;
+    for (const auto& link : m_snapLinks) metrics.append(link.quality);
+    const int best = RouteLink::choose(metrics, m_bestLink);
+    if (best >= 0) {
+        route.link = metrics[best];
+        const int hint = m_snapLinks[best].ipHint;
+        if (hint == CHAT_NAT_LOCAL) {
+            route.self.nat = CHAT_NAT_LOCAL;
+            if (route.via.isEmpty()) route.peer.nat = CHAT_NAT_LOCAL;
+        } else if (hint == CHAT_NAT_DIRECT_UNTESTED) {
+            if (route.self.nat != CHAT_NAT_DIRECT && route.self.nat != CHAT_NAT_DIRECT_FILTERED) route.self.nat = hint;
+        } else if (hint == CHAT_NAT_UNKNOWN && (route.self.nat == CHAT_NAT_DIRECT || route.self.nat == CHAT_NAT_DIRECT_FILTERED ||
+                   route.self.nat == CHAT_NAT_DIRECT_UNTESTED || route.self.nat == CHAT_NAT_INTERFACE || route.self.nat == CHAT_NAT_NO_ADDRESS)) {
+            route.self.nat = hint;
+        }
+    }
+    if (m_bestLink != route.link.id) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_CONNECTION, "member route conn=%llu best=%llu protocol=%s hops=%d local_type=%d peer_type=%d",
+            (unsigned long long)m_connectionId, (unsigned long long)route.link.id, qPrintable(route.link.protocol), int(route.via.size()),
+            route.self.nat, route.peer.nat);
+        m_bestLink = route.link.id;
+    }
+    m_route->setRoute(route);
+    m_pathCount->setVisible(isSelf || route.status.isEmpty());
+    m_pathCount->setText(route.via.isEmpty() ? QCoreApplication::translate("ChatGui", "Direct connection")
+        : QStringLiteral("BGP · %1").arg(route.via.size()));
+    m_pathCount->setToolTip(route.via.isEmpty() ? m_pathCount->text()
+        : QCoreApplication::translate("ChatGui", "Via nodes: %1").arg(route.via.size()));
+
+    if (isSelf) {
+        const auto os = QSysInfo::kernelType();
+        m_pathCount->setText(os == "winnt" ? "Windows" : os == "linux" ? "Linux" : os);
+        m_pathCount->setToolTip(QSysInfo::prettyProductName());
+    }
 
     /* ── Body ── */
     QStringList lines;
@@ -771,71 +1011,83 @@ void AccountList::updateDetailDisplay() {
         if (mode == '2') behavior += " " + QString::number(m_detailConnectionOrder.mid(i + 2).toInt()) + "s";
         policy = protocols.join("->") + " " + behavior;
     }
-    lines.append(policy);
+    if (hdr.size() > 1) lines.append(hdr.mid(1).join(" · "));
+    const auto translate = [](const char* key) { return QCoreApplication::translate("ChatGui", key); };
+    const bool dark = palette().base().color().lightness() < 128;
+    const auto accent = QColor(dark ? "#88c4ff" : "#1766bd").name();
+    const auto secondary = QColor(dark ? "#abbbce" : "#596b81").name();
+    const auto caption = [&](const QString& name) { return QString("<span style='color:%1'>%2</span>").arg(secondary, name); };
+    const auto driver = [&](const QString& name) {
+        const auto color = name.startsWith("TCP") ? QColor(dark ? "#c5a6fa" : "#7852af").name() : accent;
+        return QString("<b style='color:%1'>%2</b>").arg(color, name.toHtmlEscaped());
+    };
+    const auto section = [&](const QString& title) {
+        lines.append("<b style='font-size:14px'>" + title.toHtmlEscaped() + "</b>");
+    };
+    lines.append(caption(translate("Connection order")) + " · " + policy);
 
     if (!m_detailAddrs.isEmpty()) {
-        lines.append(QCoreApplication::translate("ChatGui", "── Addresses ──"));
+        section(translate("IP addresses"));
         for (const auto& a : m_detailAddrs) {
-            lines.append(QString("  [sock%1] %2  %3  %4:%5%6")
-                .arg(a.socket_id)
-                .arg(protoName(a.protocol))
-                .arg(a.ifname.toHtmlEscaped())
-                .arg(addrStr(a.addr, a.family))
-                .arg(a.port)
-                .arg(a.family == 4 ? "  " + addressProfileText(a.nat_mapping, a.nat_inbound, a.nat_source) : QString()));
+            const QString socket = QString("IPv%1 · [sock%2]").arg(a.family).arg(a.socket_id);
+            const QString address = QString("<code>%1:%2</code>").arg(addrStr(a.addr, a.family)).arg(a.port);
+            const QString info = a.family == 4 ? addressProfileText(a.nat_mapping, a.nat_inbound, a.nat_source) : QString();
+            lines.append(caption(socket) + " " + driver(protoName(a.protocol)) + " " + a.ifname.toHtmlEscaped());
+            lines.append(address + (info.isEmpty() ? QString() : "<br>" + caption(info.toHtmlEscaped())));
             DEBUG_TRACE(DEBUG_CATEGORY_CONNECTION, "member address: peer=%s family=%d socket=%d nat_profile=%d",
                 peer.toHex().constData(), a.family, a.socket_id, a.family == 4);
         }
     }
 
     if (isSelf) {
-        lines.append(QCoreApplication::translate("ChatGui", "── Listen ──"));
+        if (!m_snapSocks.isEmpty()) section(translate("Listening sockets"));
         for (const auto& s : m_snapSocks) {
-            const DetailAddress* a = nullptr;
-            for (const auto& da : m_detailAddrs) {
-                if (da.socket_id == s.sockId) { a = &da; break; }
-            }
-            QString proto = a ? protoName(a->protocol) : "?";
-            QString ip = a ? addrStr(a->addr, a->family) : "?";
-            lines.append(QString("  [%1/%2]  %3:%4  %5")
-                .arg(s.linksUp).arg(s.linksDown)
-                .arg(ip).arg(s.port)
-                .arg(proto));
+            const QString proto = (s.protocol & 4) ? "REA" : protoName(s.protocol);
+            auto ip = s.address.toString();
+            if (ip.contains(':')) ip = "[" + ip + "]";
+            lines.append(QString("  [%1/%2]  %3:%4  %5  %6").arg(s.linksUp).arg(s.linksDown)
+                .arg(ip).arg(s.port).arg(proto, s.ifname.toHtmlEscaped()));
         }
     } else {
         if (!m_snapLinks.isEmpty()) {
-            lines.append(QCoreApplication::translate("ChatGui", "── Connections ──"));
+            const QString neighbor = route.via.isEmpty() ? route.peer.name : route.via.last().name;
+            section(translate("Local links to %1").arg(neighbor));
             for (const auto& lk : m_snapLinks) {
-                bool up = (lk.linkState == 3 && lk.linkStatus == 1);
+                const bool up = lk.quality.up;
                 QString c = up ? "#4CAF50" : "#E53935";
                 QString arrow = lk.direction == 2 ? "◀" : lk.direction == 1 ? "▶" : "";
-                QString description = lk.protocol.toHtmlEscaped();
-                if (lk.hasIp) description += QString("  %1:%2  %3  %4:%5")
+                QString description = driver(lk.protocol);
+                if (up && lk.ipHint == CHAT_NAT_LOCAL) description += " · " + caption(translate("Local network"));
+                if (lk.sockName[0]) description += " · " + caption(QString::fromUtf8(lk.sockName).toHtmlEscaped());
+                if (lk.hasIp) description += QString("<br><code>%1:%2  %3  %4:%5</code>")
                     .arg(addrStr(lk.localAddr, lk.localFamily)).arg(lk.localPort)
                     .arg(arrow).arg(addrStr(lk.addr, lk.family)).arg(lk.port);
                 else if (!arrow.isEmpty()) description += "  " + arrow;
                 lines.append(QString("<span style='color:%1;'>●</span> %2").arg(c, description));
-                if (lk.sockName[0])
-                    lines.append(QString("       %1").arg(QString::fromUtf8(lk.sockName).toHtmlEscaped()));
+                if (up) {
+                    const auto values = lk.quality.values();
+                    QString stats = QCoreApplication::translate("ChatGui", "RTT %1 · Jitter %2 · Loss %3").arg(values[0], values[1], values[2]);
+                    if (best >= 0 && &lk == &m_snapLinks[best]) stats = "<b>✓ " + stats + "</b>";
+                    lines.append(stats);
+                }
             }
         }
         lines.prepend(m_model->routeText(*member, true));
         if (!m_detailHops.isEmpty() && member->online) {
             QStringList hops;
-            for (auto it = m_detailHops.crbegin(); it != m_detailHops.crend(); ++it) {
-                const auto hop = m_model->member(*it);
-                hops.append(detailNodeLabel(*it, hop ? hop->name : nullptr).toHtmlEscaped());
-            }
-            const QString route = hops.join(QStringLiteral(" → "));
-            DEBUG_TRACE(DEBUG_CATEGORY_CONNECTION, "member detail BGP: peer=%s path=%s", peer.toHex().constData(), qPrintable(route));
-            lines.append(QStringLiteral("BGP: ") + route);
+            for (auto it = route.via.crbegin(); it != route.via.crend(); ++it) hops.append(it->name.toHtmlEscaped());
+            hops.append(route.peer.name.toHtmlEscaped());
+            const QString path = hops.join(QStringLiteral(" → "));
+            DEBUG_TRACE(DEBUG_CATEGORY_CONNECTION, "member detail BGP: peer=%s path=%s", peer.toHex().constData(), qPrintable(path));
+            lines.append(QStringLiteral("BGP: ") + path);
         }
     }
 
-    if (lines.isEmpty())
-        m_detailText->clear();
-    else
-        m_detailText->setHtml(QString("<pre style='margin:0;'>") + lines.join("\n") + "</pre>");
+    for (auto& line : lines) {
+        const bool heading = line.startsWith("<b style='font-size:");
+        line = QStringLiteral("<p style='margin: %1px 0 4px 0'>%2</p>").arg(heading ? 16 : 3).arg(line.trimmed());
+    }
+    if (m_network) m_network->setContent(route, metrics, lines.join(QString()));
 }
 
 void AccountList::onDetailTimerTick() {
@@ -907,6 +1159,13 @@ void AccountList::confirmMyDeviceLink(const QByteArray& ed) {
 /* Вложенный event loop меню допускает смену канала, снимка и уничтожение панели. */
 void AccountList::showMemberContextMenu(MemberRowsView* view, const MemberRowId& target, const QPoint& globalPos) {
     using Kind = MemberRowId::Kind;
+    if (target.kind == Kind::DeviceGroup) {
+        const auto header = m_grouped->indexForId(target);
+        if (header.data(GroupedMemberModel::TargetedRole).toBool()) {
+            showMemberContextMenu(view, {Kind::Member, header.data(GroupedMemberModel::ActionPeerRole).toByteArray()}, globalPos);
+            return;
+        }
+    }
     selectTarget(target, "context menu");
     if (!(m_selection == target)) return;
     if (target.kind == Kind::DeviceGroup) {
@@ -925,12 +1184,26 @@ void AccountList::showMemberContextMenu(MemberRowsView* view, const MemberRowId&
         }
         QPointer<AccountList> alive(this); QMenu menu;
         connect(this, &QObject::destroyed, &menu, &QMenu::close);
-        auto* message = !own && !peer.isEmpty() ? menu.addAction(QCoreApplication::translate("ChatGui", "Send message")) : nullptr;
-        auto* rename = own ? menu.addAction(QCoreApplication::translate("ChatGui", "Rename")) : nullptr;
+        const auto header = m_grouped->indexForId(target);
+        const auto ink = palette().color(QPalette::PlaceholderText);
+        const auto devices = QCoreApplication::translate("ChatGui", "All devices") + QStringLiteral(" · ") +
+                             QString::number(header.data(GroupedMemberModel::DeviceCountRole).toInt());
+        addChatMenuTitle(menu, header.data().toString(), header.data(Qt::DecorationRole).value<QIcon>(), devices);
+        auto* message = !own && !peer.isEmpty() ? menu.addAction(ChatStyle::icon(ChatStyle::Message, ink), QCoreApplication::translate("ChatGui", "Send message")) : nullptr;
+        auto* call = menu.addAction(ChatStyle::icon(ChatStyle::Call, ink), QCoreApplication::translate("ChatGui", "Call peer"));
+        auto* radio = menu.addAction(ChatStyle::icon(ChatStyle::Radio, ink), QCoreApplication::translate("ChatGui", "Call by radio"));
+        call->setEnabled(header.data(GroupedMemberModel::CallAvailableRole).toBool()); radio->setEnabled(call->isEnabled());
+        auto* rename = own ? menu.addAction(ChatStyle::icon(ChatStyle::Rename, ink), QCoreApplication::translate("ChatGui", "Rename")) : nullptr;
         if (rename) rename->setEnabled(gui_bridge_is_uasync_ready());
-        auto* finish = own && hasPendingDevicePairing() ? menu.addAction(QCoreApplication::translate("ChatGui", "Finish pairing")) : nullptr;
+        auto* finish = own && hasPendingDevicePairing() ? menu.addAction(ChatStyle::icon(ChatStyle::Link, ink), QCoreApplication::translate("ChatGui", "Finish pairing")) : nullptr;
         auto* chosen = menu.exec(globalPos);
         if (!chosen || !alive || channel != m_channelId) return;
+        if (chosen == call || chosen == radio) {
+            const auto current = m_grouped->indexForId(target);
+            if (current.isValid() && !current.data(GroupedMemberModel::TargetedRole).toBool()) callMember(current, chosen == radio);
+            else DEBUG_WARN(DEBUG_CATEGORY_CALL, "Device group call cancelled: target changed during menu");
+            return;
+        }
         if (message && chosen == message) {
             const auto current = m_model->member(peer);
             if (current && !(current->flags & CHAT_MEMBER_FLAG_DELETED) &&
@@ -953,6 +1226,10 @@ void AccountList::showMemberContextMenu(MemberRowsView* view, const MemberRowId&
     QPointer<AccountList> alive(this);
     QMenu menu;
     connect(this, &QObject::destroyed, &menu, &QMenu::close);
+    const auto ink = palette().color(QPalette::PlaceholderText);
+    const auto photo = m_grouped->indexForId(target).data(Qt::DecorationRole).value<QIcon>();
+    const auto presence = QCoreApplication::translate("ChatGui", self ? "You" : member->online ? "Online" : "Offline");
+    addChatMenuTitle(menu, QString::fromUtf8(member->name), photo, presence);
     auto* assignmentDelegate = qobject_cast<AccountDelegate*>(view->itemDelegate());
     const QString memberEd = QString::fromLatin1(ed.toHex());
     const int assignment = assignmentDelegate && assignmentDelegate->assignmentState && !(member->flags & CHAT_MEMBER_FLAG_DELETED) ?
@@ -960,31 +1237,36 @@ void AccountList::showMemberContextMenu(MemberRowsView* view, const MemberRowId&
     QAction* assignAction = assignment >= 0 ? menu.addAction(QCoreApplication::translate("ChatGui",
         assignment ? "Remove assignee" : "Assign to card")) : nullptr;
     if (assignAction) { assignAction->setCheckable(true); assignAction->setChecked(assignment == 1); menu.addSeparator(); }
-    QAction* pmAction = menu.addAction(QCoreApplication::translate("ChatGui", "Send message"));
+    QAction* pmAction = menu.addAction(ChatStyle::icon(ChatStyle::Message, ink), QCoreApplication::translate("ChatGui", "Send message"));
     pmAction->setEnabled(!self);
-    QAction* inviteAction = menu.addAction(QCoreApplication::translate("ChatGui", "Invite to group"));
-    inviteAction->setEnabled(!self);
-    QAction* callAction = menu.addAction(QCoreApplication::translate("ChatGui", "Call peer"));
+    QAction* callAction = menu.addAction(ChatStyle::icon(ChatStyle::Call, ink), QCoreApplication::translate("ChatGui", "Call peer"));
     callAction->setEnabled(!self && member->online);
-    QAction* radioCallAction = menu.addAction(QCoreApplication::translate("ChatGui", "Call by radio"));
+    QAction* radioCallAction = menu.addAction(ChatStyle::icon(ChatStyle::Radio, ink), QCoreApplication::translate("ChatGui", "Call by radio"));
     radioCallAction->setEnabled(!self && member->online);
-    QAction* connectAction = menu.addAction(QCoreApplication::translate("ChatGui", "Connect"));
+    menu.addSeparator();
+    const auto muteIcon = member->flags & CHAT_MEMBER_FLAG_RADIO_MUTED ? ChatStyle::Sound : ChatStyle::Mute;
+    auto* mute = menu.addAction(ChatStyle::icon(muteIcon, ink), QCoreApplication::translate("ChatGui",
+        member->flags & CHAT_MEMBER_FLAG_RADIO_MUTED ? "Listen to this member in radio" : "Mute this member in radio"));
+    mute->setEnabled(!self && !(member->flags & CHAT_MEMBER_FLAG_DELETED));
+    QAction* inviteAction = menu.addAction(ChatStyle::icon(ChatStyle::Invite, ink), QCoreApplication::translate("ChatGui", "Invite to group"));
+    inviteAction->setEnabled(!self);
+    QAction* connectAction = menu.addAction(ChatStyle::icon(ChatStyle::Plug, ink), QCoreApplication::translate("ChatGui", "Connect"));
     connectAction->setEnabled(!self);
-    QAction* renameAction = menu.addAction(QCoreApplication::translate("ChatGui", "Rename"));
+    QAction* renameAction = menu.addAction(ChatStyle::icon(ChatStyle::Rename, ink), QCoreApplication::translate("ChatGui", "Rename"));
     renameAction->setEnabled(!self && editable);
-    QAction* editAction = menu.addAction(QCoreApplication::translate("ChatGui", "Edit"));
+    QAction* editAction = menu.addAction(ChatStyle::icon(ChatStyle::Edit, ink), QCoreApplication::translate("ChatGui", "Edit"));
     editAction->setEnabled(editable);
-    QAction* filesAction = menu.addAction(QCoreApplication::translate("ChatGui", "Member files"));
+    QAction* filesAction = menu.addAction(ChatStyle::icon(ChatStyle::Files, ink), QCoreApplication::translate("ChatGui", "Member files"));
     QAction* blockchain = editable && channel.size() == 64 && m_db->groupType(channel) == QStringLiteral("chat") ?
-        menu.addAction(QCoreApplication::translate("BlockchainWindow", "Member blockchain")) : nullptr;
+        menu.addAction(ChatStyle::icon(ChatStyle::Blocks, ink), QCoreApplication::translate("BlockchainWindow", "Member blockchain")) : nullptr;
     if (blockchain) blockchain->setObjectName(QStringLiteral("memberBlockchainAction"));
     QAction* clipboardAction = channel.size() == 64 && editable && m_db->clipboardAllowed(channel) ?
-        menu.addAction(QCoreApplication::translate("ChatGui", "Send clipboard")) : nullptr;
+        menu.addAction(ChatStyle::icon(ChatStyle::Clipboard, ink), QCoreApplication::translate("ChatGui", "Send clipboard")) : nullptr;
     if (clipboardAction) clipboardAction->setEnabled(!self && member->online && !(member->flags & CHAT_MEMBER_FLAG_DELETED));
-    QAction* myDeviceAction = canLinkMyDevice(ed) ? menu.addAction(QCoreApplication::translate("ChatGui", "This is my device")) : nullptr;
+    QAction* myDeviceAction = canLinkMyDevice(ed) ? menu.addAction(ChatStyle::icon(ChatStyle::Desktop, ink), QCoreApplication::translate("ChatGui", "This is my device")) : nullptr;
     if (myDeviceAction) myDeviceAction->setEnabled(gui_bridge_is_uasync_ready());
     QAction* finishAction = self && hasPendingDevicePairing() ?
-        menu.addAction(QCoreApplication::translate("ChatGui", "Finish pairing")) : nullptr;
+        menu.addAction(ChatStyle::icon(ChatStyle::Link, ink), QCoreApplication::translate("ChatGui", "Finish pairing")) : nullptr;
     QAction* chosen = menu.exec(globalPos);
     if (!alive || !chosen) return;
     const auto current = m_model->member(ed);
@@ -1008,7 +1290,16 @@ void AccountList::showMemberContextMenu(MemberRowsView* view, const MemberRowId&
         DEBUG_DEBUG(DEBUG_CATEGORY_CONNECTION, "member menu action cancelled: target became self peer=%s", ed.toHex().constData());
         return;
     }
-    if ((chosen == callAction || chosen == radioCallAction) && !current->online) {
+    if (chosen == mute) {
+        if ((current->flags & CHAT_MEMBER_FLAG_DELETED) || ((member->flags ^ current->flags) & CHAT_MEMBER_FLAG_RADIO_MUTED)) {
+            DEBUG_WARN(DEBUG_CATEGORY_RADIO, "Radio mute skipped: member flags changed during menu"); return;
+        }
+        if (gui_bridge_toggle_member_radio_mute(channel.toUtf8().constData(), reinterpret_cast<const uint8_t*>(ed.constData())) < 0)
+            QMessageBox::warning(this, QCoreApplication::translate("ChatGui", "Error"),
+                QCoreApplication::translate("ChatGui", "Cannot change radio listening setting"));
+        return;
+    }
+    if ((chosen == callAction || chosen == radioCallAction) && (!current->online || (current->flags & CHAT_MEMBER_FLAG_DELETED))) {
         DEBUG_DEBUG(DEBUG_CATEGORY_CONNECTION, "member menu call cancelled: peer went offline peer=%s", ed.toHex().constData());
         return;
     }

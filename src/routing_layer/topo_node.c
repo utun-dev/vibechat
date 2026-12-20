@@ -144,16 +144,46 @@ static int reality_sock_list_equal(struct TOPO_REALITY_SOCK* a, struct TOPO_REAL
     return a == NULL && b == NULL;
 }
 
-/* Один выбор для пересылки данных и NODEINFO. Порядок доставки не влияет на равные пути. */
-struct TOPO_NODEPATH* topo_node_best_path(const struct TOPO_GROUP_NODE* nq) {
+/* Rendezvous hashing. Перестановка концов пары не меняет вес посредника.
+ * Финализатор SplitMix64 перемешивает близкие значения идентификаторов. */
+static uint64_t relay_score(uint64_t a, uint64_t b, uint64_t relay) {
+    uint64_t x = a ^ b ^ relay;
+    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static struct TOPO_NODEPATH* select_path(const struct TOPO_GROUP_NODE* nq, const uint64_t* local_id,
+                                         const uint8_t* visited, unsigned count) {
     struct TOPO_NODEPATH* best = NULL;
+    uint64_t best_score = 0;
     for (struct ll_entry* e = nq && nq->paths ? nq->paths->head : NULL; e; e = e->next) {
         struct TOPO_NODEPATH* p = (struct TOPO_NODEPATH*)e;
         if (!p->conn || !p->conn->links_up || p->conn->close_requested) continue;
-        if (!best || p->hop_count < best->hop_count || (p->hop_count == best->hop_count &&
-            memcmp(p->conn->peer_ed25519_pubkey, best->conn->peer_ed25519_pubkey, SC_PUBKEY_SIZE) < 0)) best = p;
+        if (best && p->hop_count > best->hop_count) continue;
+        unsigned i = 0;
+        while (i < count && memcmp(visited + i * SC_PUBKEY_SIZE, p->conn->peer_ed25519_pubkey, SC_PUBKEY_SIZE)) i++;
+        if (i < count) continue;
+        uint64_t score = local_id && p->hop_count == 2 ? relay_score(*local_id,nq->node_id,p->conn->peer_node_id) : 0;
+        if (!best || p->hop_count < best->hop_count || score > best_score || (score == best_score &&
+            memcmp(p->conn->peer_ed25519_pubkey, best->conn->peer_ed25519_pubkey, SC_PUBKEY_SIZE) < 0)) {
+            best = p;
+            best_score = score;
+        }
     }
     return best;
+}
+
+struct TOPO_NODEPATH* topo_node_best_path(const struct TOPO_GROUP_NODE* nq) {
+    return select_path(nq, NULL, NULL, 0);
+}
+
+struct TOPO_NODEPATH* topo_node_unvisited_path(const struct TOPO_GROUP_NODE* nq, const uint8_t* visited, unsigned count) {
+    return select_path(nq, NULL, visited, count);
+}
+
+struct TOPO_NODEPATH* topo_node_pair_path(const struct TOPO_GROUP_NODE* nq, uint64_t local_id) {
+    return select_path(nq, &local_id, NULL, 0);
 }
 
 /* Цепочка выбранного живого пути; память принадлежит paths, не освобождать. */
@@ -623,13 +653,17 @@ struct topo_write_job {
     uint8_t phone_status;           /* Значение, выбранное в uasync перед dispatch. */
 };
 
+int topo_node_endpoints_equal(const struct TOPO_NODE* a, const struct TOPO_NODE* b) {
+    return a && b && sockmeta4_list_equal(a->v4_sock_meta, b->v4_sock_meta) && addr4_list_equal(a->v4_addrs, b->v4_addrs) &&
+        sockmeta6_list_equal(a->v6_sock_meta, b->v6_sock_meta) && addr6_list_equal(a->v6_addrs, b->v6_addrs) &&
+        reality_sock_list_equal(a->reality_socks, b->reality_socks);
+}
+
 static int topo_identity_equal(const struct TOPO_NODE* a, const struct TOPO_NODE* b) {
     return !strcmp(a->node_name ? a->node_name : "", b->node_name ? b->node_name : "") &&
         !strcmp(a->connection_order, b->connection_order) && a->client_type == b->client_type && a->client_activity == b->client_activity &&
         !memcmp(a->public_key, b->public_key, 32) && !memcmp(a->ed25519_public_key, b->ed25519_public_key, 32) &&
-        !memcmp(&a->devgroup, &b->devgroup, sizeof(a->devgroup)) && sockmeta4_list_equal(a->v4_sock_meta, b->v4_sock_meta) &&
-        addr4_list_equal(a->v4_addrs, b->v4_addrs) && sockmeta6_list_equal(a->v6_sock_meta, b->v6_sock_meta) &&
-        addr6_list_equal(a->v6_addrs, b->v6_addrs) && reality_sock_list_equal(a->reality_socks, b->reality_socks);
+        !memcmp(&a->devgroup, &b->devgroup, sizeof(a->devgroup)) && topo_node_endpoints_equal(a, b);
 }
 
 struct TOPO_NODE* topo_node_clone(struct TOPO_GROUPS* groups, const struct TOPO_NODE* node) {
@@ -940,17 +974,53 @@ void topo_node_update_chat_status(struct UTUN_INSTANCE* inst) {
     topo_announce_self(inst, self);
 }
 
+/* Повторные NODEINFO одной записи проходят через несколько групп, реестр и SQLite.
+ * Кэш хранит точные входы успешной проверки, отдельно в каждом потоке. */
+struct topo_verified_snapshot {
+    int size;
+    uint8_t message[2048], ed[SC_PUBKEY_SIZE], signature[SC_SIGN_SIZE];
+};
+
+static __thread struct {
+    struct topo_verified_snapshot entries[4];
+    unsigned next;
+} topo_verify_cache;
+
 int topo_node_verify(const struct TOPO_NODE* ni) {
     uint8_t msg[TOPO_SIG_MSG_MAX_SIZE];
     if (!ni || !ni->timestamp || ni->timestamp > INT64_MAX || ni->node_id != sc_derive_node_id_from_pubkey(ni->public_key)) {
         DEBUG_WARN(DEBUG_CATEGORY_BGP, "invalid signed node identity or timestamp"); return -1;
     }
     if (sc_identity_check("BGP NODEINFO", ni->public_key, ni->ed25519_public_key) != SC_OK) return -1;
-    if (devgroup_verify(&ni->devgroup, ni->public_key, ni->ed25519_public_key)) return -1;
+    /* Пустой devgroup кодируется нулевой длиной даже при ненулевых остальных полях. */
+    int has_devgroup = ni->devgroup.json[0] != 0;
+    if (!has_devgroup && devgroup_verify(&ni->devgroup, ni->public_key, ni->ed25519_public_key)) return -1;
     int len = topo_node_build_sig_msg((struct TOPO_NODE*)ni, msg, sizeof(msg));
+    int cacheable = len > 0 && (size_t)len <= sizeof(topo_verify_cache.entries[0].message);
+    const unsigned capacity = sizeof(topo_verify_cache.entries) / sizeof(topo_verify_cache.entries[0]);
+    if (cacheable) {
+        for (unsigned i = 0; i < capacity; i++) {
+            const struct topo_verified_snapshot* entry = &topo_verify_cache.entries[i];
+            if (entry->size != len || memcmp(entry->ed, ni->ed25519_public_key, SC_PUBKEY_SIZE) ||
+                memcmp(entry->signature, ni->x25519_self_sig, SC_SIGN_SIZE) || memcmp(entry->message, msg, (size_t)len)) continue;
+            DEBUG_TRACE(DEBUG_CATEGORY_BGP, "node verification cache hit: node=%016llx timestamp=%llu",
+                (unsigned long long)ni->node_id, (unsigned long long)ni->timestamp);
+            return 0;
+        }
+    }
+    /* У непустого devgroup все входы проверки входят в каноническое сообщение и ключ Ed25519. */
+    if (has_devgroup && devgroup_verify(&ni->devgroup, ni->public_key, ni->ed25519_public_key)) return -1;
     if (len <= 0 || sc_ed25519_verify(ni->ed25519_public_key, msg, (size_t)len, ni->x25519_self_sig) != SC_OK) {
         DEBUG_WARN(DEBUG_CATEGORY_BGP, "node signature rejected: node=%016llx timestamp=%llu",
                    (unsigned long long)ni->node_id, (unsigned long long)ni->timestamp); return -1;
+    }
+    if (cacheable) {
+        struct topo_verified_snapshot* entry = &topo_verify_cache.entries[topo_verify_cache.next];
+        memcpy(entry->message, msg, (size_t)len);
+        memcpy(entry->ed, ni->ed25519_public_key, SC_PUBKEY_SIZE);
+        memcpy(entry->signature, ni->x25519_self_sig, SC_SIGN_SIZE);
+        entry->size = len;
+        topo_verify_cache.next = (topo_verify_cache.next + 1) % capacity;
     }
     return 0;
 }
@@ -1372,11 +1442,14 @@ void topo_node_ping_update_rtt(struct TOPO_GROUPS* groups, const uint8_t x[32], 
 }
 
 /* RTT именно выбранного пути, с насыщением вместо переполнения. */
-uint16_t topo_get_chain_rtt(struct TOPO_GROUP_NODE* nq) {
-    struct TOPO_NODEPATH* p = topo_node_best_path(nq);
-    if (!p || !p->conn->rtt_last) return UINT16_MAX;
+uint16_t topo_path_rtt(const struct TOPO_NODEPATH* p) {
+    if (!p || !p->conn || !p->conn->rtt_last) return UINT16_MAX;
     uint32_t total = (uint32_t)p->conn->rtt_last + p->cumulative_rtt;
     return total > UINT16_MAX ? UINT16_MAX : (uint16_t)total;
+}
+
+uint16_t topo_get_chain_rtt(struct TOPO_GROUP_NODE* nq) {
+    return topo_path_rtt(topo_node_best_path(nq));
 }
 
 // ===== dump / format =====

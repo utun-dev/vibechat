@@ -13,9 +13,11 @@ extern "C" {
  * SQLITE_NOTFOUND — группы/подготовленного снимка нет, SQLITE_AUTH — другой group_type.
  * Иной код SQLite — ошибка SQL/данных/памяти; при любом отказе *json=NULL. */
 int kanban_snapshot_read(sqlite3* db, const char* group, char** json);
+
 /* entity — ровно 64 строчных hex-символа. Формат/владение/коды — как выше;
  * отсутствие правок карточки даёт успешный пустой массив []. История включает архивные правки. */
 int kanban_history_read(sqlite3* db, const char* group, const char* entity, char** json);
+
 /* READ: команда messages с entity и необязательным before либо around (взаимоисключающие hex64).
  * JSON {messages:[до51 строки от новых к старым],around,target_found}; 51-я строка означает продолжение.
  * around выбирает окно с целью и до25 более новых строк; отсутствие цели даёт пустой массив/target_found=false. */

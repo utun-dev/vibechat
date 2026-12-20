@@ -23,6 +23,7 @@ EXTRA_DIST = readme.md \
 	tools/install_deps_win.sh \
 	tests/test_windows_bootstrap.ps1 \
 	doc/dependencies.txt \
+	doc/media_distribution.txt doc/media_delivery_plan.md doc/chat_join_scaling.txt doc/etcp_bbr_measurements.txt \
 	tools/prepare_dependencies.py \
 	tools/sodium.cmake \
 	tools/build_openssl.sh \

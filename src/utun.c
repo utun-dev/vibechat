@@ -488,6 +488,7 @@ int main(int argc, char *argv[]) {
     }
 #endif
 
+    uasync_request_realtime();
     DEBUG_INFO(DEBUG_CATEGORY_SYS, "Run mainloop");
     DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "Run mainloop");
 

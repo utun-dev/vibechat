@@ -74,6 +74,19 @@ class NetworkChangeMonitorLifecycleTest {
         return entered to release
     }
 
+    @Test fun wifiKeepsItsOwnRouteBesideMobileAndGetsFreshHandleAfterReconnect() {
+        val wifi = Network(445787328525L)
+        manager.links[Network(441492361229L)] = LinkProperties("rmnet_data0")
+        manager.links[wifi] = LinkProperties("wlan0")
+        manager.links[Network(1)] = LinkProperties()
+        val before = NetworkChangeMonitor.networkHandles(manager)
+        assertEquals(mapOf("rmnet_data0" to 441492361229L, "wlan0" to wifi.networkHandle), before)
+        manager.links.remove(wifi)
+        assertFalse("wlan0" in NetworkChangeMonitor.networkHandles(manager))
+        manager.links[Network(450082295821L)] = LinkProperties("wlan0")
+        assertEquals(450082295821L, NetworkChangeMonitor.networkHandles(manager)["wlan0"])
+    }
+
     @Test fun startAndStopOwnExactlyOneCallback() {
         repeat(3) { assertTrue(NetworkChangeMonitor.start()) }
         assertEquals(1, manager.callbacks.size)

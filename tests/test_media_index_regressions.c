@@ -265,16 +265,21 @@ static void pending_deletion(void) {
     assert(test_member_seed(inst, channel, inst->my_keys.public_key, inst->my_ed25519_pubkey,
         inst->my_ed25519_privkey, recreate.ed25519_privkey, "{}", NULL, NULL) >= 0);
     assert(media_download_start(inst, 0, &download, destinations[0], root, inst->my_ed25519_pubkey,
-        download_done, &completed, NULL, NULL) == -1 && !completed); // Несуществующая группа.
-    assert(media_download_start(inst, group, &download, destinations[0], root, 0, download_done, &completed, NULL, NULL) == -1);
+        download_done, &completed, NULL, NULL, 0) == -1 && !completed); // Несуществующая группа.
+    assert(media_download_start(inst, group, &download, destinations[0], root, 0, download_done, &completed, NULL, NULL, 0) == -1);
     assert(!completed); /* Отсутствующий ключ автора — отказ до принятия владения callback. */
     media_test_publish_channel(db, channel, inst->node_id, &download);
     assert(!media_download_start(inst, group, &download, destinations[0], root, inst->my_ed25519_pubkey,
-                                 download_done, &completed, NULL, NULL));
+                                 download_done, &completed, NULL, NULL, 0));
     /* Без суперузлов ждём отклики от группы, даже если автор — этот узел. */
     uint64_t end = get_time_tb() + 30000;
-    while (!completed && get_time_tb() < end) uasync_poll(ua, 5);
-    assert(completed == 1);
+    while (!completed && get_time_tb() < end) {
+        struct media_download* dl = (void*)inst->md.downloads->head->data;
+        if (dl->blocks[0].waiting_until) break;
+        uasync_poll(ua, 5);
+    }
+    assert(!completed && ((struct media_download*)inst->md.downloads->head->data)->blocks[0].waiting_until);
+    assert(!media_download_cancel(inst, download.media_id, NULL, 0) && completed == 1);
     assert(!media_index_delete_channel(db, channel, root));
     completed = 0;
     struct SC_MYKEYS author_keys; uint8_t author_ed[32], author_private[64];
@@ -285,11 +290,14 @@ static void pending_deletion(void) {
     download.media_id[0]++;
     media_test_publish_channel(db, channel, author, &download);
     assert(!media_download_start(inst, group, &download, destinations[0], root, author_ed,
-                                 download_done, &completed, NULL, NULL));
+                                 download_done, &completed, NULL, NULL, 0));
     assert(!completed);
     assert(!media_download_start(inst, group, &download, destinations[0], root, author_ed,
-                                download_done, &completed, NULL, NULL));
-    assert(!completed && !media_download_cancel(inst, download.media_id, NULL, 0) && completed == 2);
+                                download_done, &completed, NULL, NULL, 0));
+    assert(!completed && !media_download_cancel(inst, download.media_id, NULL, 0));
+    end = get_time_tb() + 30000;
+    while (completed < 2 && get_time_tb() < end) uasync_poll(ua, 5);
+    assert(completed == 2); // Восстановление кеша удерживает пути до завершения worker.
     assert(!media_index_delete_channel(db, channel, root));
     utun_instance_destroy(inst); uasync_destroy(ua, 0);
     DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "media regression pending deletion/two completions/recreation PASS");

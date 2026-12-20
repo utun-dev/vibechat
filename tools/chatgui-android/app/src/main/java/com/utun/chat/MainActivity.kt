@@ -57,6 +57,7 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.utun.chat.data.Channel
+import com.utun.chat.data.ClipboardExchange
 import com.utun.chat.data.IncomingCallManager
 import com.utun.chat.data.InviteData
 import com.utun.chat.data.LogManager
@@ -67,6 +68,7 @@ import com.utun.chat.data.NativeLib
 import com.utun.chat.data.StartupIssue
 import com.utun.chat.data.FileLocation
 import com.utun.chat.data.MemberFilesProtocol
+import com.utun.chat.data.Mp3ListenerService
 import com.utun.chat.data.RadioOverlayService
 import com.utun.chat.data.RadioAudioEngine
 import com.utun.chat.data.RadioPttSource
@@ -86,9 +88,10 @@ import kotlinx.coroutines.flow.collect
 /** Activity владеет навигацией и permission callbacks; ядро и медиа продолжают жить в Application/сервисах.
  * Снимок начальных настроек читается на IO с повтором после ошибки; foreground service запускается после setup commit. */
 class MainActivity : AppCompatActivity() {
-    enum class Screen { ChannelList, Chat, MemberList, Files, Settings, Logs, CameraRecord, Call, Dm, Streams }
+    enum class Screen { ChannelList, Chat, MemberList, Files, Settings, Logs, CameraRecord, ClipboardCamera, Call, Dm, Streams }
     private data class StartupSettings(val firstLaunch: Boolean, val name: String)
 
+    private val frameTiming = if (BuildConfig.CHAT_PROFILE) com.utun.chat.data.ChatFrameTiming() else null
     private var overLock = false
     private var inputScreen = "setup"
     private var requestedFiles by mutableStateOf<FileLocation?>(null)
@@ -179,10 +182,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        frameTiming?.let { window.addOnFrameMetricsAvailableListener(it, android.os.Handler(mainLooper)) }
         requestedLink = savedInstanceState?.getString("pending_object_link")
         readLinkIntent(intent)
         RadioCallController.notificationIntent(intent)
         readFilesIntent(intent)
+        readMp3ListenerIntent(intent)
         lifecycleScope.launch {
             val provider = ChatApplication.instance.configProvider
             provider.changes.observe("volume PTT activity", provider.radioVolumePttEnabled).collect { enabled ->
@@ -579,6 +584,9 @@ class MainActivity : AppCompatActivity() {
                                     onLeaveGroup = { vm.leaveGroup(it.id) },
                                     onSettings = { screen = Screen.Settings },
                                     onLogs = { screen = Screen.Logs },
+                                    onClipboardCamera = {
+                                        if (!StreamController.blocksCapture()) screen = Screen.ClipboardCamera
+                                    },
                                     onOwnStream = openOwnStream,
                                     onRefresh = { vm.requestRefresh() }
                                 )
@@ -695,6 +703,13 @@ class MainActivity : AppCompatActivity() {
                                 onClose = { vm.dismissCall(); screen = screenBeforeCall ?: Screen.ChannelList },
                                 onMinimize = { screen = screenBeforeCall ?: Screen.ChannelList }
                             )
+                            Screen.ClipboardCamera -> CameraRecordScreen(initialMode = CaptureMode.PHOTO, clipboard = true,
+                                onSend = { path, mode ->
+                                    ClipboardExchange.sendCapture(path, video = mode == CaptureMode.VIDEO)
+                                    screen = Screen.ChannelList
+                                },
+                                onClose = { screen = Screen.ChannelList }
+                            )
                             Screen.CameraRecord -> {
                                 val target = cameraTarget
                                 if (target != null) {
@@ -737,6 +752,7 @@ class MainActivity : AppCompatActivity() {
                     PmInviteDialog(state, vm::selectPmInviteGroup, vm::sendPmInvite, vm::dismissPmInvite)
                 }
                 com.utun.chat.ui.screens.DevicePairingDialogs()
+                Mp3ListenerWindow()
                 val localInvitations by com.utun.chat.data.LocalDiscovery.invitations.collectAsState()
                 localInvitations.firstOrNull()?.let { invitation ->
                     AlertDialog(
@@ -831,6 +847,12 @@ class MainActivity : AppCompatActivity() {
                         link = invite.link,
                         pending = invite.pending,
                         errorRes = invite.errorRes,
+                        selectedNodeId = invite.manualNode,
+                        askToAllowSockets = invite.hiddenNode != null,
+                        restarting = invite.restarting,
+                        rediscovering = invite.rediscovering,
+                        onAllowSockets = vm::allowInviteSockets,
+                        onSend = vm::sendLocalInvite,
                         onSelectNode = { nodeId -> vm.requestInviteLink(chId, nodeId) },
                         onDismiss = { vm.clearInvite(chId); inviteChannelId = null }
                     )
@@ -874,6 +896,7 @@ class MainActivity : AppCompatActivity() {
         readLinkIntent(intent)
         RadioCallController.notificationIntent(intent)
         readFilesIntent(intent)
+        readMp3ListenerIntent(intent)
         if (intent.getBooleanExtra(MicrophonePermission.EXTRA_REQUEST, false)) {
             intent.removeExtra(MicrophonePermission.EXTRA_REQUEST)
             requestMicrophone("PTT") {
@@ -889,6 +912,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun incomingCallId(intent: Intent?): Long =
         intent?.getLongExtra(IncomingCallManager.EXTRA_CALL_ID, 0L) ?: 0L
+
+    private fun readMp3ListenerIntent(intent: Intent) {
+        val id = intent.getLongExtra(Mp3ListenerService.OPEN_EXTRA, 0)
+        intent.removeExtra(Mp3ListenerService.OPEN_EXTRA)
+        if (id != 0L) Mp3ListenerService.show(id)
+    }
 
     private fun readFilesIntent(intent: Intent) {
         val group = intent.getStringExtra("files_group") ?: return
@@ -952,6 +981,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         microphoneAction = null
+        frameTiming?.let { window.removeOnFrameMetricsAvailableListener(it); it.flush() }
         super.onDestroy()
     }
 

@@ -27,9 +27,12 @@ int main() {
     std::thread first([&] { REQUIRE(queue.push({0, 123, true})); });
     while (!entered) std::this_thread::yield();
     REQUIRE(queue.push({1, 456, false}, true));
+    REQUIRE(!queue.peek(0) && queue.peek(1) && queue.peek(1)->sequence == 456 && !queue.peek(16));
     REQUIRE(!queue.pop(item)); // Второй слот опубликован, первый ещё принадлежит producer.
     releaseCopy = true; first.join();
+    REQUIRE(queue.peek(0) && queue.peek(0)->sequence == 123 && !queue.peek(2));
     REQUIRE(queue.pop(item) && item.sequence == 123);
+    REQUIRE(queue.peek(0) && queue.peek(0)->sequence == 456 && !queue.peek(1));
     REQUIRE(queue.pop(item) && item.sequence == 456);
     queue.reset();
     constexpr int producers = 4, count = 20000;

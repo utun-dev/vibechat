@@ -51,9 +51,38 @@ static struct sockaddr_storage address(uint32_t ip, unsigned port) {
     struct sockaddr_storage result = {0}; struct sockaddr_in *v4 = (struct sockaddr_in *)&result;
     v4->sin_family = AF_INET; v4->sin_addr.s_addr = htonl(ip); v4->sin_port = htons((uint16_t)port); return result;
 }
+/* Серия изменений не должна пересчитывать список в каждом проходе uasync.
+ * После исчезновения всех кандидатов старый отпечаток не должен блокировать входящий PING. */
+static void check_topology_updates(struct UASYNC *ua) {
+    struct ll_queue empty = {0};
+    struct TOPO_GROUPS groups = {.group_list = &empty};
+    struct UTUN_INSTANCE instance = {.ua = ua, .topo_groups = &groups};
+    struct ETCP_SOCKET socket = {.instance = &instance, .name = "topology-test", .generation = 1};
+    struct NAT_DETECTION detector = {.instance = &instance, .automatic = 1};
+    struct nat_socket state = {.detector = &detector, .socket = &socket,
+        .select_due = UINT64_MAX, .due = UINT64_MAX, .cold_until = UINT64_MAX, .available_fingerprint = 42};
+    detector.sockets = &state;
+    for (int i = 0; i < 100; i++) {
+        nat_detection_topology_changed(&detector);
+        uasync_poll(ua, 0);
+        assert(!detector.topology_wake && detector.topology_due && state.available_fingerprint == 42);
+    }
+    detector_tick(&detector);
+    assert(detector.timer && !detector.topology_due && !state.available_fingerprint);
+    uasync_cancel_timeout(ua, detector.timer);
+    state.available_fingerprint = 42;
+    nat_detection_topology_changed(&detector);
+    uasync_poll(ua, 0);
+    struct sockaddr_storage remote = address(0x08080808, 53);
+    assert(nat_detection_ping_allowed(&detector, &socket, (uint8_t[32]){1}, &remote, 0, NULL, 0));
+    assert(!detector.topology_due && !state.available_fingerprint);
+    puts("PASS NAT topology: 100 updates batched until tick, cold PING refreshes immediately");
+}
+
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN); loop_thread = pthread_self(); assert(!socket_platform_init());
     size_t before = u_get_allocated_count(); struct UASYNC *ua = uasync_create(); assert(ua);
+    check_topology_updates(ua);
     char path[] = "/tmp/utun-nat-history-XXXXXX"; int fd = mkstemp(path); assert(fd >= 0); close(fd);
     sqlite3 *initial = NULL; assert(sqlite3_open(path, &initial) == SQLITE_OK);
     assert(sqlite3_exec(initial, "CREATE TABLE nat_contacts(local BLOB NOT NULL,remote BLOB NOT NULL,"

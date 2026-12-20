@@ -8,6 +8,14 @@ class H264AnnexBTest {
     private val pps = byteArrayOf(0, 0, 1, 0x68, 0x11)
     private val idr = byteArrayOf(0, 0, 0, 1, 0x65, 0x22, 0x33)
 
+    @Test fun encoderOwnedAnnexBChecksAllUnitsWithoutCopy() {
+        val frame = sps + pps + idr
+        assertSame(frame, H264AnnexB.normalizeOwned(frame))
+        assertNotSame(frame, H264AnnexB.normalize(frame))
+        assertThrows(IllegalArgumentException::class.java) { H264AnnexB.normalizeOwned(frame + byteArrayOf(0, 0, 1, -1)) }
+        assertArrayEquals(idr, H264AnnexB.normalizeOwned(byteArrayOf(0, 0, 0, 3, 0x65, 0x22, 0x33)))
+    }
+
     @Test fun joinsConfigurationWithEveryKeyFrame() {
         val output = H264AnnexB.keyFrame(idr, sps + pps)
         assertEquals(listOf(7, 8, 5), H264AnnexB.nals(output).map { it.first })

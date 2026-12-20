@@ -53,17 +53,27 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
 }
 
-/** Локальное видео: MediaPlayer принадлежит VideoFilePlayer, metadata читаются отдельно в IO.
- * Controls показывают подтверждённое SDK состояние; zoom/pan и пауза сохраняются при смене размеров Surface.
- * Завершение файла закрывает экран. Ориентация и панели окна восстанавливаются при выходе. */
+/** На API 33+ общий аппаратный слой с превью. При отказе возобновляем файл через MediaPlayer. */
 @Composable
 fun VideoPlayerScreen(filePath: String, onClose: () -> Unit, onOpened: (String) -> Unit = {}) {
+    var reported by remember(filePath) { mutableStateOf(false) }
+    var fallback by remember(filePath) { mutableStateOf<Pair<Long, Boolean>?>(null) }
+    val opened: (String) -> Unit = { if (!reported) { reported = true; onOpened(it) } }
+    if (android.os.Build.VERSION.SDK_INT >= 33 && fallback == null) {
+        FilePlayerScreen(filePath, onClose, opened, { position, playing -> fallback = position to playing })
+    } else {
+        SystemPlayerScreen(filePath, onClose, opened, fallback)
+    }
+}
+
+@Composable
+private fun SystemPlayerScreen(filePath: String, onClose: () -> Unit, onOpened: (String) -> Unit, resume: Pair<Long, Boolean>?) {
     val completed by rememberUpdatedState(onClose)
     val player = remember(filePath) { VideoFilePlayer { completed() } }
     val playback by player.state.collectAsState()
@@ -73,7 +83,14 @@ fun VideoPlayerScreen(filePath: String, onClose: () -> Unit, onOpened: (String) 
     val positionMs = playback.positionMs
     var reported by remember(filePath) { mutableStateOf(false) }
     LaunchedEffect(filePath, playback.prepared, error) {
-        if (playback.prepared && error == null && !reported) { reported = true; onOpened(filePath) }
+        if (playback.prepared && error == null && !reported) {
+            reported = true
+            if (resume != null) {
+                if (!resume.second) player.pause()
+                if (resume.first > 0) player.seek((resume.first / 1000).toInt())
+            }
+            onOpened(filePath)
+        }
     }
     var controlsVisible by remember(filePath) { mutableStateOf(true) }
     var dragging by remember(filePath) { mutableStateOf(false) }
@@ -87,6 +104,7 @@ fun VideoPlayerScreen(filePath: String, onClose: () -> Unit, onOpened: (String) 
 
     BackHandler(onBack = onClose)
     ViewerFullscreenWindow("video")
+    VideoRefreshRate()
 
     /* ── video metadata (dimensions + rotation) ── */
     LaunchedEffect(filePath) {

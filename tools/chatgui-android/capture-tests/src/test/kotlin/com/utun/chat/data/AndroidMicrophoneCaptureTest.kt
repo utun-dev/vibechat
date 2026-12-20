@@ -40,16 +40,34 @@ class AndroidMicrophoneCaptureTest {
     }
 
     private fun plan() = AudioRecord.Plan().also { it.clock = now::get; AudioRecord.plans.add(it) }
-    private fun open(stereo: Boolean = false, voice: Boolean = false, source: Int = 0,
+    private fun open(stereo: Boolean = false, voice: Boolean = false, source: Int = 0, lowLatency: Boolean = false,
         accept: (MicrophoneCapture.Frame) -> Boolean = { frames.add(it); true },
         failed: (Exception) -> Unit = { errors.add(it) },
         confirmation: () -> Unit = { confirmations.incrementAndGet(); confirmed.countDown() }): AndroidMicrophoneCapture =
-        AndroidMicrophoneCapture.open(input, voice, stereo, source, 44L, accept, failed, confirmation, now::get).also { owners.add(it) }
+        AndroidMicrophoneCapture.open(input, voice, stereo, source, 44L, accept, failed, confirmation, now::get,
+            lowLatency = lowLatency).also { owners.add(it) }
     private fun frame(): MicrophoneCapture.Frame = requireNotNull(frames.poll(3, TimeUnit.SECONDS)) { "No accepted PCM: ${LogManager.entries}" }
     private fun failure(fragment: String): Exception = requireNotNull(errors.poll(3, TimeUnit.SECONDS)).also {
         assertTrue("Expected $fragment: $it", it.message?.contains(fragment) == true)
     }
     private fun log(fragment: String) = assertTrue("Missing diagnostic $fragment", LogManager.entries.any { it.message.contains(fragment) })
+
+    @Test fun lowLatencyAssemblesPartialReadsAndPublishesEveryTenMs() {
+        for (stereo in listOf(false, true)) {
+            val plan = plan(); val capture = open(stereo = stereo, lowLatency = true)
+            repeat(8) { i ->
+                val time = now.addAndGet(10_000_000)
+                val half = if (stereo) 480 else 240
+                plan.chunks.add(AudioRecord.Chunk(count = half, value = 1))
+                plan.chunks.add(AudioRecord.Chunk(count = half, value = 2, position = i * 480L))
+                val out = frame()
+                assertEquals(i * 480L, out.sequence); assertEquals(time, out.timeNs)
+                assertArrayEquals(ShortArray(480) { 1 } + ShortArray(480) { 2 }, out.pcm)
+            }
+            capture.close()
+            assertTrue(errors.isEmpty())
+        }
+    }
 
     @Test fun monoPcmIsStereoAndPreservesGenerationAndSequence() {
         val plan = plan(); val capture = open()

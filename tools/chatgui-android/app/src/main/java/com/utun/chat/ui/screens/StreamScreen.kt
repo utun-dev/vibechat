@@ -9,24 +9,28 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraManager
 import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import com.utun.chat.data.RawPreviewWindow
+import com.utun.chat.data.RawPreviewLayer
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -39,6 +43,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -49,16 +58,24 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.utun.chat.R
 import com.utun.chat.ChatApplication
+import com.utun.chat.data.CallController
 import com.utun.chat.data.LogManager
 import com.utun.chat.data.StreamController
+import com.utun.chat.data.StreamSetupCamera
 import com.utun.chat.data.StreamPhase
 import com.utun.chat.data.StreamPreview
+import com.utun.chat.data.StreamFrameTrace
 import com.utun.chat.data.StreamPreviewFormat
 import com.utun.chat.data.StreamPreviewTarget
 import com.utun.chat.data.StreamPreviewViewResources
 import com.utun.chat.data.StreamSource
 import com.utun.chat.data.StreamCaptureMode
 import com.utun.chat.data.StreamCaptureConfig
+import com.utun.chat.data.StreamCaptureLatency
+import com.utun.chat.data.StreamStripeInput
+import com.utun.chat.data.fpsLabel
+import com.utun.chat.data.gpuHighSpeed
+import com.utun.chat.data.raw60
 import com.utun.chat.data.StreamCaptureSettings
 import com.utun.chat.data.StreamCamera
 import com.utun.chat.data.StreamCameraModes
@@ -117,12 +134,16 @@ private fun StreamPublishScreen(group: String, channelName: String, onBack: () -
     val context = LocalContext.current
     val displayDegrees = StreamDisplayDegrees()
     val state by StreamController.state.collectAsState()
+    val call by CallController.state.collectAsState()
     val txStats by StreamController.txStats.collectAsState()
     val local = state?.takeIf { it.group == group }
     var audio by remember { mutableStateOf(true) }
     var config by remember { mutableStateOf<StreamCaptureConfig?>(null) }
+    var cameraStart by remember(group) { mutableStateOf<StreamCaptureConfig?>(null) }
+    var beforeFast by remember(group) { mutableStateOf<StreamCaptureConfig?>(null) }
     var cameras by remember { mutableStateOf<List<StreamCamera>>(emptyList()) }
     var screenModes by remember { mutableStateOf(emptyList<StreamCaptureMode>()) }
+    var fastScreenMode by remember { mutableStateOf<StreamCaptureMode?>(null) }
     val requestScreen = rememberScreenConsent(group to state?.id)
     var loadingModes by remember { mutableStateOf(true) }
     var menu by remember(group) { mutableStateOf<StreamOption?>(null) }
@@ -146,9 +167,12 @@ private fun StreamPublishScreen(group: String, channelName: String, onBack: () -
         ?: (LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT)
     LaunchedEffect(group, portrait) {
         try {
-            screenModes = withContext(Dispatchers.Default) { StreamCameraModes.screenModes(portrait) }
+            val modes = withContext(Dispatchers.Default) { StreamCameraModes.screenModes(portrait) to StreamCameraModes.fastScreenMode(portrait) }
+            screenModes = modes.first; fastScreenMode = modes.second
             val selected = config
-            if (local?.ongoing != true && selected?.mode?.screen == true && selected.mode !in screenModes) {
+            if (local?.ongoing != true && selected?.fastVideo == true && selected.mode.screen) {
+                config = fastScreenMode?.let { selected.withMode(it) } ?: beforeFast
+            } else if (local?.ongoing != true && selected?.mode?.screen == true && selected.mode !in screenModes) {
                 val next = screenModes.firstOrNull { it.videoCodec == selected.mode.videoCodec && it.width == selected.mode.height }
                     ?: screenModes.firstOrNull()
                 config = next?.let { selected.withMode(it) }
@@ -181,7 +205,7 @@ private fun StreamPublishScreen(group: String, channelName: String, onBack: () -
     val micGranted = permissionVersion.let { ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED }
 
     LaunchedEffect(local?.config, local?.audioAvailable) {
-        local?.config?.let { config = it; audio = local.audioAvailable }
+        local?.config?.let { config = it; if (!it.fastVideo) audio = local.audioAvailable }
     }
 
     val ongoing = local?.takeIf { it.ongoing }
@@ -190,13 +214,31 @@ private fun StreamPublishScreen(group: String, channelName: String, onBack: () -
             "directPreview=${ongoing != null} watchChoices=false")
     }
     val shownConfig = if (ongoing != null) ongoing.config ?: ongoing.pendingConfig else config
-    val shownAudio = ongoing?.audioEnabled ?: audio
+    val fast = shownConfig?.fastVideo == true
+    if (shownConfig?.mode?.let { !it.screen } == true && cameraGranted) VideoRefreshRate()
+    val shownAudio = !fast && (ongoing?.audioEnabled ?: audio)
+    val latency = shownConfig?.latency ?: StreamCaptureLatency.NORMAL
+    val cameraModes = cameras.firstOrNull { it.id == shownConfig?.mode?.camera }?.modes.orEmpty()
+    val fastMode = if (shownConfig?.mode?.screen == true) fastScreenMode else cameraModes.firstOrNull { it.fastCapable }
+    val preparing = cameraStart != null
+    val canChange = if (ongoing != null) ongoing.phase == StreamPhase.LIVE && ongoing.pendingConfig == null else !loadingModes && !preparing
+    var statistics by remember(group) { mutableStateOf(false) }
     LaunchedEffect(local?.phase, local?.pendingConfig, local?.id, shownConfig, shownAudio, displayDegrees) {
         LogManager.addLog("DEBUG", "stream", "screen group=$group phase=${local?.phase} publisher=${local?.id} " +
             "config=$shownConfig audio=$shownAudio display=$displayDegrees pending=${local?.pendingConfig}")
     }
 
     val title = stringResource(R.string.stream_channel_title, channelName)
+    // Удаление эффекта локального превью запрашивает close. Не запускаем эфир, если за время закрытия ушли с экрана.
+    cameraStart?.let { selected ->
+        LaunchedEffect(selected) {
+            if (!StreamSetupCamera.awaitRelease()) permissionError = R.string.stream_failed
+            else if (!lifecycle.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || StreamController.state.value?.ongoing == true)
+                LogManager.addLog("WARN", "stream", "camera start cancelled group=$group lifecycle=${lifecycle.lifecycle.currentState} publisher=${state?.id}")
+            else StreamController.start(group, selected, shownAudio)
+            cameraStart = null
+        }
+    }
     Scaffold(modifier = Modifier.pointerInput(menu) { if (menu != null) detectTapGestures { menu = null } }, topBar = {
         TopAppBar(title = {
             TooltipBox(positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
@@ -212,28 +254,28 @@ private fun StreamPublishScreen(group: String, channelName: String, onBack: () -
                 else if (ongoing.phase == StreamPhase.STOPPING) R.string.stream_stopping else R.string.stream_stop
             CaptureControlButton(stringResource(action),
                 enabled = if (ongoing != null) ongoing.phase != StreamPhase.STOPPING
-                    else !loadingModes && config != null && group.isNotEmpty() && state?.ongoing != true,
+                    else canChange && config != null && group.isNotEmpty() && state?.ongoing != true,
                 containerColor = if (ongoing != null) Color(0xFFB32632) else Color(0xFF24633D), onClick = {
                     menu = null
                     if (ongoing != null) {
                         LogManager.addLog("INFO", "stream", "screen stop group=$group id=${ongoing.id} phase=${ongoing.phase}")
                         StreamController.stop()
-                    } else if ((config?.mode?.screen != true && !cameraGranted) || (audio && !micGranted)) {
-                        LogManager.addLog("INFO", "stream", "screen permissions group=$group camera=$cameraGranted mic=$micGranted audio=$audio")
+                    } else if ((config?.mode?.screen != true && !cameraGranted) || (shownAudio && !micGranted)) {
+                        LogManager.addLog("INFO", "stream", "screen permissions group=$group camera=$cameraGranted mic=$micGranted audio=$shownAudio")
                         try {
                             permissions.launch((if (config?.mode?.screen == true) emptyList() else listOf(Manifest.permission.CAMERA))
-                                .plus(if (audio) listOf(Manifest.permission.RECORD_AUDIO) else emptyList()).toTypedArray())
+                                .plus(if (shownAudio) listOf(Manifest.permission.RECORD_AUDIO) else emptyList()).toTypedArray())
                         } catch (e: Exception) {
                             LogManager.addLog("ERROR", "stream", "Cannot request capture permissions group=$group: $e")
                             permissionError = R.string.stream_failed
                         }
                     } else config?.let {
                         permissionError = null
-                        LogManager.addLog("INFO", "stream", "screen start group=$group audio=$audio config=$it")
+                        LogManager.addLog("INFO", "stream", "screen start group=$group audio=$shownAudio config=$it")
                         val before = StreamController.state.value?.id
                         if (it.mode.screen) requestScreen { grant ->
-                            if (StreamController.state.value?.id == before) StreamController.start(group, it, audio, grant)
-                        } else StreamController.start(group, it, audio)
+                            if (StreamController.state.value?.id == before) StreamController.start(group, it, shownAudio, grant)
+                        } else cameraStart = it
                     }
                 }) {
                 Icon(if (ongoing != null) Icons.Filled.Stop else Icons.Filled.PlayArrow,
@@ -242,13 +284,31 @@ private fun StreamPublishScreen(group: String, channelName: String, onBack: () -
             Spacer(Modifier.width(4.dp))
         })
     }) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 8.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             permissionError?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
-            StreamCaptureToolbar(cameras, screenModes, shownConfig, displayDegrees, Modifier.fillMaxWidth(),
+            StreamCaptureToolbar(cameras.map { camera ->
+                camera.copy(modes = camera.modes.filter(latency::supports))
+            }.filter { it.modes.isNotEmpty() }, if (latency == StreamCaptureLatency.NORMAL) screenModes else emptyList(),
+                shownConfig, displayDegrees, Modifier.fillMaxWidth(),
                 menu = menu, onMenuChange = { menu = it },
-                enabled = if (ongoing != null) ongoing.phase == StreamPhase.LIVE && ongoing.pendingConfig == null else !loadingModes,
+                enabled = !fast && canChange,
+                extraEnabled = shownConfig != null && !preparing,
+                extraOptions = {
+                    StreamStatsOption(statistics) { statistics = it; menu = null }
+                    if (shownConfig != null) StreamExtraOptions(shownConfig, cameraModes, fastMode, beforeFast, ongoing == null, canChange) { next ->
+                        menu = null
+                        if (next == shownConfig) return@StreamExtraOptions
+                        LogManager.addLog("INFO", "stream", "extra settings group=$group live=${ongoing != null} config=$next")
+                        if (ongoing != null) StreamController.change(next)
+                        else {
+                            if (next.fastVideo) beforeFast = shownConfig
+                            config = next
+                            if (!fast && !next.fastVideo) StreamController.rememberSettings(next)
+                        }
+                    }
+                },
                 audio = shownAudio,
-                audioEnabled = if (ongoing != null) ongoing.phase == StreamPhase.LIVE && ongoing.audioAvailable else !loadingModes,
+                audioEnabled = !fast && (if (ongoing != null) ongoing.phase == StreamPhase.LIVE && ongoing.audioAvailable else canChange),
                 onAudioChange = {
                     LogManager.addLog("INFO", "stream", "screen audio group=$group enabled=$it live=${ongoing != null}")
                     if (ongoing != null) StreamController.setAudioEnabled(it)
@@ -269,17 +329,37 @@ private fun StreamPublishScreen(group: String, channelName: String, onBack: () -
             if (ongoing != null) {
                 CaptureModeStatus(ongoing.config, ongoing.pendingConfig, ongoing.notice)
                 if (ongoing.phase == StreamPhase.STOPPING) Text(stringResource(R.string.stream_stopping))
+                ongoing.encoderLoss?.let { (lost, total, encoderLost) ->
+                    Text(stringResource(R.string.stream_encoder_loss, lost, total, lost * 100.0 / total, encoderLost), color = MaterialTheme.colorScheme.error)
+                }
                 StreamTxPanel(ongoing.id)
-            }
-            if (ongoing != null) {
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     if (ongoing.config?.mode?.screen == true) Text(stringResource(R.string.capture_sharing_screen))
-                    else key(ongoing.id) { LiveStreamView(ongoing.preview, displayDegrees) }
+                    else key(ongoing.id) { StreamCameraView(ongoing.preview, displayDegrees) }
+                    if (statistics) StreamStatsPanel(ongoing.preview.stats, Modifier.align(Alignment.TopStart), publishing = true)
+                    else if (ongoing.config?.mode?.screen != true) StreamPreviewFps(ongoing.preview, Modifier.align(Alignment.TopStart))
                 }
             } else {
                 if (!loadingModes && cameras.isEmpty() && screenModes.isEmpty())
                     Text(stringResource(R.string.stream_no_modes), color = MaterialTheme.colorScheme.error)
                 local?.error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+                local?.failureDetail?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (fast && local?.error != null) Text(stringResource(R.string.stream_fast_use_standard))
+                if (shownConfig != null && !shownConfig.mode.screen && state?.ongoing != true && call?.ongoing != true && !preparing) {
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        if (cameraGranted) StreamSetupPreview(shownConfig, displayDegrees, statistics)
+                        else Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            if (permissionError != R.string.camera_permission_required) Text(stringResource(R.string.camera_permission_required))
+                            Button(onClick = {
+                                LogManager.addLog("INFO", "stream", "requesting preview camera permission group=$group")
+                                try { permissions.launch(arrayOf(Manifest.permission.CAMERA)) } catch (e: Exception) {
+                                    permissionError = R.string.camera_permission_required
+                                    LogManager.addLog("ERROR", "stream", "cannot request preview camera permission group=$group: $e")
+                                }
+                            }) { Text(stringResource(R.string.grant)) }
+                        }
+                    }
+                }
             }
         }
     }
@@ -303,12 +383,91 @@ private fun StreamTxPanel(id: Long) {
     }
 }
 
-private enum class StreamOption { AUDIO_DEVICE, CAMERA, CODEC, BITRATE, RESOLUTION, ORIENTATION }
+private enum class StreamOption { AUDIO_DEVICE, CAMERA, CODEC, BITRATE, RESOLUTION, ORIENTATION, EXTRA }
 
-/** Одна строка управления: значки отражают применённый режим, меню сохраняют все варианты выбора. */
+@Composable
+private fun latencyLabel(config: StreamCaptureConfig): String = when (config.latency) {
+    StreamCaptureLatency.NORMAL -> stringResource(R.string.stream_standard_mode)
+    StreamCaptureLatency.WHOLE_FRAME -> stringResource(R.string.stream_low_whole_frame, config.mode.codecLabel)
+    StreamCaptureLatency.FOUR_STRIPES -> stringResource(R.string.stream_low_four_stripes, config.mode.codecLabel, checkNotNull(config.stripeInput).name)
+}
+
+/** Режим задержки выбирается до старта. В эфире можно менять источник полос и выдержку. */
+@Composable
+private fun StreamExtraOptions(current: StreamCaptureConfig, cameraModes: List<StreamCaptureMode>, fastMode: StreamCaptureMode?,
+                               beforeFast: StreamCaptureConfig?, chooseMode: Boolean, canChange: Boolean,
+                               onChange: (StreamCaptureConfig) -> Unit) {
+    val stripe = current.stripeCount > 0
+    val fast = current.fastVideo
+    if (chooseMode) {
+        for (latency in StreamCaptureLatency.entries) {
+            if (fast && latency != StreamCaptureLatency.NORMAL) continue
+            val mode = if (latency.supports(current.mode)) current.mode
+                else StreamCameraModes.choose(cameraModes.filter(latency::supports), current.mode) ?: continue
+            val option = when {
+                fast -> beforeFast ?: current.copy(fastVideo = false)
+                current.latency == latency -> current
+                else -> current.withMode(mode, latency)
+            }
+            CaptureOptionItem(latencyLabel(option), !fast && current.latency == latency, onClick = { onChange(option) })
+        }
+        if (!stripe && fastMode != null) CaptureOptionItem(stringResource(R.string.stream_fast_video), fast, onClick = {
+            onChange(if (fast) current else current.withMode(fastMode).copy(videoBitrate = null, fastVideo = true))
+        })
+    } else if (stripe || fast) {
+        DropdownMenuItem(text = { Text(if (fast) stringResource(R.string.stream_fast_video) else latencyLabel(current)) },
+            enabled = false, onClick = {})
+    }
+    if (current.latency == StreamCaptureLatency.FOUR_STRIPES) {
+        val rawAvailable = current.mode.stripeInput == StreamStripeInput.RAW
+        val checked = current.stripeInput == StreamStripeInput.RAW
+        val enabled = rawAvailable && canChange
+        DropdownMenuItem(text = { Text(stringResource(if (rawAvailable) R.string.stream_use_raw else R.string.stream_raw_unavailable)) },
+            modifier = Modifier.semantics { role = Role.Checkbox; toggleableState = ToggleableState(checked) },
+            trailingIcon = { Checkbox(checked, onCheckedChange = null, enabled = enabled) }, enabled = enabled,
+            onClick = { onChange(current.copy(preferRaw = !checked)) })
+    }
+    if (stripe || current.mode.gpuHighSpeed) {
+        if (chooseMode || stripe) HorizontalDivider()
+        val available = current.mode.exposure4msIso != null && canChange
+        if (available) {
+            CaptureOptionItem(stringResource(R.string.stream_exposure_auto), !current.exposure4ms,
+                onClick = { onChange(current.copy(exposure4ms = false)) })
+            CaptureOptionItem(stringResource(R.string.stream_exposure_4ms), current.exposure4ms,
+                onClick = { onChange(current.copy(exposure4ms = true)) })
+        } else {
+            val label = if (current.exposure4ms) R.string.stream_exposure_4ms else R.string.stream_exposure_auto
+            DropdownMenuItem(text = { Text(stringResource(label)) }, enabled = false, onClick = {})
+        }
+        if (chooseMode && current.mode.gpuHighSpeed && !current.exposure4ms && available) {
+            Text(stringResource(R.string.stream_high_speed_exposure_hint), Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** Восемь кнопок делят ширину окна. В узком окне переносим ряд, чтобы сохранить значки с подписями шириной 40 dp. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StreamControlRow(modifier: Modifier, content: @Composable (Modifier) -> Unit) {
+    BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+        val columns = if (maxWidth >= 42.dp * 8) 8 else 4
+        val buttonWidth = (maxWidth / columns - 2.dp).coerceIn(0.dp, 48.dp)
+        LaunchedEffect(maxWidth) {
+            LogManager.addLog("DEBUG", "stream", "capture toolbar width=$maxWidth columns=$columns buttonWidth=$buttonWidth")
+        }
+        FlowRow(Modifier.widthIn(max = 54.dp * columns).fillMaxWidth(), maxItemsInEachRow = columns,
+            horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            content(Modifier.width(buttonWidth))
+        }
+    }
+}
+
+/** Значки отражают применённый режим, меню сохраняют все варианты выбора. */
 @Composable
 private fun StreamCaptureToolbar(cameras: List<StreamCamera>, screenModes: List<StreamCaptureMode>, config: StreamCaptureConfig?, display: Int, modifier: Modifier,
                                  menu: StreamOption?, onMenuChange: (StreamOption?) -> Unit,
+                                 extraEnabled: Boolean, extraOptions: @Composable () -> Unit,
                                  enabled: Boolean, audio: Boolean, audioEnabled: Boolean, onAudioChange: (Boolean) -> Unit,
                                  onChange: (StreamCaptureConfig) -> Unit) {
     val mode = config?.mode
@@ -318,22 +477,27 @@ private fun StreamCaptureToolbar(cameras: List<StreamCamera>, screenModes: List<
     val menuProperties = remember { PopupProperties(focusable = false, dismissOnClickOutside = false) }
     BackHandler(menu != null) { onMenuChange(null) }
     LaunchedEffect(enabled) { if (!enabled) onMenuChange(null) }
-    LaunchedEffect(menu) { LogManager.addLog("DEBUG", "stream", "toolbar menu=$menu enabled=$enabled manualBitrateRange=${mode?.manualBitrateRange}") }
+    LaunchedEffect(menu) {
+        LogManager.addLog("DEBUG", "stream", "toolbar menu=$menu enabled=$enabled extra=$extraEnabled manualBitrateRange=${mode?.manualBitrateRange}")
+    }
     val shortBitrate = config?.let { captureBitrateLabel(it.bitrate) } ?: "—"
     val bitrateValue = config?.let { stringResource(R.string.stream_bitrate_value, it.bitrate / 1_000_000.0) } ?: "—"
     val bitrateDescription = if (config != null && config.videoBitrate == null)
         stringResource(R.string.stream_bitrate_auto_value, bitrateValue) else stringResource(R.string.stream_bitrate, bitrateValue)
-    Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        MediaAudioDeviceButton(expanded = menu == StreamOption.AUDIO_DEVICE, properties = menuProperties, onExpandedChange = {
-            if (it) onMenuChange(StreamOption.AUDIO_DEVICE) else if (menu == StreamOption.AUDIO_DEVICE) onMenuChange(null)
-        })
-        CaptureControlButton(stringResource(if (audio) R.string.stream_audio_on else R.string.stream_audio_off),
-            enabled = audioEnabled, checked = audio, onClick = { onMenuChange(null); onAudioChange(!audio) }) {
-            Icon(if (audio) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-                contentDescription = null, modifier = Modifier.size(32.dp))
+    StreamControlRow(modifier) { slot ->
+        Box(slot, contentAlignment = Alignment.Center) {
+            MediaAudioDeviceButton(expanded = menu == StreamOption.AUDIO_DEVICE, properties = menuProperties, onExpandedChange = {
+                if (it) onMenuChange(StreamOption.AUDIO_DEVICE) else if (menu == StreamOption.AUDIO_DEVICE) onMenuChange(null)
+            })
         }
-        Box {
+        Box(slot) {
+            CaptureControlButton(stringResource(if (audio) R.string.stream_audio_on else R.string.stream_audio_off),
+                enabled = audioEnabled, checked = audio, onClick = { onMenuChange(null); onAudioChange(!audio) }) {
+                Icon(if (audio) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                    contentDescription = null, modifier = Modifier.size(32.dp))
+            }
+        }
+        Box(slot) {
             val name = if (mode?.screen == true) stringResource(R.string.capture_screen) else camera?.let { "${it.lens.label} ${it.lens.mm}".trim() } ?: "—"
             CaptureControlButton("${stringResource(R.string.capture_video_source)}: $name", enabled && (cameras.isNotEmpty() || screenModes.isNotEmpty()),
                 onClick = { onMenuChange(if (menu == StreamOption.CAMERA) null else StreamOption.CAMERA) }) {
@@ -348,7 +512,7 @@ private fun StreamCaptureToolbar(cameras: List<StreamCamera>, screenModes: List<
                 if (screenModes.isNotEmpty()) CaptureOptionItem(stringResource(R.string.capture_screen), mode?.screen == true, onClick = {
                     onMenuChange(null)
                     val next = screenModes.firstOrNull { minOf(it.width, it.height) == 720 } ?: screenModes.first()
-                    onChange(StreamCaptureConfig(next))
+                    onChange(StreamCaptureConfig(next, preferRaw = config?.preferRaw ?: true))
                 })
                 cameras.forEach { option ->
                     CaptureOptionItem("${option.lens.label} ${option.lens.mm}".trim(), option.id == mode?.camera, onClick = {
@@ -360,8 +524,8 @@ private fun StreamCaptureToolbar(cameras: List<StreamCamera>, screenModes: List<
                 }
             }
         }
-        Box {
-            CaptureControlButton(stringResource(R.string.stream_video_codec, mode?.videoCodec?.label ?: "—"),
+        Box(slot) {
+            CaptureControlButton(stringResource(R.string.stream_video_codec, mode?.codecLabel ?: "—"),
                 enabled && config != null, onClick = { onMenuChange(if (menu == StreamOption.CODEC) null else StreamOption.CODEC) }) {
                 CaptureValueIcon(CaptureIconShape.CHIP, mode?.videoCodec?.name ?: "—")
             }
@@ -369,16 +533,16 @@ private fun StreamCaptureToolbar(cameras: List<StreamCamera>, screenModes: List<
                 onDismissRequest = { if (menu == StreamOption.CODEC) onMenuChange(null) }) {
                 CaptureMenuHeader(stringResource(R.string.call_video_codec))
                 allModes.map { it.videoCodec }.distinct().sortedBy { it.id }.forEach { codec ->
-                    CaptureOptionItem(codec.label, codec == mode?.videoCodec, onClick = {
+                    val next = StreamCameraModes.choose(allModes.filter { it.videoCodec == codec }, mode)
+                    CaptureOptionItem(next?.codecLabel ?: codec.label, codec == mode?.videoCodec, onClick = {
                         onMenuChange(null)
-                        val next = StreamCameraModes.choose(allModes.filter { it.videoCodec == codec }, mode)
                         if (next != null) config?.let { onChange(it.withMode(next)) }
                         else LogManager.addLog("ERROR", "video", "codec selection has no compatible mode camera=${camera?.id} codec=$codec")
                     })
                 }
             }
         }
-        Box {
+        Box(slot) {
             CaptureControlButton(bitrateDescription, enabled && config != null,
                 onClick = { onMenuChange(if (menu == StreamOption.BITRATE) null else StreamOption.BITRATE) }) {
                 CaptureValueIcon(CaptureIconShape.GAUGE, shortBitrate,
@@ -401,36 +565,75 @@ private fun StreamCaptureToolbar(cameras: List<StreamCamera>, screenModes: List<
                 }
             }
         }
-        Box {
+        Box(slot) {
             CaptureControlButton(stringResource(R.string.stream_resolution, mode?.label ?: "—"), enabled && modes.isNotEmpty(),
                 onClick = { onMenuChange(if (menu == StreamOption.RESOLUTION) null else StreamOption.RESOLUTION) }) {
                 CaptureValueIcon(CaptureIconShape.SCREEN, mode?.let { "${minOf(it.width, it.height)}p" } ?: "—",
-                    detail = mode?.let { "${it.fps}fps" })
+                    detail = mode?.let { "${it.fpsLabel}fps" })
             }
             DropdownMenu(expanded = menu == StreamOption.RESOLUTION && enabled, properties = menuProperties,
                 onDismissRequest = { if (menu == StreamOption.RESOLUTION) onMenuChange(null) }) {
                 CaptureMenuHeader(stringResource(R.string.call_video_resolution))
-                modes.forEach { option -> CaptureOptionItem(option.label, option == mode, onClick = {
+                modes.forEach { option -> CaptureOptionItem(if (option.software) "${option.label} · CPU" else option.label, option == mode, onClick = {
                     onMenuChange(null); config?.let { onChange(it.withMode(option)) }
                 }) }
             }
         }
-        CaptureOrientationControl(config?.orientation, display, camera?.lens?.type == LensType.SELFIE,
-            enabled = enabled && config != null && !config.mode.screen, expanded = menu == StreamOption.ORIENTATION, properties = menuProperties,
-            onExpandedChange = { onMenuChange(if (it) StreamOption.ORIENTATION else null) },
-            onChange = { option -> config?.let { onChange(it.copy(orientation = option)) } })
+        Box(slot) {
+            CaptureOrientationControl(config?.orientation, display, camera?.lens?.type == LensType.SELFIE,
+                enabled = enabled && config != null && !config.mode.screen, expanded = menu == StreamOption.ORIENTATION, properties = menuProperties,
+                onExpandedChange = { onMenuChange(if (it) StreamOption.ORIENTATION else null) },
+                onChange = { option -> config?.let { onChange(it.copy(orientation = option)) } })
+        }
+        Box(slot) {
+            val title = stringResource(R.string.stream_more_settings)
+            val active = config?.let { it.fastVideo || it.stripeCount > 0 || it.exposure4ms } == true
+            CaptureControlButton(title, extraEnabled, onClick = { onMenuChange(if (menu == StreamOption.EXTRA) null else StreamOption.EXTRA) }) {
+                Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(28.dp),
+                    tint = if (active) MaterialTheme.colorScheme.primary else LocalContentColor.current)
+            }
+            DropdownMenu(expanded = menu == StreamOption.EXTRA && extraEnabled, properties = menuProperties,
+                onDismissRequest = { if (menu == StreamOption.EXTRA) onMenuChange(null) }) {
+                CaptureMenuHeader(title)
+                extraOptions()
+            }
+        }
     }
 }
 
 @Composable
-private fun LiveStreamView(localPreview: StreamPreview, displayDegrees: Int) {
+private fun BoxScope.StreamSetupPreview(config: StreamCaptureConfig, displayDegrees: Int, statistics: Boolean) {
+    val context = LocalContext.current
+    val mode = config.mode
+    var attempt by remember { mutableIntStateOf(0) }
+    // Аудио, кодек, битрейт и поворот трансляции не требуют переоткрывать объектив.
+    val preview = remember(context, mode.camera, mode.width, mode.height, mode.fps, mode.minimumFps, mode.fullRate120,
+        config.raw60, config.exposure4ms, attempt) { StreamPreview() }
+    LaunchedEffect(preview) {
+        StreamSetupCamera.show(context.getSystemService(CameraManager::class.java), config, preview)
+    }
+    StreamCameraView(preview, displayDegrees, onRetry = { attempt++ })
+    if (statistics) StreamStatsPanel(preview.stats, Modifier.align(Alignment.TopStart))
+    else StreamPreviewFps(preview, Modifier.align(Alignment.TopStart))
+}
+
+@Composable
+private fun StreamCameraView(localPreview: StreamPreview, displayDegrees: Int, onRetry: (() -> Unit)? = null) {
     var aspect by remember(localPreview) { mutableStateOf(9f / 16f) }
     var status by remember(localPreview) { mutableStateOf(R.string.stream_connecting) }
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         val fit = fitVideoFrame(maxWidth.value, maxHeight.value, aspect, false)
-        StreamPreviewPlayback(localPreview, displayDegrees, onAspect = { aspect = it }, onStatus = { status = it },
+        StreamPreviewPlayback(localPreview, displayDegrees, onAspect = { aspect = it }, onStatus = { status = it }, keepAwake = onRetry == null,
             modifier = Modifier.requiredSize(fit.width.dp, fit.height.dp))
-        if (status != R.string.stream_live) {
+        if (onRetry != null) {
+            if (status == R.string.stream_connecting) CircularProgressIndicator()
+            if (status == R.string.stream_preview_failed) Surface(shape = RoundedCornerShape(8.dp)) {
+                Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(stringResource(R.string.stream_setup_preview_failed), color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = onRetry) { Text(stringResource(R.string.retry)) }
+                }
+            }
+        } else if (status != R.string.stream_live) {
             Surface(Modifier.align(Alignment.TopCenter).padding(8.dp), shape = RoundedCornerShape(8.dp),
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)) {
                 Text(stringResource(status), Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -443,7 +646,7 @@ private fun LiveStreamView(localPreview: StreamPreview, displayDegrees: Int) {
 /** Общий прямой preview для экрана публикации и сетки: только Camera2 output, без reader/decoder/audio. */
 @Composable
 internal fun StreamPreviewPlayback(localPreview: StreamPreview, displayDegrees: Int, onAspect: (Float) -> Unit,
-                                   onStatus: (Int) -> Unit, modifier: Modifier = Modifier) {
+                                   onStatus: (Int) -> Unit, modifier: Modifier = Modifier, keepAwake: Boolean = true) {
     val state by localPreview.state.collectAsState()
     val aspect = state.format?.aspect(displayDegrees) ?: 9f / 16f
     val status = if (state.failed) R.string.stream_preview_failed else if (state.active) R.string.stream_live else R.string.stream_connecting
@@ -461,7 +664,11 @@ internal fun StreamPreviewPlayback(localPreview: StreamPreview, displayDegrees: 
         onDispose { owner.lifecycle.removeObserver(observer) }
     }
     if (visible) key(localPreview) {
-        AndroidView(factory = { CameraPreviewView(it, localPreview) }, modifier = modifier,
+        val format = state.format
+        if (format?.rolling == true) {
+            AndroidView(factory = { RawCameraView(it, localPreview, keepAwake, format, displayDegrees) }, modifier = modifier,
+                update = { it.update(format, displayDegrees) }, onRelease = { it.close() })
+        } else AndroidView(factory = { CameraPreviewView(it, localPreview, keepAwake) }, modifier = modifier,
             update = { it.update(state.format, displayDegrees) }, onRelease = { it.close() })
     }
 }
@@ -492,6 +699,50 @@ internal fun StreamDisplayDegrees(): Int {
     return degrees
 }
 
+/** Отдельный слой для RAW60. Поток камеры пишет в свой вход EGL даже при смене окна. */
+internal class RawCameraView(context: Context, private val preview: StreamPreview, keepAwake: Boolean,
+                             private var format: StreamPreviewFormat, private var degrees: Int) : SurfaceView(context), SurfaceHolder.Callback {
+    private var target: StreamPreviewTarget? = null
+
+    init {
+        keepScreenOn = keepAwake
+        holder.addCallback(this)
+        update(format, degrees)
+    }
+
+    fun update(next: StreamPreviewFormat, display: Int) {
+        format = next
+        degrees = display
+        target?.window?.corners = next.corners(display)
+        target?.window?.layer?.rotation = next.camera.transposedRotation(display)
+        val portrait = next.aspect(display) < 1f
+        holder.setFixedSize(if (portrait) 360 else 640, if (portrait) 640 else 360)
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        val layer = if (android.os.Build.VERSION.SDK_INT >= 33)
+            RawPreviewLayer(surfaceControl, format.camera.transposedRotation(degrees), format.camera.front) else null
+        target = preview.attach(RawPreviewWindow(holder.surface, format, degrees, layer))
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        LogManager.addLog("INFO", "video", "RAW preview SurfaceView size=${width}x$height display=$degrees")
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        val old = target ?: return
+        target = null
+        old.window?.gate?.revoke()
+        preview.detach(old)
+        old.release()
+    }
+
+    fun close() {
+        holder.removeCallback(this)
+        surfaceDestroyed(holder)
+    }
+}
+
 /** TextureView отдаёт texture владельцам Camera2; destroy не освобождает используемый камерой output. */
 internal class CameraPreviewView(context: Context, private val preview: StreamPreview, keepAwake: Boolean = true) : TextureView(context) {
     private val resources = StreamPreviewViewResources(preview)
@@ -503,6 +754,8 @@ internal class CameraPreviewView(context: Context, private val preview: StreamPr
     private var reportFrames = 0L
     private var reportNs = 0L
     private var observedFormat: StreamPreviewFormat? = null
+    private var rawDisplayed = 0
+    private var rawAgeUs = 0L
 
     init {
         keepScreenOn = keepAwake
@@ -520,7 +773,9 @@ internal class CameraPreviewView(context: Context, private val preview: StreamPr
             }
             override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {
                 val timestamp = texture.timestamp
+                target?.displayedNs = System.nanoTime()
                 if (timestamp == 0L) return // Очистка TextureView до первого кадра камеры.
+                preview.stats.previewFrame(com.utun.chat.data.StreamStats.Output.TEXTURE)
                 if (format != observedFormat) {
                     val native = FloatArray(16); texture.getTransformMatrix(native)
                     LogManager.addLog("INFO", "video", "direct preview native transform sensor=${format?.camera?.sensor} " +
@@ -529,13 +784,25 @@ internal class CameraPreviewView(context: Context, private val preview: StreamPr
                 }
                 frames++
                 val now = System.nanoTime()
+                StreamFrameTrace.mark { "VC texture $timestamp $now" }
+                target?.previewStamp(timestamp)?.let { stamp ->
+                    stamp.sample?.texture = now
+                    if (stamp.firstReadyNs > 0) {
+                        rawDisplayed++
+                        rawAgeUs += (SystemClock.elapsedRealtimeNanos() - stamp.firstReadyNs) / 1000
+                    }
+                }
                 if (frames == 1L || now - reportNs >= 1_000_000_000) {
+                    val samples = rawDisplayed
+                    val raw = if (samples > 0) " rawFrames=$samples meanFirstReadyToViewUs=${rawAgeUs / samples}" else ""
+                    rawDisplayed = 0
+                    rawAgeUs = 0
                     val fps = (frames - reportFrames) * 1_000_000_000.0 / (now - reportNs).coerceAtLeast(1)
-                    val age = if (format?.realtimeTimestamp == true) (SystemClock.elapsedRealtimeNanos() - timestamp) / 1000 else null
+                    val age = if (format?.gpu == true) (now - timestamp) / 1000 else if (format?.realtimeTimestamp == true) (SystemClock.elapsedRealtimeNanos() - timestamp) / 1000 else null
                     LogManager.addLog(if (frames == 1L) "INFO" else "DEBUG", "video", "direct preview frame " +
                         "target=${target?.let(System::identityHashCode)} frames=$frames fps=${"%.1f".format(fps)} " +
                         "ageUs=$age timestampNs=$timestamp realtime=${format?.realtimeTimestamp} " +
-                        "sensor=${format?.camera?.sensor} display=$displayDegrees textureRotation=${format?.textureRotation(displayDegrees)}")
+                        "sensor=${format?.camera?.sensor} display=$displayDegrees textureRotation=${format?.textureRotation(displayDegrees)}$raw")
                     reportNs = now; reportFrames = frames
                 }
             }

@@ -37,7 +37,9 @@ Connections и локальные сокеты опрашиваются раз �
 ### Что отображает
 
 **ETCP Connection:**
-- RTT last / avg10 и jitter (wire: 0.1 мс, GUI: мс), bytes sent, retransmissions, ACKs, unacked bytes, optimal inflight, links count
+- `rtt_last` — минимальный RTT по TIMESTAMP рабочих линков, `max_link_rtt_tb` — максимальный по всем линкам на момент замера.
+  RTT и jitter передаются в тактах по 0,1 мс, в окне выводятся миллисекунды.
+- Bytes sent, retransmissions, ACKs, unacked bytes, optimal inflight, links count
 - Поле RTT Avg100 в окне есть, но соответствующего значения в протоколе нет: оно не заполняется
 - RX/TX дубликаты, таймеры (retrans/ack_resp), WaitAck состояние (suspended/cb/timer)
 - ID Sequence: next_tx_id, last_rx_id, last_delivered_id, rx_ack_till
@@ -51,12 +53,19 @@ Connections и локальные сокеты опрашиваются раз �
 **Links:**
 - Статус (UP/DOWN), encrypt/decrypt/send/recv ошибки
 - Total encrypted/decrypted bytes, bandwidth (Kbps), NAT changes
-- RTT last, поле с подписью avg10 (фактически BBR minRTT, 0 без BBR), transmit time, keepalive counters (sent/recv)
+- KA RTT, BBR minRTT, KA relTT и счётчики keepalive (sent/recv).
+  В списке линков `bbr_min_rtt_tb` передаёт minRTT DATA с шагом 0,1 мс. При отсутствии BBR или замера
+  `ETCPMON_NO_MIN_RTT` (`UINT32_MAX`) выводится как «—». Ноль соответствует замеру короче 100 мкс.
+  KA relTT — оценка относительного времени прохождения пакета по TIMESTAMP с поправкой часов и базой 100 мс.
 - Inflight bytes/packets/limit, таймеры (init/keepalive/shaper)
 
 **BBR per link:**
 - mode (STARTUP/DRAIN/PROBE_BW/PROBE_RTT), cycle idx, full_bw/loss_in_round флаги
-- pacing_rate (bytes/sec), min_rtt (us), bw_hi/bw_lo (bytes/sec), inflight_hi/lo, pacing_gain
+- График берёт `bbr_min_rtt_us` в мкс. Ноль без модели и `UINT32_MAX` до первого замера означают пропуск.
+- `bbr_bw_hi` — максимум двух оценок полосы, `bbr_bw_lo` — нижняя граница модели (0 при отсутствии ограничения).
+  Как и в `BBR model`, пересчёт в Б/с равен `bw_q16 × 1 000 000 / 65 536` и не зависит от MTU.
+  Значения выше `UINT32_MAX` ограничиваются шириной поля. Например, Q16 = 65 536 даёт 1 000 000 Б/с при любом MTU.
+- Темп шейпера в Б/с, inflight_hi/lo и pacing_gain
 
 **Router Congestion (агрегированные):**
 - total_conns, total_inflight, total_send_q, total_recv_q (счётчики записей очередей, не байтов)

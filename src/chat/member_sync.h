@@ -47,16 +47,20 @@ enum ms_author_status {
  * Только SQL/crypto: допускается DB worker в согласованной транзакции caller, runtime не используется. */
 enum ms_author_status member_sync_author_key(struct sqlite3* db, const char* channel,
         uint64_t author, uint8_t key[32]);
+
 /* Та же полная crypto-проверка; error получает точный положительный SQLite-код для MS_AUTHOR_ERROR,
  * включая prepare/bind/step/finalize когда connection errcode уже сброшен. Для остальных статусов error=SQLITE_OK. */
 enum ms_author_status member_sync_author_key_ex(struct sqlite3* db, const char* channel,
     uint64_t author, uint8_t key[32], int* error);
+
 /* Проверить актуальный допуск автора по полному Ed25519. error получает SQLite-код при MS_AUTHOR_ERROR. */
 enum ms_author_status member_sync_verify_author(struct sqlite3* db, const char* channel, const uint8_t ed[32], int* error);
+
 /* SQL/worker: проверить основание для входящего MEMBERS от закреплённой пары ed/x.
  * Требуется подписанное удостоверение JOIN и криптографически действительный сертификат приглашения.
  * valid получает 0 или 1. Возврат — SQLITE_OK или положительный SQLite-код. */
 int member_sync_recovery_source_read(struct sqlite3* db, const char* channel, const uint8_t ed[32], const uint8_t x[32], int* valid);
+
 /* SQL: прочитать публичные ключи группы. db/channel/found обязательны, x и ed опциональны.
  * SQLITE_OK и found=1 — ключи скопированы, found=0 — отсутствуют. Иначе код SQLite. */
 int member_sync_channel_keys_read(struct sqlite3* db, const char* channel, uint8_t* x, uint8_t* ed, int* found);
@@ -68,10 +72,12 @@ int member_sync_channel_keys_read(struct sqlite3* db, const char* channel, uint8
  * При ошибке промежуточный hash отбросить: частичный digest не является результатом. */
 int member_sync_leaf_hash(struct sqlite3* db, const char* channel, uint8_t level,
     uint64_t prefix, EVP_MD_CTX* hash);
+
 /* SQL/worker: обновить записи JOIN и прав владельца для ed и пересчитать их пути в текущей WRITE.
  * ed=NULL обновляет лист описания и политики. 1=изменилось,0=прежний индекс,отрицательный код SQLite=ошибка.
  * Без runtime/событий/собственного commit; caller откатывает ошибку и уведомляет только после commit. */
 int member_sync_reindex(struct sqlite3* db, const char* channel, const uint8_t ed[32]);
+
 /* Префикс листа записи JOIN для Ed25519 участника. */
 uint64_t member_sync_leaf_prefix(const uint8_t ed[32]);
 
@@ -93,8 +99,10 @@ int member_sync_verified_ed25519(struct UTUN_INSTANCE* inst, const char* channel
 /* Проверить весь строковый JSON owner-блока,уникальность ключей и ver1..INT_MAX без ведущих нулей.
  * Возвращает версию,0 для NULL/пустого блока,-1 при ошибке формата/SQL. Подпись здесь не проверяется. */
 int member_sync_owner_version(struct sqlite3* db, const char* tags);
+
 /* Подписанный счётчик отзыва сообщений: отсутствующий тег=0; 0/-1, out меняется при успехе. */
 int member_sync_owner_epoch(const char* tags, uint64_t* epoch);
+
 /* Полный порядок owner-блоков: epoch, ver, удаление, меньшая подпись, меньшие байты JSON. -1/0/1; -2 при неверном формате. */
 int member_sync_owner_compare(struct sqlite3* db, const char* left, const uint8_t* left_sig, const char* right, const uint8_t* right_sig);
 
@@ -198,10 +206,12 @@ struct member_sync_prepared;
  * SQLITE_OK/положительный SQLite-код; out=NULL при ошибке. self — локальный node_id.
  * После commit вызвать activate; после rollback только prepared_free. */
 int member_sync_prepare(struct sqlite3* db, uint64_t self, struct member_sync_prepared** out);
+
 /* Uasync после commit: создать Merkle runtime и опубликовать подготовленные снимки без SQL/callbacks.
  * 0/-1; prepared остаётся caller, успешно опубликованные снимки передаются instance.
  * Вызывающий всегда завершает prepared_free; повторная activation одного prepared запрещена. */
 int member_sync_activate(struct UTUN_INSTANCE* inst, struct member_sync_prepared* prepared);
+
 /* Только память, любой поток до публикации либо uasync после activate; NULL допустим. */
 void member_sync_prepared_free(struct member_sync_prepared* prepared);
 
@@ -316,6 +326,7 @@ int  member_sync_apply_record(struct UTUN_INSTANCE* inst, const char* ch_id,
  */
 int  member_sync_verify_local_record(struct sqlite3* db, const char* ch_id,
          const struct ms_member_rec* m);
+
 /* Та же SQL/crypto проверка с точной операционной SQLite-причиной (0 при валидном/невалидном доказательстве).
  * sqlite_code обязателен, выход устанавливается до finalize; 1/0/-1 как у legacy wrapper. */
 int member_sync_verify_local_record_ex(struct sqlite3* db, const char* channel, const struct ms_member_rec* record,
@@ -337,16 +348,24 @@ int member_sync_verify_and_purge_all(struct UTUN_INSTANCE* inst);
  * В production читать count внутри общего worker snapshot списка участников. */
 int member_sync_count(struct UTUN_INSTANCE* inst, const char* ch_id);
 
+/* Маршрут не меняет подписанные свойства и права. Его исчезновение не исключает участника. */
+enum member_change {
+    MEMBER_CHANGE_COMMIT,       /* Опубликовано изменение записи или допуска участника. */
+    MEMBER_CHANGE_ROUTE,        /* Появился либо обновился маршрут BGP. */
+    MEMBER_CHANGE_ROUTE_LOST    /* BGP удалил маршрут. */
+};
+
 /*
  * Коллбэк: изменились свойства/состояние любого узла (включая себя).
  * channel_id — канал (namespace), в котором произошло изменение.
- * Уведомляет об изменении свойств после commit и при обновлении состояния узла в BGP.
+ * change отличает публикацию свойств после commit от обновления состояния узла в BGP.
  * Передаёт идентификаторы без SQL-чтения; потребитель использует runtime либо собственный READ-снимок.
  * Синхронный, многоподписочный; channel_id заимствован только на время вызова.
  */
-typedef void (*node_props_changed_fn)(const uint8_t ed[32], const char* channel_id, void* arg);
+typedef void (*node_props_changed_fn)(const uint8_t ed[32], const char* channel_id, enum member_change change, void* arg);
 /* 0 — зарегистрирован, -1 — неверные аргументы/память; потребитель может откатить свой init. */
 int member_sync_add_props_cbk(struct UTUN_INSTANCE* inst, node_props_changed_fn fn, void* arg);
+
 /* Uasync, после commit допуска/свойств: уведомить потребителей по ID без обращения к БД. */
 void member_sync_notify_props(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t ed[32]);
 void member_sync_remove_props_cbk(struct UTUN_INSTANCE* inst, node_props_changed_fn fn, void* arg);

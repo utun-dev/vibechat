@@ -25,20 +25,27 @@ class PttPortal : public QObject {
 public:
     /* Подключает сигналы session bus; sessionToken — стабильный token идентичности сессии, не handle запроса. */
     explicit PttPortal(QObject* parent = nullptr, const QString& sessionToken = "utun_vibechat_ptt");
+
     /* Посылает асинхронные Close активному запросу/сессии, не ждёт ответов. */
     ~PttPortal() override;
+
     /* Проверяет версию, создаёт сессию, читает назначения и связывает известные сочетания.
      * При busy/Ready/Unbound ничего не делает; после Failed допускает явный повтор. */
     void initialize();
+
     /* Запрашивает системное назначение ptt; parentWindow — строковый portal window ID либо пустая строка.
      * В Ready открывает ConfigureShortcuts, иначе инициирует/продолжает путь к BindShortcuts. Возвращается сразу. */
     void configure(const QString& parentWindow);
+
     /* true очищает активные удержания и игнорирует Activated; false требует нового Activated для возобновления. */
     void setInhibited(bool inhibited);
+
     /* trigger_description единственного сочетания; пустая строка — назначение отсутствует. */
     QString description() const { return m_description; }
+
     /* Локализованный пользовательский статус; технические причины отказа находятся в категории radio. */
     QString status() const { return m_status; }
+
     /* Checking/Creating/Listing/Binding; не означает, что внешнее окно ConfigureShortcuts закрыто. */
     bool busy() const;
 
@@ -46,14 +53,17 @@ signals:
     /* Перечитать description; выдаётся и при сбросе после ошибки. */
     void descriptionsChanged();
     void statusChanged();
+
     /* Изменилось удержание ptt с учётом inhibited, независимо от доступности рации. */
     void talkingChanged(bool talking);
+
     /* Настройка/ошибка требуют снять также фиксацию и историю кликов; reason — диагностическая причина. */
     void resetRequested(const QString& reason);
 
 private slots:
     /* Принимает только Response текущего пути, переводит Create -> List -> Bind -> Ready либо завершает с ошибкой. */
     void response(uint code, const QVariantMap& results, const QDBusMessage& message);
+
     /* Сигналы фильтруются по текущей сессии/ptt-ID; timestamp/options для удержания не используются. */
     void activated(const QDBusObjectPath& session, const QString& id, qulonglong timestamp, const QVariantMap& options);
     void deactivated(const QDBusObjectPath& session, const QString& id, qulonglong timestamp, const QVariantMap& options);

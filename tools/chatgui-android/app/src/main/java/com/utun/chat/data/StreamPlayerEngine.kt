@@ -8,8 +8,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.Locale
 
 /** Audio worker читает независимые треки из RS-кольца и готовит PCM; MediaCodec работает отдельно.
@@ -17,9 +15,10 @@ import java.util.Locale
  * Временная нехватка сохраняет decoder references; GAP/вытеснение начинают новую точку KEY.
  * Worker сохраняет владельцев и повторяет неудавшийся cleanup; Surface callbacks выполняются после SDK/native ACK.
  */
-class StreamPlayerEngine(private val group: String, private val source: String, private val epoch: Long) {
+class StreamPlayerEngine(private val group: String, private val source: String, private val epoch: Long,
+                         private val fastVideo: Boolean = false, private val embedded: Boolean = false, surfaceOutput: Boolean = false) {
     companion object {
-        @Volatile var lowLatency = false // App-scoped DataStore observer; worker only reads.
+        @Volatile var policy = StreamPlaybackPolicy.AUTO // App-scoped DataStore observer; worker only reads.
         private val main = Handler(Looper.getMainLooper())
         private val players = mutableSetOf<StreamPlayerEngine>() // Только main thread.
         private val mutableViewing = MutableStateFlow(false)
@@ -62,11 +61,14 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
     }
     private val mutableAspect = MutableStateFlow(0f) // Ориентация неизвестна до первого KEY с форматом.
     val aspect: StateFlow<Float> = mutableAspect
+    private val mutableTextureRotation = MutableStateFlow(0)
+    internal val textureRotation: StateFlow<Int> = mutableTextureRotation
     private val mutableStatus = MutableStateFlow(R.string.stream_connecting)
     val status: StateFlow<Int> = mutableStatus
     private val mutableTelemetry = MutableStateFlow(StreamPlaybackTelemetry())
     val telemetry: StateFlow<StreamPlaybackTelemetry> = mutableTelemetry
     private val id = StreamController.nextId()
+    internal val startup = StreamStartupDecode(id)
     private var requestedAtUs = 0L
     @Volatile private var running = false
     private var stopped = false // Main: stop до start также запрещает запуск этого одноразового viewer.
@@ -76,6 +78,8 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
     private val releaseLock = Any()
     private var released = false
     private val releaseCallbacks = mutableListOf<() -> Unit>()
+    internal val stats = StreamStats()
+    internal val surfaceGate = if (fastVideo || surfaceOutput) StreamVideoSurfaceGate(fastVideo) else null
 
     fun start(surface: Surface) {
         check(Looper.myLooper() == Looper.getMainLooper()) { "Viewer start requires main" }
@@ -125,6 +129,7 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
         check(Looper.myLooper() == Looper.getMainLooper()) { "Viewer stop requires main" }
         stopped = true
         running = false
+        surfaceGate?.revoke()
         try { NativeLib.streamStop(id) } catch (e: Exception) {
             LogManager.addLog("ERROR", "stream", "viewer stop request failed id=$id; worker retains cleanup: $e")
         }
@@ -141,7 +146,14 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
 
     private fun play(surface: Surface) {
         var playback: StreamMixedPlayback? = null
-        var video: StreamVideoPlayback? = null
+        var video: StreamVideoSink? = null
+        var stripeCount = 0
+        var wholeFrameEgl = false
+        var startPts = -1L
+        var initialJoin = true
+        var alignAfterDecode = false
+        var audioCodec = 0
+        fun lowLatency() = policy.lowLatency(stripeCount)
         var waitingKey = true
         var audioEnabled = false
         var ended = false
@@ -152,6 +164,8 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
         var batches = 0L
         var batchMax = 0
         var videoRevision = 0L
+        var sensorAspect = 1f
+        var displayRotation = -1
         var position = -1L
         var sourceFinished = false
         var ready = -1L
@@ -171,8 +185,15 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
         var workMaxUs = 0L
         var clockState: LongArray? = null
 
+        fun videoPosition() = when {
+            fastVideo || (stripeCount != 0 && !audioEnabled) -> Long.MAX_VALUE
+            alignAfterDecode -> -1L // Греем декодер до общей точки старта, пока mixer ещё не читает PCM.
+            else -> position
+        }
+
         fun resetVideo() {
             video?.reset(); waitingKey = true
+            startup.reset("reset_video")
             shownBase = 0; discardedBase = 0
             mutableStatus.value = R.string.stream_waiting_key
         }
@@ -180,18 +201,42 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
             playback?.close() // При отказе ссылка остаётся до общего cleanup; новую шкалу не открываем.
             playback = null; position = -1; readyTogether = -1; generation = 0; needsAudio = true; clockState = null; playbackStarted = false
             ready = -1; audioEnabled = false
+            startPts = -1; alignAfterDecode = false
             mutableTelemetry.value = StreamPlaybackTelemetry()
             underrunBase = 0; silenceBase = 0
             // GAP уже удалил старые записи в StreamReadQueue.add; хвост его batch относится к новой шкале.
             if (request) records.clear()
             ended = false; videoInputEnded = false; audioInputEnded = false; endUntil = 0
             resetVideo()
+            (video as? StreamStripedPlayback)?.anchor(-1)
             if (request) check(NativeLib.streamResync(id)) { "Media resync refused" }
         }
         fun observeStatus(meta: LongArray?) {
             if (meta == null || meta[5] and 1 == 0L) return
+            if (startup.active) startup.delivery(meta, (System.nanoTime() / 1000 - requestedAtUs) / 1000)
             sourceFinished = meta[5] and 4 != 0L
+            val tracks = meta.getOrNull(6)?.toInt() ?: 0
+            if (tracks != 0 && stripeCount == 0) {
+                stripeCount = tracks
+                LogManager.addLog("INFO", "stream", "striped viewer id=$id stripes=$stripeCount audioCodec=${meta.getOrNull(7)} keyUs=${meta[3]}")
+            }
             val enabled = meta[5] and 2 != 0L
+            if (startPts < 0) {
+                val fastJoin = stripeCount > 0 && lowLatency()
+                audioCodec = meta.getOrNull(7)?.toInt() ?: 0
+                alignAfterDecode = initialJoin && fastJoin && !sourceFinished && enabled &&
+                    (audioCodec == STREAM_AUDIO_LC3PLUS_STEREO || audioCodec == STREAM_AUDIO_OPUS_STEREO)
+                startPts = streamJoinPts(meta[3], meta[1], if (enabled) meta[2] else null, initialJoin && !sourceFinished, fastJoin, audioCodec)
+                LogManager.addLog("INFO", "stream", "viewer anchor id=$id initial=$initialJoin policy=$policy stripes=$stripeCount " +
+                    "keyUs=${meta[3]} videoUs=${meta[1]} audioUs=${meta[2]} startUs=$startPts skippedUs=${startPts - meta[3]}")
+                initialJoin = false
+                (video as? StreamStripedPlayback)?.anchor(startPts)
+            }
+            if (fastVideo || (stripeCount != 0 && !enabled && playback == null)) {
+                ready = meta[1]; readyTogether = ready; generation = meta[4]
+                position = video?.state?.shownPts?.takeIf { it >= 0 } ?: meta[3]
+                return
+            }
             if (playback != null && audioEnabled != enabled) {
                 LogManager.addLog("INFO", "stream", "playback audio changed id=$id previous=$audioEnabled enabled=$enabled " +
                     "PTS=$position videoUs=${meta[1]} audioUs=${meta[2]}; resync playback clock")
@@ -202,24 +247,24 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
             readyTogether = if (meta[5] and 16 != 0L) meta[1] else meta[0]
             if (playback != null) return
             audioEnabled = enabled
-            playback = StreamMixedPlayback(id, meta[3], audioEnabled) { NativeLib.streamSignalNotify(signal) }
+            playback = StreamMixedPlayback(id, startPts, audioEnabled, { NativeLib.streamSignalNotify(signal) },
+                stripeCount, audioCodec, meta.getOrNull(12) == 1L)
             playback!!.start()
-            position = meta[3]; generation = meta[4]
-            LogManager.addLog("INFO", "stream", "playback starts id=$id PTS=$position generation=$generation fixedPrefill=0 " +
+            position = startPts; generation = meta[4]
+            LogManager.addLog("INFO", "stream", "playback starts id=$id PTS=$position generation=$generation lowLatency=${lowLatency()} " +
                 "elapsedUs=${System.nanoTime() / 1000 - requestedAtUs} readyUs=$ready videoUs=${meta[1]} audioUs=${meta[2]} " +
                 "initialReserveUs=${ready - position} audio=$audioEnabled")
         }
         try {
-            check(NativeLib.streamOpen(id, group, source, audio = true, epoch = epoch)) { "Viewer open refused" }
+            check(NativeLib.streamOpen(id, group, source, audio = !fastVideo, epoch = epoch)) { "Viewer open refused" }
             signal = NativeLib.streamSignalCreate(id).also { check(it != 0L) { "Viewer notification initialization failed" } }
-            video = StreamVideoPlayback(id, surface, requestedAtUs,
-                wake = { NativeLib.streamSignalNotify(signal) }, onRendered = { if (running) mutableStatus.value = R.string.stream_live })
-            video.start()
-            LogManager.addLog("INFO", "stream", "viewer audio worker started id=$id preparedPcmMs=${if (lowLatency) 250 else 750} audioAheadUs=${if (lowLatency) 500000 else 1000000}")
+            val wake = { NativeLib.streamSignalNotify(signal); Unit }
+            val rendered = { if (running) mutableStatus.value = R.string.stream_live }
+            LogManager.addLog("INFO", "stream", "viewer reader started id=$id fastVideo=$fastVideo policy=$policy")
 
-            while (running && surface.isValid) {
+            while (running && surface.isValid && !startup.stopped) {
                 check(NativeLib.isReady()) { "Core stopped" }
-                video.failure?.let { throw it }
+                video?.failure?.let { throw it }
                 val workStarted = System.nanoTime() / 1000
                 observeStatus(NativeLib.streamStatus(id))
                 drainTimeoutMs = ((ready - position) / 1000 + 2000).coerceIn(2000, 30000)
@@ -228,51 +273,76 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
                 for (work in 0 until 32) {
                     if (!running) break
                     needsAudio = !audioInputEnded && (playback?.needsInput ?: true)
-                    val audioAhead = if (!audioInputEnded && (!audioEnabled || needsAudio) && records.audios == 0) deviceLead + (if (lowLatency) 500000 else 1000000) else -1L
-                    val videoBudget = if (!videoInputEnded && video.wantsInput && records.videos == 0) 1 else 0
+                    val audioAhead = if (!fastVideo && (stripeCount == 0 || audioEnabled) && !audioInputEnded &&
+                        (!audioEnabled || needsAudio) && records.audios == 0)
+                        deviceLead + (if (lowLatency()) 500000 else 1000000) else -1L
+                    val videoBudget = if (!videoInputEnded && video?.wantsInput != false && records.videos == 0) maxOf(1, stripeCount) else 0
                     val batch = if (ended) null else NativeLib.streamPull(id, position, videoBudget, audioAhead, 16)
                     if (batch != null) { batches++; batchMax = maxOf(batchMax, records.add(batch)) }
-                    val raw = records.take(!videoInputEnded && video.wantsInput, !audioEnabled || needsAudio) ?: break
+                    val b = records.take(!videoInputEnded && video?.wantsInput != false, !audioEnabled || needsAudio) ?: break
                     consumed++
-                    check(raw.size >= 28)
-                    val b = ByteBuffer.wrap(raw).order(ByteOrder.BIG_ENDIAN)
                     val kind = b.get().toInt(); val flags = b.get().toInt() and 255
                     val width = b.short.toInt() and 65535; val height = b.short.toInt() and 65535
                     val broadcastRotation = b.short.toInt() and 65535; val pts = b.long; val size = b.int
                     val revision = b.int.toLong() and 0xffffffffL
                     val codecId = b.get().toInt() and 255
-                    check(b.get() == 0.toByte() && b.get() == 0.toByte() && b.get() == 0.toByte())
+                    val stripeTag = b.get().toInt() and 255
+                    check(b.get() == 0.toByte() && b.get() == 0.toByte())
+                    val stripe = if (stripeTag == 0) null else StreamStripe(stripeTag and 15, stripeTag ushr 4,
+                        b.short.toInt() and 65535, b.short.toInt() and 65535)
                     check(size == b.remaining())
                     if (kind in 1..2 && playback == null) observeStatus(NativeLib.streamStatus(id))
                     when (kind) {
                         1 -> {
+                            if (video == null) {
+                                wholeFrameEgl = stripe == null && surfaceGate?.viewer != null
+                                if (fastVideo && stripe == null) LogManager.addLog("INFO", "video", "fast viewer id=$id wholeFrameEgl=$wholeFrameEgl")
+                                val backend = if (stripe == null && !wholeFrameEgl)
+                                    StreamVideoPlayback(id, surface, requestedAtUs, wake, rendered, surfaceGate)
+                                else StreamStripedPlayback(id, surface, surfaceGate, wake, rendered, wholeFrameEgl)
+                                backend.timing.stats = stats
+                                video = backend; backend.start()
+                                if (backend is StreamStripedPlayback) {
+                                    backend.anchor(startPts)
+                                    stripeCount = stripe?.count ?: 0
+                                    backend.update(videoPosition(), ready, 0)
+                                }
+                            }
+                            check((stripe != null) == (video is StreamStripedPlayback && !wholeFrameEgl)) { "Stream layout type changed" }
                             if (revision != videoRevision) {
                                 check(revision > videoRevision); resetVideo(); videoRevision = revision
                             }
                             val key = flags and 1 != 0
-                            if (!waitingKey || key) {
-                                val bytes = ByteArray(size).also { b.get(it) }
+                            if (!waitingKey || key || stripe != null) {
                                 val codec = StreamVideoCodec.fromId(codecId)
-                                val access = if (key) codec.unpackKey(bytes) else byteArrayOf() to bytes
+                                if (fastVideo) LogManager.videoTrace("fast frame read id=$id epoch=${epoch.toULong().toString(16)} " +
+                                    "revision=$revision pts=$pts atUs=${System.nanoTime() / 1000} bytes=$size key=$key ready=$ready")
+                                val config = if (key) codec.readKeyConfig(b) else byteArrayOf()
                                 if (waitingKey) {
                                     waitingKey = false
-                                    mutableAspect.value = if (broadcastRotation % 180 == 0) width.toFloat() / height else height.toFloat() / width
+                                    if (startup.active) startup.format(codec, width, height, stripe?.count ?: 0)
+                                    sensorAspect = width.toFloat() / height
+                                    displayRotation = -1
                                     mutableStatus.value = R.string.stream_waiting_decoder
-                                    LogManager.addLog("INFO", "video", "viewer KEY accepted id=$id revision=$revision PTS=$pts bytes=$size " +
+                                    LogManager.addLog("INFO", "video", "viewer format accepted id=$id revision=$revision PTS=$pts key=$key bytes=$size " +
                                         "elapsedUs=${System.nanoTime() / 1000 - requestedAtUs} readyAheadUs=${ready - pts}")
                                 }
-                                video.offer(StreamVideoPlayback.Frame(pts, key, width, height, broadcastRotation, revision, codec, access.first, access.second))
+                                // Один OES-декодер для цельного кадра. Формат reader и количество треков остаются исходными.
+                                val region = if (wholeFrameEgl) StreamStripe(0, 1, 0, height) else stripe
+                                checkNotNull(video).offer(StreamVideoPlayback.Frame(pts, key, width, height, broadcastRotation,
+                                    revision, codec, config, b.array(), region, abortPrevious = flags and 2 != 0,
+                                    offset = b.arrayOffset() + b.position(), length = b.remaining()))
                             }
                         }
                         2 -> if (audioEnabled && playback != null) {
                             audioInputs++; lastAudioPts = pts
-                            val result = playback!!.feed(pts, ByteArray(size).also { b.get(it) })
-                            if (result == -2) resetTimeline(true) else check(result >= 0) { "Opus feed failed=$result" }
+                            val result = playback!!.feed(pts, ByteArray(size).also { b.get(it) }, flags and 1 != 0)
+                            if (result == -2) resetTimeline(true) else check(result >= 0) { "Audio feed failed=$result codec=$audioCodec" }
                         }
                         3 -> { LogManager.addLog("INFO", "stream", "playback GAP id=$id"); resetTimeline(false) }
                         4 -> Unit
                         5, 7, 8 -> {
-                            if (kind != 8 && !videoInputEnded) { videoInputEnded = true; video.finish() }
+                            if (kind != 8 && !videoInputEnded) { videoInputEnded = true; video?.finish() }
                             if (kind != 7 && !audioInputEnded) { audioInputEnded = true; playback?.finish() }
                             if (kind == 5) ended = true
                             LogManager.addLog("INFO", "stream", "viewer track end id=$id kind=$kind videoEnd=$videoInputEnded " +
@@ -283,6 +353,7 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
                                 1 -> R.string.stream_group_closed; 2 -> R.string.chat_service_stopped
                                 3 -> R.string.stream_source_changed; 4 -> R.string.stream_member_removed
                                 7 -> R.string.stream_capacity_exceeded
+                                8 -> R.string.stream_ultra_low_unsupported
                                 6 -> R.string.stream_source_offline
                                 else -> R.string.stream_failed
                             }
@@ -294,8 +365,34 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
                 }
                 if (!running) break
                 // Ядро перезапрашивает DATA после 5с без прогресса; большой KEY может собираться дольше.
-                val decoded = video.state
-                if (!playbackStarted && decoded.firstOutputPts != null) playbackStarted = true
+                val decoded = video?.state ?: StreamVideoPlayback.State(ended = videoInputEnded)
+                if (decoded.shownPts >= 0 && decoded.shownRotation != displayRotation) {
+                    displayRotation = decoded.shownRotation
+                    mutableAspect.value = if (displayRotation % 180 == 0) sensorAspect else 1f / sensorAspect
+                    if (video is StreamVideoPlayback) mutableTextureRotation.value = displayRotation
+                    LogManager.addLog("INFO", "video", "viewer orientation id=$id revision=$videoRevision pts=${decoded.shownPts} " +
+                        "rotation=$displayRotation aspect=${mutableAspect.value}")
+                }
+                val alignLive = alignAfterDecode && !audioInputEnded && !videoInputEnded && lowLatency()
+                if (!playbackStarted && decoded.firstOutputPts != null && (!alignLive || checkNotNull(playback).outputReady)) {
+                    if (alignLive) {
+                        val latest = NativeLib.streamStatus(id)
+                        // Та же шкала, оба трека по-прежнему в эфире. GAP и завершённый источник играем с исходного PTS.
+                        if (latest != null && latest[4] == generation && latest[5] == 3L) {
+                            val next = streamJoinPts(startPts, latest[1], latest[2], live = true, fast = true, codec = audioCodec)
+                            if (next > startPts) {
+                                checkNotNull(playback).advanceStart(next)
+                                LogManager.addLog("INFO", "stream", "viewer after audio/video warmup id=$id previousUs=$startPts " +
+                                    "startUs=$next skippedUs=${next - startPts} videoUs=${latest[1]} audioUs=${latest[2]} leadUs=${playback?.leadUs}")
+                                position = next; startPts = next
+                                (video as? StreamStripedPlayback)?.anchor(next)
+                                alignAfterDecode = false
+                                continue // Сначала дочитать свежий PCM, затем включить часы и mixer.
+                            }
+                        }
+                    }
+                    alignAfterDecode = false; playbackStarted = true
+                }
                 if (playbackStarted && playback != null && ready >= 0) {
                     clockState = playback!!.update(System.nanoTime() / 1000,
                         if (ended) ready.coerceAtLeast(position) else ready,
@@ -304,7 +401,16 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
                     position = clockState!![0]; needsAudio = clockState!![5] != 0L
                 }
                 check((playback?.prepare() ?: 0) >= 0) { "PCM preparation failed" }
-                video.update(position, ready, playback?.leadUs ?: 0)
+                video?.update(videoPosition(), ready, playback?.leadUs ?: 0)
+                if (startup.active) {
+                    if (sourceFinished || videoInputEnded || waitingKey) startup.reset("waiting_or_finished")
+                    else {
+                        val now = System.nanoTime() / 1000
+                        val immediate = fastVideo || (stripeCount != 0 && !audioEnabled)
+                        startup.observe(now, if (immediate) ready else position, decoded)
+                        if (!embedded && startup.stopIfConfirmed(now)) break
+                    }
+                }
                 workMaxUs = maxOf(workMaxUs, System.nanoTime() / 1000 - workStarted)
                 if (ended && decoded.ended && playback?.empty != false
                     && playback?.drained != false) {
@@ -355,7 +461,14 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
                 }
                 // PCM consumption, media и video state будят worker; без аудио часы идут по wall clock.
                 if (running && consumed < 32) {
-                    check(NativeLib.streamSignalWait(signal, if (playbackStarted && !audioEnabled) 5 else 50) >= 0) {
+                    val untilPts = decoded.outputPts?.minus(position)
+                    val waitMs = when {
+                        playbackStarted && playback != null && untilPts != null && untilPts > 0 && clockState?.get(4) == 0L ->
+                            ((untilPts + 999) / 1000).coerceIn(1, 50).toInt()
+                        !fastVideo && stripeCount == 0 && playbackStarted && !audioEnabled -> 5
+                        else -> 50
+                    }
+                    check(NativeLib.streamSignalWait(signal, waitMs) >= 0) {
                         "Viewer notification wait failed"
                     }
                 }
@@ -367,6 +480,7 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
             }
         } finally {
             running = false
+            startup.reset("viewer_exit")
             var nativeStopped = false
             var delay = 250L
             if (Thread.interrupted()) LogManager.addLog("WARN", "stream", "viewer interrupted before cleanup id=$id; finishing release")
@@ -393,6 +507,7 @@ class StreamPlayerEngine(private val group: String, private val source: String, 
                 }
             }
             mutableTelemetry.value = mutableTelemetry.value.copy(tempoMilli = 1000)
+            if (startup.stopped) mutableStatus.value = R.string.stream_decoder_slow
             LogManager.addLog("INFO", "stream", "viewer cleanup confirmed id=$id")
         }
     }

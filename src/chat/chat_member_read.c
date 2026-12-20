@@ -1,5 +1,7 @@
 #include "chat_member_read.h"
 #include "chat_core.h"
+#include "../config_parser.h"
+#include "../../lib/platform_compat.h"
 #include "../group/admin_state.h"
 #include "../routing_layer/devgroup.h"
 #include "../routing_layer/topo_node.h"
@@ -89,8 +91,58 @@ static uint8_t read_client_type(sqlite3_stmt* statement, int column, const uint8
     return header.client_type;
 }
 
+/* Публичный адрес за NAT не означает прямой IP. Критерии IP совпадают с nat_detection. */
+static int member_address_type(sqlite3_stmt* address) {
+    int type = sqlite3_column_int(address, 0), inbound = sqlite3_column_int(address, 1);
+    if (type == ADDR_TYPE_NAT_EIM) {
+        if (inbound == ADDRESS_IN_OPEN) return CHAT_NAT_EIM_OPEN;
+        return inbound == ADDRESS_IN_CONTACT ? CHAT_NAT_EIM_PUNCH : CHAT_NAT_EIM_UNTESTED;
+    }
+    if (type != ADDR_TYPE_NETIF && type != ADDR_TYPE_NAT) return type;
+    int config = sqlite3_column_int(address, 3);
+    if (inbound != ADDRESS_IN_UNKNOWN || sqlite3_column_int(address, 2) == TOPO_ADDR_NAT ||
+        (config != CFG_SERVER_TYPE_UNKNOWN && config != CFG_SERVER_TYPE_PUBLIC)) return type;
+    if (sqlite3_column_int(address, 6) == ADDRESS_MAP_REAL_IP) return CHAT_NAT_DIRECT_UNTESTED;
+    int family = sqlite3_column_int(address, 4);
+    const uint8_t* ip = sqlite3_column_blob(address, 5);
+    int size = sqlite3_column_bytes(address, 5);
+    const uint8_t* observed = sqlite3_column_blob(address, 7);
+    if (ip && observed && size && sqlite3_column_bytes(address, 7) == size && memcmp(ip, observed, size))
+        return CHAT_NAT_UNKNOWN;
+    if (ip && family == 4 && size == 4) {
+        uint32_t v4;
+        memcpy(&v4, ip, sizeof(v4));
+        if (ip_is_public(v4)) return CHAT_NAT_DIRECT_UNTESTED;
+    } else if (ip && family == 6 && size == 16 && (ip[0] & 0xe0) == 0x20) return CHAT_NAT_DIRECT_UNTESTED;
+    return type;
+}
+
+/* Один подготовленный запрос на весь список. Сначала измеренные варианты, затем предположения. */
+static int read_member_nat(sqlite3_stmt* addresses, sqlite3_stmt* member, uint8_t* result) {
+    static const uint8_t priority[] = {
+        CHAT_NAT_DIRECT, CHAT_NAT_EIM_OPEN, CHAT_NAT_EIM_PUNCH, CHAT_NAT_DIRECT_FILTERED, CHAT_NAT_STRICT,
+        CHAT_NAT_EIM_UNTESTED, CHAT_NAT_DIRECT_UNTESTED, CHAT_NAT_UNKNOWN, CHAT_NAT_INTERFACE
+    };
+    *result = CHAT_NAT_NO_ADDRESS;
+    if (sqlite3_column_type(member, 9) == SQLITE_NULL) return SQLITE_OK;
+    int rc = sqlite3_bind_value(addresses, 1, sqlite3_column_value(member, 9));
+    size_t best = sizeof(priority);
+    if (rc == SQLITE_OK) while ((rc = sqlite3_step(addresses)) == SQLITE_ROW) {
+        int type = member_address_type(addresses);
+        for (size_t i = 0; i < best; i++) if (priority[i] == type) {
+            best = i;
+            *result = priority[i];
+            break;
+        }
+    }
+    int reset = sqlite3_reset(addresses);
+    if (rc == SQLITE_DONE) rc = reset;
+    if (rc != SQLITE_OK) DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member READ addresses failed rc=%d (%s)", rc, sqlite3_errstr(rc));
+    return rc;
+}
+
 /* Только собственные значения: даже последующие изменения БД не меняют полученную строку. */
-static int read_member(sqlite3* db, sqlite3_stmt* statement, const uint8_t* self, struct chat_member_display* member) {
+static int read_member(sqlite3* db, sqlite3_stmt* statement, sqlite3_stmt* addresses, const uint8_t* self, struct chat_member_display* member) {
     memset(member, 0, sizeof(*member)); member->rtt = UINT16_MAX;
     if (sqlite3_column_type(statement, 0) != SQLITE_BLOB || sqlite3_column_bytes(statement, 0) != sizeof(member->ed25519)) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member READ invalid Ed25519 type=%d bytes=%d",
@@ -129,7 +181,10 @@ static int read_member(sqlite3* db, sqlite3_stmt* statement, const uint8_t* self
         member->storage_role = state.active && state.storage;
     }
     member->node_type = (uint8_t)sqlite3_column_int(statement, 8);
-    member->nat_type = (uint8_t)sqlite3_column_int(statement, 9);
+    rc = read_member_nat(addresses, statement, &member->nat_type);
+    if (rc != SQLITE_OK) return rc;
+    DEBUG_TRACE(DEBUG_CATEGORY_CHAT_SYNC, "member READ ed=%.16s inbound profile=%u",
+        sc_public_key_hex(member->ed25519, (char[65]){0}), (unsigned)member->nat_type);
     member->client_type = read_client_type(statement, 17, member->ed25519);
     read_avatar(member, tags[5], tags[6]);
     const char* label = nickname[0] ? nickname : name;
@@ -156,10 +211,7 @@ int chat_member_rows_read(sqlite3* db, const char* ch, const uint8_t self[32], c
     char sql[2304];
     int length = snprintf(sql, sizeof(sql),
         "SELECT p.ed25519_pubkey,COALESCE(n.name,''),COALESCE(p.local_nick,''),p.storage,p.deleted,p.source,length(p.adm_tags_sig),"
-        "p.radio_muted,p.node_type,"
-        "(SELECT CASE WHEN COUNT(*)=0 THEN 255 WHEN MAX(addr_type=1) THEN 1 WHEN MAX(addr_type=5) THEN 5"
-        " WHEN MAX(addr_type=2) THEN 2 WHEN MAX(addr_type=6) THEN 6 WHEN MAX(addr_type=4) THEN 4"
-        " WHEN MAX(addr_type=3) THEN 3 ELSE 0 END FROM node_addresses WHERE node_x=n.x25519_pubkey),"
+        "p.radio_muted,p.node_type,n.x25519_pubkey,"
         "json_extract(NULLIF(p.adm_tags,''),'$.supernode'),json_extract(NULLIF(p.adm_tags,''),'$.admin'),"
         "json_extract(NULLIF(p.adm_tags,''),'$.moder'),json_extract(NULLIF(p.adm_tags,''),'$.verified'),"
         "json_extract(NULLIF(p.adm_tags,''),'$.storage'),json_extract(NULLIF(p.userinfo,''),'$.avatar_server'),"
@@ -177,6 +229,13 @@ int chat_member_rows_read(sqlite3* db, const char* ch, const uint8_t self[32], c
     struct chat_member_display* members = NULL; size_t capacity = 0, used = 0;
     int rc = sqlite3_prepare_v2(db, sql, -1, &statement, NULL);
     if (rc == SQLITE_OK && only_ed) { stage = "bind Ed25519"; rc = sqlite3_bind_blob(statement, 1, only_ed, 32, SQLITE_STATIC); }
+    sqlite3_stmt* addresses = NULL;
+    if (rc == SQLITE_OK) {
+        stage = "prepare addresses";
+        rc = sqlite3_prepare_v2(db, "SELECT a.addr_type,a.nat_inbound,a.address_kind,a.config_type,a.family,a.address,a.nat_mapping,o.address"
+            " FROM node_addresses a LEFT JOIN node_addresses o ON a.address_kind=0 AND o.address_kind=1 AND a.node_x=o.node_x"
+            " AND a.socket_id=o.socket_id AND a.family=o.family AND a.protocol=o.protocol WHERE a.node_x=?", -1, &addresses, NULL);
+    }
     if (rc == SQLITE_OK) stage = "step";
     if (rc == SQLITE_OK) while ((rc = sqlite3_step(statement)) == SQLITE_ROW) {
         stage = "row limit";
@@ -188,12 +247,14 @@ int chat_member_rows_read(sqlite3* db, const char* ch, const uint8_t self[32], c
             if (!next) { rc = SQLITE_NOMEM; break; }
             members = next;
         }
-        stage = "row fields/devgroup"; rc = read_member(db, statement, self, &members[used]);
+        stage = "row fields/devgroup"; rc = read_member(db, statement, addresses, self, &members[used]);
         if (rc != SQLITE_OK) break;
         used++; stage = "step";
     }
     if (rc == SQLITE_DONE) rc = SQLITE_OK;
-    int final = sqlite3_finalize(statement);
+    int final = sqlite3_finalize(addresses);
+    if (final != SQLITE_OK) { stage = "finalize addresses"; rc = final; }
+    final = sqlite3_finalize(statement);
     if (final != SQLITE_OK) { stage = "finalize"; rc = final; }
     if (rc != SQLITE_OK) {
         DEBUG_ERROR(DEBUG_CATEGORY_CHAT_SYNC, "member READ failed ch=%s peer=%s stage=%s count=%zu rc=%d (%s): %s",

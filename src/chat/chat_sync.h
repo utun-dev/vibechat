@@ -33,12 +33,15 @@ struct InviteAddr;
  * Без runtime/callbacks/BEGIN/COMMIT; caller освобождает catalog_free после activation либо ошибки startup. */
 int chat_sync_catalog_read(struct sqlite3* db, struct chat_sync_catalog** out);
 void chat_sync_catalog_free(struct chat_sync_catalog* catalog);
+
 /* Uasync: runtime без SQL после готовности chat_core, MEMBERS/Merkle и avatar.
  * catalog заимствован до возврата: каналы перемещаются в runtime и обнуляются внутри catalog, сам catalog остаётся caller.
  * 0/-1, частичный runtime освобождается; повтор при готовом chat_sync даёт0. */
 int chat_sync_activate(struct UTUN_INSTANCE* inst, struct chat_sync_catalog* catalog);
+
 /* Uasync/noSQL:1 — runtime chat_sync активирован,0 — отсутствует/quiesce. */
 int chat_sync_is_initialized(struct UTUN_INSTANCE* inst);
+
 /* После снятия стартового ожидания NTP запустить накопленные обмены по уже живым соединениям. */
 void chat_sync_time_ready(struct UTUN_INSTANCE* inst);
 
@@ -70,22 +73,31 @@ struct chat_join_carrier {
 };
 /* Установить/снять provider; замена освобождает его пути и отменяет ожидания ответа. 0/-1. */
 int chat_sync_set_join_carrier(struct UTUN_INSTANCE* inst, const struct chat_join_carrier* carrier);
+
 /* События provider после проверки личности и свежести сессии. Получение разрешает только JOIN-типы;
  * data/public_key заимствованы до возврата. closed освобождает указанный путь; после JOIN_READY продолжается сохранение. */
 void chat_sync_join_carrier_ready(struct UTUN_INSTANCE* inst, uint64_t handle, const uint8_t public_key[32]);
+
 void chat_sync_join_carrier_receive(struct UTUN_INSTANCE* inst, uint64_t handle, const uint8_t public_key[32],
                                   const uint8_t* data, size_t len);
+
 void chat_sync_join_carrier_closed(struct UTUN_INSTANCE* inst, uint64_t handle);
+
 /* Допуск двух конечных участников к первому MEMBERS по подтверждённому маршруту JOIN. */
 int chat_sync_join_members_allowed(struct UTUN_INSTANCE* inst, const struct chat_join_path* path, const char* channel);
+
 /* Полный маршрут A↔J. Подтверждённая запись user_join для attempt проверяется отдельно в SQL. */
 int chat_sync_join_admin_allowed(struct UTUN_INSTANCE* inst, const struct chat_join_path* path, const char* channel, uint64_t attempt);
+
 /* Локальная первая сверка ещё не подтвердила текущий user_join. */
 int chat_sync_join_admin_pending(struct UTUN_INSTANCE* inst, const char* channel);
+
 /* Завершить исходящее push-приглашение после COMMIT подтверждённого гостем user_join. Возвращает 1, если ожидалось это вступление. */
 int chat_sync_join_source_confirmed(struct UTUN_INSTANCE* inst, uint64_t group, uint64_t attempt);
+
 /* После публикации допуска MEMBERS завершить ожидающий JOIN, если локальный участник допущен. */
 void chat_sync_members_published(struct UTUN_INSTANCE* inst, const char* channel);
+
 /* Запустить административный обмен после COMMIT до закрытия групповых сессий.
  * admin_changed=1 помечает изменение корня, 0 добавляет сверку с новыми проверенными пирами. */
 void chat_sync_admission_changed(struct UTUN_INSTANCE* inst, const char* channel, int admin_changed);
@@ -124,10 +136,13 @@ void chat_sync_join_receive(struct UTUN_INSTANCE* inst, const struct chat_join_p
 /* Создать контекст,обработчики/подписки и первый кеш поверх готового chat_core. 0/-1;повтор допустим.
  * Ошибка обязательной подписки/таймера/первого кеша откатывает runtime;данные БД сохраняются. */
 int  chat_sync_init(struct UTUN_INSTANCE* inst);
+
 /* uasync: закрыть приём команд и отменить локальный JOIN до остановки workers. */
 void chat_sync_quiesce(struct UTUN_INSTANCE* inst);
+
 /* Uasync: отменить текущий request или его фоновое восстановление после результата. */
 void chat_sync_cancel_join(struct UTUN_INSTANCE* inst, uint64_t request);
+
 /* Отменить ожидания, синхронизацию и таймеры, освободить контекст; данные каналов сохраняются. */
 void chat_sync_destroy(struct UTUN_INSTANCE* inst);
 
@@ -145,8 +160,10 @@ void chat_sync_destroy(struct UTUN_INSTANCE* inst);
 #define CHAT_CONNECT_SERVER_KEY -12    /* Сервер отклонил постоянный ключ добавления из ссылки. */
 #define CHAT_CONNECT_LOCAL_SOCKETS_HIDDEN -13 /* Свой узел не может создать ссылку для подключения сервера. */
 int chat_sync_join_link(struct UTUN_INSTANCE* inst, uint64_t request, const char* link, size_t len);
+
 /* Единый формат результата: peer:8,result:4,channel:8,request:8, native; только uasync. */
 void chat_sync_join_result(struct UTUN_INSTANCE* inst, uint64_t request, uint64_t channel, const uint8_t peer[32], int result);
+
 /* uasync: пригласить адресата в свой channel. SERVER-ссылка запускает запрос с add_key и обычным
  * приглашением через self; успех возвращает сервер после своего JOIN. CHANNEL — обычный push-invite.
  * Те же правила запуска/результата; серверная ссылка не является приглашением в канал. */

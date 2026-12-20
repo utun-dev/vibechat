@@ -811,6 +811,8 @@ static int attachment_isolation(void) {
         struct chat_msg_submit message = {.inst = server, .data = (uint8_t*)"key isolation", .data_len = 13};
         strcpy(message.channel_id, fixture.groups[0][group]->channel_id);
         REQUIRE(!history_grant(server, message.channel_id, server->my_ed25519_pubkey));
+        while (db_sync_own_syncing(server, message.channel_id) && get_time_tb() < deadline) uasync_poll(fixture.ua, 1);
+        REQUIRE(!db_sync_own_syncing(server, message.channel_id));
         snprintf(message.content_type, sizeof(message.content_type), "text");
         REQUIRE(!chat_core_submit_message(server, &message));
         uint8_t* body = bodies[group]; memcpy(body, "AK01", 4); body[4] = 1; /* REQUEST */

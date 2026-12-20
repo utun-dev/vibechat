@@ -81,6 +81,23 @@ int media_index_path(const char* base, const char* location, char path[MEDIA_PAT
     return 0;
 }
 
+static void mi_hex(char* out, const uint8_t* bytes, unsigned count) {
+    static const char digits[] = "0123456789abcdef";
+    for (unsigned i = 0; i < count; i++) { out[2 * i] = digits[bytes[i] >> 4]; out[2 * i + 1] = digits[bytes[i] & 15]; }
+    out[2 * count] = 0;
+}
+
+int media_index_block_path(const char* base, const char* channel, const uint8_t media[16], const uint8_t hash[32],
+    unsigned chunk, const uint8_t block[16], char path[MEDIA_PATH_MAX]) {
+    if (!channel || strlen(channel) != 64 || strspn(channel, "0123456789abcdef") != 64) {
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "media block cache invalid namespace"); return -1;
+    }
+    char m[33], h[65], b[33], rel[256];
+    mi_hex(m, media, 16); mi_hex(h, hash, 32); mi_hex(b, block, 16);
+    snprintf(rel, sizeof(rel), "media/%s/.blocks-v1/%s-%s/%u-%s.blk", channel, m, h, chunk, b);
+    return media_index_path(base, rel, path);
+}
+
 int media_index_location(const char* path, const char* base, char location[MEDIA_PATH_MAX]) {
     char full[MEDIA_PATH_MAX], root[MEDIA_BASE_MAX];
     if (!location) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "media_index location without output"); return -1; }
@@ -502,6 +519,7 @@ fail:
 }
 
 struct mi_reg_ctx {
+    struct ma_progress* progress;
     struct UASYNC* ua;
     struct media_async* ma; /* Только uasync после committed track; valid запрещает I/O после stop. */
     struct db_async* worker;
@@ -544,7 +562,7 @@ static void mi_reg_work(void* data) {
     FILE* file = NULL; uint8_t* buffer = NULL;
     const char* phase = "copy";
     ctx->err = -10;
-    if (ctx->copy_file && ma_copy_file(ctx->src_path, ctx->dest_path)) goto done;
+    if (ctx->copy_file && ma_copy_file_progress(ctx->src_path, ctx->dest_path, ctx->progress)) goto done;
     phase = "size"; ctx->err = -20;
     int64_t size = ma_file_size(ctx->dest_path);
     if (size <= 0) goto done;
@@ -554,7 +572,8 @@ static void mi_reg_work(void* data) {
     if (count > INT_MAX || count > UINT32_MAX / 64) goto done;
     ctx->result.file_size = size; ctx->result.block_size = block; ctx->result.num_blocks = (int)count;
     phase = "hash"; ctx->err = -30;
-    if (ma_sha256_file(ctx->dest_path, ctx->result.content_hash)) goto done;
+    if (ctx->progress ? ma_sha256_file_progress(ctx->dest_path, ctx->result.content_hash, ctx->progress)
+                      : ma_sha256_file(ctx->dest_path, ctx->result.content_hash)) goto done;
     phase = "media UUID"; ctx->err = -31;
     if (ma_uuid(ctx->result.media_id)) goto done;
     phase = "block arrays"; ctx->err = -40;
@@ -591,6 +610,7 @@ static void mi_reg_work(void* data) {
         phase = "block signature"; ctx->err = -80;
         if (ma_sign_block(ctx->ed25519_privkey, buffer, length, ctx->result.block_sigs + (size_t)n * 64)) goto done;
         u_free(buffer); buffer = NULL;
+        ma_progress_set(ctx->progress, MA_SIGN, offset + length, size);
     }
     phase = "close"; ctx->err = -71;
     int close_error = fclose(file); file = NULL;
@@ -645,7 +665,8 @@ static void mi_reg_sql_done(void* arg, const struct db_async_result* result) {
 
 void media_index_register_db_async(struct media_async* ma, struct UASYNC* ua, struct db_async* owner, sqlite3* legacy,
     const uint8_t holder[32], const uint8_t* key, const char* chat, const char* source, const char* destination, int copy,
-    const char* base, int (*valid)(void*), void (*done)(void*, int, const struct media_index_result*), void* arg) {
+    const char* base, struct ma_progress* progress, int (*valid)(void*),
+    void (*done)(void*, int, const struct media_index_result*), void* arg) {
     char location[MEDIA_PATH_MAX];
     if (!ma || !ua || !done || !holder || !memcmp(holder, (uint8_t[32]){0}, 32) || !key || !chat || !*chat || strlen(chat) > 64 || !source || !*source ||
         strlen(source) >= MEDIA_PATH_MAX || media_index_location(destination, base, location) ||
@@ -655,6 +676,7 @@ void media_index_register_db_async(struct media_async* ma, struct UASYNC* ua, st
     struct mi_reg_ctx* ctx = u_calloc(1, sizeof(*ctx));
     if (!ctx) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "media registration context OOM"); done(arg, -SQLITE_NOMEM, NULL); return; }
     ctx->ua = ua; ctx->ma = ma; ctx->worker = owner; ctx->db = legacy; ctx->use_async = 1;
+    ctx->progress = progress;
     ctx->valid = valid; ctx->cb = done; ctx->cb_arg = arg; ctx->copy_file = !!copy; memcpy(ctx->holder, holder, 32);
     memcpy(ctx->ed25519_privkey, key, 32); snprintf(ctx->chat_id, sizeof(ctx->chat_id), "%s", chat);
     snprintf(ctx->src_path, sizeof(ctx->src_path), "%s", source); snprintf(ctx->dest_path, sizeof(ctx->dest_path), "%s", destination);

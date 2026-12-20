@@ -16,11 +16,13 @@ template<class T, size_t Capacity> class AudioEventQueue {
     alignas(64) std::atomic<uint64_t> m_read{0}; // Следующая позиция чтения; изменяет только consumer.
 public:
     AudioEventQueue() { reset(); }
+
     /* Сбрасывает позиции/sequence без очистки сохранённых T; разрешён до запуска либо после завершения всех участников. */
     void reset() {
         m_write = 0; m_read = 0;
         for (size_t i = 0; i < Capacity; ++i) m_slots[i].sequence = i;
     }
+
     /* Копирует value в зарезервированный слот и публикует; true — принято, false — ёмкость/слот недоступны либо конкуренция.
      * Не ждёт освобождения слота, не более восьми попыток резервирования; false не означает строго полную очередь. */
     bool push(const T& value, bool control = false) {
@@ -41,6 +43,7 @@ public:
         }
         return false;
     }
+
     /* Только consumer: true копирует следующий опубликованный элемент; false оставляет value неизменным.
      * false возможен и при size()>0, если producer головы ещё выполняет копирование. */
     bool pop(T& value) {
@@ -52,12 +55,14 @@ public:
         m_read.store(position + 1, std::memory_order_release);
         return true;
     }
+
     /* Приблизительный снимок 0..Capacity, включая резервирования до публикации; не гарантия успеха pop/push. */
     size_t size() const {
         uint64_t read = m_read.load(std::memory_order_acquire);
         uint64_t count = m_write.load(std::memory_order_acquire) - read;
         return (size_t)(count > Capacity ? Capacity : count); // Приблизительный снимок, включая ещё не опубликованные слоты.
     }
+
     /* Только consumer: число подряд опубликованных элементов. Для порога старта PCM
      * size() недостаточно: зарезервированный producer-ом блок ещё нельзя воспроизводить. */
     size_t readable() const {
@@ -66,5 +71,13 @@ public:
         while (count < Capacity && m_slots[(position + count) % Capacity].sequence.load(std::memory_order_acquire) == position + count + 1)
             ++count;
         return count;
+    }
+
+    // Только consumer. Указатель действителен до следующего pop. Непубликованный слот читать нельзя.
+    const T* peek(size_t offset) const {
+        if (offset >= Capacity) return nullptr;
+        const auto position = m_read.load(std::memory_order_relaxed) + offset;
+        const auto& slot = m_slots[position % Capacity];
+        return slot.sequence.load(std::memory_order_acquire) == position + 1 ? &slot.value : nullptr;
     }
 };

@@ -296,12 +296,20 @@ internal class CallVideoCodec(requested: CallVideoFormat, bitrate: Int, val name
                 val started = System.nanoTime()
                 LogManager.addLog("INFO", "call", "video encoder capability verification begin")
                 val result = mutableMapOf<Int, Encoder>()
+                val encoders = candidates(true).filterNot {
+                    // Эта прошивка освобождает YUV input при падении vendor AVC/HEVC; следующая запись падает в Memory_pokeByte.
+                    val broken = Build.FINGERPRINT == "DIGMA/Q8/DA6B8P01:14/UP1A.231005.007/35434:user/release-keys" &&
+                        (it.canonicalName in setOf("c2.unisoc.hevc.encoder", "c2.unisoc.avc.encoder") ||
+                            it.name in setOf("OMX.sprd.h265.encoder", "OMX.sprd.h264.encoder"))
+                    if (broken) LogManager.addLog("WARN", "call", "skipping ${it.name} on ${Build.FINGERPRINT}: vendor YUV input mapping lost")
+                    broken
+                }
                 for (type in listOf(StreamVideoCodec.H265, StreamVideoCodec.H264)) {
                     val modes = mutableListOf<EncoderMode>()
                     for (size in listOf(Size(640, 480), Size(1280, 720), Size(1920, 1080))) {
                       for (fps in listOf(30, 50, 60)) {
                         if (!keepRunning()) return emptyMap()
-                        for (entry in candidates(true)) {
+                        for (entry in encoders) {
                             if (entry.supportedTypes.none { it == type.mime }) continue
                             try {
                                 val caps = entry.getCapabilitiesForType(type.mime)

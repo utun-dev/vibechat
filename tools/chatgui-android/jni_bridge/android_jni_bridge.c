@@ -43,6 +43,7 @@
 #include "../../../src/media_async/attachment_send.h"
 #include "../../../src/chat/chat_event.h"
 #include "../../../src/chat/chat_clipboard.h"
+#include "../../../src/chat/chat_mp3.h"
 #include "../../../src/chat/chat_local.h"
 #include "../../../src/chat/chat_poll.h"
 #include "../../../lib/strbuf.h"
@@ -305,7 +306,8 @@ int utun_bridge_request_invite_candidates(const char* channel_id) {
     return bridge_post_request(chat_invite_candidates_trampoline, req, &req->inst);
 }
 
-int utun_bridge_request_invite_link(const char* channel_id, const uint8_t target[32], uint64_t request_id) {
+int utun_bridge_request_invite_link(const char* channel_id, const uint8_t target[32], uint64_t request_id,
+    const uint8_t recipient[33]) {
     if (!channel_id || !channel_id[0]) {
         bridge_log(BLEV_ERROR, "request_invite_link: null ch_id");
         return -1;
@@ -316,8 +318,9 @@ int utun_bridge_request_invite_link(const char* channel_id, const uint8_t target
     strncpy(req->ch_id, channel_id, sizeof(req->ch_id) - 1);
     req->request_id = request_id;
     if (target) memcpy(req->target, target, 32);
+    if (recipient && chat_local_address_decode(&req->recipient, recipient)) { u_free(req); return -1; }
     bridge_log(BLEV_INFO, "request_invite_link ch=%s target=%s",
-               channel_id, sc_public_key_hex(target, (char[65]){0}));
+               channel_id, target ? sc_public_key_hex(target, (char[65]){0}) : "auto");
     return bridge_post_request(chat_invite_build_link_trampoline, req, &req->inst);
 }
 
@@ -2478,7 +2481,7 @@ JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeRequestInvite
 }
 
 JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeRequestInviteLink(
-    JNIEnv* env, jobject thiz, jstring channelId, jbyteArray target, jlong requestId) {
+    JNIEnv* env, jobject thiz, jstring channelId, jbyteArray target, jlong requestId, jbyteArray recipient) {
     (void)thiz;
     uint8_t ed[32];
     if (target) {
@@ -2486,8 +2489,16 @@ JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeRequestInvite
         (*env)->GetByteArrayRegion(env, target, 0, sizeof(ed), (jbyte*)ed);
         if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
     }
+    uint8_t wire[CHAT_LOCAL_ADDRESS_SIZE];
+    if (recipient) {
+        if (target || (*env)->GetArrayLength(env, recipient) != sizeof(wire)) {
+            bridge_log(BLEV_ERROR, "invalid auto invite recipient"); return JNI_FALSE;
+        }
+        (*env)->GetByteArrayRegion(env, recipient, 0, sizeof(wire), (jbyte*)wire);
+        if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
+    }
     const char* ch = jni_utf8(env, channelId);
-    int result = utun_bridge_request_invite_link(ch, target ? ed : NULL, (uint64_t)requestId);
+    int result = utun_bridge_request_invite_link(ch, target ? ed : NULL, (uint64_t)requestId, recipient ? wire : NULL);
     if (ch) u_free((void*)ch);
     return result == 0 ? JNI_TRUE : JNI_FALSE;
 }
@@ -2511,7 +2522,7 @@ JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeRequestLocalD
 }
 
 JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeSendLocalInvite(
-    JNIEnv* env, jobject thiz, jbyteArray address, jlong request, jbyteArray link) {
+    JNIEnv* env, jobject thiz, jbyteArray address, jlong request, jbyteArray link, jlong window) {
     (void)thiz;
     jsize len = link ? (*env)->GetArrayLength(env, link) : 0;
     if (!instance_lite_is_running() || !address || (*env)->GetArrayLength(env, address) != CHAT_LOCAL_ADDRESS_SIZE ||
@@ -2526,6 +2537,7 @@ JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeSendLocalInvi
         DEBUG_WARN(DEBUG_CATEGORY_DISCOVERY, "invalid local invitation destination"); u_free(req); return JNI_FALSE;
     }
     req->request_id = (uint64_t)request;
+    req->window_request = (uint64_t)window;
     (*env)->GetByteArrayRegion(env, link, 0, len, (jbyte*)req->link);
     if ((*env)->ExceptionCheck(env)) {
         DEBUG_ERROR(DEBUG_CATEGORY_DISCOVERY, "copying local invitation from JNI failed"); u_free(req); return JNI_FALSE;
@@ -2845,6 +2857,64 @@ JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeDevgroupComma
     return bridge_post_request(chat_devgroup_trampoline, req, &req->inst) == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
+struct mp3_request {
+    struct UTUN_INSTANCE* inst;
+    enum chat_mp3_lane lane;
+    uint8_t group[32];
+    uint8_t peer[32];
+    uint16_t size;
+    uint8_t data[];
+};
+
+static void mp3_send_run(void* arg) {
+    struct mp3_request* req = arg;
+    int rc = chat_mp3_send(req->inst, req->lane, req->lane == CHAT_MP3_REMOTE ? NULL : req->group, req->peer, req->data, req->size);
+    if (rc != 1) DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "Player JNI: transport did not queue lane=%d result=%d", req->lane, rc);
+    u_free(req);
+}
+
+int android_mp3_listen_send(const uint8_t group[32], const uint8_t peer[32], const uint8_t* payload, size_t size) {
+    if (!group || !peer || !payload || !size || size > CHAT_MP3_MAX_PAYLOAD) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "MP3 listener JNI: invalid outgoing control bytes=%zu", size); return -1;
+    }
+    struct mp3_request* req = u_calloc(1, sizeof(*req) + size);
+    if (!req) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "MP3 listener JNI: request allocation failed"); return -1; }
+    req->lane = CHAT_MP3_CONTROL; req->size = (uint16_t)size;
+    memcpy(req->group, group, 32); memcpy(req->peer, peer, 32); memcpy(req->data, payload, size);
+    return bridge_post_request(mp3_send_run, req, &req->inst);
+}
+
+static jboolean player_remote_send(JNIEnv* env, jbyteArray group, jbyteArray peer, jbyteArray packet) {
+    jsize size = packet ? (*env)->GetArrayLength(env, packet) : 0;
+    if (!peer || (*env)->GetArrayLength(env, peer) != 32 || size < 1 || size > CHAT_MP3_MAX_PAYLOAD) {
+        DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "Player remote JNI: invalid request bytes=%d", size); return JNI_FALSE;
+    }
+    struct mp3_request* req = u_calloc(1, sizeof(*req) + (size_t)size);
+    if (!req) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "Player remote JNI: allocation failed"); return JNI_FALSE; }
+    req->lane = group ? CHAT_VIDEO_REMOTE : CHAT_MP3_REMOTE;
+    if (group) (*env)->GetByteArrayRegion(env, group, 0, 32, (jbyte*)req->group);
+    req->size = (uint16_t)size;
+    (*env)->GetByteArrayRegion(env, peer, 0, 32, (jbyte*)req->peer);
+    (*env)->GetByteArrayRegion(env, packet, 0, size, (jbyte*)req->data);
+    if ((*env)->ExceptionCheck(env)) { u_free(req); DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "Player remote JNI: copy failed"); return JNI_FALSE; }
+    return bridge_post_request(mp3_send_run, req, &req->inst) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeMp3RemoteSend(JNIEnv* env, jobject thiz, jbyteArray peer, jbyteArray packet) {
+    (void)thiz;
+    return player_remote_send(env, NULL, peer, packet);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeVideoRemoteSend(
+    JNIEnv* env, jobject thiz, jbyteArray group, jbyteArray peer, jbyteArray packet) {
+    (void)thiz;
+    if (!group || (*env)->GetArrayLength(env, group) != 32) {
+        DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "Video remote JNI: invalid group");
+        return JNI_FALSE;
+    }
+    return player_remote_send(env, group, peer, packet);
+}
+
 JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeClipboardSend(
     JNIEnv* env, jobject thiz, jlong request, jint type, jbyteArray data, jbyteArray group, jbyteArray peer) {
     (void)thiz;
@@ -2862,6 +2932,89 @@ JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeClipboardSend
     if (!(*env)->ExceptionCheck(env)) (*env)->GetByteArrayRegion(env, data, 0, size, (jbyte*)(req + 1));
     if ((*env)->ExceptionCheck(env)) { u_free(req); DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "clipboard JNI copy failed"); return JNI_FALSE; }
     return bridge_post_request(chat_clipboard_trampoline, req, &req->inst) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+/* Оба пути генерирует приложение в собственном кэше. Имена из сетевого manifest сюда не передаются. */
+static int clipboard_file_args(JNIEnv* env, jbyteArray id, jlong size, jstring path, uint8_t object[16], char* output, size_t capacity) {
+    if (!id || (*env)->GetArrayLength(env, id) != 16 || size <= 0) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT, "clipboard JNI invalid object or size=%lld", (long long)size); return -1;
+    }
+    char* value = jni_utf8(env, path);
+    if (!value || value[0] != '/' || strlen(value) >= capacity) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT, "clipboard JNI invalid cache path"); u_free(value); return -1;
+    }
+    memcpy(output, value, strlen(value) + 1); u_free(value);
+    (*env)->GetByteArrayRegion(env, id, 0, 16, (jbyte*)object);
+    if ((*env)->ExceptionCheck(env)) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "clipboard JNI object copy failed"); return -1; }
+    return 0;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeClipboardOffer(
+    JNIEnv* env, jobject thiz, jlong request, jbyteArray manifest, jbyteArray id, jlong size, jstring path) {
+    (void)thiz;
+    jsize bytes = manifest ? (*env)->GetArrayLength(env, manifest) : 0;
+    if (!request || bytes <= 0 || (unsigned)bytes > CHAT_CLIPBOARD_TEXT_MAX) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT, "clipboard JNI invalid file offer bytes=%d", bytes); return JNI_FALSE;
+    }
+    struct chat_clipboard_request* req = u_calloc(1, sizeof(*req) + sizeof(struct chat_clipboard_source) + bytes);
+    if (!req) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "clipboard JNI file offer allocation failed"); return JNI_FALSE; }
+    req->action = 2; req->request = (uint64_t)request; req->source_count = 1; req->size = (uint32_t)bytes;
+    struct chat_clipboard_source* source = (struct chat_clipboard_source*)(req + 1);
+    if (clipboard_file_args(env, id, size, path, source->object, source->path, sizeof(source->path))) { u_free(req); return JNI_FALSE; }
+    source->size = (uint64_t)size;
+    (*env)->GetByteArrayRegion(env, manifest, 0, bytes, (jbyte*)(source + 1));
+    if ((*env)->ExceptionCheck(env)) { u_free(req); DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "clipboard JNI manifest copy failed"); return JNI_FALSE; }
+    DEBUG_INFO(DEBUG_CATEGORY_CHAT, "clipboard JNI offering video to own devices bytes=%lld", (long long)size);
+    return bridge_post_request(chat_clipboard_trampoline, req, &req->inst) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+struct clipboard_pull_call {
+    struct chat_clipboard_pull_request* req; /* До begin принадлежит JNI, затем переходит ядру. */
+    instance_lite_complete_fn complete;
+    void* completion_arg;
+    int error;
+};
+
+static void clipboard_pull_done(void* arg, int error) {
+    struct clipboard_pull_call* call = arg;
+    call->error = error;
+    call->complete(call->completion_arg);
+}
+
+static void clipboard_pull_begin(void* arg, instance_lite_complete_fn complete, void* completion_arg) {
+    struct clipboard_pull_call* call = arg;
+    call->complete = complete; call->completion_arg = completion_arg;
+    struct chat_clipboard_pull_request* req = call->req;
+    req->inst = instance_lite_get_instance(); req->done = clipboard_pull_done; req->arg = call;
+    chat_clipboard_pull_trampoline(req);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeClipboardPull(
+    JNIEnv* env, jobject thiz, jbyteArray header, jbyteArray id, jlong size, jstring destination) {
+    (void)thiz;
+    if (!header || (*env)->GetArrayLength(env, header) != CHAT_CLIPBOARD_EVENT_HEADER) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT, "clipboard JNI invalid file header length"); return JNI_FALSE;
+    }
+    uint8_t bytes[CHAT_CLIPBOARD_EVENT_HEADER];
+    (*env)->GetByteArrayRegion(env, header, 0, sizeof(bytes), (jbyte*)bytes);
+    if ((*env)->ExceptionCheck(env) || bytes[CHAT_CLIPBOARD_EVENT_TYPE_OFF] != CHAT_CLIPBOARD_FILES ||
+        bytes[CHAT_CLIPBOARD_EVENT_SCOPE_OFF] != CHAT_CLIPBOARD_OWN) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT, "clipboard JNI expected a file from own device"); return JNI_FALSE;
+    }
+    struct chat_clipboard_pull_request* req = u_calloc(1, sizeof(*req));
+    if (!req) { DEBUG_ERROR(DEBUG_CATEGORY_CHAT, "clipboard JNI file pull allocation failed"); return JNI_FALSE; }
+    if (clipboard_file_args(env, id, size, destination, req->object, req->destination, sizeof(req->destination))) {
+        u_free(req); return JNI_FALSE;
+    }
+    req->size = (uint64_t)size;
+    memcpy(req->group, bytes + CHAT_CLIPBOARD_EVENT_GROUP_OFF, 32);
+    memcpy(req->peer_ed, bytes + CHAT_CLIPBOARD_EVENT_PEER_ED_OFF, 32);
+    struct clipboard_pull_call call = {.req=req};
+    if (instance_lite_call_deferred(clipboard_pull_begin, &call)) {
+        u_free(req); DEBUG_WARN(DEBUG_CATEGORY_CHAT, "clipboard JNI file pull refused or cancelled before start"); return JNI_FALSE;
+    }
+    if (call.error) DEBUG_WARN(DEBUG_CATEGORY_CHAT, "clipboard JNI file pull failed error=%d", call.error);
+    return call.error ? JNI_FALSE : JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeClipboardApplied(
@@ -3591,7 +3744,7 @@ JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeOwnJournalRev
     (void)thiz;
     const char* channel = channel_id ? jni_utf8(env, channel_id) : NULL;
     struct chat_review_request* request = NULL;
-    if (action == CHAT_REVIEW_REFRESH || ((action == CHAT_REVIEW_CONFIRM || action == CHAT_REVIEW_REJECT) &&
+    if (action == CHAT_REVIEW_REFRESH || ((action == CHAT_REVIEW_CONFIRM || action == CHAT_REVIEW_REJECT || action == CHAT_REVIEW_KEEP_KEY) &&
         channel && strlen(channel) == 64 && first > 0 && last >= first)) request = u_calloc(1, sizeof(*request));
     if (request) {
         request->action = action;
@@ -3792,25 +3945,32 @@ JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeSetPhoneState
 JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeCallAudioStart(
     JNIEnv* env, jobject thiz, jlong callId) {
     (void)env; (void)thiz;
-    return (utun_bridge_call_audio_start((uint64_t)callId) == 0) ? JNI_TRUE : JNI_FALSE;
+    /* Захват Android выбирает ровно одного владельца AEC до отправки PCM в ядро. */
+    return call_audio_start_prepared((uint64_t)callId) == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeCallAudioFeed(
-    JNIEnv* env, jobject thiz, jlong callId, jshortArray samples, jboolean muted, jlong capturePtsUs) {
+    JNIEnv* env, jobject thiz, jlong callId, jshortArray samples, jbyteArray mask, jlong capturePtsUs, jfloatArray meter) {
     (void)thiz;
-    if (!samples) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CALL, "call capture: null PCM");
+    if (!samples || !mask || (*env)->GetArrayLength(env, samples) != CALL_AUDIO_FRAME_SAMPLES ||
+        (*env)->GetArrayLength(env, mask) != CALL_AUDIO_FRAME_SAMPLES) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CALL, "call capture: invalid prepared PCM or mute mask");
         return JNI_FALSE;
     }
-    jsize len = (*env)->GetArrayLength(env, samples);
-    jshort* data = (*env)->GetShortArrayElements(env, samples, NULL);
-    if (!data) {
-        DEBUG_ERROR(DEBUG_CATEGORY_CALL, "call capture: JNI PCM access failed");
+    int16_t data[CALL_AUDIO_FRAME_SAMPLES];
+    uint8_t muted[CALL_AUDIO_FRAME_SAMPLES];
+    (*env)->GetShortArrayRegion(env, samples, 0, CALL_AUDIO_FRAME_SAMPLES, data);
+    if ((*env)->ExceptionCheck(env)) { DEBUG_ERROR(DEBUG_CATEGORY_CALL, "call capture: PCM copy failed"); return JNI_FALSE; }
+    (*env)->GetByteArrayRegion(env, mask, 0, CALL_AUDIO_FRAME_SAMPLES, (jbyte*)muted);
+    if ((*env)->ExceptionCheck(env)) { DEBUG_ERROR(DEBUG_CATEGORY_CALL, "call capture: mask copy failed"); return JNI_FALSE; }
+    if (meter && (*env)->GetArrayLength(env, meter) != 4) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CALL, "call capture: invalid compressor meter");
         return JNI_FALSE;
     }
-    int rc = utun_bridge_call_audio_feed((uint64_t)callId, (const int16_t*)data, (int)len, muted != JNI_FALSE, capturePtsUs);
-    (*env)->ReleaseShortArrayElements(env, samples, data, JNI_ABORT);
-    return (rc == 0) ? JNI_TRUE : JNI_FALSE;
+    float levels[4];
+    if (call_audio_feed_monitored_pcm((uint64_t)callId, data, muted, capturePtsUs, meter ? levels : NULL)) return JNI_FALSE;
+    if (meter) (*env)->SetFloatArrayRegion(env, meter, 0, 4, levels);
+    return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL Java_com_utun_chat_data_NativeLib_nativeCallAudioStop(
@@ -4058,13 +4218,13 @@ JNIEXPORT void JNICALL Java_com_utun_chat_data_NativeLib_nativeRadioCaptureDisco
 }
 
 JNIEXPORT jboolean JNICALL Java_com_utun_chat_data_NativeLib_nativeRadioAudioFeed(
-    JNIEnv* env, jobject thiz, jlong groupId, jshortArray samples) {
+    JNIEnv* env, jobject thiz, jlong groupId, jshortArray samples, jboolean prepared) {
     (void)thiz;
     if (!samples) return JNI_FALSE;
     jsize len = (*env)->GetArrayLength(env, samples);
     jshort* data = (*env)->GetShortArrayElements(env, samples, NULL);
     if (!data) { bridge_log(BLEV_ERROR, "Radio capture: JNI PCM access failed"); return JNI_FALSE; }
-    int rc = utun_bridge_radio_audio_feed((uint64_t)groupId, (const int16_t*)data, (int)len);
+    int rc = prepared ? radio_audio_feed_pcm((uint64_t)groupId, data, len) : utun_bridge_radio_audio_feed((uint64_t)groupId, data, len);
     (*env)->ReleaseShortArrayElements(env, samples, data, JNI_ABORT);
     return (rc == 0) ? JNI_TRUE : JNI_FALSE;
 }

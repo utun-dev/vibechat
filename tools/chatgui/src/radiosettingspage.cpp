@@ -1,5 +1,6 @@
 #include <QCoreApplication>
 #include "radiosettingspage.h"
+#include "chat_style.h"
 #include "ptt_hotkey_manager.h"
 #include "radio_audio_engine.h"
 #include "../db/db_manager.h"
@@ -245,16 +246,15 @@ void RadioActivationSettings::updateMeters() {
     m_gainText->setText(text);
 }
 
-RadioSettingsPage::RadioSettingsPage(DbManager* db, QWidget* parent) : QWidget(parent), m_db(db) {
-    auto* layout = new QVBoxLayout(this);
+void RadioSettingsPage::addAudioSettings(QVBoxLayout* layout) {
     auto* title = new QLabel(QCoreApplication::translate("ChatGui", "Radio (PTT)"), this);
     title->setStyleSheet("font-weight: bold; font-size: 13px;");
     layout->addWidget(title);
     m_audioSettings = new QWidget(this);
     auto* audio = new QFormLayout(m_audioSettings); audio->setContentsMargins(0, 0, 0, 8);
-    m_aec = new QCheckBox(QCoreApplication::translate("ChatGui", "Enable echo cancellation (AEC) in radio"), m_audioSettings);
+    m_aec = new ChatStyle::Switch(QCoreApplication::translate("ChatGui", "Radio echo cancellation"), m_audioSettings);
     m_aec->setObjectName("radioAecEnabled"); audio->addRow(m_aec);
-    m_compressor = new QCheckBox(QCoreApplication::translate("ChatGui", "Transmission and VAD compressor"), m_audioSettings);
+    m_compressor = new ChatStyle::Switch(QCoreApplication::translate("ChatGui", "Compressor before automatic PTT detection"), m_audioSettings);
     audio->addRow(m_compressor);
     m_txGain = new QSpinBox(m_audioSettings); m_txGain->setObjectName("radioTxGain"); m_txGain->setRange(1, 60);
     m_txGain->setSuffix(QCoreApplication::translate("ChatGui", " dB"));
@@ -273,7 +273,13 @@ RadioSettingsPage::RadioSettingsPage(DbManager* db, QWidget* parent) : QWidget(p
         if (!m_audioLoaded && engine->settingsReady()) loadAudioSettings();
         m_audioError->setText(engine->settingsError()); m_audioError->setVisible(!engine->settingsError().isEmpty());
     });
-    m_doublePress = new QCheckBox(QCoreApplication::translate("ChatGui", "Lock on double press"), this);
+}
+
+RadioSettingsPage::RadioSettingsPage(DbManager* db, QWidget* parent, bool shortcutOnly) : QWidget(parent), m_db(db) {
+    auto* layout = new QVBoxLayout(this);
+    if (shortcutOnly) { layout->setContentsMargins(0, 0, 0, 0); layout->setSpacing(10); }
+    else addAudioSettings(layout);
+    m_doublePress = new ChatStyle::Switch(QCoreApplication::translate("ChatGui", "Lock on double press"), this);
     m_doublePress->setObjectName(QStringLiteral("radioPttDoublePress"));
     m_doublePress->setToolTip(QCoreApplication::translate("ChatGui",
         "Applies to the shortcut only. The PTT button always supports double-click locking."));
@@ -327,13 +333,34 @@ RadioSettingsPage::RadioSettingsPage(DbManager* db, QWidget* parent) : QWidget(p
     m_button->setEnabled(PttHotkeyManager::isSupported());
     auto* clear = new QPushButton(QCoreApplication::translate("ChatGui", "Clear"), this);
     clear->setObjectName(QStringLiteral("radioPttClear"));
-    row->addWidget(m_button); row->addWidget(clear); row->addStretch();
-    layout->addLayout(row);
     m_label = new QLabel(this);
     m_label->setWordWrap(true);
     m_label->setTextFormat(Qt::PlainText);
     m_label->setStyleSheet("font-size: 13px; padding-bottom: 12px;");
-    layout->addWidget(m_label);
+    if (shortcutOnly) {
+        auto* field = new QFrame(this); field->setObjectName("shortcutField");
+        field->setStyleSheet("QFrame#shortcutField { border: 1px solid palette(mid); border-radius: 10px; background: palette(button); }");
+        field->setLayout(row); row->setContentsMargins(8, 6, 8, 6); row->setSpacing(2);
+        updateCaptureButton();
+        clear->setIcon(ChatStyle::icon(ChatStyle::Close, palette().color(QPalette::PlaceholderText), 17));
+        for (auto* action : {m_button, clear}) {
+            action->setToolTip(action->text()); action->setAccessibleName(action->text()); action->setText({});
+            action->setFlat(true); action->setAutoDefault(false); action->setFixedSize(34, 34); action->setCursor(Qt::PointingHandCursor);
+        }
+        m_label->setStyleSheet("font-size: 14px; font-weight: 600; padding: 6px;");
+        m_label->setCursor(Qt::PointingHandCursor); m_label->installEventFilter(this);
+        row->addWidget(m_label, 1); row->addWidget(m_button); row->addWidget(clear);
+        layout->insertWidget(0, field);
+        hint->setText(QCoreApplication::translate("ChatGui", "Press the keys together and release them. Esc cancels recording."));
+        hint->setStyleSheet("color: palette(placeholder-text); font-size: 12px;");
+        layout->removeWidget(m_doublePress); layout->addWidget(m_doublePress);
+        auto* description = new QLabel(QCoreApplication::translate("ChatGui",
+            "Press the shortcut twice to keep talking. Press it again to stop."), this);
+        description->setWordWrap(true); description->setStyleSheet(hint->styleSheet()); layout->addWidget(description);
+    } else {
+        row->addWidget(m_button); row->addWidget(clear); row->addStretch();
+        layout->addLayout(row); layout->addWidget(m_label);
+    }
     connect(m_button, &QPushButton::clicked, this, [this]() {
         if (m_capturing) finishCapture(false); else startCapture();
     });
@@ -366,7 +393,7 @@ void RadioSettingsPage::startCapture() {
     }
     m_capturing = true;
     m_capture.candidate.clear();
-    m_button->setText(QCoreApplication::translate("ChatGui", "Cancel recording"));
+    updateCaptureButton();
     m_label->setText(QCoreApplication::translate("ChatGui", "Press one or more keys together…"));
     qApp->installEventFilter(this);
 }
@@ -384,11 +411,22 @@ void RadioSettingsPage::finishCapture(bool save) {
     m_capturing = false;
     qApp->removeEventFilter(this);
     PttHotkeyManager::instance()->endCapture();
-    m_button->setText(QCoreApplication::translate("ChatGui", "Set PTT shortcut…"));
-    updateLabel();
+    updateCaptureButton(); updateLabel();
+}
+
+void RadioSettingsPage::updateCaptureButton() {
+    const auto text = QCoreApplication::translate("ChatGui", m_capturing ? "Cancel recording" : "Set PTT shortcut…");
+    if (m_audioSettings) m_button->setText(text);
+    else {
+        m_button->setToolTip(text); m_button->setAccessibleName(text);
+        m_button->setIcon(ChatStyle::icon(m_capturing ? ChatStyle::Back : ChatStyle::Pen, palette().link().color(), 17));
+    }
 }
 
 bool RadioSettingsPage::eventFilter(QObject* object, QEvent* event) {
+    if (object == m_label && event->type() == QEvent::MouseButtonRelease && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+        m_button->click(); return true;
+    }
     if (m_capturing) {
         if (event->type() == QEvent::ShortcutOverride) { event->accept(); return true; }
         if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
@@ -431,7 +469,7 @@ void RadioSettingsPage::updateLabel() {
 }
 
 void RadioSettingsPage::loadFromDb() {
-    loadAudioSettings();
+    if (m_audioSettings) loadAudioSettings();
     m_doublePress->setChecked(!m_db || !m_db->isOpen() || m_db->getUiState("radio_ptt_double_press") != "0");
     if (m_portalStatus) { updatePortalLabels(); return; }
     finishCapture(false);
@@ -446,25 +484,30 @@ void RadioSettingsPage::loadAudioSettings() {
     auto* engine = RadioAudioEngine::instance();
     m_audioSettings->setEnabled(engine->settingsReady() && !engine->settingsBusy());
     if (!engine->settingsReady()) return;
+    m_aec->setChecked(engine->setting(QStringLiteral("radio_aec_enabled")) != 0);
     m_burstFrames->setValue(engine->setting(QStringLiteral("radio_burst_frames")));
     m_compressor->setChecked(engine->setting(QStringLiteral("radio_compressor_enabled")) != 0);
-    m_aec->setChecked(engine->setting(QStringLiteral("radio_aec_enabled")) != 0);
     m_txGain->setValue(engine->setting(QStringLiteral("radio_compressor_max_gain_db")));
     m_audioError->setText(engine->settingsError()); m_audioError->setVisible(!engine->settingsError().isEmpty());
     m_audioLoaded = true;
 }
 
 bool RadioSettingsPage::apply() {
-    DEBUG_INFO(DEBUG_CATEGORY_RADIO, "Radio settings: apply transmission AEC=%d compressor=%d gain=%d burst=%d",
+    if (!m_audioSettings) { applyShortcut(); return true; }
+    DEBUG_INFO(DEBUG_CATEGORY_RADIO, "Radio settings: apply AEC=%d auto-PTT compressor=%d gain=%d burst=%d",
         m_aec->isChecked(), m_compressor->isChecked(), m_txGain->value(), m_burstFrames->value());
     if (!RadioAudioEngine::instance()->applySettings({{"radio_aec_enabled", m_aec->isChecked() ? 1 : 0},
         {"radio_compressor_enabled", m_compressor->isChecked() ? 1 : 0},
         {"radio_compressor_max_gain_db", m_txGain->value()}, {"radio_burst_frames", m_burstFrames->value()}})) return false;
+    applyShortcut();
+    return true;
+}
+
+void RadioSettingsPage::applyShortcut() {
     PttHotkeyManager::instance()->setDoublePressEnabled(doublePressEnabled());
-    if (m_portalStatus) return true;
+    if (m_portalStatus) return;
     finishCapture(false);
     PttHotkeyManager::instance()->setHotkey(hotkey());
-    return true;
 }
 
 void RadioSettingsPage::updatePortalLabels() {

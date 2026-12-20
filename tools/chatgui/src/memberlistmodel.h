@@ -28,8 +28,8 @@ class MemberListModel : public QAbstractListModel {
     Q_OBJECT
 public:
     /* Высота строки 36 px, между аватарками остаётся 2 px. */
-    static constexpr int kRowHeight = 36;
-    static constexpr int kAvatarSize = kRowHeight - 2;
+    static constexpr int kRowHeight = 46;
+    static constexpr int kAvatarSize = 34;
     static constexpr int Ed25519Role = Qt::UserRole + 17; // полный адрес для подписанных команд
     static constexpr int ProtocolWarningRole = Qt::UserRole + 16; // текст несовместимости либо пусто
     static constexpr int RadioSpeakingRole = Qt::UserRole + 5;
@@ -37,6 +37,8 @@ public:
     static constexpr int DevgroupRole = Qt::UserRole + 12; // ключ devgroup в hex, пусто без группы
     static constexpr int AvatarEdRole = Qt::UserRole + 13; // владелец показываемого аватара
     static constexpr int ActiveDevgroupRole = Qt::UserRole + 14; // ключ devgroup только неудалённых устройств для фильтра деталей
+    static constexpr int RouteRole = Qt::UserRole + 21; // -2 прямое, -1 косвенное, >=0 число посредников BGP, пусто self/offline.
+    static constexpr int LatencyRole = Qt::UserRole + 22; // RTT в десятых долях миллисекунды, пусто если неизвестен.
     static constexpr int DeviceTypeRole = Qt::UserRole + 19; // CLIENT_TYPE_* устройства, которому принадлежит статус подключения
     static constexpr int HasAvatarRole = Qt::UserRole + 20; // показывается превью аватара участника
 
@@ -50,10 +52,14 @@ public:
     void setChannel(const QString& channelId, bool isOwner);
     void refresh(); // запрос полного списка, без очистки показанных строк
     void refreshRtt(); // запрос полных MEMBER_UPDATED, включая все live-поля, не только RTT
+    QPixmap routeAvatarAt(int row) const; // Превью 96 px без точки online для схемы, пусто вне списка.
     QByteArray memberKeyAt(int row) const; // пусто вне диапазона
+    QByteArray groupKeyAt(int row) const; // бинарный devgroup, служебный ключ удалённых или пусто
     bool isOnlineAt(int row) const; // false вне диапазона; online из последнего снимка, не из БД
+
     /* Копия записи: указатели в row-cache нельзя сохранять через reset/обновления. */
     std::optional<chat_member_display> member(const QByteArray& ed) const;
+
     /* Единый формат фактического подключения для строки и деталей. Bn/BGP(n hop) считает посредников.
      * detailed добавляет пару NAT «наш узел — участник» для DIR; неизвестный тип обозначен ?, RTT не округляется до целых. */
     QString routeText(const chat_member_display& member, bool detailed) const;
@@ -72,7 +78,7 @@ public:
     void onRadioTalk(const QString& groupId, const QByteArray& peer, bool on);
 
 signals:
-    /* Пустой ключ — полный снимок/смена канала; иначе изменившийся или удалённый участник. */
+    /* Пустой ключ — полный снимок/смена канала; иначе событие участника, включая повтор снимка и удаление. */
     void snapshotChanged(const QByteArray& ed);
 
 private:
@@ -98,10 +104,15 @@ struct MemberRowId {
  * участника с опубликованной аватаркой, иначе у первого участника группы, кнопки действуют на первое online-устройство. RADIO/PHONE-флаги заголовка
  * объединяют состояния всех неудалённых участников; mute/self относятся к цели кнопок.
  * Self/его группа всегда первые, в раскрытой группе self тоже первый; порядок остальных сохраняется.
- * Удалённые вынесены в последнюю свёрнутую группу без аватара и действий; их devgroup не учитывается. Источник заимствован. */
+ * Удалённые вынесены в последнюю свёрнутую группу без аватара и действий; их devgroup не учитывается.
+ * Визуальные обновления передаются только устройству и зависимому заголовку. Источник заимствован. */
 class GroupedMemberModel : public QAbstractListModel {
     Q_OBJECT
 public:
+    static constexpr int TargetedRole = Qt::UserRole + 23; // Заголовок направляет звонок выбранному устройству.
+    static constexpr int DeviceCountRole = Qt::UserRole + 25; // Число устройств заголовка независимо от раскрытия.
+    static constexpr int DeviceButtonsRole = Qt::UserRole + 24; // Размещение вызовов в дочерних строках.
+    void setCallTarget(const QByteArray& ed, bool deviceButtons); // Пустой бинарный ed сбрасывает адресата всех заголовков.
     static constexpr int GroupHeaderRole = Qt::UserRole + 7;
     static constexpr int GroupExpandedRole = Qt::UserRole + 8;
     static constexpr int ActionPeerRole = Qt::UserRole + 18; // Ed25519 устройства для кнопок; пусто при отсутствии online
@@ -122,10 +133,24 @@ private:
     struct Row {
         MemberRowId id;
         int sourceRow; // Участник либо первое устройство заголовка.
+        int devices = 0; // Для заголовка увеличивается при добавлении каждого устройства.
+    };
+    struct SourceRow {
+        QByteArray group; // Ключ группы на момент построения представления.
+        bool self = false; // Self влияет на порядок строк.
+        int device = -1; // Видимое устройство; -1, если скрыто.
+        int header = -1; // Зависимый заголовок devgroup; для удалённых -1.
     };
     void rebuild();
+    void sourceDataChanged(const QModelIndex& first, const QModelIndex& last, const QVector<int>& roles);
     MemberListModel* m_source;
     QVector<Row> m_rows;
+    QVector<SourceRow> m_sourceRows; // Обратное соответствие по номеру строки источника.
     QSet<QByteArray> m_expanded;
+    bool m_deviceButtons = false; // Показывать вызовы и у устройств вместо переназначения заголовка.
+    QByteArray m_target; // Ed25519 выбранного устройства, без привязки к изменчивому номеру строки.
+    int m_targetHeader = -1; // Действителен до перестроения, -1 при отсутствии выбора в раскрытой группе.
+    int m_targetSource = -1; // Текущий индекс в модели участников для m_targetHeader.
+    void resolveTarget(); // После reset заново найти заголовок и устройство по ключу.
 };
 #endif

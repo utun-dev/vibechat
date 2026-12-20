@@ -263,11 +263,11 @@ static int member_hash_item(EVP_MD_CTX* hash, const uint8_t* key, const uint8_t*
     return EVP_DigestUpdate(hash, header, sizeof(header)) == 1 && EVP_DigestUpdate(hash, wire, bytes) == 1;
 }
 
-static int member_items_select(sqlite3* db, const char* channel, uint64_t prefix, const merkle_key_t* after, sqlite3_stmt** out) {
+static int member_items_select(sqlite3* db, const char* channel, uint8_t level, uint64_t prefix, const merkle_key_t* after, sqlite3_stmt** out) {
     merkle_key_t low = {{0}}, high;
     memset(&high, 0xff, sizeof(high));
     member_write64(low.bytes, prefix);
-    member_write64(high.bytes, prefix | ~merkle_sync_level_prefix(UINT64_MAX, MT_MAX_LEVEL));
+    member_write64(high.bytes, prefix | ~merkle_sync_level_prefix(UINT64_MAX, level));
     const char* sql = after
         ? "SELECT key,wire FROM member_sync_items WHERE channel=?1 AND key>?2 AND key<=?3 ORDER BY key"
         : "SELECT key,wire FROM member_sync_items WHERE channel=?1 AND key>=?2 AND key<=?3 ORDER BY key";
@@ -301,7 +301,7 @@ static int member_view_hash(sqlite3* db, const char* ns, uint8_t level, uint64_t
         DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "MEMBERS invalid leaf request ch=%s level=%u", ns, level); return -SQLITE_MISUSE;
     }
     sqlite3_stmt* st = NULL;
-    int rc = member_items_select(db, ns, prefix, NULL, &st), count = 0;
+    int rc = member_items_select(db, ns, level, prefix, NULL, &st), count = 0;
     if (!rc) while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
         const uint8_t *key, *wire; size_t bytes;
         rc = member_item_columns(st, &key, &wire, &bytes);
@@ -366,7 +366,7 @@ static int member_item_write(sqlite3* db, const char* channel, const merkle_key_
 
 static int member_rebuild_index(sqlite3* db, const char* channel);
 
-static int member_view_page(sqlite3* db, const char* ns, uint64_t prefix, int after_valid, const merkle_key_t* after,
+static int member_view_page(sqlite3* db, const char* ns, uint8_t level, uint64_t prefix, int after_valid, const merkle_key_t* after,
     uint8_t* buf, size_t* len, merkle_key_t* next, int* more, int admin) {
     if (!db || !buf || !len || !after || !next || !more || !chat_channel_valid(ns) || *len < MEMBER_PAGE_HEADER) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "MEMBERS invalid page request ch=%s", ns); return -SQLITE_MISUSE;
@@ -374,7 +374,7 @@ static int member_view_page(sqlite3* db, const char* ns, uint64_t prefix, int af
     merkle_key_t cursor = *after;
     memset(next, 0, sizeof(*next)); *more = 0;
     sqlite3_stmt* st = NULL;
-    int rc = member_items_select(db, ns, prefix, after_valid ? &cursor : NULL, &st);
+    int rc = member_items_select(db, ns, level, prefix, after_valid ? &cursor : NULL, &st);
     size_t off = MEMBER_PAGE_HEADER; unsigned count = 0;
     if (!rc) while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
         const uint8_t *key, *wire; size_t bytes;
@@ -399,9 +399,23 @@ static int member_view_page(sqlite3* db, const char* ns, uint64_t prefix, int af
     return 0;
 }
 
+static int member_read_request(sqlite3* db, struct merkle_sync_sql_request* r, int admin) {
+    r->length = r->capacity;
+    return member_view_page(db, r->ns, MT_MAX_LEVEL - r->range_levels, r->prefix, r->after_valid, &r->after,
+                            r->data, &r->length, &r->next, &r->more, admin);
+}
+
+static int member_get_range(void* ctx, struct merkle_sync_sql_request* r) {
+    return member_read_request(_db(ctx), r, 0);
+}
+
+static int member_admin_get_range(void* ctx, struct merkle_sync_sql_request* r) {
+    return member_read_request(_db(ctx), r, 1);
+}
+
 static int member_page_read(sqlite3* db, const char* ns, uint64_t prefix, int after_valid, const merkle_key_t* after,
     uint8_t* buf, size_t* len, merkle_key_t* next, int* more) {
-    return member_view_page(db, ns, prefix, after_valid, after, buf, len, next, more, 0);
+    return member_view_page(db, ns, MT_MAX_LEVEL, prefix, after_valid, after, buf, len, next, more, 0);
 }
 
 static int _member_get_page(void* ctx, const char* ns, uint64_t prefix, int after_valid, const merkle_key_t* after,
@@ -411,7 +425,7 @@ static int _member_get_page(void* ctx, const char* ns, uint64_t prefix, int afte
 
 static int member_admin_get_page(void* ctx, const char* ns, uint64_t prefix, int after_valid, const merkle_key_t* after,
     uint8_t* buf, size_t* len, merkle_key_t* next, int* more) {
-    return member_view_page(_db(ctx), ns, prefix, after_valid, after, buf, len, next, more, 1);
+    return member_view_page(_db(ctx), ns, MT_MAX_LEVEL, prefix, after_valid, after, buf, len, next, more, 1);
 }
 
 struct ms_props_cbk { node_props_changed_fn fn; void* arg; struct ms_props_cbk* next; };
@@ -422,14 +436,14 @@ static int member_callback_channel(const char* channel, char out[65]) {
     memcpy(out, channel, size + 1); return 0;
 }
 
-static void _fire_props_changed(struct UTUN_INSTANCE* inst, const uint8_t ed[32], const char* channel_id) {
+static void _fire_props_changed(struct UTUN_INSTANCE* inst, const uint8_t ed[32], const char* channel_id, enum member_change change) {
     if (!inst || !CC(inst)) return;
     char channel[65]; if (member_callback_channel(channel_id, channel)) return;
     struct chat_core_ctx* cc = CC(inst);
     uint8_t key[32]; memcpy(key, ed, 32);
     cc->props_dispatch_depth++;
     for (struct ms_props_cbk* pc = cc->props_cbks; pc; pc = pc->next)
-        if (pc->fn) pc->fn(key, channel, pc->arg);
+        if (pc->fn) pc->fn(key, channel, change, pc->arg);
     if (--cc->props_dispatch_depth == 0) {
         struct ms_props_cbk** p = &cc->props_cbks;
         while (*p) {
@@ -472,12 +486,16 @@ void member_sync_notify_props(struct UTUN_INSTANCE* inst, const char* channel, c
         DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "member properties notification: invalid instance/channel/node"); return;
     }
     DEBUG_DEBUG(DEBUG_CATEGORY_MEMBER_SYNC, "%s: properties ch=%s peer=%s", MS_ID, channel, sc_public_key_hex(ed, (char[65]){0}));
-    _fire_props_changed(inst, ed, channel);
+    _fire_props_changed(inst, ed, channel, MEMBER_CHANGE_COMMIT);
 }
 
 static void _ms_on_bgp_node(struct TOPO_GROUP* group, const uint8_t ed[32], int event, void* arg) {
-    (void)event;
-    if (group && !group->stopping) member_sync_notify_props(arg, group->channel_id, ed);
+    if (!group || group->stopping) return;
+    if (!arg || !member_sync_signer(ed) || !chat_channel_valid(group->channel_id)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_MEMBER_SYNC, "BGP member change: invalid instance/channel/node event=%d", event); return;
+    }
+    DEBUG_TRACE(DEBUG_CATEGORY_MEMBER_SYNC, "%s: BGP change ch=%s event=%d", MS_ID, group->channel_id, event);
+    _fire_props_changed(arg, ed, group->channel_id, event == TOPO_NODE_EVENT_REMOVE ? MEMBER_CHANGE_ROUTE_LOST : MEMBER_CHANGE_ROUTE);
 }
 
 static int _sig_is_zero64(const uint8_t* sig) {
@@ -1490,12 +1508,12 @@ int member_sync_verify_and_purge(struct UTUN_INSTANCE* inst, const char* ch_id) 
         merkle_sync_changed(inst, MT_DATA_MEMBERS, ns);
     }
     for (int i = 0; i < count; i++) {
-        if (items[i].retained) { _fire_props_changed(inst, items[i].ed, ns); continue; }
+        if (items[i].retained) { _fire_props_changed(inst, items[i].ed, ns, MEMBER_CHANGE_COMMIT); continue; }
         radio_forget_member_mute(inst, group_id, items[i].ed);
         struct TOPO_GROUP* g = inst->topo_groups ? topo_groups_find(inst->topo_groups, group_id) : NULL;
         struct ETCP_CONN* conn = member_sync_signer(items[i].ed) ? instance_find_conn_by_ed(inst, items[i].ed) : NULL;
         if (g && g->group_type == TOPO_GROUP_TYPE_CHAT && conn) topo_group_remove_conn(g, conn, TOPO_REMOVE_MEMBER_INVALID);
-        _fire_props_changed(inst, items[i].ed, ns);
+        _fire_props_changed(inst, items[i].ed, ns, MEMBER_CHANGE_COMMIT);
     }
     u_free(items);
     return deleted;
@@ -1569,6 +1587,7 @@ struct member_pull {
     struct group_policy_update* admission;
     struct group_policy_cache* profiles;
     EVP_MD_CTX* source_leaf;
+    uint8_t branch[MT_MAX_LEVEL][MT_BUCKETS][MT_HASH_SIZE]; /* Незавершённый путь при проверке диапазона. */
     int admin, source_nonempty, committed, graph_changed, info_changed, policy_changed;
 };
 
@@ -1841,12 +1860,39 @@ static int member_item_verify(sqlite3* db, const struct member_pull* pull, const
     return valid == 1 ? SQLITE_OK : rc ? rc : SQLITE_AUTH;
 }
 
+/* Завершаем путь предыдущего ключа до указанного уровня. Ключи идут строго по порядку,
+ * поэтому после перехода в соседнюю ветвь в закрытую ветвь уже не вернёмся.
+ * Между страницами сохраняем только текущий лист и по 32 хеша на уровень. */
+static int member_close_path(struct member_pull* pull, uint64_t key, unsigned level, uint8_t out[MT_HASH_SIZE]) {
+    uint8_t hash[MT_HASH_SIZE];
+    if (!pull->source_leaf || EVP_DigestFinal_ex(pull->source_leaf, hash, NULL) != 1) return 0;
+    for (unsigned child = MT_MAX_LEVEL; child > level; child--) {
+        unsigned slot = (key >> (64 - child * 5)) & 31;
+        uint8_t (*branch)[MT_HASH_SIZE] = pull->branch[child - 1];
+        memcpy(branch[slot], hash, sizeof(hash));
+        if (!merkle_tree_branch_hash(child - 1, &branch[0][0], hash)) return 0;
+        memset(branch, 0, sizeof(pull->branch[0]));
+    }
+    memcpy(out, hash, sizeof(hash));
+    return 1;
+}
+
+static int member_next_leaf(struct member_pull* pull, uint64_t previous, uint64_t key) {
+    unsigned level = 1;
+    while (level <= MT_MAX_LEVEL && merkle_sync_level_prefix(previous, level) == merkle_sync_level_prefix(key, level)) level++;
+    if (level > MT_MAX_LEVEL) return 1;
+    unsigned slot = (previous >> (64 - level * 5)) & 31;
+    return member_close_path(pull, previous, level, pull->branch[level - 1][slot]) &&
+        merkle_tree_digest_begin(pull->source_leaf, MT_MAX_LEVEL);
+}
+
 static int member_stage_write(sqlite3* db, struct merkle_sync_sql_request* request) {
     struct member_pull* pull = request->pull;
     const uint8_t* data = request->data;
     size_t len = request->length, off = MEMBER_PAGE_HEADER;
     const char* stage = "page header"; int rc = SQLITE_MISMATCH, rejected = 0;
     merkle_key_t last = {{0}}, previous = request->after;
+    unsigned level = MT_MAX_LEVEL - request->range_levels;
     if (len < MEMBER_PAGE_HEADER || len > MT_PAGE_SIZE || data[0] != MEMBER_PAGE_VERSION) goto fail;
     unsigned count = (unsigned)data[1] * 256 + data[2];
     if (count > (len - off) / MEMBER_ITEM_HEADER) goto fail;
@@ -1861,8 +1907,12 @@ static int member_stage_write(sqlite3* db, struct merkle_sync_sql_request* reque
         if (len - off < MEMBER_ITEM_HEADER) goto fail;
         memcpy(last.bytes, data + off, 32); off += 32;
         size_t bytes = (size_t)data[off] * 256 + data[off + 1]; off += 2;
-        if (!bytes || bytes > len - off || merkle_sync_level_prefix(member_read64(last.bytes), MT_MAX_LEVEL) != request->prefix ||
+        if (!bytes || bytes > len - off || merkle_sync_level_prefix(member_read64(last.bytes), level) != request->prefix ||
             ((i || request->after_valid) && memcmp(last.bytes, previous.bytes, 32) <= 0)) goto fail;
+        if (request->verify_source && pull->source_nonempty &&
+            !member_next_leaf(pull, member_read64(previous.bytes), member_read64(last.bytes))) {
+            stage = "range digest"; rc = SQLITE_ERROR; goto fail;
+        }
         previous = last;
         stage = "item verification";
         rc = member_item_verify(db, pull, &last, data + off, bytes, &rejected);
@@ -1891,11 +1941,11 @@ static int member_stage_write(sqlite3* db, struct merkle_sync_sql_request* reque
     if (request->verify_source && !request->more) {
         uint8_t hash[MT_HASH_SIZE];
         stage = "leaf digest"; rc = SQLITE_ERROR;
-        if (!pull->source_leaf || EVP_DigestFinal_ex(pull->source_leaf, hash, NULL) != 1) goto fail;
         if (!pull->source_nonempty) memset(hash, 0, sizeof(hash));
-        stage = "leaf proof"; rc = SQLITE_AUTH;
+        else if (!member_close_path(pull, member_read64(previous.bytes), level, hash)) goto fail;
+        stage = "subtree proof"; rc = SQLITE_AUTH;
         if (memcmp(hash, request->source_hash, sizeof(hash))) {
-            db_changes_warn_hash(db, NULL, pull->channel, "Members Merkle page", "leaf hash mismatch", NULL, NULL, request->source_hash, hash);
+            db_changes_warn_hash(db, NULL, pull->channel, "Members Merkle page", "subtree hash mismatch", NULL, NULL, request->source_hash, hash);
             rejected = 1; goto fail;
         }
     }
@@ -2247,9 +2297,7 @@ static int member_sql_work(sqlite3* db, void* data, struct merkle_sync_sql_reque
     struct member_sql_scope* scope = data; int code = SQLITE_OK, result = MT_OK;
     switch (request->action) {
     case MT_SQL_PAGE:
-        request->length = request->capacity;
-        result = member_view_page(db, request->ns, request->prefix, request->after_valid, &request->after,
-            request->data, &request->length, &request->next, &request->more, scope->admin);
+        result = member_read_request(db, request, scope->admin);
         if (result < 0) { code = -result; result = MT_ERR_IO; }
         break;
     case MT_SQL_BEGIN_PULL:
@@ -2333,6 +2381,7 @@ static int member_validate_request(void* ctx, const char* ns, struct ETCP_CONN* 
 static const struct merkle_sync_data_ops g_member_ops = {
     .update_bucket_hash = _member_update_bucket_hash,
     .get_page           = _member_get_page,
+    .get_range          = member_get_range,
     .validate_peer      = _member_validate_peer,
     .validate_request   = member_validate_request,
     .on_result          = member_round_result,
@@ -2349,6 +2398,7 @@ static const struct merkle_sync_data_ops g_member_ops = {
 static const struct merkle_sync_data_ops g_member_admin_ops = {
     .update_bucket_hash = member_admin_hash,
     .get_page           = member_admin_get_page,
+    .get_range          = member_admin_get_range,
     .validate_peer      = member_admin_validate,
     .begin_pull         = member_admin_begin,
     .stage_page_request = member_stage_request,

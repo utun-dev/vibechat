@@ -7,6 +7,7 @@
 #include "etcp_connections.h"
 #include "pkt_normalizer.h"
 #include "etcp_profile.h"
+#include "node_conn_direct.h"
 #include "utun_instance.h"
 #include "../lib/debug_config.h"
 #include "../lib/mem.h"
@@ -136,6 +137,7 @@ void etcp_fire_link_status_cbk(struct ETCP_LINK* link, int old_state, int old_st
     link->active_users++;
     inst->etcp_callbacks_depth++;
     if (old_state != link->link_state || old_status != link->link_status) etcp_tx_conn_update_rto(conn);
+    node_conn_direct_link_changed(conn, link, old_state, old_status);
     struct etcp_link_status_cbk_entry* cbe = conn->instance->link_status_cbks;
     while (cbe) {
         if (cbe->fn) cbe->fn(conn, link, old_state, old_status, cbe->arg);

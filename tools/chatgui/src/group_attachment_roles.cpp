@@ -1,5 +1,6 @@
 #include "group_attachment_roles.h"
 #include "messagedelegate.h"
+#include "debug_ui.h"
 #include "../db/db_manager.h"
 #include <QStandardItem>
 #include <QCoreApplication>
@@ -9,6 +10,22 @@
 #include <QFileInfo>
 extern "C" {
 #include "media_async/encrypted_file.h"
+}
+
+QVariantList voiceWaveformLevels(const QString& encoded) {
+    const auto alphabet = QStringLiteral("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    QVariantList levels;
+    levels.reserve(encoded.size());
+    for (QChar sample : encoded) {
+        const int level = alphabet.indexOf(sample);
+        if (level < 0) {
+            GUI_WARN("Voice waveform: invalid level at %d/%d", int(levels.size()), int(encoded.size()));
+            return {};
+        }
+        levels.append(level / 63.0f);
+    }
+    DEBUG_TRACE(DEBUG_CATEGORY_MEDIA, "Voice waveform: decoded %d levels", int(levels.size()));
+    return levels;
 }
 
 void setGroupAttachmentRoles(QStandardItem* item, const QByteArray& data,
@@ -54,7 +71,7 @@ void setGroupAttachmentRoles(QStandardItem* item, const QByteArray& data,
                 item->setData(path, MsgVoiceFileRole); item->setData(2, MsgFileDownloadStateRole);
                 item->setData(QCoreApplication::translate("ChatGui", "Encrypted"), MsgDeliveryStateRole);
                 item->setData(QString::number(info.duration_ms / 1000.0, 'f', 1) + "s", MsgVoiceDurationRole);
-                item->setData(QString::fromLatin1(info.waveform), MsgVoiceWaveformRole);
+                item->setData(voiceWaveformLevels(QString::fromLatin1(info.waveform)), MsgVoiceWaveformRole);
                 item->setData(info.duration_ms, MsgVideoDurationMsRole);
                 item->setData(info.width, MsgVideoWidthRole); item->setData(info.height, MsgVideoHeightRole);
                 item->setData(info.width, MsgImageWidthRole); item->setData(info.height, MsgImageHeightRole);
@@ -117,21 +134,7 @@ void setGroupAttachmentRoles(QStandardItem* item, const QByteArray& data,
             item->setData(fullPath, MsgVoiceFileRole);
         }
 
-        /* decode base64 waveform to normalized 0..1 float list */
-        if (!wfData.isEmpty()) {
-            QList<QVariant> wf;
-            for (int i = 0; i < wfData.size(); i++) {
-                QChar c = wfData[i];
-                int idx = 0;
-                if (c >= 'A' && c <= 'Z') idx = c.unicode() - 'A';
-                else if (c >= 'a' && c <= 'z') idx = c.unicode() - 'a' + 26;
-                else if (c >= '0' && c <= '9') idx = c.unicode() - '0' + 52;
-                else if (c == '+') idx = 62;
-                else if (c == '/') idx = 63;
-                wf.append((float)idx / 63.0f);
-            }
-            item->setData(wf, MsgVoiceWaveformRole);
-        }
+        item->setData(voiceWaveformLevels(wfData), MsgVoiceWaveformRole);
     }
     if (ct == "application/octet-stream") {
         QString raw = QString::fromUtf8(body);

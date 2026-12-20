@@ -19,6 +19,7 @@ namespace CaptureControls {
 class MenuStyle : public QProxyStyle {
 public:
     explicit MenuStyle(int buttonSize = 48, QSize iconSize = QSize(40, 36)) : m_buttonSize(buttonSize), m_iconSize(iconSize) {}
+
     int pixelMetric(PixelMetric metric, const QStyleOption* option, const QWidget* widget) const override {
         if (qobject_cast<const QMenuBar*>(widget)) {
             if (metric == PM_SmallIconSize) return m_iconSize.width();
@@ -26,10 +27,12 @@ public:
         }
         return QProxyStyle::pixelMetric(metric, option, widget);
     }
+
     QSize sizeFromContents(ContentsType type, const QStyleOption* option, const QSize& size, const QWidget* widget) const override {
         if (type == CT_MenuBarItem && qobject_cast<const QMenuBar*>(widget)) return QSize(m_buttonSize, m_buttonSize);
         return QProxyStyle::sizeFromContents(type, option, size, widget);
     }
+
     void drawControl(ControlElement element, const QStyleOption* option, QPainter* painter, const QWidget* widget) const override {
         auto* item = qstyleoption_cast<const QStyleOptionMenuItem*>(option);
         if (element != CE_MenuBarItem || !item || !qobject_cast<const QMenuBar*>(widget)) {
@@ -50,22 +53,27 @@ private:
 };
 
 inline QAction* selected(QMenu* menu) { return menu->findChild<QActionGroup*>()->checkedAction(); }
+
 inline QVariant value(QMenu* menu) { auto* action = selected(menu); return action ? action->data() : QVariant(); }
+
 inline QAction* option(QMenu* menu, const QVariant& data) {
     for (auto* action : menu->actions()) if (action->isCheckable() && action->data() == data) return action;
     return nullptr;
 }
+
 inline bool select(QMenu* menu, const QVariant& data) {
     auto* action = option(menu, data);
     if (action) action->setChecked(true);
     return action;
 }
+
 inline QAction* addOption(QMenu* menu, const QString& label, const QVariant& data, bool selectFirst = true) {
     auto* group = menu->findChild<QActionGroup*>();
     auto* action = menu->addAction(label); action->setCheckable(true); action->setData(data); group->addAction(action);
     if (selectFirst && !group->checkedAction()) action->setChecked(true);
     return action;
 }
+
 inline void clearOptions(QMenu* menu, const char* heading) { menu->clear(); menu->addSection(QCoreApplication::translate("ChatGui", heading)); }
 
 /* Все стандартные и аппаратные FPS остаются в меню; доступность зависит от точного size.
@@ -75,7 +83,10 @@ inline void populateFrameRates(QMenu* menu, const QList<StreamVideoMode>& modes,
     for (const auto& mode : modes) if (!rates.contains(mode.fps)) rates.append(mode.fps);
     std::sort(rates.begin(), rates.end()); int fallback = -1;
     for (int fps : rates) {
-        auto* action = addOption(menu, QCoreApplication::translate("ChatGui", "%1 fps").arg(fps), fps);
+        const auto label = fps > VideoCaptureRate::Standard
+            ? QCoreApplication::translate("ChatGui", "%1 fps · stream up to %2 fps").arg(fps).arg(VideoCaptureRate::Standard)
+            : QCoreApplication::translate("ChatGui", "%1 fps").arg(fps);
+        auto* action = addOption(menu, label, fps);
         bool available = modes.contains({size, fps}); action->setEnabled(available);
         if (available && (fallback < 0 || fps == 30)) fallback = fps;
     }
@@ -130,15 +141,38 @@ inline QIcon controlIcon(const QPalette& palette, const QString& shape, const QS
         QPolygonF triangle; triangle << QPointF(15, 4.5) << QPointF(25, 4.5) << QPointF(20, 8.5);
         painter.drawPolygon(triangle); painter.restore(); labelSize = 10;
         labelRect.translate(rotation == 90 ? -2 : rotation == 270 ? 2 : 0, rotation == 0 ? 2 : 0);
+    } else if (shape == "camera-test") {
+        painter.drawRoundedRect(QRectF(4, 5, 32, 26), 3, 3);
+        painter.setPen(QPen(palette.highlight(), 2));
+        QPainterPath pulse; pulse.moveTo(8, 18); pulse.lineTo(15, 18); pulse.lineTo(18, 12);
+        pulse.lineTo(22, 24); pulse.lineTo(25, 18); pulse.lineTo(32, 18); painter.drawPath(pulse);
     } else if (shape == "statistics") {
         painter.drawLine(5, 4, 5, 31); painter.drawLine(5, 31, 36, 31);
         painter.setPen(QPen(palette.highlight(), 2));
         QPainterPath graph; graph.moveTo(9, 25); graph.lineTo(17, 17); graph.lineTo(24, 21); graph.lineTo(34, 8);
         painter.drawPath(graph);
+    } else if (shape == "fullscreen" || shape == "close") {
+        painter.setPen(QPen(palette.windowText(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        if (shape == "close") {
+            painter.drawLine(11, 9, 29, 27); painter.drawLine(11, 27, 29, 9);
+        } else {
+            painter.translate(20, 18);
+            const QPolygon corner(QVector<QPoint>{{-5, -12}, {-12, -12}, {-12, -5}});
+            for (int i = 0; i < 4; ++i) { painter.drawPolyline(corner); painter.rotate(90); }
+        }
     } else if (shape == "settings") {
         painter.translate(20, 18);
         for (int i = 0; i < 8; i++) { painter.drawLine(0, -10, 0, -15); painter.rotate(45); }
         painter.drawEllipse(QPointF(), 10, 10); painter.drawEllipse(QPointF(), 4, 4);
+    } else if (shape == "rtla-on" || shape == "rtla-off") {
+        const bool on = shape == "rtla-on";
+        const QColor accent = on ? QColor(50, 165, 115) : palette.mid().color();
+        painter.setPen(QPen(accent, 2, Qt::SolidLine, Qt::RoundCap));
+        if (on) { auto fill = accent; fill.setAlpha(50); painter.setBrush(fill); }
+        painter.drawEllipse(QRectF(11, 2, 18, 18)); painter.setBrush(Qt::NoBrush);
+        painter.drawLine(20, 6, 20, 11); painter.drawArc(QRectF(15, 6, 10, 10), 125 * 16, 290 * 16);
+        if (!on) painter.drawLine(13, 18, 27, 4);
+        labelRect = QRectF(1, 21, 38, 15); labelSize = 10;
     } else if (shape == "microphone" || shape == "microphone-muted") {
         painter.save(); painter.translate(7, 0); painter.scale(0.65, 0.65);
         painter.drawRoundedRect(QRectF(15, 3, 10, 19), 5, 5); painter.drawArc(QRectF(10, 12, 20, 16), 180 * 16, 180 * 16);

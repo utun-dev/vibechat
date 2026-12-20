@@ -69,6 +69,15 @@ int main(void) {
     struct UTUN_INSTANCE *observer = nat_fixture_node(&fixture, "127.0.0.3", NULL, NULL);
     struct UTUN_INSTANCE *foreign = nat_fixture_node(&fixture, "127.0.0.4", NULL, NULL);
     nat_fixture_connect(&fixture, owner, "udp", observer);
+    // READY не завершает стартовые PING. Их ответы могут занять все слоты UDP для проверяемого PONG.
+    uint64_t start = get_time_tb();
+    while ((owner->pending_pings || observer->pending_pings) && get_time_tb() - start < 30000) uasync_poll(fixture.ua, 10);
+    if (owner->pending_pings || observer->pending_pings) {
+        DEBUG_ERROR(DEBUG_CATEGORY_NAT, "Route PING setup timed out waiting for initial probes owner=%d observer=%d",
+            !!owner->pending_pings, !!observer->pending_pings);
+        abort();
+    }
+    DEBUG_DEBUG(DEBUG_CATEGORY_NAT, "Route PING setup complete initial_probes_wait_tb=%llu", (unsigned long long)(get_time_tb() - start));
     struct ETCP_SOCKET *socket = test_etcp_bound_socket(owner, "udp");
     struct ETCP_SOCKET *peer = test_etcp_bound_socket(observer, "udp");
     const uint64_t round = UINT64_C(0x0102030405060708);

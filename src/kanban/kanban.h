@@ -33,6 +33,7 @@ struct sqlite3;
 /* SQL/worker, WRITE caller: пересчитать проверенные операции/текущее состояние/Merkle всех досок.
  * Вызывать в общем bootstrap после MEMBERS, до публикации runtime. SQLITE_OK/положительный SQLite-код. */
 int kanban_service_prepare(struct sqlite3* db, const uint8_t self[32]);
+
 /* Uasync: зарегистрировать готовую модель и READY-пиров, без SQL;0/-1.
  * prepare уже committed в общем bootstrap; start для RW вызывает только activate. */
 int kanban_service_activate(struct UTUN_INSTANCE* inst);
@@ -52,9 +53,11 @@ typedef void (*kanban_execute_done_fn)(void* arg, const struct kanban_execute_re
  * RW проверяет запуск общего сервиса/канбана и generation конкретной группы перед SQL/публикацией.
  * committed1 означает durable изменение; поздний stop подавляет runtime-события. RAM может завершить inline. */
 void kanban_execute_submit(struct UTUN_INSTANCE* inst, const char* group, const char* json, kanban_execute_done_fn done, void* arg);
+
 /* Транзакция caller: закрыть generation автора; вернуть hex-head среза через seal[65]. 0/-1. */
 int kanban_seal_member(struct UTUN_INSTANCE* inst, const char* group, const uint8_t member[32],
     const uint8_t generation[32], char seal[65]);
+
 /* После commit MEMBERS: пересчитать допуск, уведомить модель/интерфейсы. */
 void kanban_members_changed(struct UTUN_INSTANCE* inst, const char* group);
 void kanban_peer_ready(struct UTUN_INSTANCE* inst, const char* group, const uint8_t peer[32]);

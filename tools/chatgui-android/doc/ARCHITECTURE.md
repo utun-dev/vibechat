@@ -17,21 +17,42 @@ NDK-сборка в `app/src/main/cpp/CMakeLists.txt` создаёт OBJECT-би
 и итоговую `libutun.so`: ядро, JNI, UDP-лог, отдельная статическая `utun_voice`,
 OpenSSL Crypto, Opus, SpeexDSP, ONNX Runtime. JNI распределён между
 `android_jni_bridge.c`, `android_stream_jni.c`, `android_call_video_jni.c` и
-`android_call_output_jni.c`. Голосовой стек собирается по `src/call/voice_sources.cmake`.
+`android_call_output_jni.cpp`. Голосовой стек собирается по `src/call/voice_sources.cmake`.
 
 Параметры приложения определяет `app/build.gradle.kts`: minSdk 26, compile/targetSdk 36,
 NDK 29.0.14206865, JVM 17, ABI arm64-v8a/x86_64. UI — Kotlin, Jetpack Compose и Material3;
-CameraX отвечает за захват фото/видео, MediaCodec — за live video, AudioRecord/AudioTrack — за аудио.
+CameraX отвечает за захват фото/видео, MediaCodec — за live video, AAudio и AudioRecord/AudioTrack — за аудио.
 Сборка использует Gradle 8.13, AGP 8.13.2, Kotlin/Compose compiler 2.2.20 и CameraX 1.7.0-rc01;
 минимальный Android приложения остаётся API 26.
 
-`CameraRecordScreen` объединяет режимы «Фото / Видео» для канала и PM. Адресат,
-поколение PM и канальный ответ фиксируются до открытия камеры. Фото запрашивает
+`CameraRecordScreen` объединяет режимы «Фото / Видео» для канала, PM и буфера своих устройств.
+При открытии из чата заранее фиксируются адресат, поколение PM и канальный ответ. Фото запрашивает
 только CAMERA; RECORD_AUDIO требуется в режиме видео. Привязывается Preview и
 один выбранный use case (ImageCapture либо VideoCapture). После снимка доступны
 просмотр и пересъёмка; переключение режима разрешено в состоянии готовности.
-Экран удаляет отменённые cache-файлы и игнорирует запоздавшие callbacks. При отправке
+Экран удаляет отменённые cache-файлы и игнорирует запоздавшие callbacks. При отправке в чат
 владение файлом переходит ViewModel, а после принятия JPEG/PNG — `attachment_send`.
+
+При отправке вложения из системного хранилища `ConversationComposer` сначала показывает
+долю байтов, скопированных в кеш. Затем `ChatViewModel` получает от ядра
+`CHAT_EVT_ATTACHMENT_PREPARATION`. Для каждого чата `AttachmentPreparation` хранит
+задачи в порядке запуска. Процент относится к этапу обработки. При неизвестном размере
+индикатор работает без чисел. После удаления истории PM запоздалые события старых
+UUID игнорируются до завершения этих задач.
+
+Окно камеры сохраняет ориентацию до выхода. `CallVideoOrientation` отслеживает датчик
+даже при ручном выборе угла кадра, записи и просмотре. Значки поворачиваются по кратчайшей
+дуге за 220 мс относительно окна. Области нажатия остаются на месте, маркер верха кадра
+продолжает показывать выбранный угол записи.
+
+Кнопка «Снять в буфер обмена» на главном экране открывает камеру без адресата чата.
+После подтверждения `ClipboardExchange` принимает файл, копирует результат в системный
+буфер через FileProvider и отправляет его своим устройствам. JPEG преобразуется с учётом
+EXIF в PNG в пределах 8 388 608 пикселей и 32 МиБ. Готовый MP4 остаётся в кэше без
+перекодирования. Сначала передаётся описание одного файла в формате `ClipboardFiles` v1.
+Подтверждение означает приём описания. Десктоп запрашивает файл при чтении, Android —
+по нажатию на значок видео. До окончания загрузки отправитель должен оставаться в сети.
+Android сверяет размер и SHA-256 и помещает файл в буфер, только если предложение ещё актуально.
 
 Общие с трансляцией иконки открывают меню камеры, разрешения, кодека и битрейта.
 Видеозапись использует H.264/H.265 и AAC в MP4; доступные кодеки и разрешения
@@ -43,8 +64,8 @@ CameraX отвечает за захват фото/видео, MediaCodec — �
 артефакты сжатия; масштабирование позволяет рассмотреть их. Декодирование ограничено
 4096 по большей стороне, на SM-A525F штатные снимки читаются без уменьшения.
 
-JPG/JPEG/PNG из выбора файла и камеры проходят общий `sendPhotoMessage`:
-фактический MIME и размеры с учётом EXIF читаются в IO, затем передаются через JNI.
+При отправке в чат JPG/JPEG/PNG из выбора файла и камеры проходят общий `sendPhotoMessage`.
+Фактический MIME и размеры с учётом EXIF читаются в IO, затем передаются через JNI.
 В PM метаданные JPEG/PNG шифруются вместе с остальными метаданными вложений.
 Превью декодируется с ограничением размера; подпись содержит разрешение и размер
 файла. Каналы и PM используют `PhotoViewerScreen` с масштабированием и перемещением.
@@ -304,8 +325,10 @@ ChatRepository применяет авторитетные JSON-снимки ц�
 историю и сокеты при ошибке и проверяет владельца/revision после фоновых запросов.
 SERVICE_STOPPED инвалидирует старый repository до следующего DB_READY.
 
-Звонок и рация используют общий C голосовой стек. Kotlin владеет AudioRecord/AudioTrack,
-feed/pull workers и маршрутом Android Telecom; DSP и сетевой сигналинг разделены.
+Звонок и рация используют общий C голосовой стек. Kotlin управляет захватом и выводом,
+потоками подачи PCM и маршрутом Android Telecom. На основном динамике звонка JNI владеет
+потоками AAudio. Резервный тракт использует AudioRecord/AudioTrack.
+[Звуковой тракт](AUDIO_PATH.md) описывает микшер, опору AEC и локальный тест.
 Вызовы lifecycle DSP выполняются после остановки его внешних feed/pull callers.
 Контракты PCM/PTS: `src/call/call_audio.h`, `src/radio/radio_audio.h`, `jni_bridge/android_jni_bridge.h`.
 
@@ -315,12 +338,20 @@ UI сначала запрашивает закрытие записи и ждё
 Ошибки Recording.close, unbind, отключения ориентации и удаления независимы и сохраняются
 в process registry с retry. Поздний callback не восстанавливает UI и не удаляет переданный sender файл.
 Pause/resume подтверждаются событиями CameraX; разрешения перечитываются при ON_RESUME.
-VideoFileTracks проверяет MIME/геометрию готового MP4; MediaExtractor остаётся до release ACK,
+У записи нет минутной автоостановки: отправка завершает запись, отключение экрана по таймеру при записи отключено.
+Поворот записи задаётся до подключения VideoCapture, чтобы CameraX повернул кадры перед кодером.
+Если при старте нужен другой угол, переподключается только VideoCapture, а PreviewView не меняется.
+VideoFileTracks проверяет MIME, геометрию и отсутствие ненулевого поворота MP4. MediaExtractor остаётся до release ACK,
 ошибка чтения сохраняется при дополнительной ошибке cleanup. Контракты CameraX:
 [Recording.close](https://developer.android.com/reference/androidx/camera/video/Recording#close()),
 [PendingRecording.start](https://developer.android.com/reference/androidx/camera/video/PendingRecording#start(java.util.concurrent.Executor,androidx.core.util.Consumer)).
 
-Локальный `VideoPlayerScreen` сохраняет пассивный VideoFilePlayer до start. UI отражает
+Локальный `VideoPlayerScreen` на Android 13+ открывает [файловый плеер](FILE_PLAYER.md).
+`FilePlayback` управляет часами и кешем, `FileVideoDecoder` выдаёт кадры в OES, `FilePlaybackAudio`
+обрабатывает PCM. Превью камеры, просмотр трансляции и файл используют отдельные экземпляры
+`VideoBufferLayer`. Владелец каждого слоя управляет очередью и сроком жизни буферов.
+
+На старых устройствах и при отказе видеотракта `SystemPlayerScreen` сохраняет пассивный VideoFilePlayer до start. UI отражает
 результаты MediaPlayer start/pause/seek, ошибка команды завершает playback и оставляет
 доступным закрытие экрана. Пользовательская пауза сохраняется при пересоздании Surface.
 TextureView и player держат отдельные leases output; неудавшийся release MediaPlayer
@@ -349,7 +380,9 @@ ConnectionService проверяет ненулевые call/peer IDs и лов�
 UtunConnection подтверждает маршрут callbacks SDK: request outcome не заменяет фактический endpoint.
 Последнее желание пользователя сохраняется до завершения запроса, включая позднее подтверждение старого маршрута.
 После disconnect системный ввод, routes и старые outcomes игнорируются; ошибки callbacks не выходят в SDK.
-Hold не рекламируется, поскольку приложение его не реализует. Решение о fallback/завершении при Telecom failure принимает controller.
+Для активного вызова доступны hold и unhold. UtunConnection сообщает удержание рабочим потокам.
+Захват останавливается, декодер продолжает опустошать очередь, на общий выход поступает тишина.
+После возврата приоритет получает выбранный доступ к динамику. Решение при Telecom failure принимает controller.
 
 Прямое превью Camera2 передаёт UI, ожидающей команде и каждой camera session отдельный
 `StreamPreviewTarget` на общий Surface/SurfaceTexture. retain создаёт новую ссылку,
@@ -364,6 +397,10 @@ ProximityManager сохраняет прежний sensor listener
 и его manager при отказе unregister: start ждёт cleanup, Handler повторяет его через
 250 мс..30 с, повторный stop работает после отказа таймера. Старая регистрация и
 повреждённые показания не дают ложного FAR; после lookup failure start повторяет поиск.
+
+Выбор входа, выхода и обработки в LineageOS разобран в [режимах звука Android](AUDIO_MODES.md).
+[Выбор тракта без root](AUDIO_PORTABILITY.md) описывает замеры на трёх устройствах и правила выбора AEC.
+[План снижения задержки](AUDIO_OPTIMIZATION_PLAN.md) задаёт порядок переноса доработок Linux и проверки на телефонах.
 
 `CallAudioRouter` сохраняет device callback и каждый полученный Bluetooth proxy до
 успешного unregister/close. stop инвалидирует callbacks и снимки устройств сразу,

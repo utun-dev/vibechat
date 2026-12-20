@@ -2,9 +2,14 @@ Source: https://github.com/Samsung/rlottie
 Revision: ea06d2f29ba01b8d06c00a838d107f5e484ae59b
 Imported: 2026-10-05
 
-Local CMake changes:
+Local changes
 - Minimum version 3.16, matching ChatGUI and compatible with CMake 4.
 - Link Shlwapi by library name so MinGW resolves its import library.
+- Keep the exported CMake package in rlottie_build and disable user registry writes.
+- Report parser and shape budget warnings through the C callback. Allow up to 150000 shape items.
+- Reject empty or reversed frame intervals.
+- Save arena parameters before reset and exclude the static model from deletion.
+- Return the JPEG allocation error and validate PNG transparency channel counts in stb_image.
 
 Prepare and build from tools/chatgui:
 python3 ../prepare_dependencies.py --only rlottie --if-needed --jobs 4

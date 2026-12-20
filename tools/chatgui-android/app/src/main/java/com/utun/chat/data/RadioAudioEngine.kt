@@ -912,7 +912,7 @@ class RadioAudioEngine(private val nowMs: () -> Long = SystemClock::elapsedRealt
                     operation = "feed"
                     val requestNs = talkRequestNs
                     val feedStartedNs = SystemClock.elapsedRealtimeNanos()
-                    check(NativeLib.radioAudioFeed(group, buf)) { "native PCM feed rejected" }
+                    check(NativeLib.radioAudioFeed(group, buf, captured.prepared)) { "native PCM feed rejected" }
                     maxFeedNs = maxOf(maxFeedNs, SystemClock.elapsedRealtimeNanos() - feedStartedNs)
                     fedFrames++
                     if (requestedTalk && requestNs != reportedRequestNs) {
@@ -986,6 +986,7 @@ class RadioAudioEngine(private val nowMs: () -> Long = SystemClock::elapsedRealt
         var playedFrames = 0L
         var operation = "head"
         var written = 0
+        val reference = AndroidMicDsp.Output()
         LogManager.addLog("DEBUG", "radio", "playback progress tracking group=$group guard=200ms")
         try {
             while (playbackRunning) {
@@ -1006,6 +1007,7 @@ class RadioAudioEngine(private val nowMs: () -> Long = SystemClock::elapsedRealt
                     check(count > 0 && count <= frame - written && count % PLAY_CHANNELS == 0) {
                         "invalid playback write rc=$count written=$written/$frame channels=$PLAY_CHANNELS"
                     }
+                    reference.accepted(track, buf, written, count)
                     written += count
                 }
 
@@ -1037,6 +1039,7 @@ class RadioAudioEngine(private val nowMs: () -> Long = SystemClock::elapsedRealt
                 }
             }
         } finally {
+            reference.close()
             LogManager.addLog("DEBUG", "RadioAudio", "play loop done group=$group generation=$version")
         }
     }

@@ -38,8 +38,10 @@ struct call_audio_batch_control {
  * Encode не допускает перекрытие output с Opus; capacity >= вычисленного размера, максимум 1024. */
 int call_audio_batch_encode(const struct call_audio_batch_view *batch, uint8_t *out, size_t capacity, size_t *length);
 int call_audio_batch_parse(const uint8_t *wire, size_t length, struct call_audio_batch_view *out);
+
 /* Начальное target=4; новый звонок или смена Router epoch сбрасывает историю. */
 void call_audio_batch_init(struct call_audio_batch_control *control, uint64_t now_us);
+
 /* NULL net — канал отсутствует; без свежих ACK/при блокировке рост запрещён, незавершённая проба откатывается.
  * input — локальная FIFO/путь либо NULL; 0/-1 с логом. Вызывать каждые50мс в uasync. */
 int call_audio_batch_step(struct call_audio_batch_control *control, uint64_t now_us,

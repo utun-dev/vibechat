@@ -2,8 +2,9 @@ bin_PROGRAMS = utun
 noinst_LIBRARIES = libutun.a
 
 EXTRA_DIST = transport_layer/connection_order.h lwip_tcp/COPYING dnsmasq/COPYING dnsmasq/COPYING-v3 routing_layer/address_profile.h routing_layer/route_ping_doc.md \
-    stream/stream_playback_audio.h stream/stream_playback_audio.cpp config_ini.h config_error.h \
-    call/call_audio_history.h call/call_history_store.h chat/chat_network_stats.h
+    stream/stream_playback_audio.h stream/stream_playback_audio.cpp stream/stream_speech_history.h \
+    stream/pcm_catchup.h stream/pcm_catchup.cpp stream/stream_catchup.h stream/stream_live_policy.h config_ini.h config_error.h \
+    call/call_audio_history.h call/call_history_store.h call/voice_gap.h call/voice_gap.cpp call/paul_stretch.h chat/chat_network_stats.h
 
 stream_core_files = \
 	stream/stream.h \
@@ -19,16 +20,19 @@ stream_core_files = \
 	stream/stream_member.h \
 	stream/stream_member.c \
 	stream/stream_proto.h \
-	stream/stream_media.h \
+	stream/stream_media.h stream/stream_latency.h stream/stream_latency.c \
 	stream/stream_media.c \
 	stream/stream_publisher.h \
 	stream/stream_publisher.c \
 	stream/stream_viewer.h \
 	stream/stream_audio_meter.h \
 	stream/stream_audio_meter.c \
+	stream/stream_frame_meter.h stream/stream_frame_meter.c \
+	stream/stream_video_output_meter.h stream/stream_video_output_meter.c \
 	stream/stream_viewer.c \
 	stream/stream_media_buffer.h \
 	stream/stream_media_buffer.c \
+	stream/stream_reserve.h stream/stream_reserve.c \
 	stream/stream_playback_clock.h \
 	stream/stream_playback_clock.c \
 	stream/stream_block.h \
@@ -39,6 +43,8 @@ stream_core_files = \
 	stream/stream_metrics.c \
 	stream/stream_load.h \
 	stream/stream_load.c \
+	stream/stream_rs_budget.h \
+	stream/stream_rs_budget.c \
 	stream/stream_source.h \
 	stream/stream_source.c
 
@@ -137,6 +143,8 @@ utun_CORE_SOURCES = \
 	transport_layer/etcp.c \
 	transport_layer/etcp_tx_stats.c \
 	transport_layer/etcp_tx_stats.h \
+	transport_layer/etcp_packet_stats.c \
+	transport_layer/etcp_packet_stats.h \
 	transport_layer/etcp_padding.c \
 	transport_layer/etcp_padding.h \
 	transport_layer/etcp_session.c \
@@ -146,8 +154,14 @@ utun_CORE_SOURCES = \
 	transport_layer/stun_nat.h \
 	transport_layer/etcp_keepalive.c \
 	transport_layer/etcp_bbr.c \
+	transport_layer/etcp_adaptive.c \
+	transport_layer/etcp_adaptive.h \
+	transport_layer/etcp_adaptive_measure.c \
+	transport_layer/etcp_adaptive_policy.c \
 	transport_layer/etcp_tx.c \
 	transport_layer/etcp_tx.h \
+	transport_layer/etcp_rs.c \
+	transport_layer/etcp_rs.h \
 	transport_layer/etcp_loadbalancer.c \
 	transport_layer/etcp_link_io.c \
 	transport_layer/etcp_debug.c \
@@ -185,9 +199,13 @@ utun_CORE_SOURCES = \
 	eim_nat.c \
 	nat_transport.c \
 	media_delivery/media_delivery.c \
+	media_delivery/media_plan.c \
+	media_delivery/media_plan.h \
 	media_delivery/media_download.c \
 	media_delivery/media_index.c \
 	media_delivery/file_transfer.c \
+	media_delivery/media_trace.h \
+	media_delivery/media_probe.h \
 	media_delivery/file_transfer.h \
 	member_files/protocol.c \
 	member_files/protocol.h \
@@ -224,6 +242,8 @@ utun_CORE_SOURCES = \
 	routing_layer/route_tx_stats.c \
 	routing_layer/route_tx_stats.h \
 	routing_layer/route_crypto.c \
+	routing_layer/route_workers.c \
+	routing_layer/route_workers.h \
 	proxy/tcp_proxy_server.c \
 	proxy/udp_proxy.c \
 	proxy/socks_proxy.c \
@@ -250,6 +270,9 @@ utun_CORE_SOURCES = \
 	chat/chat_member_read.c \
 	chat/chat_member_read.h \
 	chat/chat_msg.c \
+	chat/chat_media.c \
+	chat/chat_media.h \
+	chat/chat_media_priv.h \
 	chat/chat_message.c \
 	chat/chat_log.c \
 	chat/chat_log_view.c chat/chat_log_index.c \
@@ -276,6 +299,8 @@ utun_CORE_SOURCES = \
 	chat/chat_devgroup.h \
 	chat/chat_clipboard.c \
 	chat/chat_clipboard.h \
+	chat/chat_mp3.c \
+	chat/chat_mp3.h \
 	chat/group_avatar.c \
 	chat/group_policy.c \
 	chat/group_policy_async.c \
@@ -302,6 +327,8 @@ utun_CORE_SOURCES = \
 	chat/object_link.c \
 	chat/object_link.h \
 	chat/invite_build.c \
+	chat/invite_lan.c \
+	chat/invite_lan.h \
 	chat/chat_headless_control.c \
 	chat/chat_whisper.h \
 	dm/dm_core.c \
@@ -361,6 +388,8 @@ libutun_a_SOURCES = \
 	$(kanban_sources) \
 	transport_layer/etcp_tx_stats.c \
 	transport_layer/etcp_tx_stats.h \
+	transport_layer/etcp_packet_stats.c \
+	transport_layer/etcp_packet_stats.h \
 	$(stream_core_files) \
 	utun_instance.c \
 	db_schema.c \
@@ -407,8 +436,14 @@ libutun_a_SOURCES = \
 	transport_layer/stun_nat.h \
 	transport_layer/etcp_keepalive.c \
 	transport_layer/etcp_bbr.c \
+	transport_layer/etcp_adaptive.c \
+	transport_layer/etcp_adaptive.h \
+	transport_layer/etcp_adaptive_measure.c \
+	transport_layer/etcp_adaptive_policy.c \
 	transport_layer/etcp_tx.c \
 	transport_layer/etcp_tx.h \
+	transport_layer/etcp_rs.c \
+	transport_layer/etcp_rs.h \
 	transport_layer/etcp_loadbalancer.c \
 	transport_layer/etcp_link_io.c \
 	transport_layer/etcp_debug.c \
@@ -447,9 +482,13 @@ libutun_a_SOURCES = \
 	eim_nat.c \
 	nat_transport.c \
 	media_delivery/media_delivery.c \
+	media_delivery/media_plan.c \
+	media_delivery/media_plan.h \
 	media_delivery/media_download.c \
 	media_delivery/media_index.c \
 	media_delivery/file_transfer.c \
+	media_delivery/media_trace.h \
+	media_delivery/media_probe.h \
 	media_delivery/file_transfer.h \
 	member_files/protocol.c \
 	member_files/protocol.h \
@@ -486,6 +525,8 @@ libutun_a_SOURCES = \
 	routing_layer/route_tx_stats.c \
 	routing_layer/route_tx_stats.h \
 	routing_layer/route_crypto.c \
+	routing_layer/route_workers.c \
+	routing_layer/route_workers.h \
 	proxy/tcp_proxy_server.c \
 	proxy/udp_proxy.c \
 	proxy/socks_proxy.c \
@@ -512,6 +553,9 @@ libutun_a_SOURCES = \
 	chat/chat_member_read.c \
 	chat/chat_member_read.h \
 	chat/chat_msg.c \
+	chat/chat_media.c \
+	chat/chat_media.h \
+	chat/chat_media_priv.h \
 	chat/chat_message.c \
 	chat/chat_log.c \
 	chat/chat_log_view.c chat/chat_log_index.c \
@@ -537,6 +581,8 @@ libutun_a_SOURCES = \
 	chat/chat_devgroup.h \
 	chat/chat_clipboard.c \
 	chat/chat_clipboard.h \
+	chat/chat_mp3.c \
+	chat/chat_mp3.h \
 	chat/group_avatar.c \
 	chat/group_policy.c \
 	chat/group_policy_async.c \
@@ -563,6 +609,8 @@ libutun_a_SOURCES = \
 	chat/merkle_tree.c \
 	chat/merkle_tree.h \
 	chat/invite_build.c \
+	chat/invite_lan.c \
+	chat/invite_lan.h \
 	chat/chat_headless_control.c \
 	chat/chat_whisper.c \
 	chat/chat_whisper.h \
@@ -638,6 +686,7 @@ utun_CFLAGS = \
 utun_LDADD = \
 	libutun.a \
 	$(top_builddir)/lib/libuasync.a \
+	$(UASYNC_RT_LIBS) \
 	$(top_builddir)/lib/libopus/libopus_internal.a \
 	-lpthread \
 	-lm \

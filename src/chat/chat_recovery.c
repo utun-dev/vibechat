@@ -8,10 +8,103 @@
 
 #define REVIEW_PAGE 8
 
+/* Ставим запрет в той же транзакции, что JOIN или удаление. Более короткая копия
+ * при повторном удалении не может понизить уже сохранённую границу. */
+int chat_recovery_checkpoint(sqlite3* db, const char* channel, int joining) {
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "INSERT INTO chat_own_checkpoint(member_id,group_id,seq,hash,confirmed)"
+        " SELECT i.ed25519_pubkey,c.ed25519_pubkey,coalesce(h.head_seq,0),coalesce(h.head_hash,zeroblob(32)),"
+        " coalesce(r.first_seq-1,h.head_seq,0) FROM channels c JOIN local_identity i ON i.id=1"
+        " LEFT JOIN member_chains h ON h.group_id=c.ed25519_pubkey AND h.member_id=i.ed25519_pubkey"
+        " LEFT JOIN chat_own_review r ON r.group_id=c.ed25519_pubkey AND r.member_id=i.ed25519_pubkey"
+        " WHERE c.channel_id=?1 AND c.group_type='chat' AND (?2 OR h.head_seq IS NOT NULL)"
+        " ON CONFLICT(member_id,group_id) DO UPDATE SET seq=excluded.seq,hash=excluded.hash,confirmed=excluded.confirmed"
+        " WHERE conflict=0 AND excluded.seq>seq AND (seq=0 OR EXISTS(SELECT 1 FROM member_log b"
+        " WHERE b.group_id=chat_own_checkpoint.group_id AND b.member_id=chat_own_checkpoint.member_id"
+        " AND b.seq=chat_own_checkpoint.seq AND b.block_hash=chat_own_checkpoint.hash)) RETURNING seq,confirmed", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_int(st, 2, joining);
+    if (!rc) rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "own journal checkpoint ch=%s reason=%s seq=%lld confirmed=%lld",
+            channel, joining ? "JOIN" : "delete", (long long)sqlite3_column_int64(st, 0), (long long)sqlite3_column_int64(st, 1));
+        rc = sqlite3_step(st);
+    } else if (rc == SQLITE_DONE) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "own journal checkpoint unchanged ch=%s joining=%d", channel, joining);
+    }
+    return -cl_finish(db, st, rc, "save own journal checkpoint");
+}
+
+/* Не снимаем запрет из-за пустой или отстающей копии. Совпадение проверяем именно
+ * в сохранённой позиции, даже если сеть уже передала более длинную цепочку. */
+int chat_recovery_checked(sqlite3* db, const char* channel, int* status) {
+    *status = SQLITE_OK;
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "SELECT i.ed25519_pubkey,k.seq,b.block_hash=k.hash,k.conflict,r.first_seq FROM channels c JOIN local_identity i ON i.id=1"
+        " LEFT JOIN chat_own_checkpoint k ON k.group_id=c.ed25519_pubkey AND k.member_id=i.ed25519_pubkey"
+        " LEFT JOIN chat_own_review r ON r.group_id=c.ed25519_pubkey AND r.member_id=i.ed25519_pubkey"
+        " LEFT JOIN member_log b ON b.group_id=k.group_id AND b.member_id=k.member_id AND b.seq=k.seq"
+        " WHERE c.channel_id=?1", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_text(st, 1, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(st);
+    if (rc != SQLITE_ROW) return cl_finish(db, st, rc, "read own journal checkpoint");
+    if (sqlite3_column_int64(st, 3)) *status = SQLITE_AUTH;
+    else if (sqlite3_column_int64(st, 4)) *status = SQLITE_BUSY;
+    if (*status == SQLITE_AUTH || sqlite3_column_type(st, 1) == SQLITE_NULL)
+        return cl_finish(db, st, SQLITE_DONE, "own journal status");
+    uint8_t member[32];
+    if (sqlite3_column_bytes(st, 0) != sizeof(member)) return cl_finish(db, st, SQLITE_CORRUPT, "checkpoint member");
+    memcpy(member, sqlite3_column_blob(st, 0), sizeof(member));
+    uint64_t seq = (uint64_t)sqlite3_column_int64(st, 1);
+    int missing = sqlite3_column_type(st, 2) == SQLITE_NULL, matches = sqlite3_column_int(st, 2);
+    int code = cl_finish(db, st, SQLITE_DONE, "read own journal checkpoint");
+    if (code) return code;
+    if (seq && missing) {
+        *status = SQLITE_BUSY_RECOVERY;
+        DEBUG_DEBUG(DEBUG_CATEGORY_CHAT_SYNC, "own journal still waiting for checkpoint ch=%s seq=%llu", channel, (unsigned long long)seq);
+        return 0;
+    }
+    if (seq && !matches) {
+        *status = SQLITE_AUTH;
+        return chat_recovery_conflict(db, channel, member, seq);
+    }
+    rc = sqlite3_prepare_v2(db, "DELETE FROM chat_own_checkpoint WHERE member_id=?1"
+        " AND group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?2)", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_blob(st, 1, member, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_text(st, 2, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_step(st);
+    code = cl_finish(db, st, rc, "release own journal checkpoint");
+    if (!code) DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "own journal checkpoint verified ch=%s seq=%llu", channel, (unsigned long long)seq);
+    return code ? code : *status == SQLITE_BUSY;
+}
+
+/* Решение о ключе не разрешает подписывать продолжение конфликтующей цепочки. */
+int chat_recovery_conflict(sqlite3* db, const char* channel, const uint8_t member[32], uint64_t seq) {
+    sqlite3_stmt* st = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "INSERT INTO chat_own_checkpoint(member_id,group_id,seq,hash,confirmed,conflict)"
+        " SELECT ?1,c.ed25519_pubkey,0,zeroblob(32),0,?3 FROM channels c JOIN local_identity i ON i.id=1"
+        " WHERE c.channel_id=?2 AND i.ed25519_pubkey=?1"
+        " ON CONFLICT(member_id,group_id) DO UPDATE SET conflict=excluded.conflict,acknowledged=0"
+        " WHERE conflict=0 OR conflict>excluded.conflict", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_blob(st, 1, member, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_text(st, 2, channel, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_int64(st, 3, (sqlite3_int64)seq);
+    if (!rc) rc = sqlite3_step(st);
+    int code = cl_finish(db, st, rc, "record own journal conflict");
+    if (code || !sqlite3_changes(db)) return code;
+    DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "own journal conflict ch=%s seq=%llu signing disabled, key decision required",
+        channel, (unsigned long long)seq);
+    return 1;
+}
+
 int chat_recovery_note(sqlite3* db, const struct member_log_record* block) {
     sqlite3_stmt* st = NULL;
     int rc = sqlite3_prepare_v2(db, "INSERT INTO chat_own_review(member_id,group_id,first_seq,last_seq)"
         " SELECT ?1,?2,?3,?3 FROM local_identity WHERE id=1 AND ed25519_pubkey=?1"
+        " AND NOT EXISTS(SELECT 1 FROM chat_own_checkpoint WHERE member_id=?1 AND group_id=?2 AND (confirmed>=?3 OR conflict>0))"
         " ON CONFLICT(member_id,group_id) DO UPDATE SET last_seq=excluded.last_seq", -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_blob(st, 1, block->member, 32, SQLITE_STATIC);
     if (!rc) rc = sqlite3_bind_blob(st, 2, block->group_ed, 32, SQLITE_STATIC);
@@ -28,14 +121,17 @@ static int write_status(sqlite3* db, const char* channel, const uint8_t member[3
     sqlite3_stmt* st = NULL;
     int rc = sqlite3_prepare_v2(db,
         "SELECT EXISTS(SELECT 1 FROM chat_compromised_keys WHERE member_id=?1),"
-        " EXISTS(SELECT 1 FROM chat_own_review WHERE member_id=?1 AND group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?2))",
+        " EXISTS(SELECT 1 FROM chat_own_review WHERE member_id=?1 AND group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?2)),"
+        " (SELECT conflict FROM chat_own_checkpoint WHERE member_id=?1 AND group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?2))",
         -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_blob(st, 1, member, 32, SQLITE_STATIC);
     if (!rc) rc = sqlite3_bind_text(st, 2, channel, -1, SQLITE_STATIC);
     if (!rc) rc = sqlite3_step(st);
     int status = SQLITE_OK;
     if (rc == SQLITE_ROW) {
-        status = sqlite3_column_int(st, 0) ? SQLITE_AUTH : sqlite3_column_int(st, 1) ? SQLITE_BUSY : SQLITE_OK;
+        if (sqlite3_column_int(st, 0) || sqlite3_column_int64(st, 2)) status = SQLITE_AUTH;
+        else if (sqlite3_column_type(st, 2) != SQLITE_NULL) status = SQLITE_BUSY_RECOVERY;
+        else if (sqlite3_column_int(st, 1)) status = SQLITE_BUSY;
         rc = SQLITE_DONE;
     }
     int code = cl_finish(db, st, rc, "own journal permission");
@@ -56,15 +152,20 @@ int chat_recovery_write_allowed(sqlite3* db, const char* channel, const uint8_t 
 struct review_page {
     char channel[65], name[256];
     uint64_t first, through, last;
+    int conflict; /* Подтверждение конфликта не разрешает подпись в этой группе. */
 };
 
+/* Конфликт имеет приоритет над подтверждением обычных действий. */
 static int pending(sqlite3* db, const uint8_t member[32], const char* channel, struct review_page* page) {
     memset(page, 0, sizeof(*page));
     sqlite3_stmt* st = NULL;
     int rc = sqlite3_prepare_v2(db,
-        "SELECT c.channel_id,c.name,r.first_seq,r.last_seq"
-        " FROM chat_own_review r JOIN channels c ON c.ed25519_pubkey=r.group_id"
-        " WHERE r.member_id=?1 AND (?2 IS NULL OR c.channel_id=?2) ORDER BY r.group_id LIMIT 1", -1, &st, NULL);
+        "WITH pending(group_id,first,last,conflict) AS ("
+        " SELECT group_id,conflict,conflict,1 FROM chat_own_checkpoint WHERE member_id=?1 AND conflict>0 AND acknowledged=0"
+        " UNION ALL SELECT r.group_id,r.first_seq,r.last_seq,0 FROM chat_own_review r WHERE r.member_id=?1"
+        " AND NOT EXISTS(SELECT 1 FROM chat_own_checkpoint k WHERE k.group_id=r.group_id AND k.member_id=?1))"
+        " SELECT c.channel_id,c.name,p.first,p.last,p.conflict FROM pending p JOIN channels c ON c.ed25519_pubkey=p.group_id"
+        " WHERE ?2 IS NULL OR c.channel_id=?2 ORDER BY p.conflict DESC,p.group_id LIMIT 1", -1, &st, NULL);
     if (!rc) rc = sqlite3_bind_blob(st, 1, member, 32, SQLITE_STATIC);
     if (!rc) rc = sqlite3_bind_text(st, 2, channel, -1, SQLITE_STATIC);
     if (!rc) rc = sqlite3_step(st);
@@ -77,6 +178,7 @@ static int pending(sqlite3* db, const uint8_t member[32], const char* channel, s
             snprintf(page->name, sizeof(page->name), "%s", name);
             page->first = (uint64_t)sqlite3_column_int64(st, 2);
             page->last = (uint64_t)sqlite3_column_int64(st, 3);
+            page->conflict = sqlite3_column_int(st, 4);
             page->through = page->last - page->first < REVIEW_PAGE ? page->last : page->first + REVIEW_PAGE - 1;
             rc = SQLITE_DONE;
         }
@@ -194,10 +296,11 @@ static int review_snapshot(sqlite3* db, const uint8_t member[32], struct strbuf*
     int rc = pending(db, member, NULL, &page);
     if (rc) return rc;
     if (!page.first) return strbuf_addf(out, "{\"state\":\"idle\"}") < 0 ? SQLITE_NOMEM : SQLITE_OK;
-    if (strbuf_addf(out, "{\"state\":\"review\",\"channel\":\"%s\",\"first\":\"%llu\",\"through\":\"%llu\",\"name\":",
-            page.channel, (unsigned long long)page.first, (unsigned long long)page.through) < 0 ||
+    if (strbuf_addf(out, "{\"state\":\"review\",\"channel\":\"%s\",\"first\":\"%llu\",\"through\":\"%llu\",\"conflict\":%s,\"name\":",
+            page.channel, (unsigned long long)page.first, (unsigned long long)page.through, page.conflict ? "true" : "false") < 0 ||
         strbuf_add_json_string(out, page.name) || strbuf_addf(out, ",\"actions\":[") < 0) return SQLITE_NOMEM;
-    for (uint64_t seq = page.first; !rc && seq <= page.through; seq++) rc = review_action(db, member, &page, seq, out);
+    if (!page.conflict)
+        for (uint64_t seq = page.first; !rc && seq <= page.through; seq++) rc = review_action(db, member, &page, seq, out);
     if (!rc && strbuf_addf(out, "]}") < 0) rc = SQLITE_NOMEM;
     return rc;
 }
@@ -208,6 +311,7 @@ struct review_job {
     uint8_t member[32];
     struct strbuf snapshot;
     int blocked;
+    int confirmed; /* Подтверждена последняя страница, можно продолжить отложенные команды. */
 };
 
 static int review_decide(sqlite3* db, struct review_job* job) {
@@ -226,7 +330,21 @@ static int review_decide(sqlite3* db, struct review_job* job) {
         if (!rc) job->blocked = 1;
         return rc;
     }
-    const char* sql = request->last == page.last
+    if (page.conflict != (request->action == CHAT_REVIEW_KEEP_KEY)) {
+        DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "own journal decision no longer matches page ch=%s conflict=%d", page.channel, page.conflict);
+        return SQLITE_BUSY;
+    }
+    if (page.conflict) {
+        rc = sqlite3_prepare_v2(db, "UPDATE chat_own_checkpoint SET acknowledged=1 WHERE member_id=?1"
+            " AND group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?2) AND conflict=?3", -1, &st, NULL);
+        if (!rc) rc = sqlite3_bind_blob(st, 1, job->member, 32, SQLITE_STATIC);
+        if (!rc) rc = sqlite3_bind_text(st, 2, page.channel, -1, SQLITE_STATIC);
+        if (!rc) rc = sqlite3_bind_int64(st, 3, (sqlite3_int64)page.first);
+        if (!rc) rc = sqlite3_step(st);
+        return -cl_finish(db, st, rc, "acknowledge journal conflict");
+    }
+    job->confirmed = request->last == page.last;
+    const char* sql = job->confirmed
         ? "DELETE FROM chat_own_review WHERE member_id=?1 AND group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?2)"
         : "UPDATE chat_own_review SET first_seq=?3 WHERE member_id=?1 AND group_id=(SELECT ed25519_pubkey FROM channels WHERE channel_id=?2)";
     rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
@@ -266,10 +384,13 @@ static void review_done(void* arg, const struct db_async_result* result) {
         return;
     }
     if (!review_current(job)) return;
-    if (!result->status && job->request.action == CHAT_REVIEW_CONFIRM) {
+    if (!result->status && job->request.action != CHAT_REVIEW_REFRESH) {
+        DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "own journal decision saved ch=%s action=%d through=%llu confirmed=%d",
+            job->request.channel, job->request.action, (unsigned long long)job->request.last, job->confirmed);
         chat_recovery_publish(inst);
         chat_event_post_access_changed(inst, job->request.channel);
-        member_sync_audit_invitation(inst, job->request.channel, NULL);
+        if (job->confirmed || job->request.action == CHAT_REVIEW_KEEP_KEY)
+            db_sync_own_decision(inst, job->request.channel, job->confirmed);
         return;
     }
     const char* json = result->status ? "{\"state\":\"error\"}" : strbuf_str(&job->snapshot);
@@ -285,7 +406,7 @@ static void review_free(void* arg) {
 static void review_submit(const struct chat_review_request* request) {
     struct UTUN_INSTANCE* inst = request->inst;
     if (!inst || !inst->chat_content_started || inst->destroying || request->action < CHAT_REVIEW_REFRESH ||
-        request->action > CHAT_REVIEW_REJECT || (request->action && (!chat_channel_valid(request->channel) ||
+        request->action > CHAT_REVIEW_KEEP_KEY || (request->action && (!chat_channel_valid(request->channel) ||
             !request->first || request->last < request->first || request->last > INT64_MAX))) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "own journal review request rejected action=%d", request->action);
         return;

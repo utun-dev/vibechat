@@ -48,12 +48,15 @@ struct chat_profile_batch;
 int chat_profile_batch_write(sqlite3* db, const struct chat_profile_change* change, struct chat_profile_batch** out);
 void chat_profile_batch_activate(struct UTUN_INSTANCE* inst, struct chat_profile_batch* batch);
 void chat_profile_batch_notify(struct UTUN_INSTANCE* inst, const struct chat_profile_batch* batch);
+
 /* Любой поток: освободить ещё не опубликованные снимки/массив; NULL допустим. */
 void chat_profile_batch_free(struct chat_profile_batch* batch);
+
 /* Uasync: атомарно сменить identity/NODEINFO и собственные профили во всех группах.
  * name копируется; NULL означает только обновить member-профили текущим именем.
  * 0=принято,-1=синхронный отказ; необязательный done ровно один раз, успех только после commit. */
 int chat_profile_name_submit(struct UTUN_INSTANCE* inst, const char* name, db_async_done_fn done, void* arg);
+
 /* Uasync: скопировать options и сохранить одной WRITE.0=принято,-1=отказ до принятия с логом.
  * done(arg,result) необязателен, при наличии вызывается ровно один раз, включая синхронный отказ.
  * Успех done означает durable commit; принятие ещё не означает сохранение. count>0, имена без reserved ключей.

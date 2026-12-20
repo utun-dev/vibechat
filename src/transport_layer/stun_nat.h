@@ -68,17 +68,22 @@ struct stun_nat_result {
  * destroy отменяет DNS/таймеры и закрывает только собственные UDP-сокеты; NULL/повтор безопасны. */
 int stun_nat_init(struct UTUN_INSTANCE* inst);
 void stun_nat_destroy(struct UTUN_INSTANCE* inst);
+
 /* История портов живёт до destroy ядра, переживает reload STUN. Вызывать после stun_nat_destroy; NULL безопасен. */
 void stun_nat_forget_ports(struct UTUN_INSTANCE* inst);
+
 /* Сверяет состав путей и повторяет измерения с новым generation/портом без прежнего кэша; выключенный модуль/NULL — no-op. */
 void stun_nat_recheck(struct UTUN_INSTANCE* inst);
+
 /* Как get_socket_result, но ищет рабочий сокет по NUL-terminated имени. 0 — снимок, -1 — нет/некорректный аргумент. */
 int stun_nat_get_result(const struct UTUN_INSTANCE* inst, const char* socket_name, struct stun_nat_result* result);
+
 /* Записывает в result снимок пути socket из instance; 0 — готово, -1 — подходящего пути нет.
  * Проверяет IP, интерфейс и routing options. Во время refresh возвращает действующий кэш с прежним временем.
  * 0 допускает PENDING/FAILED/SKIPPED и устаревший снимок: пригодность/возраст проверяет вызывающий по status/TTL.
  * -1 не меняет result; TCP/probe_only/SOCKS/only_local не имеют результата. Входной socket принадлежит instance. */
 int stun_nat_get_socket_result(const struct UTUN_INSTANCE* inst, const struct ETCP_SOCKET* socket, struct stun_nat_result* result);
+
 /* Статические строки диагностики, неизвестное значение даёт INVALID/invalid reason; освобождать не нужно. */
 const char* stun_nat_mapping_name(enum stun_nat_mapping value);
 const char* stun_nat_filtering_name(enum stun_nat_filtering value);

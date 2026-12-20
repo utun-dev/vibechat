@@ -19,12 +19,15 @@
 #include <limits.h>
 
 #include <speex/speex_echo.h>
+#include <speex/speex_preprocess.h>
 
 #define AEC_ID "speex_aec"
 
 struct speex_aec {
     SpeexEchoState* st;
+    SpeexPreprocessState* residual;
     int mic_channels, render_channels;
+    int sample_rate;
     int frame_samples;      /* сэмплов в кадре (960 @48кГц) */
     int depth;              /* глубина линии задержки в кадрах (>=1) */
     int16_t* line;          /* кольцо depth*frame_samples */
@@ -88,6 +91,7 @@ speex_aec_t* speex_aec_create_mc(int sample_rate, int frame_samples, int filter_
     }
 
     a->mic_channels = mic_channels; a->render_channels = render_channels;
+    a->sample_rate = sample_rate;
     a->frame_samples = frame_samples;
     a->depth = delay_frames > 0 ? delay_frames : 1;
     a->line = (int16_t*)u_calloc((uint32_t)(a->depth * frame_samples * render_channels), sizeof(int16_t));
@@ -108,10 +112,45 @@ speex_aec_t* speex_aec_create_mc(int sample_rate, int frame_samples, int filter_
 
 void speex_aec_destroy(speex_aec_t* a) {
     if (!a) return;
+    if (a->residual) speex_preprocess_state_destroy(a->residual);
     speex_echo_state_destroy(a->st);
     u_free(a->line);
     u_free(a->play_acc);
     u_free(a);
+}
+
+int speex_aec_enable_residual(speex_aec_t* a) {
+    if (!a || a->mic_channels != 1) {
+        DEBUG_ERROR(DEBUG_CATEGORY_AEC, "%s: residual suppression requires mono capture", AEC_ID);
+        return -1;
+    }
+    if (a->residual) return 0;
+    SpeexPreprocessState* p = speex_preprocess_state_init(a->frame_samples, a->sample_rate);
+    if (!p) {
+        DEBUG_ERROR(DEBUG_CATEGORY_AEC, "%s: residual suppressor allocation failed", AEC_ID);
+        return -1;
+    }
+    int on = 1, off = 0;
+    if (speex_preprocess_ctl(p, SPEEX_PREPROCESS_SET_ECHO_STATE, a->st) ||
+        speex_preprocess_ctl(p, SPEEX_PREPROCESS_SET_DENOISE, &on) ||
+        speex_preprocess_ctl(p, SPEEX_PREPROCESS_SET_NOISE_SUPPRESS, &off) ||
+        speex_preprocess_ctl(p, SPEEX_PREPROCESS_SET_AGC, &off)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_AEC, "%s: residual suppressor configuration failed", AEC_ID);
+        speex_preprocess_state_destroy(p);
+        return -1;
+    }
+    a->residual = p;
+    DEBUG_INFO(DEBUG_CATEGORY_AEC, "%s: residual suppression enabled rate=%d frame=%d", AEC_ID, a->sample_rate, a->frame_samples);
+    return 0;
+}
+
+int speex_aec_process_residual(speex_aec_t* a, int16_t* pcm, int count) {
+    if (!a || !a->residual || !pcm || count != a->frame_samples) {
+        DEBUG_ERROR(DEBUG_CATEGORY_AEC, "%s: residual suppressor unavailable or wrong frame count=%d", AEC_ID, count);
+        return -1;
+    }
+    speex_preprocess_run(a->residual, pcm);
+    return 0;
 }
 
 void speex_aec_reset(speex_aec_t* a) {
@@ -120,6 +159,11 @@ void speex_aec_reset(speex_aec_t* a) {
     a->head = 0;
     a->count = 0;
     a->play_len = 0;
+    if (a->residual) {
+        speex_preprocess_state_destroy(a->residual);
+        a->residual = NULL;
+        speex_aec_enable_residual(a); /* Ошибка уже залогирована, владелец видит её на следующем кадре. */
+    }
     DEBUG_INFO(DEBUG_CATEGORY_AEC, "%s: reset (filter + delay line)", AEC_ID);
 }
 

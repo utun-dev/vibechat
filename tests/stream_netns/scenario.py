@@ -11,11 +11,12 @@ from topology import NODES, WANS
 
 
 class Agent:
-    def __init__(self, network, node, binary, seed, tcp, tcp_only, core_only=False, extra_config=""):
+    def __init__(self, network, node, binary, seed, tcp, tcp_only, core_only=False, extra_config="", db_root=None):
         self.node = node
         directory = network.directory / node.name
         directory.mkdir()
-        (directory / "db").mkdir()
+        db = directory / "db" if db_root is None else db_root / node.name
+        db.mkdir()
         identity = json.loads(subprocess.check_output([str(binary), "--identity", f"stream-lab:{seed}:{node.name}"], text=True))
         self.ed25519 = identity["ed25519"]
         kind = "nat" if node.nat else "public"
@@ -25,7 +26,7 @@ class Agent:
         policy = "connection_order=TUR3\n" if core_only and tcp else ""
         config = (f"[global]\nmy_node_name={node.name}\nmy_private_key={identity['private']}\n"
                   f"my_public_key={identity['public']}\nclient_type={node.client_type}\nauto_sockets=no\n"
-                  f"db_path={directory / 'db'}\ndebug_level=warn\n{policy}"
+                  f"db_path={db}\ndebug_level=warn\n{policy}"
                   "[ntp]\nenabled=no\n[allowed_keys]\nallow_all=1\n"
                   "[chatserver]\ngroup_autoconnect=1\nstorage_autoload=0\nmember_files_enabled=0\n"
                   "[debug]\nstream=debug\nvideo=info\nnat=debug\nchat_sync=info\nmember_sync=info\nbgp=debug\nconnection=info\n" + sockets + extra_config)
@@ -42,11 +43,12 @@ class Agent:
         if self.read(10) != {"ready": True, "node": self.ed25519}:
             raise RuntimeError(f"{node.name}: unexpected identity/ready response")
 
-    def read(self, timeout):
+    def read(self, timeout, *, record=True):
         if not select.select([self.process.stdout], [], [], timeout)[0]:
             raise RuntimeError(f"{self.node.name}: RPC timed out ({timeout}s); see utun.log")
         line = self.process.stdout.readline()
-        self.transcript.write(json.dumps({"direction": "out", "time": time.monotonic(), "line": line.rstrip()}) + "\n")
+        if record:
+            self.transcript.write(json.dumps({"direction": "out", "time": time.monotonic(), "line": line.rstrip()}) + "\n")
         if not line:
             raise RuntimeError(f"{self.node.name}: agent exited rc={self.process.poll()}; see stderr.log/utun.log")
         try:
@@ -55,12 +57,19 @@ class Agent:
             raise RuntimeError(f"{self.node.name}: non-JSON stdout: {line[:200]}") from error
 
     def rpc(self, op, *, timeout=5, allow_wait=False, **arguments):
+        self.submit(op, **arguments)
+        return self.receive(op, timeout=timeout, allow_wait=allow_wait)
+
+    def submit(self, op, **arguments):
+        """Один запрос на процесс. Для общего среза сначала отправляем всем, затем читаем ответы."""
         self.serial += 1
         request = {key: str(value) for key, value in dict(arguments, op=op, id=self.serial).items()}
         self.transcript.write(json.dumps({"direction": "in", "time": time.monotonic(), "request": request}) + "\n")
         self.process.stdin.write(json.dumps(request) + "\n")
         self.process.stdin.flush()
-        response = self.read(timeout)
+
+    def receive(self, op, *, timeout=5, allow_wait=False, record=True):
+        response = self.read(timeout, record=record)
         if response.get("id") != self.serial or response.get("rc") not in ({0, 2} if allow_wait else {0}):
             raise RuntimeError(f"{self.node.name}: {op} failed: {response}")
         return response
@@ -111,14 +120,15 @@ class Scenario:
                     self.clock_previous[key] = current
         return snapshot
 
-    def wait(self, phase, predicate, timeout):
+    def wait(self, phase, predicate, timeout, describe=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             statistics = self.sample(phase)
             if predicate(statistics):
                 return statistics
             time.sleep(1)
-        raise RuntimeError(f"{phase}: condition not met in {timeout}s; see last samples.jsonl record")
+        detail = f"\n{describe(self.latest)}" if describe else ""
+        raise RuntimeError(f"{phase}: condition not met in {timeout}s; see last samples.jsonl record{detail}")
 
     def duration(self, phase, seconds, observe=None):
         print(f"Phase {phase}: {seconds}s", flush=True)
@@ -133,6 +143,39 @@ class Scenario:
     @staticmethod
     def stream(statistics, source):
         return next((s for s in statistics["streams"] if s["source"] == source), {})
+
+    @classmethod
+    def pending_ends(cls, snapshot, expected):
+        """Для каждой публикации учитываем только оставшихся подписчиков."""
+        for publisher, source, viewers in expected:
+            for name in sorted(viewers):
+                stream = cls.stream(snapshot[name], source)
+                if not stream.get("ends"):
+                    yield publisher, name, stream
+
+    @classmethod
+    def end_report(cls, snapshot, expected):
+        names = {node["node"]: name for name, node in snapshot.items()}
+        lines = []
+        for publisher, name, stream in cls.pending_ends(snapshot, expected):
+            if not stream:
+                lines.append(f"{publisher} -> {name} no stream in last sample")
+                continue
+            generated = cls.stream(snapshot[publisher], snapshot[publisher]["node"]).get("generated")
+            position = (f"{publisher} -> {name} next={stream['next_seq']} signed_last={stream.get('signed_last', 'unknown')}"
+                        f" generated={generated if generated is not None else 'unknown'} age_ms={stream['age_ms']}")
+            if stream["next_seq"] == generated:
+                lines.append(f"{position} waiting_for=END_event")
+                continue
+            missing = stream.get("missing_at_next")
+            lines.append(f"{position} missing_at_next={missing if missing is not None else 'unknown'}")
+            for path in stream.get("paths", []):
+                if not missing or path["sub"] not in missing:
+                    continue
+                route = "->".join(names.get(node, node) for node in path["nodes"])
+                lines.append(f"  sub={path['sub']} last_seq={path['seq']} last_path={route} "
+                             f"receive_Bps={path.get('receive_rate', '?')} source_Bps={path.get('source_rate', '?')}")
+        return "\n".join(lines)
 
     def ready(self, statistics, source, names):
         return all(self.stream(statistics[name], source).get("received", 0) >= 10 and
@@ -329,10 +372,12 @@ class Scenario:
                     raise RuntimeError(f"{name}: received DATA after subscription close")
             names -= set(excluded)
         source.rpc("finish", source=source_id)
+        expected = [(self.args.publisher, source_id, names)]
         if second:
             second.rpc("finish", source=second.ed25519)
-        final = self.wait("signed-end", lambda s: all(self.stream(s[n], source_id).get("ends", 0) for n in names) and
-                          (not second or all(self.stream(s[n], second.ed25519).get("ends", 0) for n in second_names)), 60)
+            expected.append((self.args.second_publisher, second.ed25519, second_names))
+        final = self.wait("signed-end", lambda s: not any(self.pending_ends(s, expected)), 60,
+                          describe=lambda s: self.end_report(s, expected))
         generated = self.validate_end(final, source_id, self.args.publisher, names)
         if self.args.duration >= 66 and not self.clock_wraps:
             raise RuntimeError("Full-duration run did not observe a source timestamp wrap")

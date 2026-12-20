@@ -8,6 +8,7 @@
 #include "../src/chat/group_policy.h"
 #include "../src/chat/member_sync.h"
 #include "../src/routing_layer/topo_node_sqlite.h"
+#include "../src/transport_layer/secure_channel.h"
 #include "../lib/db_async.h"
 #include "../lib/debug_config.h"
 #include "../lib/mem.h"
@@ -80,7 +81,7 @@ static void poll_until(struct UASYNC* ua, int* flag) {
 static int seed(sqlite3* db, void* data) {
     (void)data;
     if (db_schema_init(db)) return SQLITE_SCHEMA;
-    return sqlite3_exec(db, "CREATE TABLE peers_" CH7 "(node_id INTEGER, x25519_pubkey BLOB, ed25519_pubkey BLOB,"
+    int rc = sqlite3_exec(db, "CREATE TABLE peers_" CH7 "(node_id INTEGER, x25519_pubkey BLOB, ed25519_pubkey BLOB,"
         " deleted INTEGER, admitted INTEGER, identity_verified INTEGER, source INTEGER, record_state INTEGER);"
         " WITH RECURSIVE ids(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<40)"
         " INSERT INTO peers_" CH7 " SELECT i,zeroblob(32),zeroblob(32),i=1,i>3,i!=3,0,0 FROM ids;"
@@ -109,6 +110,19 @@ static int seed(sqlite3* db, void* data) {
         " CREATE TABLE peers_" CH14 " AS SELECT * FROM peers_" CH7 ";UPDATE peers_" CH14 " SET userinfo=CAST(x'7b007d' AS TEXT) WHERE node_id=-1;"
         " CREATE TABLE peers_" CH15 " AS SELECT * FROM peers_" CH7 ";UPDATE peers_" CH15 " SET update_ts='bad' WHERE node_id=-1;"
         " CREATE TABLE peers_" CH16 " AS SELECT * FROM peers_" CH7 ";UPDATE peers_" CH16 " SET update_sig=x'01' WHERE node_id=-1", NULL, NULL, NULL);
+    if (rc) return rc;
+    /* Строка 8 корректна, у 9 чужой X25519, у 10 и 11 общий Ed25519 с разными X25519. */
+    sqlite3_stmt* st = NULL;
+    assert(!sqlite3_prepare_v2(db, "UPDATE peers_" CH7 " SET ed25519_pubkey=?1,x25519_pubkey=?2 WHERE node_id=?3", -1, &st, NULL));
+    uint8_t x[32], private_x[32], ed[32], secret[32], first_x[32];
+    for (int id = 8; id <= 11; id++) {
+        if (id != 11) assert(!sc_identity_generate(x, private_x, ed, secret));
+        if (id == 8) memcpy(first_x, x, 32);
+        assert(!sqlite3_bind_blob(st, 1, ed, 32, SQLITE_TRANSIENT));
+        assert(!sqlite3_bind_blob(st, 2, id == 9 || id == 11 ? first_x : x, 32, SQLITE_TRANSIENT));
+        assert(!sqlite3_bind_int(st, 3, id) && sqlite3_step(st) == SQLITE_DONE && !sqlite3_reset(st));
+    }
+    return sqlite3_finalize(st);
 }
 static int read_snapshot(sqlite3* db, void* data) {
     struct query* q = data;
@@ -145,7 +159,7 @@ int main(void) {
     struct UTUN_INSTANCE inst = {0}; group_policy_snapshot_publish(&inst, original);
     assert(group_policy_member_access(&inst, CH7, 4, 0));
 #ifdef __linux__
-    unsigned total = q.attempted; assert(total == 6); /* Заголовок, рост16/32/64 и две собственные строки профиля. */
+    unsigned total = q.attempted; assert(total == 7); /* Заголовок, рост 16/32/64, два профиля и индекс Ed25519. */
     for (unsigned i = 1; i <= total; i++) {
         q = (struct query){.channel = CH7, .oom = i}; read_once(owner, ua, &q);
         assert(q.code == SQLITE_NOMEM && !q.snapshot && inst.group_access == original);
@@ -171,6 +185,14 @@ int main(void) {
     assert(!db_async_destroy(owner));
     /* Исходная таблица и DB owner уже уничтожены: только самостоятельные подтверждённые данные. */
     uint8_t key[32], sentinel[32]; memset(sentinel, 0x5c, sizeof(sentinel));
+    for (unsigned id = 8; id <= 11; id++) {
+        uint8_t x[32], ed[32];
+        assert(!group_policy_member_keys(&inst, CH7, id, 1, x, ed));
+        memcpy(key, sentinel, 32);
+        assert(group_policy_member_ed_allowed(&inst, CH7, ed, key) == (id == 8));
+        assert(!memcmp(key, id == 8 ? x : sentinel, 32));
+        assert(group_policy_member_verified(&inst, CH7, ed) == (id == 8));
+    }
     assert(!group_policy_member_access(&inst, CH7, 1, 1));
     assert(group_policy_member_access(&inst, CH7, 2, 1) && !group_policy_member_access(&inst, CH7, 2, 0));
     assert(!group_policy_member_keys(&inst, CH7, 2, 0, NULL, key));

@@ -17,6 +17,7 @@
 #include "radio_vad.h"
 #include "radio_auto.h"
 #include "radio_jitter.h"
+#include "../call/voice_gap.h"
 #include "../chat/chat_setting.h"
 #include "../utun_instance.h"
 #include "../../lib/opus_codec.h"
@@ -71,6 +72,7 @@ struct radio_source {
     uint8_t  ending;                 /* получен FIN — дренируем и удаляем */
     uint64_t last_frame_tb;
     opus_codec_decoder_t* dec;       /* decode-аргумент для rj (stateless per call) */
+    struct voice_gap gap;            /* Маскировка только этого говорящего. */
     struct rj* rj;                   /* jitter-буфер с time-stretch */
     /* reorder по seq (mesh: кадры могут прийти не по порядку через разных соседей) */
     uint16_t next_seq;               /* ожидаемый следующий seq */
@@ -89,6 +91,8 @@ static struct UTUN_INSTANCE* g_inst = NULL;
 static int                     g_active = 0;
 static uint64_t                g_group_id = 0;
 static opus_codec_encoder_t*   g_encoder = NULL;
+static int g_bitrate_kbps = RADIO_AUDIO_BITRATE / 1000; /* Запрошено под g_mtx, включая период между PTT. */
+static int g_encoder_kbps; /* Уже применено в TX-потоке. Ноль у нового кодера. */
 static struct audio_compressor* g_compressor = NULL;
 static int                     g_capture_channels = 1;   /* каналов захвата: 1=моно, 2=стерео */
 static struct speex_ns*         g_ns = NULL; /* Создаётся только для raw capture; desktop подаёт уже очищенный PCM. */
@@ -374,7 +378,7 @@ static struct radio_source* radio_src_find(const uint8_t ed[32]) {
 }
 
 static void radio_src_free(struct radio_source* s) {
-    if (s->rj) { rj_destroy(s->rj); s->rj = NULL; }
+    if (s->rj) { voice_gap_destroy(&s->gap); rj_destroy(s->rj); s->rj = NULL; }
     if (s->dec) { opus_codec_decoder_destroy(s->dec); s->dec = NULL; }
     s->used = 0; s->ending = 0; s->last_frame_tb = 0;
     radio_src_reorder_reset(s);
@@ -400,7 +404,7 @@ static struct radio_source* radio_src_acquire(const uint8_t ed[32], uint16_t str
             s->stream_id = stream;
             s->ending = 0;
             radio_src_reorder_reset(s);
-            if (s->rj) { rj_destroy(s->rj); s->rj = NULL; }
+            if (s->rj) { voice_gap_destroy(&s->gap); rj_destroy(s->rj); s->rj = NULL; }
             DEBUG_DEBUG(DEBUG_CATEGORY_RADIO, "%s: source reset src=%s stream=%u", RADIO_AUDIO_ID, sc_public_key_hex(ed, (char[65]){0}), stream);
         }
     } else for (int i = 0; i < RADIO_AUDIO_MAX_SOURCES; i++) {
@@ -422,7 +426,8 @@ static struct radio_source* radio_src_acquire(const uint8_t ed[32], uint16_t str
     if (!muted && !s->rj) {
         if (!s->dec) s->dec = opus_codec_decoder_create(RADIO_AUDIO_SAMPLE_RATE, RADIO_AUDIO_MIX_CHANNELS);
         if (s->dec) s->rj = radio_rj_create(s->dec);
-        if (!s->rj) DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "%s: source audio unavailable src=%s", RADIO_AUDIO_ID,
+        if (s->rj) voice_gap_init(&s->gap, RADIO_AUDIO_MIX_CHANNELS);
+        else DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "%s: source audio unavailable src=%s", RADIO_AUDIO_ID,
                                 sc_public_key_hex(ed, (char[65]){0}));
     }
     return s;
@@ -442,7 +447,7 @@ static void radio_audio_member_mute(struct UTUN_INSTANCE* inst, uint64_t group_i
             if (!s->used || memcmp(ed, s->src_ed, 32)) continue;
             DEBUG_DEBUG(DEBUG_CATEGORY_RADIO, "%s: clear muted source grp=%016llx src=%s stream=%u",
                         RADIO_AUDIO_ID, (unsigned long long)group_id, sc_public_key_hex(ed, (char[65]){0}), s->stream_id);
-            if (s->rj) { rj_destroy(s->rj); s->rj = NULL; }
+            if (s->rj) { voice_gap_destroy(&s->gap); rj_destroy(s->rj); s->rj = NULL; }
             if (s->dec) { opus_codec_decoder_destroy(s->dec); s->dec = NULL; }
             radio_src_reorder_reset(s);
         }
@@ -452,12 +457,28 @@ static void radio_audio_member_mute(struct UTUN_INSTANCE* inst, uint64_t group_i
 
 /* ── lifecycle ── */
 
+/* Кодирование целого кадра и смена битрейта сериализованы g_mtx, частичный PCM и история Opus сохраняются. */
+static int radio_audio_set_bitrate(struct UTUN_INSTANCE* inst, int kbps) {
+    pthread_mutex_lock(&g_mtx);
+    if (g_inst != inst) {
+        DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "%s: bitrate request from inactive instance kbps=%d", RADIO_AUDIO_ID, kbps);
+        pthread_mutex_unlock(&g_mtx);
+        return -1;
+    }
+    g_bitrate_kbps = kbps;
+    DEBUG_INFO(DEBUG_CATEGORY_RADIO, "%s: Opus requested=%d kbps capture=%d", RADIO_AUDIO_ID, kbps, g_encoder != NULL);
+    pthread_mutex_unlock(&g_mtx);
+    return 0;
+}
+
 int radio_audio_init(struct UTUN_INSTANCE* inst) {
     if (!inst) return -1;
     pthread_mutex_lock(&g_mtx);
     if (g_inst == inst) { pthread_mutex_unlock(&g_mtx); return 0; }
+    g_bitrate_kbps = chat_setting_get_int(inst, "radio_opus_bitrate", RADIO_AUDIO_BITRATE / 1000);
     g_inst = inst; g_tx_pending = g_control_pending = 0; ++g_listen_generation; ++g_instance_generation;
     pthread_mutex_unlock(&g_mtx);
+    radio_set_bitrate_cb(inst, radio_audio_set_bitrate);
     radio_set_frame_cb(inst, radio_audio_on_frame, NULL);
     radio_set_mute_cb(inst, radio_audio_member_mute, NULL);
     audio_compressor_set_vad_max_gain(chat_setting_get_int(inst, "radio_vad_compressor_max_gain_db", 10));
@@ -467,6 +488,7 @@ int radio_audio_init(struct UTUN_INSTANCE* inst) {
 
 void radio_audio_destroy(struct UTUN_INSTANCE* inst) {
     if (!inst || g_inst != inst) return;
+    radio_set_bitrate_cb(inst, NULL);
     radio_set_frame_cb(inst, NULL, NULL);
     radio_set_mute_cb(inst, NULL, NULL);
     pthread_mutex_lock(&g_mtx);
@@ -517,9 +539,12 @@ int radio_audio_capture_start(uint64_t group_id, int capture_channels, int auto_
     opus_codec_encoder_t* enc = opus_codec_encoder_create(RADIO_AUDIO_SAMPLE_RATE, capture_channels);
     if (!enc) { radio_tx_unlock(); DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "%s: encoder create failed", RADIO_AUDIO_ID); return -1; }
     int opus_mode = chat_setting_get_int(g_inst, "radio_opus_mode", 0);
-    int opus_bitrate_kbps = chat_setting_get_int(g_inst, "radio_opus_bitrate", RADIO_AUDIO_BITRATE / 1000);
-    opus_codec_encoder_application_set(enc, opus_mode ? OPUS_CODEC_APP_AUDIO : OPUS_CODEC_APP_VOIP);
-    opus_codec_encoder_bitrate_set(enc, opus_bitrate_kbps * 1000);
+    if (opus_codec_encoder_application_set(enc, opus_mode ? OPUS_CODEC_APP_AUDIO : OPUS_CODEC_APP_VOIP) < 0) {
+        DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "%s: Opus configuration failed mode=%d", RADIO_AUDIO_ID, opus_mode);
+        opus_codec_encoder_destroy(enc);
+        radio_tx_unlock();
+        return -1;
+    }
 
     /* Общие параметры TX/VAD; экземпляры разделяют только конфигурацию, не историю и gain. */
     audio_compressor_config_t accfg = {0};
@@ -610,8 +635,9 @@ int radio_audio_capture_start(uint64_t group_id, int capture_channels, int auto_
     g_prefetch_write = g_prefetch_frames = g_tx_warned = 0;
 
     ++g_tx_generation; g_tx_dropped = g_tx_reported = 0;
-    g_encoder = enc;
+    g_encoder = enc; g_encoder_kbps = 0;
     g_compressor = ac;
+    audio_compressor_use_live_mic_settings(ac, 1);
     memset(&g_tx_signal, 0, sizeof(g_tx_signal));
     g_tx_signal.stats_tb = get_time_tb();
     g_capture_channels = capture_channels;
@@ -621,7 +647,7 @@ int radio_audio_capture_start(uint64_t group_id, int capture_channels, int auto_
               chat_setting_get_int(g_inst, "noise_suppression_db", SPEEX_NS_DEFAULT_DB) : 0;
     DEBUG_INFO(DEBUG_CATEGORY_RADIO, "%s: capture started grp=%016llx ch=%d opus=%s bitrate=%dkbps compressor=%s "
                "auto_mode=%d threshold=%.2f hangover=%dms prefetch=%dms raw_AEC=%d",
-               RADIO_AUDIO_ID, (unsigned long long)group_id, capture_channels, opus_mode ? "AUDIO" : "VOIP", opus_bitrate_kbps,
+               RADIO_AUDIO_ID, (unsigned long long)group_id, capture_channels, opus_mode ? "AUDIO" : "VOIP", g_bitrate_kbps,
                ac ? (audio_compressor_is_enabled(ac) ? "on" : "off") : "unavailable", g_auto_mode, g_vad_threshold,
                g_auto_hangover_ms, g_auto_mode ? RADIO_PREFETCH_MS : 0, g_raw_aec_enabled);
     radio_tx_unlock();
@@ -903,6 +929,15 @@ static int radio_audio_encode_frame(const int16_t* frame, uint8_t* opus) {
                     sqrt(g_tx_signal.output_energy / g_tx_signal.samples), g_tx_signal.input_peak, g_tx_signal.output_peak,
                     gain, g_tx_signal.clips);
         memset(&g_tx_signal, 0, sizeof(g_tx_signal)); g_tx_signal.stats_tb = now;
+    }
+    // Настройка могла измениться даже при запуске Silero, когда снят g_mtx. Меняем только на границе кадра.
+    if (g_encoder_kbps != g_bitrate_kbps) {
+        if (opus_codec_encoder_bitrate_set(g_encoder, g_bitrate_kbps * 1000) < 0) {
+            DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "%s: Opus bitrate failed kbps=%d", RADIO_AUDIO_ID, g_bitrate_kbps);
+            return -1;
+        }
+        DEBUG_INFO(DEBUG_CATEGORY_RADIO, "%s: Opus bitrate applied kbps=%d -> %d", RADIO_AUDIO_ID, g_encoder_kbps, g_bitrate_kbps);
+        g_encoder_kbps = g_bitrate_kbps;
     }
     int len = opus_codec_encode(g_encoder, frame, RADIO_AUDIO_FRAME_SAMPLES, opus, RADIO_MAX_OPUS);
     if (len <= 0) DEBUG_ERROR(DEBUG_CATEGORY_RADIO, "%s: opus encode failed rc=%d", RADIO_AUDIO_ID, len);
@@ -1419,7 +1454,17 @@ int radio_audio_pull_pcm(uint64_t group_id, int16_t* out, int max_samples) {
         }
         int16_t tmp[RADIO_AUDIO_MIX_SAMPLES];
         int n = rj_pull(s->rj, tmp, max_samples);
-        for (int k = 0; k < n; k++) g_mix[k] += tmp[k];
+        unsigned frames = (unsigned)n / RADIO_AUDIO_MIX_CHANNELS;
+        voice_gap_live(&s->gap, tmp, frames);
+        unsigned missing = (unsigned)max_samples / RADIO_AUDIO_MIX_CHANNELS - frames;
+        unsigned tail = 0;
+        if (missing && !s->ending && s->gap.kept) {
+            voice_gap_begin(&s->gap);
+            tail = voice_gap_peek(&s->gap, tmp + n, missing);
+            voice_gap_commit(&s->gap, tail);
+            if (tail < missing) voice_gap_local_edge(&s->gap, (int16_t[2]){0});
+        }
+        for (unsigned k = 0; k < (frames + tail) * RADIO_AUDIO_MIX_CHANNELS; k++) g_mix[k] += tmp[k];
         if (n > 0) {
             uint64_t end = g_output_position + (uint64_t)(n + 1) / RADIO_AUDIO_MIX_CHANNELS;
             if (end > g_output_voice_end) g_output_voice_end = end;

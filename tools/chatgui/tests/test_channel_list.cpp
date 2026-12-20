@@ -10,6 +10,7 @@
 #include <QScopeGuard>
 #include <QPushButton>
 #include <QLabel>
+#include <QLineEdit>
 #include <QToolButton>
 #include <QSplitter>
 #include <QToolTip>
@@ -102,9 +103,34 @@ struct ListCore {
 class ChannelListTest : public QObject {
     Q_OBJECT
 private slots:
+    void quickFilterPreservesSelectionAndReleasesHiddenPtt() {
+        ListCore core; QVERIFY(core.start());
+        ChannelList list(&core.db); list.resize(350, 510); list.show(); list.loadChannels();
+        auto* view = list.findChild<QListView*>("channelItems");
+        auto* filter = list.findChild<QLineEdit*>("channelFilter");
+        auto* button = list.findChild<QPushButton*>("channelRadioPtt");
+        QVERIFY(view && filter && button);
+        QCOMPARE(view->model()->rowCount(), 3);
+        list.setActiveRadioChannel(core.channel); list.setRadioPttState(true, false, false);
+        QTRY_VERIFY(button->isVisible());
+        QSignalSpy release(&list, &ChannelList::radioPttReleased);
+        QTest::mousePress(button, Qt::LeftButton);
+        filter->setText(" pm ");
+        QCOMPARE(release.count(), 1);
+        QVERIFY(view->isRowHidden(0) && !view->isRowHidden(1) && !view->isRowHidden(2));
+        QCOMPARE(view->currentIndex().row(), 0);
+        list.loadChannels(); QVERIFY(view->isRowHidden(0));
+        QTest::keyClick(filter, Qt::Key_Return);
+        QCOMPARE(view->currentIndex().row(), 2);
+        filter->setText("GROUP");
+        QVERIFY(!view->isRowHidden(0) && view->isRowHidden(1) && view->isRowHidden(2));
+        filter->setFocus(); QTest::keyClick(filter, Qt::Key_Escape);
+        QVERIFY(filter->text().isEmpty() && !view->isRowHidden(1) && !view->isRowHidden(2));
+    }
+
     void radioPttDoesNotSelectChannelAndReleasesOnDisable() {
         ListCore core; QVERIFY(core.start());
-        ChannelList list(&core.db); list.resize(350, 400); list.show(); list.loadChannels();
+        ChannelList list(&core.db); list.resize(350, 490); list.show(); list.loadChannels();
         auto* view = list.findChild<QListView*>(); QVERIFY(view);
         auto* button = list.findChild<QPushButton*>("channelRadioPtt"); QVERIFY(button);
         list.setActiveRadioChannel(core.channel); list.setRadioPttState(true, false, false);
@@ -165,11 +191,11 @@ private slots:
         debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN); debug_set_category_level(DEBUG_CATEGORY_SYS, DEBUG_LEVEL_ERROR);
         gui_bridge_init();
     }
-    void clipboardSendSitsLeftOfCpu() {
+    void clipboardInHeaderAndCpuInFooter() {
         ChannelList list; list.resize(340, 200); list.show(); QApplication::processEvents();
         auto* send = list.findChild<QPushButton*>("sendClipboardButton"); auto* cpu = list.findChild<QWidget*>("cpuLoadIndicator");
         QVERIFY(send && cpu); QVERIFY(send->isVisible() && cpu->isVisible());
-        QVERIFY(send->mapTo(&list, QPoint(send->width(), 0)).x() <= cpu->mapTo(&list, QPoint()).x());
+        QVERIFY(send->mapTo(&list, QPoint(0, send->height())).y() <= cpu->mapTo(&list, QPoint()).y());
     }
 
     void memberClipboardBelongsToGroupRowAndOpensOnClick() {
@@ -210,6 +236,7 @@ private slots:
         QStringList hidden;
         auto* footer = list->findChild<QWidget*>("channelFooter"); QVERIFY(footer);
         auto* title = list->findChild<QLabel*>("channelTitle"); QVERIFY(title);
+        auto* filter = list->findChild<QLineEdit*>("channelFilter"); QVERIFY(filter);
         const int minimumWidth = footer->minimumWidth();
         for (int width = 400; width >= minimumWidth; --width) {
             splitter.setSizes({width, 799 - width}); QApplication::processEvents();
@@ -237,13 +264,15 @@ private slots:
         // Принятый буфер добавляет ещё один значок в header и тоже должен помещаться в узкой панели.
         auto* received = list->findChild<QToolButton*>("receivedClipboardButton"); QVERIFY(received); received->show();
         QApplication::processEvents(); QCOMPARE(list->width(), minimumWidth);
+        QVERIFY(filter->geometry().top() > title->geometry().bottom());
+        QVERIFY(filter->width() >= minimumWidth - 34);
         for (const char* name : {"sendClipboardButton", "receivedClipboardButton", "cpuLoadIndicator"}) {
             auto* widget = list->findChild<QWidget*>(name); QVERIFY(widget && widget->isVisible());
             QVERIFY(list->rect().contains(QRect(widget->mapTo(list, QPoint()), widget->size())));
         }
         splitter.moveSplitter(0, 1); QApplication::processEvents(); QCOMPARE(splitter.sizes()[0], 0);
         splitter.moveSplitter(400, 1); QApplication::processEvents(); QVERIFY(splitter.sizes()[0] >= 390);
-        QVERIFY(!title->text().isEmpty());
+        QCOMPARE(title->text(), QStringLiteral("VibeChat"));
         for (const auto& name : order) QVERIFY(!list->findChild<QWidget*>(name)->isHidden());
     }
 
@@ -399,12 +428,19 @@ private slots:
         QSignalSpy files(&list, &ChannelList::filesRequested);
         QTimer::singleShot(0, &list, [&] {
             auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget()); QVERIFY(menu);
-            QCOMPARE(menu->actions().size(), 1); QVERIFY(menu->actions()[0]->isEnabled());
+            QAction* selected = nullptr;
+            for (auto* action : menu->actions()) {
+                if (dm ? action->objectName() == "deleteDmAction" : action->text() == "Group files") selected = action;
+            }
+            if (!selected || !selected->isEnabled()) { menu->close(); QFAIL("Expected conversation action missing or disabled"); }
+            if (dm) QCOMPARE(menu->actions().size(), 1);
+            else QVERIFY(menu->findChild<QAction*>("groupBlockchainAction"));
+            menu->setActiveAction(selected);
             if (change == 1) view->model()->removeRow(view->currentIndex().row());
             if (change == 2)
                 view->model()->setData(view->currentIndex(), QVariant::fromValue(conversation.generation + 1), ChannelDmGenerationRole);
             if (change == 3) list.setDmDeleting(conversation.convId, conversation.generation, true);
-            QTest::keyClick(menu, Qt::Key_Down); QTest::keyClick(menu, Qt::Key_Return);
+            QTest::keyClick(menu, Qt::Key_Return);
         });
         view->customContextMenuRequested(view->visualRect(view->currentIndex()).center());
         QCOMPARE(removed.count(), int(dm && !change));

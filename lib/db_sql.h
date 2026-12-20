@@ -52,11 +52,13 @@ typedef void (*db_sql_done_fn)(void* arg, const struct db_sql_result* result);
  * Отказ до принятия вызывает done синхронно; принятый запрос — отложенно, ровно один раз.
  * Несколько statements, SELECT и RETURNING отклоняются, для них используйте query/задачу. */
 void db_exec(struct db_async* db, const char* sql, struct db_args args, db_sql_done_fn done, void* arg);
+
 /* Uasync: одна read-only выборка в READ-снимке, те же владение и callback, что у exec.
  * Результат ограничен 4096 строками/8 MiB (включая массив ячеек); превышение — SQLITE_TOOBIG.
  * NULL и пустой BLOB различаются; значения копируются без преобразования типов.
  * Для сохранения после done скопируйте нужные поля в свою структуру. */
 void db_query(struct db_async* db, const char* sql, struct db_args args, db_sql_done_fn done, void* arg);
+
 /* Uasync: такие же копируемые SQL/параметры/результаты, но внутри открытого handle из db_tx_begin.
  * Одновременно один шаг. Callback сообщает выполнение шага, без commit; его строки живут до возврата.
  * Любая ошибка запроса, включая конструктор/OOM, запрашивает rollback всего handle.

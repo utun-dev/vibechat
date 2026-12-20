@@ -120,6 +120,9 @@ static void inject_wire(struct ETCP_CONN* conn, struct ll_entry* e) {
     memcpy(conn->crypto_ctx.peer_public_key, hop->x.public_key, 32);
     queue_dgram_free(e); queue_entry_free(e);
     conn->instance->api_bindings.callbacks[ETCP_ID_SVC_ROUTE](conn, wire);
+    uint64_t deadline = get_time_us() + 2000000;
+    while (etcp_router_crypto_pending(conn->instance) && get_time_us() < deadline) uasync_poll(conn->instance->ua, 2);
+    if (etcp_router_crypto_pending(conn->instance)) abort();
 }
 
 // Настоящий HELLO/challenge/CONFIRM через публичный wire callback; состояние не подменяем.
@@ -130,7 +133,7 @@ static void establish(etcp_recv_fn cb, struct UTUN_INSTANCE* inst, uint64_t src,
     struct SVC_ROUTE_HDR h = {0};
     h.cmd = ETCP_ID_SVC_ROUTE; h.group_id = TOPO_GROUP_UTUN;
     h.src_node_id = src; h.dst_node_id = inst->node_id; h.svc_id = svc;
-    h.reset_id = epoch; h.flags = ROUTER_FLAG_START;
+    h.reset_id = epoch; h.flags = ROUTER_FLAG_START; h.challenge = 123;
     handshake_packet(cb, inst, &h);
     h.flags = ROUTER_FLAG_START | ROUTER_FLAG_RST; h.peer_reset_id = c->reset_id; h.challenge = c->pending_challenge;
     handshake_packet(cb, inst, &h);
@@ -328,6 +331,7 @@ static void inject_signed(etcp_recv_fn recv_cb, struct UTUN_INSTANCE* inst,
     hdr->svc_id      = svc_id;
     hdr->flags       = flags | ROUTER_FLAG_SIGNED;
     struct ETCP_ROUTER_CONN* c = unit_channel(inst, TOPO_GROUP_UTUN, src, svc_id);
+    if (flags & ROUTER_FLAG_DATA_ACK) hdr->challenge = c->tx_sent;
     hdr->reset_id = c->peer_reset_id; hdr->peer_reset_id = c->reset_id;
     if (pl_len > 0) memcpy(dgram + SVC_ROUTE_HDR_SIZE, pl, pl_len);
 
@@ -729,8 +733,10 @@ static int test_ack_timer(void) {
     uint8_t data[] = { TEST_SVC_ID, 0x55, 0 };
     inject(recv_cb, &inst, TEST_REMOTE_NODE, TEST_SVC_ID, 0, data + 1, 2, 0, ROUTER_FLAG_START);
 
-    if (c->ack_timer != NULL) FAIL("ack_timer set without BGP route");
-    if (c->last_sent_ack_seq != 1) FAIL("ACK not sent on receiving connection");
+    if (!c->ack_timer || c->last_sent_ack_seq) FAIL("missing deadline for standalone ACK");
+    uint64_t deadline = get_time_us() + 200000;
+    while (c->ack_timer && get_time_us() < deadline) uasync_poll(ua, 2);
+    if (c->ack_timer || c->last_sent_ack_seq != 1 || c->c_ack_sent != 1) FAIL("ACK not sent on receiving connection");
 
     etcp_router_conn_close(c);
     TEARDOWN();
@@ -1039,6 +1045,29 @@ static int test_sign_verify_ok(void) {
     return 0;
 }
 
+static int test_signed_data_ack(void) {
+    TEST("signed DATA_ACK checks signature and replay before changing reverse flow");
+    struct UASYNC* ua; struct UTUN_INSTANCE inst; etcp_recv_fn recv_cb;
+    SETUP();
+    setup_bgp_for_sign_test(&inst, 1);
+    struct ETCP_ROUTER_CONN* c = unit_channel(&inst, TOPO_GROUP_UTUN, SIGNER_NODE, TEST_SVC_ID);
+    TESTASSERT(c);
+    c->tx_sent = c->tx_seq = 7;
+    uint8_t data[] = {0xF3, 0};
+    rx_reset(data[0]);
+    inject_signed(recv_cb, &inst, SIGNER_NODE, TEST_SVC_ID, 0, data, sizeof(data), ROUTER_FLAG_DATA_ACK, 1);
+    TESTASSERT(!c->tx_acked && !c->rx_seq && !rx.delivered);
+    inject_signed(recv_cb, &inst, SIGNER_NODE, TEST_SVC_ID, 0, data, sizeof(data), ROUTER_FLAG_DATA_ACK, 0);
+    TESTASSERT(c->tx_acked == 7 && c->rx_seq == 1 && rx.delivered == 1 && !rx.errors);
+    c->peer_receive_blocked = 1;
+    inject_signed(recv_cb, &inst, SIGNER_NODE, TEST_SVC_ID, 0, data, sizeof(data), ROUTER_FLAG_DATA_ACK, 0);
+    TESTASSERT(c->peer_receive_blocked && c->c_ack_recv == 1 && rx.delivered == 1);
+    teardown_bgp_for_sign_test(&inst);
+    TEARDOWN();
+    PASS();
+    return 0;
+}
+
 static int test_sign_bad_signature(void) {
     TEST("signed packet — tampered signature → dropped");
     struct UASYNC* ua; struct UTUN_INSTANCE inst; etcp_recv_fn recv_cb;
@@ -1311,8 +1340,8 @@ static int test_e2e_decrypt_tampered(void) {
     return 0;
 }
 
-static int test_e2e_cache_reuse(void) {
-    TEST("E2E cache — second call returns same ctx");
+static int test_e2e_consecutive(void) {
+    TEST("E2E decrypt — consecutive packets on worker pool");
     struct UASYNC* ua; struct UTUN_INSTANCE inst; etcp_recv_fn recv_cb;
     SETUP();
     setup_bgp_for_e2e_test(&inst, 1);
@@ -1323,18 +1352,11 @@ static int test_e2e_cache_reuse(void) {
     inject_encrypted(&inst, recv_cb, E2E_PEER_NODE, TEST_SVC_ID, 0, pt + 1, 2, 0);
     if (rx.delivered != 1) FAIL("first");
 
-    int slot = -1;
-    for (int i = 0; i < E2E_CTX_CACHE_SIZE; i++)
-        if (inst.e2e_ctx_cache[i].valid && !memcmp(inst.e2e_ctx_cache[i].ctx.peer_public_key, g_e2e_peer_keys.public_key, 32)) { slot = i; break; }
-    if (slot < 0) FAIL("cache miss after first decrypt");
-
-    uint8_t* prev_seskey = inst.e2e_ctx_cache[slot].ctx.session_key;
-
     rx_reset(0xE5);
     uint8_t pt2[] = { TEST_SVC_ID, 0xE5, 0xEE };
     inject_encrypted(&inst, recv_cb, E2E_PEER_NODE, TEST_SVC_ID, 1, pt2 + 1, 2, 0);
     if (rx.delivered != 1) FAIL("second");
-    if (inst.e2e_ctx_cache[slot].ctx.session_key != prev_seskey) FAIL("ctx recreated");
+    if (rx.errors) FAIL("second decrypt");
 
     teardown_bgp_for_e2e_test(&inst);
     TEARDOWN();
@@ -1501,7 +1523,7 @@ static int test_authenticated_access(void) {
     TESTASSERT(etcp_router_require_crypto(&inst, TEST_SVC_ID, 0) == -1);
     access_enabled = 0; access_delivery_limit = 100;
     struct SVC_ROUTE_HDR h = {.cmd = ETCP_ID_SVC_ROUTE, .group_id = TOPO_GROUP_UTUN, .svc_id = TEST_SVC_ID,
-        .src_node_id = SIGNER_NODE, .dst_node_id = inst.node_id, .reset_id = SIGNER_NODE, .flags = ROUTER_FLAG_START};
+        .src_node_id = SIGNER_NODE, .dst_node_id = inst.node_id, .reset_id = SIGNER_NODE, .flags = ROUTER_FLAG_START, .challenge = 321};
     handshake_packet(recv_cb, &inst, &h);
     TESTASSERT(!inst.router_conns->count && !unit_channel(&inst, h.group_id, SIGNER_NODE, TEST_SVC_ID));
     access_enabled = 1;
@@ -1566,7 +1588,7 @@ static int test_chat_policy_scope(void) {
     uint8_t byte = 0x61;
     TESTASSERT(!etcp_router_conn_send(c, &byte, 1, 0));
     struct SVC_ROUTE_HDR hello = {.cmd = ETCP_ID_SVC_ROUTE, .group_id = group->group_id, .svc_id = TEST_SVC_ID,
-        .src_node_id = SIGNER_NODE, .dst_node_id = inst.node_id, .reset_id = SIGNER_NODE, .flags = ROUTER_FLAG_START};
+        .src_node_id = SIGNER_NODE, .dst_node_id = inst.node_id, .reset_id = SIGNER_NODE, .flags = ROUTER_FLAG_START, .challenge = 321};
     struct ll_entry* entry = ll_alloc_lldgram(sizeof(hello)); TESTASSERT(entry);
     memcpy(entry->dgram, &hello, sizeof(hello)); entry->len = sizeof(hello); recv_cb(&fake_conn, entry);
     TESTASSERT(c->pending_peer_id == SIGNER_NODE);
@@ -1941,6 +1963,7 @@ int main(void) {
         test_authenticated_access();
         test_chat_policy_scope();
         test_sign_verify_ok();
+        test_signed_data_ack();
         test_sign_bad_signature();
         test_sign_unknown_node();
         test_sign_no_ed25519_key();
@@ -1952,7 +1975,7 @@ int main(void) {
         test_e2e_decrypt_basic();
         test_e2e_decrypt_no_nodeinfo();
         test_e2e_decrypt_tampered();
-        test_e2e_cache_reuse();
+        test_e2e_consecutive();
         test_e2e_combined_signed();
     }
 

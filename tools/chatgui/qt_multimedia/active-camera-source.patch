@@ -1,0 +1,30 @@
+--- a/src/plugins/multimedia/ffmpeg/qwindowscamera.cpp
++++ b/src/plugins/multimedia/ffmpeg/qwindowscamera.cpp
+@@ -6,2 +6,3 @@
+ #include "qmutex.h"
++#include <QtCore/qvariant.h>
+ 
+@@ -160,6 +161,8 @@
+         return ac;
+     }
+ 
++    IMFMediaSource *mediaSource() const { return m_source.Get(); }
++
+     bool setFormat(const QCameraFormat &format)
+     {
+         flush();
+@@ -308,6 +311,13 @@
+         m_active = ActiveCamera::create(*this, m_cameraDevice, m_cameraFormat);
+-        if (m_active)
++        if (m_active) {
++            // Borrowed by VibeChat's capture worker on this Qt thread only.
++            if (auto *owner = parent())
++                owner->setProperty("_vibechatActiveMfCameraSource",
++                                   QVariant::fromValue(static_cast<void *>(m_active->mediaSource())));
+             activeChanged(true);
++        }
+ 
+     } else {
++        if (auto *owner = parent())
++            owner->setProperty("_vibechatActiveMfCameraSource", QVariant());
+         m_active.reset();

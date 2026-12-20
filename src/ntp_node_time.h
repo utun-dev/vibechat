@@ -42,9 +42,11 @@ struct NTP_NODE_TIME {
 // inst и inst->connections обязательны. 0 — успех/уже активен, -1 — ошибка; свои частичные регистрации снимаются.
 // Если ID 0x04 уже занят, возвращает -1, сохраняя чужую регистрацию. После успешного init можно вызвать destroy.
 int  ntp_node_time_init(struct UTUN_INSTANCE* inst);
+
 // Снимает binding, подписку новых соединений и callbacks со всех текущих, в том числе pending; очищает кеш.
 // Не меняет inst->ntp.synced/offset_us/last_sync_tb. NULL и повторный destroy допустимы.
 void ntp_node_time_destroy(struct UTUN_INSTANCE* inst);
+
 // Шлёт TIME_SYNC всем initialized соединениям с links_up; NULL допустим.
 // При наличии поправки раздаёт её с признаком свежести, без неё запрашивает время.
 // Получатель выбирает поправку по приоритету, с половиной среднего RTT всех links (включая нулевые/down).

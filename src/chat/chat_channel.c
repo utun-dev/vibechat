@@ -491,6 +491,7 @@ static void channel_delete_done(void* data, const struct db_async_result* result
         struct UTUN_INSTANCE* inst = job->inst; uint64_t group_id = job->reservation->group_id;
         chat_member_forget_channel(inst, job->channel); group_policy_forget(inst, job->channel);
         /* Reservation остаётся stopping до конца I/O, чтобы rejoin не воскресил удаляемые paths. */
+        chat_media_forget_channel(inst, job->channel);
         media_delivery_cancel_channel(inst, group_id); member_files_cancel_group(inst, group_id);
         group_avatar_cancel_group(inst, group_id); member_sync_cancel_channel(inst, job->channel);
         struct TOPO_GROUP* group = topo_groups_find(inst->topo_groups, group_id);
@@ -559,6 +560,7 @@ void chat_core_delete_channel(struct UTUN_INSTANCE* inst, const char* ch_id) {
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "channel deletion committed ch=%s; cancelling runtime work", ch_id);
 
     /* Отмена медиа-загрузок/релэев/суперузлов канала (держат conn_mgr handle группы). */
+    chat_media_forget_channel(inst, ch_id);
     media_delivery_cancel_channel(inst, gid);
     member_files_cancel_group(inst, gid);
     group_avatar_cancel_group(inst, gid);

@@ -16,6 +16,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "../media_async/media_async.h"
 
 struct UTUN_INSTANCE;
 
@@ -54,8 +55,8 @@ extern "C" {
 #define CHAT_EVT_MEMBER_REMOVED     25  /* [ch_id_len:1][ch_id:var][Ed25519:32] — мембер удалён из канала */
 #define CHAT_EVT_CONNECTING_NODES   27  /* [ch_id_len:1][ch_id:var][count:2][Ed25519:32]* */
 #define CHAT_EVT_ADMIN_KEY_RECEIVED 28  /* [ch_id_len:1][ch_id:var][from_ed:32] — получен канальный ключ (стал совладельцем) */
-#define CHAT_EVT_INVITE_LINK_READY  29  /* [ch_id_len:1][ch_id][request_id:8LE][result:4LE signed][link_len:2LE][link] */
-#define CHAT_INVITE_LINK_RESULT_HEADER_SIZE 14 /* Фиксированная часть INVITE_LINK_READY после ch_id. */
+#define CHAT_EVT_INVITE_LINK_READY  29  /* [ch_id_len:1][ch_id][request_id:8LE][result:4LE signed][link_len:2LE][selected_ed:32][link] */
+#define CHAT_INVITE_LINK_RESULT_HEADER_SIZE 46 /* Фиксированная часть INVITE_LINK_READY после ch_id. */
 #define CHAT_EVT_INVITE_CANDIDATES  30  /* [ch_id_len:1][ch_id:var][auto_ed25519:32][count:2LE][ed25519:32]* — достижимые узлы для invite */
 #define CHAT_EVT_CHANNEL_DELETED    31  /* [ch_id_len:1][ch_id:var] — канал удалён локально */
 #define CHAT_EVT_DM_MSG_RECEIVED    32  /* [conv_id_len:1][conv_id:var][author Ed25519:32] */
@@ -73,7 +74,10 @@ extern "C" {
 #define CHAT_EVT_CALL_CONNECTION    44  /* [call_id:8][CONN_TYPE:1][next_hop Ed25519:32] — текущий путь отправки звонка */
 #define CHAT_CALL_CONNECTION_SIZE 41
 #define CHAT_EVT_DM_CONVERSATIONS   45  /* [JSON:utf8] — последние 200 личных бесед */
-#define CHAT_EVT_ATTACHMENT_PREPARATION 46 /* [target_len:1][target:var][job_uuid:16][state:1], target=channel либо "dm:"+conv;0/1/2=start/ready/failed */
+/* [target_len:1][target:var][job_uuid:16][ma_stage:1][percent:1][state:1]. Target = канал либо "dm:"+conv.
+ * State 0/1/2/3 = начало/готово/ошибка/прогресс. Процент текущего этапа 0..99 либо 255, если объём неизвестен. */
+#define CHAT_EVT_ATTACHMENT_PREPARATION 46
+#define CHAT_PREPARATION_OVERHEAD 20
 
 #define CHAT_EVT_DM_CALL_ROUTE 47 /* [conv_id_len:1][conv_id:var][peer Ed25519:32][group Ed25519:32], нули = нет BGP-пути */
 #define CHAT_EVT_DM_INVITE_RESULT 48 /* [request_id:8][result:4][peer Ed25519:32][conv_id:8][generation:8], dm_invite_result */
@@ -92,7 +96,7 @@ extern "C" {
 #define CHAT_EVT_DM_DELETE_RESULT 59 /* [request:8LE][conv:8LE][generation:8LE][success:1] — после транзакции */
 #define CHAT_EVT_ATTACHMENT_KEYS_CHANGED 60 /* [channel_len:1][channel][success?:1], без секретов; success — результат команды GUI */
 
-#define CHAT_EVT_LOCAL_DEVICES 61 /* [count:2BE][address:33,name_len:1,name:UTF8]*; адрес в chat_local.h */
+#define CHAT_EVT_LOCAL_DEVICES 61 /* [window_request:8BE][count:2BE][address:33,name_len:1,name:UTF8]*; адрес в chat_local.h */
 #define CHAT_EVT_LOCAL_INVITE 62 /* [address:33][name_len:1][name:UTF8][invite_link:UTF8], без NUL */
 #define CHAT_EVT_LOCAL_DELIVERY 63 /* [request:8BE][address:33][status:1], local_delivery_status */
 #define CHAT_EVT_LOCAL_DISCOVERY_ACTIVE 64 /* [active:1], Android MulticastLock */
@@ -119,6 +123,8 @@ enum chat_startup_failure_kind { CHAT_STARTUP_ERROR, CHAT_STARTUP_DATABASE, CHAT
 #define CHAT_EVT_GROUP_LEAVE 81 /* group Ed25519:32 + chat_leave_status:1, после COMMIT. */
 #define CHAT_EVT_OWN_REVIEW 82 /* JSON UTF-8: очередная страница собственных действий, idle, blocked или error. */
 #define CHAT_EVT_POST_ACCESS_CHANGED 83 /* ID чат-группы: 64 байта lowercase hex; перечитать право записи. */
+#define CHAT_EVT_VIDEO_REMOTE 85 /* Адресные пакеты видеопульта, заголовок как у CHAT_EVT_MP3_PLAYER. */
+#define CHAT_EVT_MP3_PLAYER 84 /* [lane:1][group Ed25519:32][peer Ed25519:32][received:8BE][payload]; chat_mp3.h. */
 #define CHAT_EVT_CLIPBOARD_RESULT 78 /* request8LE,state1,total/delivered/unavailable/failed:4LE; chat_clipboard_result. */
 
 // ── Подключение получателя событий ──
@@ -133,14 +139,36 @@ void chat_event_set_handler(struct UTUN_INSTANCE* inst, chat_event_handler_fn ha
 // Синхронно передать type>0 и len>=0 байт data; inst обязателен,data может быть NULL только при len=0.
 // Неверные аргументы логируются без доставки;формат CHAT_EVT_* проверяет получатель,память остаётся отправителю.
 void chat_event_post(struct UTUN_INSTANCE* inst, int type, const uint8_t* data, int len);
+
 /* Уведомить о новом сообщении. author=NULL означает обновление истории без одного автора. */
 void chat_event_message(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t author[32], int initial);
+
 /* Уведомить после commit, что разрешение нового сообщения могло измениться. */
 void chat_event_post_access_changed(struct UTUN_INSTANCE* inst, const char* channel);
 
 // Сообщить этап подготовки: state=0 начало,1 готово,2 ошибка; target — ID без префикса, is_dm добавляет "dm:".
 // target/id обязательны, копируются в синхронный payload; неверный state/переполнение строки только логируется.
 void chat_event_attachment(struct UTUN_INSTANCE* inst, int is_dm, const char* target, const uint8_t id[16], int state);
+
+/* Наблюдение за worker без доступа к ядру из его потока. Обнулить до начала работы. */
+struct chat_preparation {
+    struct ma_progress progress; // Worker пишет только сюда.
+    struct UTUN_INSTANCE* inst;
+    struct timeout_node* timer; // Резерв uasync на время задачи, снимается до освобождения владельца.
+    const char* target; const uint8_t* id; // Заимствованы у задачи.
+    int (*current)(void*); void* arg; // Проверка срока жизни в uasync перед передачей прогресса.
+    unsigned sent; // Последний отправленный снимок.
+    int is_dm, visible; // Видимость нужна для коротких операций без событий.
+};
+
+/* Вызывать в uasync перед submit. При delayed=1 короткие стадии не вызывают вспышки индикатора.
+ * inst, target, id и arg живут до stop. current(arg) может быть NULL. */
+void chat_preparation_watch(struct chat_preparation* watch, struct UTUN_INSTANCE* inst, int is_dm, const char* target,
+                            const uint8_t id[16], int (*current)(void*), void* arg, int delayed);
+
+/* Остановить таймер в uasync до освобождения задачи. state=1/2 завершает показанную стадию,
+ * state=-1 оставляет отправку результата владельцу. Допустимо для незапущенного наблюдения. */
+void chat_preparation_stop(struct chat_preparation* watch, int state);
 
 // request_id=0 отключает подтверждение; вызывается один раз после сохранения либо ошибки подготовки.
 void chat_event_submitted(struct UTUN_INSTANCE* inst, uint64_t request_id, int result); /* result: 0/1/2, как в MSG_SUBMITTED. */

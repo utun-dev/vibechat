@@ -96,9 +96,11 @@ static silero_vad_t* silero_vad_create_from_bytes(const uint8_t* data, size_t le
         return NULL;
     }
 
-    ort = OrtGetApiBase() ? OrtGetApiBase()->GetApi(ORT_API_VERSION) : NULL;
+    const OrtApiBase* base = OrtGetApiBase();
+    ort = base ? base->GetApi(ORT_API_VERSION) : NULL;
     if (!ort) {
-        DEBUG_ERROR(DEBUG_CATEGORY_VAD, "silero_vad_create(%s): onnxruntime C API unavailable", label);
+        DEBUG_ERROR(DEBUG_CATEGORY_VAD, "silero_vad_create(%s): ONNX Runtime %s cannot provide C API %d",
+                    label, base ? base->GetVersionString() : "unavailable", ORT_API_VERSION);
         return NULL;
     }
 
@@ -129,8 +131,8 @@ static silero_vad_t* silero_vad_create_from_bytes(const uint8_t* data, size_t le
     ort->ReleaseSessionOptions(opts);
     vad->model_data = (uint8_t*)owned_buf;
 
-    DEBUG_INFO(DEBUG_CATEGORY_VAD, "silero_vad_create(%s): ok bytes=%zu window=%d context=%d input=%d", label, len,
-               SILERO_VAD_WINDOW_SAMPLES, SILERO_VAD_CONTEXT_SAMPLES, SILERO_VAD_INPUT_SAMPLES);
+    DEBUG_INFO(DEBUG_CATEGORY_VAD, "silero_vad_create(%s): session ready ONNX Runtime %s bytes=%zu window=%d context=%d input=%d",
+               label, base->GetVersionString(), len, SILERO_VAD_WINDOW_SAMPLES, SILERO_VAD_CONTEXT_SAMPLES, SILERO_VAD_INPUT_SAMPLES);
     return vad;
 
 fail:
@@ -244,11 +246,13 @@ int silero_vad_process(silero_vad_t* vad, const float* samples, float* prob) {
     outputs[0] = out_prob;
     outputs[1] = out_state;
 
+    DEBUG_TRACE(DEBUG_CATEGORY_VAD, "Silero ONNX Run begin session=%p", (void*)vad->session);
     status = ort->Run(vad->session, NULL, input_names, inputs, 3, output_names, 2, outputs);
     if (status) {
         vad_report_ort_error(ort, status, "Run");
         goto done;
     }
+    DEBUG_TRACE(DEBUG_CATEGORY_VAD, "Silero ONNX Run complete session=%p probability=%.5f", (void*)vad->session, prob_local);
 
     memcpy(vad->state, next_state, sizeof(next_state));
     memcpy(vad->context, input + SILERO_VAD_INPUT_SAMPLES - SILERO_VAD_CONTEXT_SAMPLES, sizeof(vad->context));

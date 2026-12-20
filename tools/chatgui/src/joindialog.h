@@ -22,6 +22,7 @@ public:
     // node/db — заимствованный контекст; autoJoinLink заполняет поле и ставит попытку JOIN на следующий оборот Qt-loop.
     explicit JoinDialog(UtunNode* node, DbManager* db, QWidget* parent = nullptr,
                         const QString& autoJoinLink = QString());
+
     ~JoinDialog() override;
 
 signals:

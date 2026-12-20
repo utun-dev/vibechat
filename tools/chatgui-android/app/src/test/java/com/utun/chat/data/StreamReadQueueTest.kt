@@ -5,6 +5,23 @@ import org.junit.Test
 import java.nio.ByteBuffer
 
 class StreamReadQueueTest {
+    private fun assertArrayEquals(expected: ByteArray, actual: ByteBuffer?) {
+        assertEquals(ByteBuffer.wrap(expected), actual)
+    }
+
+    @Test fun slicesRetainTheBatchWithIndependentBounds() {
+        val queue = StreamReadQueue()
+        val audio = record(2, 20, byteArrayOf(1))
+        val batch = audio + record(1, 21, byteArrayOf(2, 3))
+        queue.add(batch)
+        val video = queue.take(true, false)!!
+        assertSame(batch, video.array())
+        assertEquals(audio.size, video.arrayOffset())
+        assertEquals(30, video.capacity())
+        assertEquals(21L, video.getLong(8))
+        assertEquals(20L, queue.take(false, true)!!.getLong(8))
+    }
+
     private fun record(kind: Int, pts: Long = 0, bytes: ByteArray = byteArrayOf()): ByteArray =
         ByteBuffer.allocate(28 + bytes.size).apply {
             put(0, kind.toByte()); putLong(8, pts); putInt(16, bytes.size); position(28); put(bytes)
@@ -51,6 +68,23 @@ class StreamReadQueueTest {
         assertEquals(2, queue.add(video + audio))
         assertArrayEquals(audio, queue.take(video = false, audio = true))
         assertArrayEquals(video, queue.take(video = true, audio = false))
+    }
+
+    @Test fun stripeExtensionDoesNotConsumeAnotherRecord() {
+        val queue = StreamReadQueue()
+        val stripe = ByteBuffer.allocate(35).apply {
+            put(0, 1); putInt(16, 3); put(25, 0x41); putShort(28, 176); putShort(30, 176)
+            position(32); put(byteArrayOf(12, 13, 14))
+        }.array()
+        val end = record(7)
+        assertEquals(2, queue.add(stripe + end))
+        assertArrayEquals(stripe, queue.take(video = true, audio = false))
+        assertArrayEquals(end, queue.take(video = false, audio = false))
+        assertThrows(IllegalStateException::class.java) { queue.add(stripe.copyOf(31)) }
+        val whole = stripe.copyOf().also { ByteBuffer.wrap(it).put(25, 0x10).putShort(28, 0).putShort(30, 720) }
+        assertEquals(1, queue.add(whole))
+        assertArrayEquals(whole, queue.take(video = true, audio = false))
+        assertThrows(IllegalStateException::class.java) { queue.add(whole.copyOf().also { it[25] = 0x11 }) }
     }
 
     @Test fun malformedTailCannotApplyItsEarlierGapOrReplacePendingData() {

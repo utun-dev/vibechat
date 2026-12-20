@@ -8,6 +8,8 @@
 #include "utun_instance.h"
 #include "etcp.h"
 #include "etcp_connections.h"
+#include "etcp_link_io.h"
+#include "etcp_tx_stats.h"
 #include "tun_if.h"
 #include "route_lib.h"
 #include "topo_group.h"
@@ -103,6 +105,7 @@ static void send_socket_list(struct control_server* server, struct control_clien
 static void send_metrics(struct control_server* server, struct control_client* client, uint8_t seq_id);
 static void send_debug_config(struct control_server* server, struct control_client* client, uint8_t seq_id);
 static void send_error(struct control_client* client, uint8_t error_code, const char* msg, uint8_t seq_id);
+static void send_timeline(struct control_server* server, struct control_client* client, uint8_t seq);
 static int handle_action(struct control_server* server, struct control_client* client,
                          const uint8_t* payload, uint16_t size, uint8_t seq_id);
 
@@ -588,7 +591,8 @@ static void client_read_callback(socket_t fd, void* arg) {
 #endif
 
     /* Log received data */
-    if (server && server->log_file) {
+    if (server && server->log_file && !(received == sizeof(struct etcpmon_msg_header) && !client->recv_len &&
+        ((const struct etcpmon_msg_header*)buf)->type == ETCPMON_CMD_GET_TIMELINE)) {
         log_hex_data(server->log_file, "RX", buf, received);
     }
 
@@ -820,7 +824,7 @@ static int handle_client_data(struct control_server* server, struct control_clie
             close_client(server, client);
             return -1;
         }
-        if (hdr->type < ETCPMON_CMD_LIST_CONN || hdr->type > ETCPMON_CMD_SUBSCRIBE_NODES) {
+        if (hdr->type < ETCPMON_CMD_LIST_CONN || hdr->type > ETCPMON_CMD_GET_TIMELINE) {
             DEBUG_ERROR(DEBUG_CATEGORY_CONTROL, "Invalid command type from client: 0x%02X", hdr->type);
             close_client(server, client);
             return -1;
@@ -857,7 +861,7 @@ static int handle_client_data(struct control_server* server, struct control_clie
             return -1;
         }
         
-        if (server->log_file) {
+        if (server->log_file && hdr->type != ETCPMON_CMD_GET_TIMELINE) {
             fprintf(server->log_file, "%llu: [LOG] Received command type=0x%02X seq=%d size=%d\n",
                    (unsigned long long)get_timestamp_ms(), hdr->type, req_seq, hdr->size);
             fflush(server->log_file);
@@ -887,9 +891,12 @@ static int handle_client_data(struct control_server* server, struct control_clie
                 break;
 
             case ETCPMON_CMD_GET_METRICS:
+            case ETCPMON_CMD_GET_TIMELINE:
                 if (client->selected_peer_id == 0) {
                     send_error(client, ETCPMON_ERR_NO_CONN_SELECTED,
                               "No connection selected", req_seq);
+                } else if (hdr->type == ETCPMON_CMD_GET_TIMELINE) {
+                    send_timeline(server, client, req_seq);
                 } else {
                     send_metrics(server, client, req_seq);
                 }
@@ -1187,6 +1194,62 @@ static void send_socket_list(struct control_server* server, struct control_clien
     control_client_send(server, client, buffer, rsp_size);
 }
 
+/* Только по запросу сборщика. Счётчики остаются доступны другим клиентам и не зависят от частоты опроса. */
+static void send_timeline(struct control_server* server, struct control_client* client, uint8_t seq) {
+    struct ETCP_CONN* conn = instance_find_conn(server->instance, client->selected_peer_id);
+    if (!conn) { send_error(client, ETCPMON_ERR_INVALID_CONN, "Connection not found", seq); return; }
+    size_t size = sizeof(struct etcpmon_msg_header) + sizeof(struct etcpmon_timeline_header);
+    for (struct ETCP_LINK* l = conn->links; l; l = l->next) size += sizeof(struct etcpmon_timeline_link);
+    if (size > ETCPMON_MAX_MSG_SIZE) {
+        DEBUG_WARN(DEBUG_CATEGORY_CONTROL, "Timeline exceeds control frame size=%zu peer=%016llx", size, (unsigned long long)conn->peer_node_id);
+        send_error(client, ETCPMON_ERR_SERVER_BUSY, "Too many paths for timeline", seq); return;
+    }
+    struct etcpmon_msg_header* msg = u_calloc(1, size);
+    if (!msg) {
+        DEBUG_ERROR(DEBUG_CATEGORY_CONTROL, "Timeline allocation failed bytes=%zu", size);
+        client->failed = 1; return;
+    }
+    etcpmon_build_header(msg, size - sizeof(*msg), ETCPMON_RSP_TIMELINE, seq);
+    struct etcpmon_timeline_header* h = (void*)(msg + 1);
+    h->time_us = get_time_us(); h->connection_id = conn->diagnostic_id;
+    h->queued_bytes = etcp_tx_queued(conn); h->unacked_bytes = conn->unacked_bytes; h->budget_bytes = conn->optimal_inflight;
+    if (conn->input_send_q && conn->input_send_q->head) h->head_bytes = conn->input_send_q->head->len;
+    struct etcpmon_timeline_link* r = (void*)(h + 1);
+    for (struct ETCP_LINK* l = conn->links; l; l = l->next, r++) {
+        r->generation = l->diagnostic_id; r->epoch = l->timeline.epoch; r->path = l->local_link_id;
+        r->wire_tx = l->diagnostic_wire_tx_bytes; r->wire_rx = l->diagnostic_wire_rx_bytes;
+        r->data_tx = l->timeline.data_tx; r->data_rx = l->rx_payload_bytes; r->acked = l->acked_bytes; r->retries = l->timeline.retries;
+        r->loss_rto = l->timeline.loss_rto; r->loss_gap = l->timeline.loss_gap; r->loss_rs = l->timeline.loss_rs;
+        r->window_blocks = l->timeline.window_blocks; r->up = l->initialized && l->link_status;
+        r->pacing_blocks = l->timeline.pacing_blocks; r->io_blocks = l->timeline.io_blocks;
+        r->eligible = l->timeline.eligible; r->chosen = l->timeline.chosen;
+        r->rx_ref_us = l->forward_rx.ref_us; r->rx_extra_us = l->forward_rx.delay_us;
+        r->rx_jitter_us = l->forward_rx.jitter_us; r->rx_marks = etcp_forward_marks(l, h->time_us);
+        r->io_ready = etcp_link_io_ready(l); r->pacer_wait = l->shaper_timer != NULL;
+        r->flight_bytes = l->inflight_bytes; r->flight_packets = l->inflight_packets; r->cwnd_bytes = l->inflight_lim_bytes;
+        r->pacing_Bps = l->bbr_pacing_rate; r->srtt_us = l->data_rtt_us; r->last_rtt_us = l->data_rtt_sample_us;
+        r->rto_us = etcp_tx_rto_us(l);
+        const struct bbr* b = l->bbr;
+        snprintf(r->phase, sizeof(r->phase), "%s", b && b->bootstrap_active ? "BOOTSTRAP" : bbr_diag_phase_name(bbr_diagnostic_phase(b)));
+        if (!b) continue;
+        r->model_cwnd_bytes = b->cwnd_snapshot.output ? b->cwnd_snapshot.output : l->bbr_model_cwnd;
+        r->min_rtt_us = b->min_rtt_us == UINT32_MAX ? 0 : b->min_rtt_us;
+        r->safe_Bps = b->udp.safe_rate; r->safe_cwnd = b->udp.safe_cwnd;
+        if (b->diag_forward_rate_reason) snprintf(r->forward_rate_reason, sizeof(r->forward_rate_reason), "%s", b->diag_forward_rate_reason);
+        if (b->diag_wait) {
+            snprintf(r->wait_reason, sizeof(r->wait_reason), "%s", b->diag_wait);
+            r->wait_value = b->diag_value; r->wait_threshold = b->diag_limit;
+        }
+        r->event_seq = b->diag_seq;
+        if (b->diag_seq) {
+            const struct bbr_diag_event* e = &b->diag_history[(b->diag_seq - 1) % BBR_DIAG_HISTORY];
+            r->event_us = e->at_tb * 100;
+            snprintf(r->reason, sizeof(r->reason), "%s", bbr_diag_reason_name(e->reason));
+        }
+    }
+    control_client_send(server, client, (uint8_t*)msg, size);
+}
+
 static void send_metrics(struct control_server* server, struct control_client* client, uint8_t seq_id) {
     struct UTUN_INSTANCE* instance = server->instance;
     
@@ -1225,7 +1288,7 @@ static void send_metrics(struct control_server* server, struct control_client* c
     /* Fill ETCP metrics */
     rsp->etcp.peer_node_id = conn->peer_node_id;
     rsp->etcp.rtt_last = conn->rtt_last;
-    rsp->etcp.rtt_avg_10 = conn->rtt_avg_10;
+    rsp->etcp.max_link_rtt_tb = conn->max_link_rtt_tb;
     rsp->etcp.jitter = conn->jitter;
     rsp->etcp.bytes_sent_total = conn->bytes_sent_total;
     rsp->etcp.retrans_count = conn->retransmissions_count;
@@ -1411,8 +1474,9 @@ static void send_metrics(struct control_server* server, struct control_client* c
         link_info[i].bandwidth = link->bandwidth;
         link_info[i].nat_changes_count = link->nat_changes_count;
         link_info[i].rtt_last = link->rtt_last;
-        link_info[i].rtt_avg10 = link->bbr ? link->bbr->min_rtt_us / 100 : 0;
-        link_info[i].tt_last = link->tt_last;
+        uint32_t min_rtt_us = link->bbr ? link->bbr->min_rtt_us : 0;
+        link_info[i].bbr_min_rtt_tb = min_rtt_us && min_rtt_us != UINT32_MAX ? min_rtt_us / 100 : ETCPMON_NO_MIN_RTT;
+        link_info[i].rel_tt_last = link->rel_tt_last;
         link_info[i].init_timer_active = (link->init_timer != NULL) ? 1 : 0;
         link_info[i].keepalive_timer_active = (link->keepalive_timer != NULL) ? 1 : 0;
         link_info[i].shaper_timer_active = (link->shaper_timer != NULL) ? 1 : 0;
@@ -1429,14 +1493,13 @@ static void send_metrics(struct control_server* server, struct control_client* c
             link_info[i].bbr_full_bw_reached = link->bbr->full_bw_reached;
             link_info[i].bbr_loss_in_round   = link->bbr->loss_in_round;
             link_info[i].bbr_pacing_rate     = link->bbr_pacing_rate;
-            link_info[i].bbr_min_rtt_us      = link->bbr->min_rtt_us;
+            link_info[i].bbr_min_rtt_us      = min_rtt_us;
             link_info[i].bbr_pacing_gain     = link->bbr->pacing_gain;
             link_info[i].bbr_inflight_hi     = link->bbr->inflight_hi;
             link_info[i].bbr_inflight_lo     = link->bbr->inflight_lo;
-           /* bw_hi/lo: convert from BW_UNIT scale (pkts/usec<<24) to bytes/sec */
             uint32_t max_bw = link->bbr->bw_hi[0] > link->bbr->bw_hi[1] ? link->bbr->bw_hi[0] : link->bbr->bw_hi[1];
-            link_info[i].bbr_bw_hi = max_bw ? (uint32_t)((uint64_t)max_bw * link->mtu * 1000000ULL / 16777216ULL) : 0;
-            link_info[i].bbr_bw_lo = link->bbr->bw_lo != ~0U ? (uint32_t)((uint64_t)link->bbr->bw_lo * link->mtu * 1000000ULL / 16777216ULL) : 0;
+            link_info[i].bbr_bw_hi = bbr_bw_bytes_per_sec32(max_bw);
+            link_info[i].bbr_bw_lo = link->bbr->bw_lo == UINT32_MAX ? 0 : bbr_bw_bytes_per_sec32(link->bbr->bw_lo);
         }
         link = link->next;
     }

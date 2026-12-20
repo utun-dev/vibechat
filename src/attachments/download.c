@@ -1,3 +1,4 @@
+#include "../chat/chat_media_priv.h"
 #include "download.h"
 #include "service_priv.h"
 #include "manifest.h"
@@ -18,6 +19,7 @@ struct group_download {
     char group[65], base[512], path[1024];
     uint8_t self[32], author[32];
     struct media_index_result file;
+    uint64_t manual_order; /* Порядок выбора пользователем до завершения worker. */
     int local, indexed, cancelled, network, path_ready;
     struct UTUN_INSTANCE* inst; /* Только uasync, не SQL/file worker. */
     struct attachment_service* runtime;
@@ -160,7 +162,8 @@ static int complete_write(sqlite3* db, void* data) {
 static void completed(void* data, const struct db_async_result* result) {
     struct group_download* d = data;
     if (result->status) DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "group file completion ch=%s status=%d rc=%d", d->group, result->status, result->sqlite_code);
-    finished(d, result->status ? -1 : 0);
+    int denied = result->sqlite_code == SQLITE_AUTH || result->sqlite_code == SQLITE_NOTFOUND;
+    finished(d, result->status ? (denied ? -3 : -1) : 0);
 }
 static void transferred(void* data, int error) {
     struct group_download* d = data; d->network = 0;
@@ -189,18 +192,39 @@ static void checked(void* data, int error) {
     }
     download->network = 1;
     if (media_download_start(download->inst, topo_groups_channel_slot(download->inst->topo_groups, download->ref.space), &download->file, download->path, download->base, download->author,
-        transferred, download, progress, download)) finished(download, -1);
+        transferred, download, progress, download, download->manual_order)) finished(download, -1);
 }
 static void selected(void* data, const struct db_async_result* result) {
     struct group_download* download = data;
     if (result->status || !current(download)) {
         DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "group file READ completion ch=%s status=%d rc=%d: %s", download->group,
-            result->status, result->sqlite_code, result->message); finished(download, -1); return;
+            result->status, result->sqlite_code, result->message);
+        int rc = result->sqlite_code;
+        finished(download, rc == SQLITE_AUTH || rc == SQLITE_NOTFOUND || rc == SQLITE_MISMATCH || rc == SQLITE_CORRUPT ? -3 : -1);
+        return;
     }
     download->path_ready = 1;
     media_async_submit(attachment_service_workers(download->inst), download->inst->ua, local_check, download, checked, download);
 }
-void attachment_chat_download(struct UTUN_INSTANCE* inst, const struct attachment_ref* ref,
+int attachment_chat_download_active(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t message[32]) {
+    for (struct group_download* d = inst->attachments ? inst->attachments->downloads : NULL; d; d = d->next)
+        if (!d->cancelled && d->ref.owner == ATTACHMENT_OWNER_CHAT && !strcmp(d->group, channel) && !memcmp(d->ref.message, message, 32)) return 1;
+    return 0;
+}
+
+int attachment_chat_download_promote(struct UTUN_INSTANCE* inst, const struct attachment_ref* ref) {
+    for (struct group_download* d = inst->attachments ? inst->attachments->downloads : NULL; d; d = d->next) {
+        if (d->cancelled || d->ref.owner != ref->owner || strcmp(d->group, ref->space) ||
+            memcmp(d->ref.message, ref->message, 32) || memcmp(d->ref.object, ref->object, 16)) continue;
+        if (!d->manual_order) d->manual_order = ++inst->md.next_manual;
+        if (d->network) media_download_promote(inst, topo_groups_channel_slot(inst->topo_groups, d->group), ref->object, d, d->manual_order);
+        DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "attachment click joined existing request order=%llu", (unsigned long long)d->manual_order);
+        return 1;
+    }
+    return 0;
+}
+
+void attachment_chat_download(struct UTUN_INSTANCE* inst, const struct attachment_ref* ref, enum attachment_priority priority,
     void (*done)(void*, int, const char*), void (*on_progress)(void*, int, int), void* arg) {
     if (!done) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "group download requires done callback"); return; }
     if (!inst || !ref || !attachment_service_workers(inst) || !chat_channel_valid(ref->space) ||
@@ -209,6 +233,7 @@ void attachment_chat_download(struct UTUN_INSTANCE* inst, const struct attachmen
     }
     struct group_download* download = u_calloc(1, sizeof(*download));
     if (!download) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "group download allocation failed"); done(arg, -1, NULL); return; }
+    if (priority == ATTACHMENT_MANUAL) download->manual_order = ++inst->md.next_manual;
     download->ref = *ref; download->inst = inst; download->runtime = inst->attachments; memcpy(download->self, inst->my_ed25519_pubkey, sizeof(download->self));
     download->generation = chat_core_generation(inst); download->done = done; download->arg = arg; download->progress = on_progress;
     download->next = inst->attachments->downloads; inst->attachments->downloads = download;
@@ -224,7 +249,7 @@ void attachment_chat_download(struct UTUN_INSTANCE* inst, const struct attachmen
 }
 void attachment_group_download(struct UTUN_INSTANCE* inst, const struct attachment_ref* ref,
     void (*done)(void*, int, const char*), void* arg) {
-    attachment_chat_download(inst, ref, done, NULL, arg);
+    attachment_chat_download(inst, ref, ATTACHMENT_MANUAL, done, NULL, arg);
 }
 
 void attachment_chat_download_cancel(struct UTUN_INSTANCE* inst, const char* channel, const uint8_t message[32]) {
@@ -243,5 +268,5 @@ void attachment_chat_download_cancel(struct UTUN_INSTANCE* inst, const char* cha
 int attachment_group_path_busy(struct UTUN_INSTANCE* inst, const char* path) {
     for (struct group_download* d = inst->attachments ? inst->attachments->downloads : NULL; d; d = d->next)
         if (d->path_ready && !strcmp(d->path, path)) return 1;
-    return media_delivery_path_busy(inst, path);
+    return chat_media_path_busy(inst, path) || media_delivery_path_busy(inst, path);
 }

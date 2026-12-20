@@ -1,4 +1,4 @@
-/* Настоящие publisher/RS/uAV2: границы Opus, продвижение видео, OPENING и FIN без зависшей головы очереди. */
+/* Настоящие publisher/RS/uAV5: границы Opus, VAD, продвижение видео, OPENING и FIN без зависшей головы очереди. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,13 +23,13 @@ static const char *current_case;
 struct scenario {
     const char *name;
     unsigned n, r, lengths[40], count;
-    unsigned video_bytes, opening, stop, second_video, pframe, batches;
+    unsigned video_bytes, opening, stop, second_video, pframe, batches, fast, single_stripe, interrupted, timed, lc3;
     uint64_t dropped; /* Маска ожидаемо отброшенных записей; не вычисляется из реализации budget. */
 };
 struct received {
     const struct scenario *scenario;
     opus_codec_decoder_t *decoder;
-    unsigned audio, video_bytes, batches, first_video, first_audio, next_audio;
+    unsigned audio, video_bytes, batches, first_video, first_audio, next_audio, ends;
     size_t capacity;
 };
 
@@ -65,16 +65,46 @@ static void viewer_log(int level, const char *category, const char *message) {
 }
 #endif
 
+static unsigned lc3_wakes;
+static void check_lc3_wake(int level, const char *category, const char *message) {
+    if (level != DEBUG_LEVEL_TRACE || strcmp(category, "stream") || !strstr(message, "publisher LC3plus wake")) return;
+    CHECK(strstr(message, "ready=25 remaining=0"));
+    lc3_wakes++;
+}
+
 /* Проверка записей после настоящей RS-публикации: порядок, Opus-декодирование и непрерывность видео. */
 static void receive(struct UTUN_INSTANCE *inst, const struct stream_event *event, void *arg) {
     (void)inst;
-    if (event->type != STREAM_EVENT_DATA) return;
     struct received *received = arg;
+    if (event->type == STREAM_EVENT_END) received->ends++;
+    if (event->type != STREAM_EVENT_DATA) return;
+    CHECK(!received->ends);
     const struct scenario *s = received->scenario;
     struct stream_media_block block;
     CHECK(event->length <= received->capacity);
     CHECK(stream_media_parse(event->data, event->length, &block) == STREAM_OK);
+    if (s->interrupted) {
+        const struct stream_media_video *v = &block.video[0];
+        static const unsigned frames[] = {1, 1, 2, 3, 3, 3, 3, 4, 4};
+        static const unsigned stripes[] = {0, 1, 0, 0, 0, 0, 1, 0, 1};
+        unsigned index = received->batches++;
+        CHECK(index < sizeof(frames) / sizeof(*frames) && stream_direct(&event->descriptor));
+        CHECK(block.format.stripes == 2 && block.video_count == 1 && !block.audio_count);
+        CHECK(v->frame_id == frames[index] && v->stripe == stripes[index]);
+        CHECK(block.format.revision == 1 && block.format.rotation == (v->frame_id - 1) * 90);
+        if (v->frame_id == 3 && !v->stripe) {
+            CHECK(v->flags == STREAM_MEDIA_ABORT_PREVIOUS && v->offset == received->video_bytes && v->frame_size == s->video_bytes);
+            received->video_bytes += v->length;
+        } else CHECK(v->flags == (v->frame_id == 1 ? STREAM_MEDIA_KEY : 0));
+        return;
+    }
     CHECK(block.audio_count <= 8);
+    if (s->lc3 && block.audio_count) {
+        CHECK(stream_direct(&event->descriptor) && !block.video_count && block.format.audio_codec == STREAM_MEDIA_LC3PLUS_STEREO);
+    } else if (s->fast || s->single_stripe) {
+        CHECK(stream_direct(&event->descriptor) && block.audio_count == 0 && block.video_count == 1);
+        CHECK(block.format.stripes == s->single_stripe && !block.video[0].stripe);
+    }
     received->batches++;
     if (block.audio_count && !received->first_audio) received->first_audio = received->batches;
     if (block.video_count && !received->first_video) received->first_video = received->batches;
@@ -82,8 +112,15 @@ static void receive(struct UTUN_INSTANCE *inst, const struct stream_event *event
         unsigned index = received->next_audio;
         while (index < s->count && (s->dropped & (UINT64_C(1) << index))) index++;
         CHECK(index < s->count);
+        if (s->lc3) {
+            CHECK(block.audio[i].pts_us == 1000000u + index * 1250u);
+            CHECK(block.audio[i].length == STREAM_MEDIA_LC3PLUS_BYTES && block.audio[i].data[0] == index);
+            received->next_audio = index + 1; received->audio++;
+            continue;
+        }
         CHECK(block.audio[i].pts_us == 1000000u + index * 20000u);
         CHECK(block.audio[i].length == s->lengths[index]);
+        CHECK(block.audio[i].vad_active == (index & 1));
         CHECK(opus_packet_get_nb_samples(block.audio[i].data, block.audio[i].length, 48000) == 960);
         int16_t pcm[1920];
         CHECK(opus_codec_decode(received->decoder, block.audio[i].data, block.audio[i].length, pcm, 960) == 960);
@@ -99,6 +136,9 @@ static void receive(struct UTUN_INSTANCE *inst, const struct stream_event *event
             CHECK(block.video[i].data[j] == (offset < 4 ? 0 : (uint8_t)(offset * 13 + 11)));
         }
         received->video_bytes += block.video[i].length;
+        const struct stream_latency_wire *timing = &block.video[i].timing;
+        CHECK(timing->present == (s->timed && received->video_bytes == s->video_bytes));
+        if (timing->present) CHECK(timing->capture == 1 && timing->wait == 1 && timing->process == 1);
     }
     DEBUG_DEBUG(DEBUG_CATEGORY_DEBUG, "publisher receive case=%s batch=%u bytes=%zu audio=%u video=%u video_total=%u",
         s->name, received->batches, event->length, block.audio_count, block.video_count, received->video_bytes);
@@ -124,14 +164,19 @@ static void check_scenario(const struct scenario *s) {
     CHECK(!chat_setting_set(inst, "stream_subblocks", value));
     snprintf(value, sizeof(value), "%u", s->r);
     CHECK(!chat_setting_set(inst, "stream_rs_redundant", value));
+    int direct = s->fast || s->single_stripe || s->interrupted;
     struct stream_descriptor descriptor = {.group_id = group, .source = stream_address_read(inst->my_ed25519_pubkey),
-        .source_epoch = 1, .n = s->n, .r = s->r, .block_size = STREAM_RS_DEFAULT_SIZE};
+        .source_epoch = 1, .n = direct ? 1 : s->n, .r = direct ? 0 : s->r,
+        .block_size = direct ? STREAM_DIRECT_SIZE : STREAM_RS_DEFAULT_SIZE};
     struct received received = {.scenario = s, .capacity = stream_input_size(&descriptor)};
     uasync_mark_running(ua);
     struct stream_publisher *publisher = NULL;
     CHECK(!stream_publisher_create(&publisher, inst));
-    struct stream_media_format format = {64, 64, 0, STREAM_MEDIA_H264, STREAM_MEDIA_OPUS_STEREO, 1};
-    CHECK(!stream_publisher_open(publisher, 1, stream_address_read(topo_group_wire_id(topo_groups_find(inst->topo_groups, group))), &format));
+    struct stream_media_format format = {64, 64, 0, STREAM_MEDIA_H264, direct ? 0 : STREAM_MEDIA_OPUS_STEREO, 1, s->single_stripe};
+    if (s->lc3) format.audio_codec = STREAM_MEDIA_LC3PLUS_STEREO;
+    if (s->interrupted) { format.stripes = 2; format.stripe_y[0] = 32; }
+    struct stream_address address = stream_address_read(topo_group_wire_id(topo_groups_find(inst->topo_groups, group)));
+    CHECK(!stream_publisher_open_profile(publisher, 1, address, &format, s->fast));
     struct stream_publisher_status status;
     if (s->n - s->r > STREAM_REGULAR_LIMIT) {
         test_clock_run_for(ua, 10);
@@ -151,27 +196,60 @@ static void check_scenario(const struct scenario *s) {
     received.decoder = opus_codec_decoder_create(48000, 2); CHECK(received.decoder);
     CHECK(!opus_codec_encoder_application_set(encoder, OPUS_CODEC_APP_AUDIO));
     CHECK(!opus_codec_encoder_bitrate_set(encoder, 128000));
-    int16_t pcm[1920] = {0}; uint8_t original[1275], packet[1275], video[6000] = {0};
+    int16_t pcm[1920] = {0}; uint8_t original[1275], packet[1275], video[40000] = {0};
     for (unsigned i = 4; i < sizeof(video); i++) video[i] = (uint8_t)(i * 13 + 11);
     int encoded = opus_codec_encode(encoder, pcm, 960, original, sizeof(original)); CHECK(encoded > 0);
     if (s->pframe) {
-        CHECK(stream_publisher_feed(publisher, 1, 1, 960000, 1, video, 5, &format) == 1);
+        CHECK(stream_publisher_feed_timed(publisher, 1, 1, 0, 960000, 1, 1, video, 5, &format, NULL, 0) == 1);
         test_clock_run_for(ua, 300);
 #ifdef __linux__
         no_media_timer = publisher;
 #endif
     }
     stream_set_event_callback(inst, receive, &received);
+    if (s->lc3) {
+        lc3_wakes = 0;
+        debug_set_category_level(DEBUG_CATEGORY_STREAM, DEBUG_LEVEL_TRACE);
+        debug_set_log_hook(check_lc3_wake);
+    }
     for (unsigned i = 0; i < s->count; i++) {
+        if (s->lc3) {
+            memset(packet, i, STREAM_MEDIA_LC3PLUS_BYTES);
+            CHECK(stream_publisher_feed(publisher, 1, 0, 1000000u + i * 1250u, 0, packet, STREAM_MEDIA_LC3PLUS_BYTES, NULL) == 1);
+            continue;
+        }
         CHECK(s->lengths[i] >= (unsigned)encoded && s->lengths[i] <= sizeof(packet));
         memcpy(packet, original, encoded);
         CHECK(opus_packet_pad(packet, encoded, s->lengths[i]) == OPUS_OK);
-        CHECK(stream_publisher_feed(publisher, 1, 0, 1000000u + i * 20000u, 0, packet, s->lengths[i], NULL) == 1);
+        CHECK(stream_publisher_feed_timed(publisher, 1, 0, 0, 1000000u + i * 20000u, 0, 0, packet, s->lengths[i], NULL, NULL, i & 1) == 1);
     }
     CHECK(s->video_bytes <= sizeof(video));
-    if (s->video_bytes) CHECK(stream_publisher_feed(publisher, 1, 1, 1000000, !s->pframe, video, s->video_bytes, &format) == 1);
+    if (s->interrupted) {
+        // Между первым и вторым P-кадрами потерян хвост UVC. Флаг нужен на каждом фрагменте первой полосы следующего кадра.
+        for (unsigned frame = 1; frame <= 4; ++frame) {
+            format.rotation = (frame - 1) * 90;
+            for (unsigned i = 0; i < (frame == 2 ? 1u : 2u); ++i) {
+                unsigned size = frame == 3 && !i ? s->video_bytes : 5;
+                CHECK(stream_publisher_feed_stripe(publisher, 1, i, 1000000 + frame * 16666, frame == 1, frame == 1, video, size, &format) == 1);
+            }
+            if (frame == 2) test_clock_run_for(ua, 10);
+        }
+    } else if (s->timed) {
+        const uint64_t stamp = stream_latency_now();
+        const struct stream_latency_source timing = {stamp - 3, stamp - 2, stamp - 1, stamp, 0};
+        CHECK(stream_publisher_feed_timed(publisher, 1, 1, 0, 1000000, 1, 1, video, s->video_bytes, &format, &timing, 0) == 1);
+    } else if (s->single_stripe)
+        CHECK(stream_publisher_feed_stripe(publisher, 1, 0, 1000000, !s->pframe, !s->pframe, video, s->video_bytes, &format) == 1);
+    else if (s->video_bytes) CHECK(stream_publisher_feed(publisher, 1, 1, 1000000, !s->pframe, video, s->video_bytes, &format) == 1);
     if (s->stop) stream_publisher_stop(publisher, 1);
-    test_clock_run_for(ua, 2000); /* До TTL очереди: потеря или задержка до expiry не считается успехом. */
+    test_clock_run_for(ua, s->interrupted ? 80 : direct ? 10 : 2000); /* Короткий P в прямом режиме уходит без ожидания наполнения пачки. */
+    // Publisher за один вызов отдаёт до двух пачек и сразу ставит продолжение. При вытеснении потока
+    // миллисекунда может закончиться до следующего вызова. Обслуживаем готовые события без ожидания таймера.
+    if (direct && !s->interrupted && s->batches > 1 && received.batches < s->batches) {
+        unsigned before = received.batches;
+        for (unsigned i = 0; i < s->batches && received.batches < s->batches; i++) test_clock_poll(ua, 0);
+        DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "publisher case=%s ready batches=%u->%u expected=%u", s->name, before, received.batches, s->batches);
+    }
     CHECK(!stream_publisher_snapshot(publisher, 1, &status));
     unsigned expected_audio = s->count;
     for (unsigned i = 0; i < s->count; i++) if (s->dropped & (UINT64_C(1) << i)) expected_audio--;
@@ -179,9 +257,15 @@ static void check_scenario(const struct scenario *s) {
         s->name, received.audio, expected_audio, received.video_bytes, s->video_bytes,
         received.batches, received.first_audio, received.first_video, status.state);
     CHECK(received.audio == expected_audio && received.video_bytes == s->video_bytes);
+    if (s->lc3) {
+        debug_set_log_hook(NULL);
+        debug_set_category_level(DEBUG_CATEGORY_STREAM, DEBUG_LEVEL_WARN);
+        CHECK(lc3_wakes == 1 && received.first_video == 5);
+    }
     if (s->second_video) CHECK(received.first_audio == 1 && received.first_video == 2);
     if (s->batches) CHECK(received.batches == s->batches);
-    CHECK(status.state == (s->stop ? STREAM_PUBLISHER_DRAINING : STREAM_PUBLISHER_LIVE));
+    CHECK(received.ends == s->stop);
+    CHECK(status.state == (s->stop ? STREAM_PUBLISHER_ENDED : STREAM_PUBLISHER_LIVE));
 #ifdef __linux__
     no_media_timer = NULL;
 #endif
@@ -286,6 +370,7 @@ int main(void) {
         AUDIO_CAPACITY = STREAM_RS_DEFAULT_SIZE - RS_HEADER_SIZE - STREAM_BATCH_OVERHEAD -
             STREAM_MEDIA_HEADER_SIZE - STREAM_MEDIA_AUDIO_SIZE,
         MIXED_CAPACITY = AUDIO_CAPACITY - STREAM_MEDIA_VIDEO_SIZE - 1,
+        VIDEO_CAPACITY = AUDIO_CAPACITY + STREAM_MEDIA_AUDIO_SIZE - STREAM_MEDIA_VIDEO_SIZE,
         TWO_FRAMES = AUDIO_CAPACITY - STREAM_MEDIA_AUDIO_SIZE
     };
     const struct scenario cases[] = {
@@ -313,8 +398,16 @@ int main(void) {
         {"two-data-large", 2, 0, {1275}, 1, .video_bytes = 6000},
         {"default-large", 8, 0, {1275, 1275}, 2, .video_bytes = 6000, .batches = 1},
         {"video-only", 1, 0, {0}, 0, .video_bytes = 6000},
+        {"timing-overflow", 1, 0, {0}, 0, .video_bytes = VIDEO_CAPACITY, .batches = 2, .timed = 1},
+        {"timing-exact", 1, 0, {0}, 0, .video_bytes = 2 * VIDEO_CAPACITY - STREAM_MEDIA_TIMING_SIZE, .batches = 2, .timed = 1},
         {"pframe-coalescing", 1, 0, {AUDIO_CAPACITY}, 1, .video_bytes = 5, .second_video = 1, .pframe = 1},
+        {"fast-pframe", 8, 2, {0}, 0, .video_bytes = 5, .pframe = 1, .batches = 1, .fast = 1},
+        {"fast-fragmented-key", 8, 2, {0}, 0, .video_bytes = 40000, .batches = 3, .fast = 1},
+        {"incomplete-stripe-delta", 8, 2, {0}, 0, .video_bytes = 40000, .batches = 9, .interrupted = 1},
+        {"single-stripe-pframe", 8, 2, {0}, 0, .video_bytes = 5, .pframe = 1, .batches = 1, .single_stripe = 1},
+        {"single-stripe-fragmented-key", 8, 2, {0}, 0, .video_bytes = 40000, .batches = 3, .single_stripe = 1},
         {"audio-eight-limit", 8, 0, {320,320,320,320,320,320,320,320,320,320}, 10, .batches = 2},
+        {"lc3-drain-on-wake", 1, 0, {0}, 25, .video_bytes = 5, .batches = 5, .single_stripe = 1, .lc3 = 1},
         {"required-193", 193, 0, {0}, 0},
         {"required-193-with-parity", 255, 62, {0}, 0}
     };

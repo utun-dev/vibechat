@@ -13,7 +13,6 @@ struct transport_lane {
     pthread_mutex_t mutex;
     pthread_cond_t complete;
     struct transport_message *head, *tail;
-    unsigned workers;
     unsigned reserved;
     size_t reserved_bytes;
     struct transport_waiter *waiters;
@@ -115,11 +114,6 @@ static void *run(void *arg) {
     return NULL;
 }
 
-static void start_pool(void *arg) {
-    struct transport_lane *lane = arg;
-    lane->pool = crypto_pool_create(lane->ua, lane->workers, 256, 16 * 1024 * 1024, lane->name);
-}
-
 static void stop_pool(void *arg) {
     struct transport_lane *lane = arg;
     crypto_pool_destroy(lane->pool); lane->pool = NULL;
@@ -130,7 +124,6 @@ struct transport_lane *transport_lane_create(struct UASYNC *main, unsigned threa
     if (!main || threads > 64 || !name) { DEBUG_ERROR(DEBUG_CATEGORY_SOCKET, "invalid transport lane arguments"); return NULL; }
     struct transport_lane *lane = u_calloc(1, sizeof(*lane));
     if (!lane) { DEBUG_ERROR(DEBUG_CATEGORY_SOCKET, "transport lane allocation failed"); return NULL; }
-    lane->workers = threads;
     lane->credit_message.fn = credit_ready; lane->credit_message.arg = lane;
     snprintf(lane->name, sizeof(lane->name), "%s", name);
     int err = pthread_mutex_init(&lane->mutex, NULL);
@@ -142,16 +135,18 @@ struct transport_lane *transport_lane_create(struct UASYNC *main, unsigned threa
     }
     lane->ua = threads ? uasync_create() : main;
     if (!lane->ua) { DEBUG_ERROR(DEBUG_CATEGORY_SOCKET, "transport loop creation failed"); goto fail; }
+    /* До передачи lane владельцу пул пуст: для создания не требуется синхронный вызов в I/O-поток. */
+    lane->pool = crypto_pool_create(lane->ua, threads, 256, 16 * 1024 * 1024, lane->name);
+    if (!lane->pool) goto fail;
     if (threads) {
         lane->threaded = 1;
         err = pthread_create(&lane->thread, NULL, run, lane);
         if (err) { DEBUG_ERROR(DEBUG_CATEGORY_SOCKET, "transport %s I/O thread failed: %d", name, err); goto fail; }
     }
-    transport_lane_call(lane, start_pool, lane);
-    if (!lane->pool) { transport_lane_destroy(lane); return NULL; }
     DEBUG_INFO(DEBUG_CATEGORY_SOCKET, "transport %s: io=%s crypto_workers=%u", name, threads ? "thread" : "uasync", threads);
     return lane;
 fail:
+    crypto_pool_destroy(lane->pool);
     if (threads && lane->ua) uasync_destroy(lane->ua, 0);
     pthread_cond_destroy(&lane->complete); pthread_mutex_destroy(&lane->mutex);
     u_free(lane); return NULL;

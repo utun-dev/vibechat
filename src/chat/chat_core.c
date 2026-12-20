@@ -11,6 +11,7 @@
  * синхронные JSON helpers остаются для RAM/диагностики в потоке ядра.
  */
 
+#include "chat_media_priv.h"
 #include "chat_core_priv.h"
 #include "../member_files/protocol.h"
 #include "../group/group_protocol.h"
@@ -19,6 +20,7 @@
 #include "group_policy.h"
 #include "chat_devgroup.h"
 #include "chat_clipboard.h"
+#include "chat_mp3.h"
 #include "chat_local.h"
 #include "chat_whisper.h"
 #include "chat_attachment.h"
@@ -257,6 +259,7 @@ void chat_core_quiesce(struct UTUN_INSTANCE* inst) {
     struct chat_core_ctx* cc = inst ? CC(inst) : NULL;
     if (!cc || !cc->initialized) return;
     cc->initialized = 0;
+    chat_media_stop(inst);
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "chat core quiesced generation=%llu", (unsigned long long)inst->group_generation);
 }
 
@@ -267,6 +270,7 @@ void chat_core_destroy(struct UTUN_INSTANCE* inst) {
     chat_local_stop(inst);
     chat_invite_build_stop(inst);
     chat_clipboard_destroy(inst);
+    chat_mp3_destroy(inst);
     chat_devgroup_destroy(inst);
     chat_whisper_destroy(inst);
     chat_member_destroy(inst);

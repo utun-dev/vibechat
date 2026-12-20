@@ -3,6 +3,11 @@
 #include "devgroupdialog.h"
 #include <QCoreApplication>
 #include "mainwindow.h"
+#include "audiodevicesettingspage.h"
+#ifdef CHATGUI_POSE
+#include "../pose/window.h"
+#endif
+#include "desktop_integration.h"
 #include "../../../src/chat/chat_local.h"
 extern "C" {
 #include "../../../src/utun_instance.h"
@@ -14,6 +19,7 @@ extern "C" {
 #include "stream_publish_engine.h"
 #include "stream_publish_window.h"
 #include "video_recording_window.h"
+#include "../transport/stream_bridge.h"
 #include "phone_media_dispatcher.h"
 #include "channellist.h"
 #include "clipboard_exchange.h"
@@ -23,6 +29,7 @@ extern "C" {
 #include "accountlist.h"
 #include "memberlistmodel.h"
 #include "invitedialog.h"
+#include "../transport/config_updater.h"
 #include "dminvitedialog.h"
 #include "debug_ui.h"
 #include "inviteby.h"
@@ -33,9 +40,19 @@ extern "C" {
 #include "connmonitorwindow.h"
 #include "networktrafficwindow.h"
 #include "videoplayer_window.h"
+#include "video_bookmarks.h"
+#include "mp3_player_window.h"
+#include "mp3_group_player.h"
+#include "music_analyzer/music_window.h"
+#include "video_remote.h"
+#include "video_navigation.h"
+#include "chat/chat_mp3.h"
+#include "../../cgathui_common/mp3/mp3_network_sink.h"
 #include "imageviewer_window.h"
 #include "member_files/browser.h"
 #include "avatars/avatarmanager.h"
+#include "radiopanel.h"
+#include "../transport/node_config.h"
 #include "avatars/groupavatarmanager.h"
 extern "C" {
 #include "chat/chat_member.h"
@@ -43,6 +60,7 @@ extern "C" {
 #include "creategroupdialog.h"
 #include "invite_link.h"
 #include "../../../src/chat/object_link.h"
+#include "audio_capture.h"
 #include "sound_manager.h"
 #include "voiceplayback.h"
 #include "audiorecorder.h"
@@ -72,6 +90,7 @@ extern "C" {
 #include <QDialogButtonBox>
 #include <QPlainTextEdit>
 #include <QVBoxLayout>
+#include <QScrollArea>
 #include <QStatusBar>
 #include <QPointer>
 #include <QScopeGuard>
@@ -200,9 +219,12 @@ MainWindow::MainWindow(QWidget *parent, DbManager* db, const QString& cfgPath,
     , m_recorder(nullptr)
     , m_autoPlayTimer(new QTimer(this))
 {
-    setWindowTitle("vibechat");
-    resize(900, 600);
-    if (m_db) m_db->setDbPath(m_cfgDbPath);
+    setWindowTitle(QStringLiteral("VibeChat"));
+    resize(QSize(1250, 780).boundedTo(screen()->availableGeometry().size() - QSize(16, 48)));
+    if (m_db) {
+        m_db->setDbPath(m_cfgDbPath);
+        if (m_db->isOpen()) m_streamGridShowSelf = m_db->getUiStateInt("stream_grid_show_self", 0) == 1;
+    }
     new AvatarManager(m_db, this);
     new GroupAvatarManager(m_db, this);
     setupUi();
@@ -220,7 +242,7 @@ MainWindow::MainWindow(QWidget *parent, DbManager* db, const QString& cfgPath,
     m_cpuLoadTimer->setTimerType(Qt::PreciseTimer);
     connect(m_cpuLoadTimer, &QTimer::timeout, this, [this] {
         if (!m_node || !m_node->isRunning() || !gui_bridge_is_uasync_ready()) {
-            m_cpuLoadPending = false; m_channelList->setCpuLoad(0); return;
+            m_cpuLoadPending = false; m_channelList->setCpuLoad(0); m_accountList->setConnectionCount(0); return;
         }
         if (m_cpuLoadPending) return;
         m_cpuLoadPending = gui_bridge_request_cpu_load() != 0;
@@ -232,19 +254,29 @@ MainWindow::MainWindow(QWidget *parent, DbManager* db, const QString& cfgPath,
     std::signal(SIGINT, unixSignalHandler);
     std::signal(SIGTERM, unixSignalHandler);
     m_shutdownTimer = new QTimer(this);
+    m_shutdownTimer->setObjectName("shutdownTimer");
     connect(m_shutdownTimer, &QTimer::timeout, this, &MainWindow::onShutdownCheck);
     m_shutdownTimer->start(200);
 #endif
 }
 
 MainWindow::~MainWindow() {
+    gui_bridge_set_video_remote_cb(nullptr);
+    gui_bridge_set_mp3_player_cb(nullptr);
+    delete m_musicAnalyzer; m_musicAnalyzer = nullptr;
+    delete m_mp3Player.data();
+    delete m_mp3Network; m_mp3Network = nullptr;
     delete m_videoRecording.data();
     delete m_phoneMedia; m_phoneMedia = nullptr;
+    if (m_videoPlayer) qApp->removeEventFilter(this);
     delete m_videoPlayer.data();
     delete m_imageViewer.data();
     gui_bridge_set_radio_call_cb(nullptr);
     if (m_radioCallWindow) { m_radioCallId = 0; delete m_radioCallWindow.data(); }
     if (m_streamPublishWindow) delete m_streamPublishWindow.data();
+#ifdef CHATGUI_POSE
+    delete m_motionWindow.data();
+#endif
     delete m_streamPublisher; m_streamPublisher = nullptr;
     if (m_streamPlayer) delete m_streamPlayer.data();
     if (m_streamGrid) delete m_streamGrid.data();
@@ -293,9 +325,11 @@ MainWindow::~MainWindow() {
     RadioAudioEngine::instance()->stop();
     if (m_recorder) { m_recorder->shutdown(); m_recorder = nullptr; }
     SoundManager::instance()->shutdown();
-    DEBUG_DEBUG(DEBUG_CATEGORY_GENERAL, "MainWindow: ~MainWindow — saving channel state");
-    if (m_messageList && m_node && m_node->isRunning()) m_messageList->saveChannelState();
-    if (m_kanban && m_node && m_node->isRunning()) m_kanban->finishEditing();
+    if (!m_shutdownRequested && m_node && m_node->isRunning()) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_GENERAL, "MainWindow: ~MainWindow — saving channel state");
+        if (m_messageList) m_messageList->saveChannelState();
+        if (m_kanban) m_kanban->finishEditing();
+    }
     DEBUG_DEBUG(DEBUG_CATEGORY_GENERAL, "MainWindow: ~MainWindow — stopping utun node");
     if (m_node) { m_node->stop(); delete m_node; m_node = nullptr; }
     DEBUG_DEBUG(DEBUG_CATEGORY_GENERAL, "MainWindow: ~MainWindow — node stop+delete done");
@@ -306,7 +340,11 @@ MainWindow::~MainWindow() {
 }
 
 void MainWindow::setupUi() {
-    auto *splitter = new QSplitter(Qt::Horizontal, this);
+    // Область menuWidget() может быть заменена системным QMenuBar при применении стиля.
+    auto* content = new QWidget(this);
+    auto* layout = new QVBoxLayout(content); layout->setContentsMargins(0, 0, 0, 0); layout->setSpacing(0);
+    if (auto* caption = createWindowCaption(*this)) layout->addWidget(caption);
+    auto *splitter = new QSplitter(Qt::Horizontal, content);
     splitter->setObjectName(QStringLiteral("mainColumns"));
     splitter->setHandleWidth(1);
     splitter->setStyleSheet("QSplitter#mainColumns::handle:horizontal { background: palette(mid); }");
@@ -315,6 +353,44 @@ void MainWindow::setupUi() {
     m_leftColumns = new QSplitter(Qt::Vertical, splitter);
     m_leftColumns->setObjectName("kanbanLeftSections"); m_leftColumns->setHandleWidth(1);
     m_channelList = new ChannelList(m_db, m_leftColumns);
+    if (!m_cfgPath.isEmpty()) {
+        NodeConfig config(m_cfgPath);
+        if (config.load()) m_profileName = config.nodeName();
+        else DEBUG_WARN(DEBUG_CATEGORY_CONFIG, "Desktop profile: cannot load display name");
+    }
+    connect(AvatarManager::instance(), &AvatarManager::serversChanged, this, &MainWindow::refreshProfile);
+    refreshProfile();
+#if defined(__linux__) || defined(_WIN32)
+    auto* sound = SoundManager::instance();
+    const auto refreshAudioWarning = [this, sound] {
+        QStringList warnings;
+        if (sound->useCommonOutputForDirectStream()) {
+#ifdef __linux__
+            const auto capture = sound->captureWarning(SoundManager::resolveCaptureDevice(sound->captureDevice()));
+            if (!capture.isEmpty()) warnings << QCoreApplication::translate("ChatGui", "Microphone: %1").arg(capture);
+#endif
+            const auto output = sound->outputWarning();
+            if (!output.isEmpty()) warnings << QCoreApplication::translate("ChatGui", "Audio output: %1").arg(output);
+        }
+        m_channelList->setAudioWarning(warnings.join(QLatin1Char('\n')));
+    };
+    connect(sound, &SoundManager::outputWarningChanged, this, refreshAudioWarning);
+    connect(sound, &SoundManager::devicesChanged, this, refreshAudioWarning);
+    connect(m_channelList, &ChannelList::audioRetryRequested, this, [sound] {
+        if (!sound->useCommonOutputForDirectStream()) return;
+#ifdef __linux__
+        AudioCapture::retrySelectedDirect();
+#endif
+        sound->retryOutput();
+    });
+#ifdef __linux__
+    connect(sound, &SoundManager::captureWarningChanged, this, refreshAudioWarning);
+    connect(sound, &SoundManager::linuxAudioModeChanged, this, refreshAudioWarning);
+#else
+    connect(sound, &SoundManager::waveRtChanged, this, refreshAudioWarning);
+#endif
+    refreshAudioWarning();
+#endif
     m_recorder = new AudioRecorder(this);
     m_contentStack = new QStackedWidget(splitter);
     m_messageList = new MessageList(m_db, m_recorder, m_contentStack);
@@ -324,14 +400,27 @@ void MainWindow::setupUi() {
     connect(m_kanban, &KanbanView::inviteRequested, this, &MainWindow::showShareInviteDialog);
     connect(m_kanban, &KanbanView::settingsRequested, this, &MainWindow::showChannelSettings);
     m_rightColumns = new RightColumnStack(splitter);
-    m_accountList = new AccountList(m_db, m_rightColumns);
+    m_accountList = new AccountList(m_db, m_rightColumns, m_contentStack);
     m_rightColumns->addWidget(m_accountList); m_rightColumns->addWidget(m_kanban->detailsPanel());
     m_rightColumns->setCurrentWidget(m_accountList);
     m_kanban->setMembers(m_accountList->model());
     m_accountList->setAssignmentState([board = QPointer<KanbanView>(m_kanban)](const QString& ed) { return board ? board->assignmentState(ed) : -1; });
     connect(m_accountList, &AccountList::assignmentRequested, m_kanban, &KanbanView::toggleAssignee);
     connect(m_kanban, &KanbanView::assignmentsChanged, m_accountList, &AccountList::refreshAssignments);
+    connect(m_accountList, &AccountList::memberCountChanged, m_messageList, &MessageList::setMemberCount);
     m_messageList->setRadioMembers(m_accountList->model());
+    auto* radio = m_messageList->radioPanel();
+    static_cast<QVBoxLayout*>(m_accountList->layout())->insertWidget(0, radio);
+    radio->hide();
+    connect(radio, &RadioPanel::audioSettingsRequested, this, [this, radio] { showAudioPath(radio, true); });
+    connect(radio, &RadioPanel::shortcutRequested, this, [this, radio] {
+        SettingsDialog::editShortcut(m_db, radio);
+    });
+    connect(m_accountList, &AccountList::connectionsRequested, this, [] { ConnMonitorWindow::showMonitor(); });
+    connect(m_accountList, &AccountList::inviteGroupRequested, this, &MainWindow::showShareInviteDialog);
+    connect(m_channelList, &ChannelList::channelSelected, this, [this](const QString& id) {
+        m_messageList->setChannelIcon(m_channelList->channelIcon(id));
+    });
 
     splitter->addWidget(m_leftColumns);
     splitter->addWidget(m_contentStack);
@@ -360,10 +449,10 @@ void MainWindow::setupUi() {
     splitter->setStretchFactor(1, 5);
     splitter->setStretchFactor(2, 1);
 
-    splitter->setSizes({220, 480, 180});
+    splitter->setSizes({319, 772, 267});
 
-    setCentralWidget(splitter);
-    DEBUG_DEBUG(DEBUG_CATEGORY_GENERAL, "Main columns: continuous vertical separators width=1px color=palette(mid), including headers and details");
+    layout->addWidget(splitter, 1); setCentralWidget(content);
+    DEBUG_DEBUG(DEBUG_CATEGORY_GENERAL, "Main columns: palette(window) background, 1px separators, caption independent from content");
 }
 
 void MainWindow::saveWindowGeometry() {
@@ -421,16 +510,29 @@ void MainWindow::restoreWindowGeometry() {
 
 /* Один снимок на профиль; кэш обновляется до асинхронной записи, поэтому быстрое переоткрытие видит новую геометрию. */
 void MainWindow::saveMediaWindowGeometry(QWidget* window) {
-    const QRect normal = window->normalGeometry();
-    const QScreen* display = window->screen();
+    const auto* video = qobject_cast<VideoPlayerWindow*>(window);
+    const QRect normal = video ? video->playbackGeometry() : window->normalGeometry();
+    const QScreen* display = video ? QGuiApplication::screenAt(normal.center()) : window->screen();
+    if (!display) display = window->screen();
     if (!normal.isValid() || !display) {
         DEBUG_ERROR(DEBUG_CATEGORY_GENERAL, "MediaWindow: cannot save geometry window=%s valid=%d screen=%d",
                     qPrintable(window->objectName()), normal.isValid(), display != nullptr);
         return;
     }
-    const QString mode = window->isFullScreen() ? "fullscreen" : window->isMaximized() ? "maximized" : "normal";
+    const bool full = video ? video->playbackFullScreen() : window->isFullScreen();
+    const QString mode = video && video->mini() ? "mini" : full ? "fullscreen" : window->isMaximized() ? "maximized" : "normal";
+    // У фото и видео общая обычная геометрия. Просмотр фотографии не сбрасывает последний режим плеера.
+    auto playback = m_mediaWindowState.value("video").toObject();
+    if (video) {
+        playback["mode"] = mode;
+        if (video->mini()) {
+            const auto rect = video->miniGeometry().translated(-display->availableGeometry().topLeft());
+            playback["x"] = rect.x(); playback["y"] = rect.y();
+            playback["width"] = rect.width(); playback["height"] = rect.height();
+        }
+    }
     m_mediaWindowState = {{"x", normal.x()}, {"y", normal.y()}, {"width", normal.width()}, {"height", normal.height()},
-        {"mode", mode}, {"screen", display->name()}, {"serial", display->serialNumber()},
+        {"mode", mode == "mini" ? "normal" : mode}, {"video", playback}, {"screen", display->name()}, {"serial", display->serialNumber()},
         {"screen_x", display->availableGeometry().x()}, {"screen_y", display->availableGeometry().y()}};
     m_mediaWindowStateLoaded = true;
     const QByteArray value = QJsonDocument(m_mediaWindowState).toJson(QJsonDocument::Compact);
@@ -455,10 +557,13 @@ void MainWindow::restoreMediaWindowGeometry(QWidget* window) {
             else m_mediaWindowState = document.object();
         }
     }
-    const QString mode = m_mediaWindowState.value("mode").toString();
+    auto* video = qobject_cast<VideoPlayerWindow*>(window);
+    const auto playback = video ? m_mediaWindowState.value("video").toObject() : QJsonObject();
+    const QString mode = playback.value("mode").toString(m_mediaWindowState.value("mode").toString());
     const int savedWidth = m_mediaWindowState.value("width").toInt();
     const int savedHeight = m_mediaWindowState.value("height").toInt();
-    const bool saved = savedWidth > 0 && savedHeight > 0 && (mode == "normal" || mode == "maximized" || mode == "fullscreen");
+    const bool saved = savedWidth > 0 && savedHeight > 0 &&
+        (mode == "normal" || mode == "maximized" || mode == "fullscreen" || (video && mode == "mini"));
     if (!m_mediaWindowState.isEmpty() && !saved)
         DEBUG_WARN(DEBUG_CATEGORY_CONFIG, "MediaWindow: invalid saved geometry width=%d height=%d mode=%s",
                    savedWidth, savedHeight, qPrintable(mode));
@@ -496,10 +601,21 @@ void MainWindow::restoreMediaWindowGeometry(QWidget* window) {
                     qPrintable(display->name()), margins.left(), margins.top(), margins.right(), margins.bottom()); return;
     }
     window->setMinimumSize(window->minimumSize().boundedTo(bounds.size()));
-    const QSize size = QSize(saved ? savedWidth : 800, saved ? savedHeight : 600)
+    QSize initial(800, 600);
+    if (video) {
+        const auto area = frameGeometry().intersected(bounds);
+        const auto base = area.width() >= 420 ? area : bounds;
+        const int width = qMin(1152, qRound(qMin(base.width() * (base.width() < 840 ? .95 : .755), base.height() * 1.41)));
+        initial = QSize(width, qRound(width * 9. / 16));
+    }
+    const QSize size = (saved ? QSize(savedWidth, savedHeight) : initial)
         .expandedTo(window->minimumSize()).boundedTo(bounds.size());
     qint64 x = bounds.x() + (bounds.width() - size.width()) / 2;
     qint64 y = bounds.y() + (bounds.height() - size.height()) / 2;
+    if (!saved && video) {
+        x = frameGeometry().center().x() - size.width() / 2;
+        y = frameGeometry().center().y() - size.height() / 2;
+    }
     if (saved) {
         x = qint64(m_mediaWindowState.value("x").toInt()) - m_mediaWindowState.value("screen_x").toInt() + available.x();
         y = qint64(m_mediaWindowState.value("y").toInt()) - m_mediaWindowState.value("screen_y").toInt() + available.y();
@@ -510,8 +626,12 @@ void MainWindow::restoreMediaWindowGeometry(QWidget* window) {
         DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "MediaWindow: fitted saved rect into monitor=%s area=%d,%d %dx%d",
                    qPrintable(display->name()), available.x(), available.y(), available.width(), available.height());
     window->setGeometry(target);
-    window->setWindowState(!saved || mode == "normal" ? Qt::WindowNoState
-        : mode == "fullscreen" ? Qt::WindowFullScreen : Qt::WindowMaximized);
+    if (saved && video && mode == "mini") {
+        const QRect rect(playback.value("x").toInt(), playback.value("y").toInt(),
+                         playback.value("width").toInt(), playback.value("height").toInt());
+        video->restoreMini(rect.translated(available.topLeft()));
+    } else if (saved && mode == "fullscreen") window->setWindowState(Qt::WindowFullScreen);
+    else if (saved && mode == "maximized") window->setWindowState(Qt::WindowMaximized);
     DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "MediaWindow: restored %s saved=%d rect=%d,%d %dx%d mode=%s monitor=%s serial=%s",
                qPrintable(window->objectName()), saved, target.x(), target.y(), target.width(), target.height(),
                saved ? qPrintable(mode) : "normal", qPrintable(display->name()), qPrintable(display->serialNumber()));
@@ -543,12 +663,15 @@ void MainWindow::setupNode() {
         m_autoPlayTimer->stop(); m_autoPlayQueue.clear(); m_autoPlayDownloading.clear(); m_lastAutoPlayId.clear();
         MessageDelegate::stopAllAutoPlay();
         if (m_db) m_db->setDb(nullptr);
+        refreshProfile();
         loadGroupContent(QString()); m_accountList->setChannel(QString()); m_currentChannelId.clear();
         DEBUG_INFO(DEBUG_CATEGORY_SYS, "desktop GUI database detached before core teardown");
     });
     connect(m_node, &UtunNode::stopped, this, [this]() {
-        qDebug("UtunNode stopped");
-        if (!m_identityBlocked) qApp->quit();
+        if (m_identityBlocked) return;
+        // Ядро уже остановлено. Quit может прерваться из-за closeEvent, который сворачивает окно в трей.
+        DEBUG_INFO(DEBUG_CATEGORY_SYS, "desktop shutdown: core stopped; exiting GUI");
+        qApp->exit(0);
     });
 
     if (!m_cfgDebugFile.isEmpty())
@@ -622,13 +745,15 @@ void MainWindow::setupSoundFromConfig() {
     if (!connectFile.isEmpty()) sm->loadSound("connect", resolvePath(connectFile));
     if (!disconnectFile.isEmpty()) sm->loadSound("disconnect", resolvePath(disconnectFile));
     if (m_db && m_db->isOpen()) {
+        std::array<bool, 6> micStages{};
+        for (size_t i = 0; i < micStages.size(); ++i) micStages[i] = m_db->getUiStateInt(AudioCapture::micStageKeys[i], 1) != 0;
+        AudioCapture::setMicStages(micStages);
+        AudioDeviceSettingsPage::restorePath(m_db);
+        restoreAudioRouting();
         audio_compressor_set_vad_max_gain(m_db->getUiStateInt("radio_vad_compressor_max_gain_db", audio_compressor_shared_vad_max_gain()));
         audio_compressor_set_shared_settings(m_db->getUiStateInt("compressor_target_level_db", 0),
                                              m_db->getUiStateInt("compressor_gain_only_on_speech", 0));
-        sm->setDevices(m_db->getUiState("audio_output_id"), m_db->getUiState("audio_input_id"));
         sm->setEnabled(m_db->getUiStateInt("sound_enabled", 1));
-        streamModeSave = [](bool low) { return gui_bridge_post_setting(GUI_SETTING_UI_STATE, "stream_low_latency", low ? "1" : "0") == 0; };
-        streamPlaybackModeChanged(m_db->getUiStateInt("stream_low_latency", 0), false);
         sm->setVolume(m_db->getUiStateInt("sound_volume", 80) / 100.0f);
         QString se[] = {"msg_incoming", "msg_outgoing", "connect", "disconnect",
                         "call_incoming", "call_connecting", "call_ringing", "radio_incoming"};
@@ -642,7 +767,7 @@ void MainWindow::setupSoundFromConfig() {
     if (m_recorder) {
         m_recorder->init();
         if (m_db && m_db->isOpen()) {
-            VoiceEncoder::setPreset(m_db->getUiStateInt("opus_codec_preset", 1));
+            VoiceEncoder::setPreset(m_db->getUiStateInt("voice_opus_preset", 1));
 
             int compEnabled = m_db->getUiStateInt("compressor_enabled", 0);
             m_recorder->setCompressorEnabled(compEnabled != 0);
@@ -665,6 +790,31 @@ void MainWindow::setupSoundFromConfig() {
                    VoiceEncoder::preset(),
                    m_recorder->isCompressorEnabled() ? 1 : 0);
     }
+}
+
+void MainWindow::restoreAudioRouting() {
+    auto* sound = SoundManager::instance();
+#ifdef __linux__
+    const int linuxAudioMode = m_db->getUiStateInt(SoundManager::directAlsaSetting, 0);
+    sound->setLinuxAudioRouting(m_db->getUiState("audio_output_id"), m_db->getUiState("audio_input_id"),
+                                linuxAudioMode == 1 || linuxAudioMode == 2, linuxAudioMode == 2);
+    DEBUG_INFO(DEBUG_CATEGORY_CALL, "audio: loaded Linux audio mode output=%s microphone=%s",
+               sound->directAlsa() ? "alsa-hw" : "system", sound->directCapture() ? "alsa-hw" : "shared");
+#else
+    sound->setDevices(m_db->getUiState("audio_output_id"), m_db->getUiState("audio_input_id"));
+#endif
+#ifdef _WIN32
+    sound->setWaveRt(m_db->getUiStateInt("audio_wavert", 0));
+#endif
+    streamModeSave = [](StreamPlaybackPreference mode) {
+        return gui_bridge_post_setting(GUI_SETTING_UI_STATE, "stream_low_latency", QByteArray::number(static_cast<int>(mode)).constData()) == 0;
+    };
+    int savedMode = m_db->getUiStateInt("stream_low_latency", static_cast<int>(StreamPlaybackPreference::Automatic));
+    if (savedMode < -1 || savedMode > 1) {
+        DEBUG_WARN(DEBUG_CATEGORY_STREAM, "invalid saved viewer policy preference=%d; using automatic mode", savedMode);
+        savedMode = static_cast<int>(StreamPlaybackPreference::Automatic);
+    }
+    streamPlaybackModeChanged(static_cast<StreamPlaybackPreference>(savedMode), false);
 }
 
 void MainWindow::setupBridgeCallbacks() {
@@ -697,6 +847,7 @@ void MainWindow::setupBridgeCallbacks() {
         if (!s_mainWindow) return;
         s_mainWindow->m_cpuLoadPending = false;
         s_mainWindow->m_channelList->setCpuLoad(percent);
+        s_mainWindow->m_accountList->setConnectionCount(gui_bridge_connection_count());
     });
     gui_bridge_set_member_files_response_cb([](const uint8_t* data, int length) {
         if (s_mainWindow && s_mainWindow->m_fileBrowser) s_mainWindow->m_fileBrowser->onResponse(data, length);
@@ -754,7 +905,11 @@ void MainWindow::setupBridgeCallbacks() {
         auto* database = node ? node->databaseHandle() : nullptr;
         if (!database) { DEBUG_WARN(DEBUG_CATEGORY_SYS, "desktop DB_READY ignored while core unavailable/stopping"); return; }
         s_mainWindow->m_db->setDb(database);
+        s_mainWindow->refreshProfile();
+        s_mainWindow->m_accountList->setDeviceButtons(s_mainWindow->m_db->getUiStateInt("device_call_buttons", 0) == 1);
         s_mainWindow->m_db->setDbPath(node->databasePath());
+        s_mainWindow->m_streamGridShowSelf = s_mainWindow->m_db->getUiStateInt("stream_grid_show_self", 0) == 1;
+        s_mainWindow->restoreAudioRouting();
         if (AvatarManager::instance()) AvatarManager::instance()->initialize();
         RadioAudioEngine::instance()->loadSettings(s_mainWindow->m_cfgPath);
         s_mainWindow->m_channelList->loadChannels();
@@ -780,7 +935,6 @@ void MainWindow::setupBridgeCallbacks() {
     gui_bridge_set_attachment_downloaded_cb([](const char* ch_id, int ch_id_len, int64_t msg_id) {
         if (!s_mainWindow) return;
         QString chId = QString::fromUtf8(ch_id, ch_id_len);
-        s_mainWindow->m_channelList->loadChannels();
         s_mainWindow->m_messageList->onAttachmentDownloaded(chId, msg_id);
         s_mainWindow->onAttachmentDownloadedForAutoPlay(chId, msg_id);
     });
@@ -911,6 +1065,9 @@ void MainWindow::setupBridgeCallbacks() {
     gui_bridge_set_stream_sources_cb([](const uint8_t* data, int len) {
         if (!s_mainWindow) return;
         s_mainWindow->m_messageList->onStreamSources(data, len);
+#ifdef CHATGUI_POSE
+        if (s_mainWindow->m_motionWindow) s_mainWindow->m_motionWindow->onSources(data, len);
+#endif
         if (s_mainWindow->m_streamGrid) s_mainWindow->m_streamGrid->onSources(data, len);
     });
     gui_bridge_set_attachment_preparation_cb([](const uint8_t* data, int len) {
@@ -919,10 +1076,7 @@ void MainWindow::setupBridgeCallbacks() {
     });
 }
 
-/* Один publisher обслуживает шапку и свою плитку; окно управления не владеет сеткой и её readers. */
-void MainWindow::showStreamPublisher(const QString& group, StreamGridWindow* returnTo) {
-    if (AudioCaptureLease::phoneReserved.load()) { DEBUG_WARN(DEBUG_CATEGORY_STREAM, "publisher UI blocked by phone"); return; }
-    QElapsedTimer elapsed; elapsed.start();
+void MainWindow::ensurePublisher() {
     if (!m_streamPublisher) {
         m_streamPublisher = new StreamPublishEngine(this);
         connect(m_streamPublisher, &StreamPublishEngine::stateChanged, this, [this](const QString& state) {
@@ -936,6 +1090,18 @@ void MainWindow::showStreamPublisher(const QString& group, StreamGridWindow* ret
             if (m_streamGrid) m_streamGrid->setLocalPreview(m_streamPublisher->group(), frame);
         });
     }
+}
+
+MusicWindow* MainWindow::musicAnalyzer() {
+    if (!m_musicAnalyzer) m_musicAnalyzer = new MusicWindow(this, m_mp3Network);
+    return m_musicAnalyzer;
+}
+
+/* Один publisher обслуживает шапку и свою плитку; окно управления не владеет сеткой и её readers. */
+void MainWindow::showStreamPublisher(const QString& group, StreamGridWindow* returnTo) {
+    if (AudioCaptureLease::phoneReserved.load()) { DEBUG_WARN(DEBUG_CATEGORY_STREAM, "publisher UI blocked by phone"); return; }
+    QElapsedTimer elapsed; elapsed.start();
+    ensurePublisher();
     qint64 engineUs = elapsed.nsecsElapsed() / 1000;
     if (m_streamPublishWindow) delete m_streamPublishWindow.data();
     qint64 removedUs = elapsed.nsecsElapsed() / 1000;
@@ -947,6 +1113,10 @@ void MainWindow::showStreamPublisher(const QString& group, StreamGridWindow* ret
     m_streamPublishWindow = new StreamPublishWindow(m_streamPublisher, publishGroup,
         this, m_db ? m_db->getUiState("stream_capture_settings") : QString(), muteForRadio);
     qint64 constructedUs = elapsed.nsecsElapsed() / 1000;
+    connect(m_streamPublishWindow, &StreamPublishWindow::microphoneStarting, this, [this] {
+        if (m_musicAnalyzer) m_musicAnalyzer->stopMicrophone();
+    });
+    connect(m_streamPublishWindow, &StreamPublishWindow::audioSettingsRequested, this, [this] { showAudioPath(m_streamPublishWindow, false); });
     connect(m_streamPublishWindow, &StreamPublishWindow::settingsChanged, this,
         [](const QString& settings) { postUiStateKv("stream_capture_settings", settings); });
     connect(m_streamPublishWindow, &StreamPublishWindow::microphoneChanged, this,
@@ -977,6 +1147,7 @@ void MainWindow::loadGroupContent(const QString& channel) {
     } else {
         m_kanban->setGroup(QString()); m_contentStack->setCurrentWidget(m_messageList); m_messageList->loadChannel(channel);
     }
+    if (m_mp3Network) m_mp3Network->watchGroup(type == QStringLiteral("chat") ? channel : QString());
     applyObjectLink(channel);
 }
 
@@ -990,7 +1161,7 @@ void MainWindow::showVideoRecorder(const QString& target, quint64 generation, co
         if (dm.convId == target.mid(3)) recipient = dm.peerName;
     if (!card.isEmpty()) recipient += QStringLiteral(" / ") + (title.isEmpty() ? card.left(8) : title);
     m_videoRecording = new VideoRecordingWindow(target, recipient, generation, reply,
-        m_db ? m_db->getUiState("video_recording_settings") : QString(), card, this, quote);
+        m_db ? m_db->getUiState("video_recording_settings") : QString(), gui_stream_mic_compressor_settings, card, this, quote);
     auto* window = m_videoRecording.data();
     connect(window, &VideoRecordingWindow::settingsChanged, this,
         [](const QString& settings) { postUiStateKv("video_recording_settings", settings); });
@@ -1012,6 +1183,20 @@ void MainWindow::showVideoRecorder(const QString& target, quint64 generation, co
     window->show();
 }
 
+void MainWindow::showStreamPlayer(const QString& group, const QByteArray& source, quint64 epoch, const QString& name) {
+    if (AudioCaptureLease::phoneReserved.load()) { DEBUG_WARN(DEBUG_CATEGORY_STREAM, "viewer blocked by phone"); return; }
+    if (m_streamGrid) { m_streamGrid->retire(); m_streamGrid = nullptr; }
+    if (m_streamPlayer) m_streamPlayer->retire();
+    m_streamPlayer = new StreamPlayerWindow(group, source, epoch, name);
+    connect(m_streamPlayer, &StreamPlayerWindow::retryRequested, this, [this, player = m_streamPlayer, group, source, epoch, name] {
+        if (!player || player != m_streamPlayer) return;
+        const auto geometry = player->saveGeometry();
+        showStreamPlayer(group, source, epoch, name);
+        if (m_streamPlayer != player) m_streamPlayer->restoreGeometry(geometry);
+    }, Qt::QueuedConnection);
+    m_streamPlayer->setAttribute(Qt::WA_DeleteOnClose); m_streamPlayer->show();
+}
+
 void MainWindow::setupConnects() {
     connect(m_accountList, &AccountList::clipboardRequested, m_channelList->clipboard(), &ClipboardExchange::sendTo);
     connect(m_accountList, &AccountList::radioCallRequested, this, &MainWindow::onRadioCallRequested);
@@ -1027,23 +1212,28 @@ void MainWindow::setupConnects() {
     connect(m_kanban, &KanbanView::videoRecordingRequested, this,
         [this](const QString& group, const QString& card, const QString& title) { showVideoRecorder(group,0,{},card,title); });
     connect(m_messageList, &MessageList::streamPublishRequested, this, [this](const QString& group) { showStreamPublisher(group); });
-    connect(m_messageList, &MessageList::streamRequested, this,
-        [this](const QString& group, const QByteArray& source, quint64 epoch, const QString& name) {
-            if (AudioCaptureLease::phoneReserved.load()) { DEBUG_WARN(DEBUG_CATEGORY_STREAM, "viewer blocked by phone"); return; }
-            if (m_streamGrid) delete m_streamGrid.data();
-            if (m_streamPlayer) delete m_streamPlayer.data();
-            m_streamPlayer = new StreamPlayerWindow(group, source, epoch, name);
-            m_streamPlayer->setAttribute(Qt::WA_DeleteOnClose); m_streamPlayer->show();
-        });
+    connect(m_messageList, &MessageList::streamRequested, this, &MainWindow::showStreamPlayer);
     connect(m_messageList, &MessageList::allStreamsRequested, this, [this](const QString& group) {
         if (AudioCaptureLease::phoneReserved.load()) { DEBUG_WARN(DEBUG_CATEGORY_STREAM, "multiview blocked by phone"); return; }
-        if (m_streamPlayer) delete m_streamPlayer.data();
-        if (m_streamGrid && m_streamGrid->group() != group) delete m_streamGrid.data();
+        if (m_streamPlayer) { m_streamPlayer->retire(); m_streamPlayer = nullptr; }
+        if (m_streamGrid && m_streamGrid->group() != group) { m_streamGrid->retire(); m_streamGrid = nullptr; }
         if (!m_streamGrid) {
-            m_streamGrid = new StreamGridWindow(group);
+            m_streamGrid = new StreamGridWindow(group, nullptr, m_streamGridShowSelf);
+            m_streamGrid->localSpeech = [this, group](uint64_t epoch, uint64_t now) {
+                return m_streamPublisher ? m_streamPublisher->speechActivity(group, epoch, now) : stream_speech_activity{};
+            };
+            const int speakerLayout = m_db->getUiStateInt("stream_speaker_layout", -200);
+            m_streamGrid->setSpeakerLayout(speakerLayout > 0, std::abs(std::clamp(speakerLayout, -999, 999)));
+            connect(m_streamGrid, &StreamGridWindow::speakerLayoutChanged, this, [](bool speaker, int width) {
+                postUiStateKv("stream_speaker_layout", QString::number(speaker ? width : -width));
+            });
             m_streamGrid->setAttribute(Qt::WA_DeleteOnClose);
             connect(m_streamGrid, &StreamGridWindow::publishRequested, this, [this](const QString& group) {
                 showStreamPublisher(group, m_streamGrid);
+            });
+            connect(m_streamGrid, &StreamGridWindow::showSelfChanged, this, [this](bool enabled) {
+                m_streamGridShowSelf = enabled;
+                postUiStateKv("stream_grid_show_self", enabled ? QStringLiteral("1") : QStringLiteral("0"));
             });
             if (m_streamPublisher) m_streamGrid->setLocalPreview(m_streamPublisher->group(), m_streamPublisher->previewFrame());
         }
@@ -1090,7 +1280,24 @@ void MainWindow::setupConnects() {
     connect(m_channelList, &ChannelList::joinRequested,       this, &MainWindow::showJoinDialog);
     connect(m_channelList, &ChannelList::openLinkRequested,   this, &MainWindow::showOpenLinkDialog);
     connect(m_channelList, &ChannelList::createGroupRequested, this, &MainWindow::onCreateGroupRequested);
-    connect(m_channelList, &ChannelList::settingsRequested,   this, &MainWindow::showSettings);
+    connect(m_channelList, &ChannelList::settingsRequested, this, [this] { openSettings(true); });
+    connect(m_channelList, &ChannelList::profileRequested, this, &MainWindow::showSettings);
+    connect(m_channelList, &ChannelList::channelSettingsRequested, this, &MainWindow::showChannelSettings);
+    connect(m_channelList, &ChannelList::shareInviteRequested, this, &MainWindow::showShareInviteDialog);
+#ifdef CHATGUI_POSE
+    connect(m_channelList, &ChannelList::motionRequested, this, [this] {
+        if (AudioCaptureLease::phoneReserved.load()) { DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "pose blocked by phone"); return; }
+        if (!m_motionWindow) {
+            ensurePublisher();
+            m_motionWindow = new MotionWindow(m_db ? m_db->getChannels() : QList<ChannelRow>{},
+                m_db ? m_db->getUiState("motion_settings") : QString(), m_streamPublisher, this);
+            connect(m_motionWindow, &MotionWindow::settingsChanged, this,
+                [](const QString& value) { postUiStateKv("motion_settings", value); });
+        }
+        m_motionWindow->showNormal(); m_motionWindow->raise(); m_motionWindow->activateWindow();
+    });
+#endif
+    connect(m_channelList, &ChannelList::musicAnalyzerRequested, this, [this] { musicAnalyzer()->open(MusicWindow::Microphone); });
     connect(m_channelList, &ChannelList::connMonitorRequested, this, [] { ConnMonitorWindow::showMonitor(); });
     connect(m_channelList, &ChannelList::networkTrafficRequested, this, [] { NetworkTrafficWindow::showMonitor(); });
     connect(m_channelList, &ChannelList::dmDeleteRequested, this, &MainWindow::onDmDeleteRequested);
@@ -1108,6 +1315,61 @@ void MainWindow::setupConnects() {
     connect(m_accountList, &AccountList::filesRequested, this, &MainWindow::showMemberFiles);
     connect(m_channelList, &ChannelList::filesRequested, this, [this](const QString& channel) { showMemberFiles(channel); });
     connect(m_messageList, &MessageList::filesRequested, this, [this](const QString& channel) { showMemberFiles(channel); });
+    m_mp3Network = new Mp3GroupPlayer(this, m_db->getUiStateInt("mp3_listener_duck_db", Mp3NetworkAudio::DefaultDuckDb),
+                                    m_db->getUiStateInt("mp3_listener_duck_hold_ms", Mp3NetworkAudio::DefaultDuckHoldMs));
+    connect(m_mp3Network, &Mp3GroupPlayer::analyzerRequested, this, [this] { musicAnalyzer()->open(MusicWindow::Listener); });
+    m_mp3Network->speakerRequest = [this](const QString& group, const QJsonObject& request) {
+        return m_streamGrid && m_streamGrid->group() == group ? m_streamGrid->remoteSpeakers(request) : QJsonObject{};
+    };
+    connect(m_mp3Network, &Mp3GroupPlayer::listenerDuckChanged, this, [](int db, int holdMs) {
+        int depth = gui_bridge_post_setting(GUI_SETTING_UI_STATE, "mp3_listener_duck_db", QByteArray::number(db).constData());
+        int hold = gui_bridge_post_setting(GUI_SETTING_UI_STATE, "mp3_listener_duck_hold_ms", QByteArray::number(holdMs).constData());
+        if (depth || hold) DEBUG_ERROR(DEBUG_CATEGORY_VAD, "MP3 listener: VAD duck persistence failed depth_result=%d hold_result=%d", depth, hold);
+        else DEBUG_INFO(DEBUG_CATEGORY_VAD, "MP3 listener: VAD duck settings queued depth_db=%d hold_ms=%d", db, holdMs);
+    });
+    gui_bridge_set_video_remote_cb([](const uint8_t* bytes, int size) {
+        if (!s_mainWindow || !s_mainWindow->m_videoRemote || size <= CHAT_MP3_EVENT_SIZE) return;
+        const auto* data = reinterpret_cast<const char*>(bytes);
+        const auto reply = s_mainWindow->m_videoRemote->reply(QByteArray(data + 1, 32), QByteArray(data + 33, 32),
+            QByteArray(data + CHAT_MP3_EVENT_SIZE, size - CHAT_MP3_EVENT_SIZE));
+        if (!reply.isEmpty() && gui_bridge_mp3_send(CHAT_VIDEO_REMOTE, bytes + 1, bytes + 33,
+                reinterpret_cast<const uint8_t*>(reply.constData()), reply.size(), 0) < 0)
+            DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "Video remote: cannot queue response");
+    });
+    gui_bridge_set_mp3_player_cb([](const uint8_t* bytes, int size) {
+        if (s_mainWindow && s_mainWindow->m_mp3Network) s_mainWindow->m_mp3Network->receive(bytes, size);
+    });
+    connect(m_mp3Network, &Mp3GroupPlayer::sourcesChanged, m_messageList, &MessageList::setMp3ListenersAvailable);
+    connect(m_messageList, &MessageList::mp3ListenerRequested, m_mp3Network, &Mp3GroupPlayer::openClient);
+    connect(m_messageList, &MessageList::mp3PlayerRequested, this, [this](const QString& group, const QString& name) {
+        if (!m_db || !m_db->isOpen() || m_db->groupType(group) != QStringLiteral("chat")) {
+            DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "MP3 player: chat group unavailable group=%s", qPrintable(group));
+            return;
+        }
+        if (!m_mp3Player) {
+            constexpr auto key = "mp3_host_duck";
+            bool migrated = false;
+            const auto saved = m_db->getUiState(key);
+            const auto duck = Mp3HostDuckSettings::restore(saved, saved.isEmpty() ? m_db->getUiState("stream_capture_settings") : QString(),
+                                                           &migrated);
+            const auto saveDuck = [key](int db, int holdMs) {
+                const auto json = Mp3HostDuckSettings{db, holdMs}.serialize().toUtf8();
+                if (gui_bridge_post_setting(GUI_SETTING_UI_STATE, key, json.constData()) != 0)
+                    DEBUG_ERROR(DEBUG_CATEGORY_VAD, "MP3 host: VAD duck persistence failed depth_db=%d hold_ms=%d", db, holdMs);
+                else DEBUG_INFO(DEBUG_CATEGORY_VAD, "MP3 host: VAD duck settings queued depth_db=%d hold_ms=%d", db, holdMs);
+            };
+            DEBUG_INFO(DEBUG_CATEGORY_VAD, "MP3 host: restored VAD duck depth_db=%d hold_ms=%d migrated=%d", duck.depthDb, duck.holdMs, migrated);
+            if (migrated) saveDuck(duck.depthDb, duck.holdMs);
+            m_mp3Player = new Mp3PlayerWindow(this, duck);
+            connect(m_mp3Player, &Mp3PlayerWindow::analyzerRequested, this, [this] { musicAnalyzer()->open(MusicWindow::Host); });
+            connect(m_mp3Player, &Mp3PlayerWindow::hostDuckChanged, this, saveDuck);
+            m_mp3Network->setRemoteWindow(m_mp3Player);
+            connect(m_mp3Player, &Mp3PlayerWindow::networkPower, m_mp3Network, &Mp3GroupPlayer::host);
+            connect(m_mp3Player, &Mp3PlayerWindow::networkPlayback, m_mp3Network, &Mp3GroupPlayer::playback);
+            connect(m_mp3Player, &Mp3PlayerWindow::networkClock, m_mp3Network, &Mp3GroupPlayer::alignHost);
+        }
+        m_mp3Player->showGroup(m_db->dbPath(), group, name);
+    });
     connect(m_messageList, &MessageList::ownFilesRequested, this, [this](const QString& channel) {
         uint8_t ed[32];
         if (channel.size() != 64 || gui_bridge_self_ed(ed)) {
@@ -1358,6 +1620,7 @@ void MainWindow::onCallRinging(quint64 callId) {
 }
 
 void MainWindow::watchCallMedia(CallWindow* window) {
+    connect(window, &CallWindow::audioSettingsRequested, this, [this,window] { showAudioPath(window,true); });
     auto* timer = new QTimer(window);
     auto update = [this, window] {
         if (window->state() == CallWindow::Active || window->state() == CallWindow::Preparing || window->state() == CallWindow::Ended) return;
@@ -1377,10 +1640,14 @@ void MainWindow::onCallAccepted(quint64 callId, const QByteArray& peer) {
     if (!m_phoneMedia) m_phoneMedia = new PhoneMediaDispatcher(this);
     if (auto* window = m_activeCalls.value(callId)) window->setState(CallWindow::Preparing);
     m_phoneMedia->enter(callId, [this] {
+        if (m_musicAnalyzer) m_musicAnalyzer->stopMicrophone();
         m_radioBeforePhone = RadioAudioEngine::instance()->groupId();
         if (!m_radioBeforePhone.isEmpty()) m_messageList->disableRadioForPhone();
+#ifdef CHATGUI_POSE
+        delete m_motionWindow.data();
+#endif
         if (m_streamPublishWindow) { m_streamPublishWindow->disconnect(this); m_streamPublishWindow->close(); }
-        if (m_streamPublisher) { m_streamPublisher->setPreview(false); m_streamPublisher->stop(); }
+        if (m_streamPublisher) { m_streamPublisher->setMicPreview(false); m_streamPublisher->setPreview(false); m_streamPublisher->stop(); }
         if (m_recorder) m_recorder->stopForPhone();
         if (m_videoRecording) m_videoRecording->stopForPhone();
         if (m_streamPlayer) m_streamPlayer->stopAsync();
@@ -1756,6 +2023,17 @@ void MainWindow::showIncomingMessageNotification(const QString& target, const QS
     m_messageNotification->showMessage(target, author, channel, m_trayIcon->geometry(), screen());
 }
 
+bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (event->type() == QEvent::MouseButtonPress && m_videoPlayer && m_videoPlayer->isVisible() && !m_videoPlayer->mini()) {
+        const auto* widget = qobject_cast<QWidget*>(watched);
+        if (widget && widget->window() == this && !m_videoPlayer->remoteActive()) {
+            DEBUG_INFO(DEBUG_CATEGORY_VIDEO, "VideoWindow: closing on chat click");
+            m_videoPlayer->requestClose();
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
 void MainWindow::changeEvent(QEvent* event) {
     QMainWindow::changeEvent(event);
     if (event->type() != QEvent::ActivationChange || !isActiveWindow()) return;
@@ -1767,6 +2045,15 @@ void MainWindow::changeEvent(QEvent* event) {
             GUI_DEBUG("window activation: input focus skipped active=%d visible=%d minimized=%d modal=%d popup=%d input_ready=%d",
                       QApplication::activeWindow() == this, isVisible(), isMinimized(), bool(QApplication::activeModalWidget()),
                       bool(QApplication::activePopupWidget()), ready);
+            return;
+        }
+        // Между нажатием и отпусканием потеря фокуса сбрасывает нажатие кнопки.
+        const auto buttons = QApplication::mouseButtons();
+        if (buttons != Qt::NoButton) {
+            const auto* focused = QApplication::focusWidget();
+            GUI_DEBUG("window activation: input focus skipped during mouse press buttons=0x%x focus_widget=%s focus_object=%s",
+                      unsigned(int(buttons)), focused ? focused->metaObject()->className() : "none",
+                      focused ? qPrintable(focused->objectName()) : "none");
             return;
         }
         m_messageList->setFocus(Qt::ActiveWindowFocusReason);
@@ -1784,6 +2071,15 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 }
 
 void MainWindow::requestShutdown() {
+    if (m_shutdownRequested) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_SYS, "desktop shutdown already requested, ignoring duplicate");
+        return;
+    }
+    m_shutdownRequested = true;
+#ifndef _WIN32
+    if (m_shutdownTimer) m_shutdownTimer->stop();
+    g_signalFlag = 0;
+#endif
     if (!m_node || !m_node->isRunning()) {
         DEBUG_INFO(DEBUG_CATEGORY_SYS, "desktop shutdown: core is not running; exiting GUI");
         qApp->exit(1);
@@ -1837,6 +2133,26 @@ void MainWindow::showShareInviteDialog(const QString& channelId) {
     if (!m_db || !m_db->isOpen()) return;
 
     QPointer<ShareInviteDialog> dialog = new ShareInviteDialog(channelId, m_db, this);
+    dialog->allowSockets = [this, dialog] {
+        const auto title = QCoreApplication::translate("ChatGui", "Invite link");
+        const auto message = QCoreApplication::translate("ChatGui",
+            "To connect through this device, the recipient needs its IP address and port. "
+            "Turn off “Hide my sockets” in Network settings? This publishes your socket addresses to group members "
+            "and allows incoming connections. The network will restart and the invitation will continue.");
+        if (QMessageBox::question(dialog, title, message, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes ||
+            !dialog || !dialog->isVisible()) return false;
+        if (!m_node || !m_node->isRunning() || !config_update_option(m_cfgPath, "global", "hide_my_sockets", "no")) {
+            GUI_ERROR("invite: cannot save socket privacy setting");
+            QMessageBox::warning(dialog, title, QCoreApplication::translate("ChatGui", "Failed to save network settings."));
+            return false;
+        }
+        GUI_INFO("invite: user allowed socket publication, restarting network");
+        m_node->stop();
+        if (m_node->start(m_cfgPath)) return true;
+        GUI_ERROR("invite: network restart failed: %s", qPrintable(m_node->startupError()));
+        QMessageBox::warning(dialog, title, m_node->startupError());
+        return false;
+    };
     auto release = qScopeGuard([&] { delete dialog.data(); }); dialog->exec();
 }
 
@@ -1875,11 +2191,30 @@ void MainWindow::execJoinDialog(const QString& link) {
     dialog->exec();
 }
 
-void MainWindow::showSettings() {
+void MainWindow::refreshProfile() {
+    const auto* avatars = AvatarManager::instance();
+    m_channelList->setProfile(m_profileName, avatars ? avatars->defaultImage() : QImage(), m_db && m_db->isOpen());
+}
+
+void MainWindow::showAudioPath(QWidget* source, bool callProfile) {
+    using Page = AudioDeviceSettingsPage;
+    Page::openDialog(source, m_db, m_recorder, m_cfgPath, callProfile ? Page::Profile::Call : Page::Profile::Broadcast);
+    DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "Audio path opened from %s, profile=%s", source->metaObject()->className(),
+               callProfile ? "calls and radio" : "broadcast");
+}
+
+void MainWindow::showSettings() { openSettings(false); }
+
+void MainWindow::openSettings(bool appearance) {
     QPointer<MainWindow> self(this);
     QPointer<SettingsDialog> dialog = new SettingsDialog(m_cfgPath, m_db, m_node, m_recorder, this);
     auto release = qScopeGuard([&] { delete dialog.data(); });
+    if (appearance) dialog->showInterface();
     const int result = dialog->exec();
+    if (self && dialog && result == QDialog::Accepted) {
+        m_profileName = dialog->profileName(); refreshProfile();
+        m_accountList->setDeviceButtons(dialog->deviceButtons());
+    }
     if (self && dialog && result == QDialog::Accepted && dialog->requiresCoreRestart() && m_node && m_node->isRunning()) {
         DEBUG_INFO(DEBUG_CATEGORY_CONFIG, "Restarting desktop core after hide_my_sockets change");
         m_node->stop();
@@ -1891,23 +2226,56 @@ void MainWindow::showSettings() {
     if (self) reloadChannels();
 }
 
-void MainWindow::openVideo(const QString& filePath) {
+void MainWindow::openVideo(const QString& filePath, const VideoOrigin& origin) {
     if (!m_videoPlayer) {
         m_videoPlayer = new VideoPlayerWindow(nullptr);
         m_videoPlayer->setObjectName(QStringLiteral("chatVideoPlayer"));
         restoreMediaWindowGeometry(m_videoPlayer);
         auto* player = m_videoPlayer.data();
-        connect(player, &VideoPlayerWindow::fileOpened, m_messageList, &MessageList::onAttachmentOpened);
+        if (m_videoCacheMb < 0) {
+            const bool profile = m_db && m_db->isOpen();
+            m_videoCacheMb = profile ? m_db->getUiStateInt("video_frame_cache_mb", 0) : 0;
+            m_videoMotionEnabled = !profile || m_db->getUiStateInt("video_motion_enabled", 1) != 0;
+            m_videoCompressorDb = profile ? m_db->getUiStateInt("video_compressor_db", 0) : 0;
+            DEBUG_DEBUG(DEBUG_CATEGORY_VIDEO, "Video settings: motion=%d cache=%dMB", m_videoMotionEnabled, m_videoCacheMb);
+        }
+        player->setMotionEnabled(m_videoMotionEnabled);
+        player->setCompressorDb(m_videoCompressorDb);
+        connect(player, &VideoPlayerWindow::compressorChanged, this, [this](int db) {
+            m_videoCompressorDb = db;
+            postUiStateKv("video_compressor_db", QString::number(db));
+        });
+        connect(player, &VideoPlayerWindow::motionEnabledChanged, this, [this](bool enabled) {
+            m_videoMotionEnabled = enabled;
+            postUiStateKv("video_motion_enabled", QString::number(int(enabled)));
+        });
+        player->setCacheLimitMb(m_videoCacheMb);
+        bindVideoBookmarks(player->controls(), m_db);
+        m_videoRemote = new VideoRemoteController(player);
+        connect(m_videoRemote, &VideoRemoteController::remoteEvent, this,
+                [](const QByteArray& group, const QByteArray& peer, const QByteArray& payload) {
+            if (gui_bridge_mp3_send(CHAT_VIDEO_REMOTE, reinterpret_cast<const uint8_t*>(group.constData()),
+                    peer.isEmpty() ? nullptr : reinterpret_cast<const uint8_t*>(peer.constData()), reinterpret_cast<const uint8_t*>(payload.constData()),
+                    int(payload.size()), 0) < 0)
+                DEBUG_WARN(DEBUG_CATEGORY_VIDEO, "Video remote: cannot queue player event");
+        });
+        connect(player, &VideoPlayerWindow::cacheLimitChanged, this, [this](int mb) {
+            m_videoCacheMb = mb;
+            postUiStateKv("video_frame_cache_mb", QString::number(mb));
+        });
+        bindVideoNavigation(player, m_messageList, m_db);
         connect(player, &VideoPlayerWindow::closed, this, [this, player] {
+            qApp->removeEventFilter(this);
             saveMediaWindowGeometry(player);
             m_videoPlayer = nullptr;
             player->deleteLater();
         });
+        qApp->installEventFilter(this);
     } else {
         m_videoPlayer->raise();
         m_videoPlayer->activateWindow();
     }
-    m_videoPlayer->playFile(filePath);
+    m_videoPlayer->playFile(filePath, origin);
 }
 
 void MainWindow::openImage(const QString& filePath) {
@@ -2139,7 +2507,9 @@ void MainWindow::showOwnReview(const uint8_t* data, int size) {
     const auto last = page.value("through").toString().toULongLong(&lastValid);
     const auto channel = page.value("channel").toString().toLatin1();
     const auto actions = page.value("actions").toArray();
-    if (state != "review" || channel.size() != 64 || !firstValid || !lastValid || !first || last < first || actions.isEmpty()) {
+    const bool conflict = page.value("conflict").toBool();
+    if (state != "review" || channel.size() != 64 || !firstValid || !lastValid || !first || last < first ||
+        (conflict ? first != last || !actions.isEmpty() : actions.isEmpty())) {
         DEBUG_WARN(DEBUG_CATEGORY_CHAT_SYNC, "desktop own review received invalid page bytes=%d", size);
         return;
     }
@@ -2150,11 +2520,13 @@ void MainWindow::showOwnReview(const uint8_t* data, int size) {
     };
     auto* dialog = new ReviewDialog(this);
     m_ownReviewDialog = dialog;
-    dialog->setWindowTitle(text("Recovered actions"));
+    dialog->setWindowTitle(conflict ? text("Signed history conflict") : text("Recovered actions"));
     dialog->setWindowFlag(Qt::WindowCloseButtonHint, false);
     auto* layout = new QVBoxLayout(dialog);
-    auto* intro = new QLabel(text("Actions from your key were recovered in %1. This can happen after restoring an older copy of the database. Are these your actions?")
-        .arg(page.value("name").toString()), dialog);
+    const auto name = page.value("name").toString();
+    auto* intro = new QLabel(conflict
+        ? text("Your signed history in %1 conflicts at block %2. Posting here is blocked. Block this key on this device for all groups?").arg(name, QString::number(first))
+        : text("Are these your actions in %1? Once all recovered actions are confirmed, pending actions will be added to the end of this history.").arg(name), dialog);
     intro->setTextFormat(Qt::PlainText);
     intro->setWordWrap(true);
     layout->addWidget(intro);
@@ -2177,9 +2549,10 @@ void MainWindow::showOwnReview(const uint8_t* data, int size) {
     }
     auto* history = new QPlainTextEdit(lines.join(QStringLiteral("\n\n")), dialog);
     history->setReadOnly(true);
+    history->setVisible(!conflict);
     layout->addWidget(history, 1);
     auto* buttons = new QDialogButtonBox(dialog);
-    auto* confirm = buttons->addButton(text("These are my actions"), QDialogButtonBox::AcceptRole);
+    auto* confirm = buttons->addButton(conflict ? text("Keep key for other groups") : text("These are my actions"), QDialogButtonBox::AcceptRole);
     auto* reject = buttons->addButton(text("Block this key"), QDialogButtonBox::DestructiveRole);
     confirm->setAutoDefault(false);
     reject->setAutoDefault(false);
@@ -2188,9 +2561,9 @@ void MainWindow::showOwnReview(const uint8_t* data, int size) {
         if (postOwnReview(action, channel, first, last)) buttons->setEnabled(false);
         else QMessageBox::warning(m_ownReviewDialog, text("Recovered actions"), text("Could not save your decision. Try again."));
     };
-    connect(confirm, &QPushButton::clicked, dialog, [decide] { decide(CHAT_REVIEW_CONFIRM); });
+    connect(confirm, &QPushButton::clicked, dialog, [decide, conflict] { decide(conflict ? CHAT_REVIEW_KEEP_KEY : CHAT_REVIEW_CONFIRM); });
     connect(reject, &QPushButton::clicked, dialog, [decide] { decide(CHAT_REVIEW_REJECT); });
-    dialog->resize(540, 360);
+    dialog->resize(540, conflict ? 160 : 360);
     dialog->open();
 }
 

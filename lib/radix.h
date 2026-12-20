@@ -160,14 +160,20 @@ void rn_inithead_internal(struct radix_head *rh, struct radix_node *base_nodes,
 int	 rn_inithead(void **, int);
 int	 rn_detachhead(void **);
 int	 rn_refines(const void *, const void *);
+
 struct radix_node *rn_addroute(void *, const void *, struct radix_head *,
     struct radix_node[2]);
+
 struct radix_node *rn_delete(const void *, const void *, struct radix_head *);
+
 struct radix_node *rn_lookup (const void *v_arg, const void *m_arg,
     struct radix_head *head);
+
 struct radix_node *rn_match(const void *, struct radix_head *);
+
 int rn_walktree_from(struct radix_head *h, void *a, void *m,
     walktree_f_t *f, void *w);
+
 int rn_walktree(struct radix_head *, walktree_f_t *, void *);
 
 #endif /* _RADIX_H_ */

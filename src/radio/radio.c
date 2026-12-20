@@ -105,6 +105,7 @@ struct radio_instance {
     void*          frame_arg;
     radio_mute_fn  mute_fn;
     void*          mute_arg;
+    radio_bitrate_fn bitrate_fn; /* Смена битрейта текущего и следующих PTT без прерывания передачи. */
 };
 
 static void radio_talker_timer_cb(void* arg);
@@ -636,6 +637,16 @@ void radio_set_frame_cb(struct UTUN_INSTANCE* inst, radio_frame_fn fn, void* arg
     if (!ri) return;
     ri->frame_fn = fn;
     ri->frame_arg = arg;
+}
+
+void radio_set_bitrate_cb(struct UTUN_INSTANCE* inst, radio_bitrate_fn fn) {
+    struct radio_instance* ri = radio_inst(inst);
+    if (ri) ri->bitrate_fn = fn;
+}
+
+int radio_apply_bitrate(struct UTUN_INSTANCE* inst, int kbps) {
+    struct radio_instance* ri = radio_inst(inst);
+    return ri && ri->bitrate_fn ? ri->bitrate_fn(inst, kbps) : 0;
 }
 
 void radio_set_mute_cb(struct UTUN_INSTANCE* inst, radio_mute_fn fn, void* arg) {

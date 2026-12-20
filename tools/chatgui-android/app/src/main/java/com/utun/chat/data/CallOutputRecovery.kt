@@ -1,26 +1,28 @@
 package com.utun.chat.data
 
-/** Счётчик восстановления выхода, только playback worker.
- * route вызывается при подтверждении device ID; повтор того же ID сохраняет число ошибок.
- * Новый ID разрешает AAudio заново, после первой ошибки используются только fallback-открытия.
- * Политика сама не открывает устройство и не логирует: это делает CallAudioEngine. */
+/** Политика playback worker. Android может сразу дать SHARED на запрос EXCLUSIVE.
+ * Сравниваем запросы, чтобы такой ответ не запускал бесконечные повторные открытия. */
 internal class CallOutputRecovery {
     var deviceId = Int.MIN_VALUE
+        private set
+    var exclusive = false
         private set
     var failures = 0
         private set
 
-    /** Обновить ID и сбросить ошибки лишь при его изменении; true — маршрут изменился. */
-    fun route(id: Int): Boolean {
-        if (id == deviceId) return false
-        deviceId = id; failures = 0
+    /** Новый маршрут или режим доступа разрешает заново попробовать быстрый выход. */
+    fun route(id: Int, requestExclusive: Boolean = false): Boolean {
+        if (id == deviceId && exclusive == requestExclusive) return false
+        deviceId = id
+        exclusive = requestExclusive
+        failures = 0
         return true
     }
 
-    /** Учесть ошибку текущего маршрута: true — разрешить повтор (первые две), false — лимит исчерпан. */
+    /** Сначала пробуем общий AAudio после потери монопольного, затем AudioTrack. */
     fun failed(): Boolean { failures++; return failures <= 2 }
-    /** AAudio разрешён только до первой учтённой ошибки текущего маршрута. */
-    val tryFast: Boolean get() = failures == 0
+    val tryFast get() = failures == 0 || (exclusive && failures == 1)
+    val tryExclusive get() = exclusive && failures == 0
 }
 
 /** Перевод локальных позиций выхода в общую шкалу принятых PCM-сэмплов 48 кГц.

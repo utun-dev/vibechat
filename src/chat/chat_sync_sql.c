@@ -2,6 +2,7 @@
 #include "../db_changes.h"
 #include "../group/admin_log.h"
 #include "chat_channel.h"
+#include "chat_recovery.h"
 #include "chat_core_priv.h"
 #include "../transport_layer/secure_channel.h"
 #include "../routing_layer/topo_node_sqlite.h"
@@ -141,6 +142,12 @@ int chat_sync_join_accept_write(sqlite3* db, struct chat_sync_join_input* input,
     if (rc) goto done;
     stage = "protocol schema";
     rc = group_protocol_prepare_write(db, input->channel, input->chat_content, &out->protocol); if (rc) goto done;
+    if (out->protocol.kind == GROUP_PROTOCOL_CHAT) {
+        stage = "own journal checkpoint";
+        rc = chat_recovery_checkpoint(db, input->channel, 1);
+        if (rc) goto done;
+        out->protocol.history.wait_own = 1;
+    }
     stage = "inviter member";
     int changes = member_sync_record_write(db, &input->identity, input->channel, member.ed25519, &member);
     if (changes < 0) {

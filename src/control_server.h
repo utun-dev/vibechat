@@ -143,6 +143,7 @@ uint32_t control_server_get_client_count(const struct control_server* server);
  * Сериализация отложена до освобождения TX, запись заново ищется по ID. Вызывать только для UTUN-группы.
  * Более 256 различных ожидающих ID отключают подписчика с WARN; события не теряются молча. */
 void control_server_notify_node_change(struct control_server* server, struct TOPO_GROUP_NODE* node);
+
 /* В uasync-потоке отметить удаление UTUN node_id; NODE_REMOVED с seq=0 отправляется после освобождения TX. */
 void control_server_notify_node_removed(struct control_server* server, uint64_t node_id);
 

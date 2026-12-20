@@ -1,4 +1,5 @@
 /* Проверяем restart каталога и отказ старой схемы без удаления media_files/курсоров. */
+#define MEDIA_TEST_CM
 #include "media_delivery_fixture.h"
 #include "../src/routing_layer/topo_group.h"
 
@@ -107,7 +108,20 @@ static void publication_visibility(struct UTUN_INSTANCE* inst, const struct medi
     REQUIRE(row->num_holders == published && (!published || fixture_address(row->holders[0]) == SERVER));
     struct packet block = {.from=CLIENT, .to=SERVER, .group=GROUP, .len=MEDIA_BLOCK_REQ_SIZE};
     struct media_pkt_block_req* req = (void*)block.data; req->subcmd = MEDIA_SUBCMD_BLOCK_REQ; req->transfer_id[0] = 1;
-    memcpy(req->media_id, r->media_id, 16); memcpy(req->block_id, r->block_ids, 16); receive(inst, &block);
+    memcpy(req->media_id, r->media_id, 16); memcpy(req->block_id, r->block_ids, 16);
+    unsigned opens = cm_opens;
+    req->check = MEDIA_CHECK_AUTHOR;
+    req->lanes = 1;
+    receive(inst, &block);
+    response = take_packet();
+    const struct media_pkt_probe_reply* ready = (const void*)response.data;
+    REQUIRE(response.len >= sizeof(*ready) && ready->done.status == MEDIA_BLOCK_READY);
+    REQUIRE(ready->available == published && ready->complete == published && !packet_count);
+    REQUIRE(!inst->md.active_streams && !inst->md.tx.used_slots && cm_opens == opens);
+    req->check = MEDIA_REQUEST_DATA;
+    req->lanes = 0;
+    REQUIRE(!media_index_generate_uuid(req->transfer_id));
+    receive(inst, &block);
     if (published) {
         REQUIRE(inst->md.active_streams == 1);
         for (int i = 0; i < 20 && inst->md.active_streams; i++) uasync_poll(ua, 1);
@@ -139,7 +153,7 @@ static void test_publication_barrier(void) {
     REQUIRE(!attachment_store_begin_write(a->md.db, &job) && !attachment_store_ready_write(a->md.db, job.id, &object, file));
     sql(a->md.db, "COMMIT"); publication_visibility(a, &r, 0);
     char destination[1024]; snprintf(destination, sizeof(destination), "%s/unpublished-download.bin", temporary);
-    REQUIRE(media_download_start(a, GROUP, &r, destination, temporary, media_test_public(SERVER, (uint8_t[32]){0}), completed, NULL, NULL, NULL) == -1);
+    REQUIRE(media_download_start(a, GROUP, &r, destination, temporary, media_test_public(SERVER, (uint8_t[32]){0}), completed, NULL, NULL, NULL, 0) == -1);
     REQUIRE(!done_count && !packet_count && !download(a));
     sql(a->md.db, "BEGIN IMMEDIATE"); REQUIRE(!attachment_store_publish_write(a->md.db, job.id, &ref));
     sqlite3_commit_hook(a->md.db, veto_publication, NULL);
@@ -149,7 +163,43 @@ static void test_publication_barrier(void) {
     publication_visibility(a, &r, 1);
     sql(a->md.db, "BEGIN IMMEDIATE"); REQUIRE(!attachment_store_release_write(a->md.db, &ref)); sql(a->md.db, "COMMIT");
     publication_visibility(a, &r, 1);
-    REQUIRE(!remove(file)); destroy(a); media_index_result_free(&r);
+    // Потеря файла после первого успешного CHECK. Не повторяем уже опровергнутое обещание.
+    REQUIRE(!remove(file));
+    struct packet block = {.from=CLIENT, .to=SERVER, .group=GROUP, .len=MEDIA_BLOCK_REQ_SIZE};
+    struct media_pkt_block_req* req = (void*)block.data;
+    req->subcmd = MEDIA_SUBCMD_BLOCK_REQ;
+    memcpy(req->media_id,r.media_id,16); memcpy(req->block_id,r.block_ids,16);
+    req->transfer_id[0] = 3;
+    unsigned opens = cm_opens;
+    capture_blocks = 1;
+    receive(a,&block);
+    struct packet response = take_packet();
+    REQUIRE(response.len >= sizeof(struct media_pkt_block_done));
+    REQUIRE(((const struct media_pkt_block_done*)response.data)->status == MEDIA_BLOCK_UNAVAILABLE);
+    req->check = MEDIA_CHECK_AUTHOR;
+    req->lanes = 1;
+    REQUIRE(!media_index_generate_uuid(req->transfer_id));
+    receive(a,&block);
+    response = take_packet();
+    const struct media_pkt_probe_reply* ready = (const void*)response.data;
+    REQUIRE(response.len >= sizeof(*ready) && ready->done.status == MEDIA_BLOCK_READY);
+    REQUIRE(!ready->complete && !ready->available && !packet_count && cm_opens == opens);
+    out = fopen(file,"wb"); REQUIRE(out && fputc(0,out) == 0 && !fclose(out));
+    REQUIRE(!media_index_generate_uuid(req->transfer_id));
+    receive(a,&block); response = take_packet();
+    REQUIRE(response.len >= sizeof(*ready) && ready->complete && ready->available);
+    req->chunk = 1;
+    REQUIRE(!media_index_generate_uuid(req->transfer_id));
+    receive(a,&block); response = take_packet();
+    REQUIRE(response.len >= sizeof(*ready) && !ready->complete && !ready->available);
+    req->chunk = 0;
+    req->check = MEDIA_CHECK;
+    REQUIRE(!media_index_generate_uuid(req->transfer_id));
+    receive(a,&block); response = take_packet();
+    REQUIRE(response.len >= sizeof(*ready) && ready->complete && !packet_count && cm_opens == opens);
+    REQUIRE(!remove(file));
+    reset();
+    destroy(a); media_index_result_free(&r);
     DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "publication barrier: raw index/READY/commit veto hidden; committed/released parent visible to HAVE/QUERY/provider: PASS");
 }
 

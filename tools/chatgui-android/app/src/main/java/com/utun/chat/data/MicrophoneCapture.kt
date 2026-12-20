@@ -25,7 +25,7 @@ class MicrophoneCapture(private val device: Device, private val log: (String, St
     sealed interface Event
     /** hasCapture=false только для целиком сгенерированной тишины; реальные нулевые сэмплы считаются захватом. */
     data class Frame(val pcm: ShortArray, val timeNs: Long, val sequence: Long, val createdNs: Long = System.nanoTime(),
-                     val generation: Long = 0, val hasCapture: Boolean = true) : Event
+                     val generation: Long = 0, val hasCapture: Boolean = true, val prepared: Boolean = false) : Event
     data class Ptt(val pressed: Boolean) : Event
     private val consumers = mutableListOf<Subscription>()
     @Volatile private var reading = true
@@ -35,16 +35,38 @@ class MicrophoneCapture(private val device: Device, private val log: (String, St
     val names: Set<String> get() = synchronized(this) { consumers.map { it.name }.toSet() }
     val inputId: Int? get() = device.inputId
     val channels: Int get() = device.channels
+    // Как и stereo-профиль общего входа, сохраняем короткий период до закрытия последней подписки.
+    @Volatile var shortBlocks = false
+        private set
 
-    inner class Subscription internal constructor(val name: String) : AutoCloseable {
+    inner class Subscription internal constructor(val name: String, private val lowLatency: Boolean) : AutoCloseable {
         private val events = ArrayBlockingQueue<Event>(32)
         @Volatile private var attached = true
         private var dropped = 0L
+        private var half: Frame? = null
         val channels: Int get() = device.channels
+        /** Следующим готов ещё один блок PCM. Заглядываем только до первой команды PTT. */
+        val framePending: Boolean get() = events.peek() is Frame
 
         @Synchronized internal fun deliver(frame: Frame) {
             if (!attached) return
-            if (events.size >= 24 || !events.offer(frame.copy(pcm = frame.pcm.copyOf()))) {
+            val short = shortBlocks && frame.pcm.size == channels * 480
+            if (lowLatency && !short) return // Ждём перехода общего reader с предыдущего маршрута на 10 мс.
+            val output = if (short && !lowLatency) {
+                // Рация и обычный Opus по-прежнему получают по 20 мс даже при одновременной трансляции LC3plus.
+                val first = half
+                if (first == null || first.generation != frame.generation || first.sequence + 480 != frame.sequence) {
+                    if (first != null) log("DEBUG", "capture partial block discarded consumer=$name generation=${frame.generation} sequence=${frame.sequence}")
+                    half = frame.copy(pcm = frame.pcm.copyOf(960 * channels))
+                    return
+                }
+                half = null
+                frame.pcm.copyInto(first.pcm, 480 * channels)
+                val captured = first.hasCapture || frame.hasCapture
+                val prepared = captured && (!first.hasCapture || first.prepared) && (!frame.hasCapture || frame.prepared)
+                first.copy(createdNs = frame.createdNs, hasCapture = captured, prepared = prepared)
+            } else frame.copy(pcm = frame.pcm.copyOf())
+            if (events.size >= 24 || !events.offer(output)) {
                 dropped++
                 if (dropped == 1L || dropped % 50L == 0L) log("WARN", "capture queue overflow consumer=$name dropped=$dropped")
             }
@@ -52,7 +74,7 @@ class MicrophoneCapture(private val device: Device, private val log: (String, St
         /** Только управляющий поток; восемь мест зарезервированы под команды. */
         @Synchronized fun ptt(pressed: Boolean): Boolean {
             if (!attached) return false
-            if (events.offer(Ptt(pressed))) return true
+            if (events.offer(Ptt(pressed))) { half = null; return true }
             log("ERROR", "capture control queue full consumer=$name pressed=$pressed")
             return false
         }
@@ -67,13 +89,14 @@ class MicrophoneCapture(private val device: Device, private val log: (String, St
                 log("ERROR", "capture subscription close from reader rejected consumer=$name")
                 "Capture cannot join its own reader"
             }
-            synchronized(this) { if (!attached) return; attached = false; events.clear() }
+            synchronized(this) { if (!attached) return; attached = false; half = null; events.clear() }
             detach(this)
         }
     }
 
-    fun subscribe(name: String): Subscription {
-        val subscription = Subscription(name)
+    /** lowLatency требует 10-мс блоков, остальные потребители продолжают получать по 20 мс. */
+    fun subscribe(name: String, lowLatency: Boolean = false): Subscription {
+        val subscription = Subscription(name, lowLatency)
         var startupFailure: Throwable? = null
         val count = synchronized(this) {
             check(reading && failure == null) {
@@ -81,6 +104,7 @@ class MicrophoneCapture(private val device: Device, private val log: (String, St
                 "Microphone is closed or failed"
             }
             consumers.add(subscription)
+            if (lowLatency) shortBlocks = true
             if (worker == null) try {
                 val next = threadFactory(Runnable(::read))
                 check(next.state == Thread.State.NEW) { "Capture requires a fresh unstarted worker" }
@@ -97,7 +121,7 @@ class MicrophoneCapture(private val device: Device, private val log: (String, St
             releaseDevice()
             throw it
         }
-        log("INFO", "capture attached consumer=$name channels=$channels consumers=$count")
+        log("INFO", "capture attached consumer=$name channels=$channels consumers=$count lowLatency=$lowLatency shortBlocks=$shortBlocks")
         notifyChanged()
         return subscription
     }

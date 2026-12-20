@@ -9,25 +9,33 @@
 
 struct speex_ns {
     SpeexPreprocessState* state[2]; /* Независимые состояния микрофонных каналов. */
-    int channels, suppress_db;      /* Формат и отрицательный предел подавления в dB. */
+    int channels, frame_samples, suppress_db; /* Формат и отрицательный предел подавления в dB. */
     int pending, finished;          /* Накопленные interleaved отсчёты и завершение записи. */
-    int16_t buffer[1920];           /* Кадр записи; потоковый режим использует буфер вызывающего. */
+    int16_t *buffer, *ready;        /* Накопление одного блока и выдача предыдущего в режиме delayed. */
     uint64_t frames;                /* Обработанные блоки, включая завершающие нули. */
     unsigned measured_frames;      /* Кадры текущего диагностического интервала. */
     double input_energy, output_energy; /* Энергия до/после NS; только при media=debug. */
+    int16_t blocks[];               /* Два блока interleaved PCM. */
 };
 
 /* Сконфигурировать только спектральное подавление шума, без второго AGC/VAD/AEC. */
 struct speex_ns* speex_ns_create(int channels, int suppress_db) {
-    if (channels < 1 || channels > 2 || suppress_db < SPEEX_NS_MIN_DB || suppress_db > SPEEX_NS_MAX_DB) {
-        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "speex-ns: invalid configuration channels=%d suppress=%ddB", channels, suppress_db);
+    return speex_ns_create_pcm(48000, channels, SPEEX_NS_FRAME_SAMPLES, suppress_db);
+}
+
+struct speex_ns* speex_ns_create_pcm(int rate, int channels, int frame_samples, int suppress_db) {
+    if (rate < 8000 || rate > 192000 || channels < 1 || channels > 2 || frame_samples < rate / 1000 || frame_samples > 1920 ||
+        suppress_db < SPEEX_NS_MIN_DB || suppress_db > SPEEX_NS_MAX_DB) {
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "speex-ns: invalid configuration rate=%d channels=%d samples=%d suppress=%ddB",
+                    rate, channels, frame_samples, suppress_db);
         return NULL;
     }
-    struct speex_ns* ns = u_calloc(1, sizeof(*ns));
+    struct speex_ns* ns = u_calloc(1, sizeof(*ns) + 2 * frame_samples * channels * sizeof(int16_t));
     if (!ns) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "speex-ns: state allocation failed channels=%d", channels); return NULL; }
-    ns->channels = channels;
+    ns->channels = channels; ns->frame_samples = frame_samples;
+    ns->buffer = ns->blocks; ns->ready = ns->blocks + frame_samples * channels;
     for (int channel = 0; channel < channels; ++channel) {
-        ns->state[channel] = speex_preprocess_state_init(SPEEX_NS_FRAME_SAMPLES, 48000);
+        ns->state[channel] = speex_preprocess_state_init(frame_samples, rate);
         if (!ns->state[channel]) {
             DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "speex-ns: preprocess allocation failed channel=%d", channel);
             speex_ns_destroy(ns); return NULL;
@@ -42,8 +50,8 @@ struct speex_ns* speex_ns_create(int channels, int suppress_db) {
         /* VAD и echo_state по умолчанию выключены; SET_VAD сам печатает upstream warning даже для 0. */
     }
     if (speex_ns_set_level(ns, suppress_db)) { speex_ns_destroy(ns); return NULL; }
-    DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "speex-ns: created rate=48000 frame=960 channels=%d suppress=%ddB AGC=0 VAD=0 echo=0",
-               channels, suppress_db);
+    DEBUG_INFO(DEBUG_CATEGORY_MEDIA, "speex-ns: created rate=%d frame=%d channels=%d suppress=%ddB AGC=0 VAD=0 echo=0",
+               rate, frame_samples, channels, suppress_db);
     return ns;
 }
 
@@ -75,7 +83,7 @@ int speex_ns_set_level(struct speex_ns* ns, int suppress_db) {
 
 /* Разделение stereo сохраняет независимость каналов; на кадре нет malloc/lock. */
 int speex_ns_process_frame(struct speex_ns* ns, int16_t* pcm, int count) {
-    if (!pcm || count <= 0 || (ns && (count != SPEEX_NS_FRAME_SAMPLES * ns->channels || ns->finished))) {
+    if (!pcm || count <= 0 || (ns && (count != ns->frame_samples * ns->channels || ns->finished))) {
         DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "speex-ns: invalid frame count=%d channels=%d finished=%d",
                     count, ns ? ns->channels : 0, ns ? ns->finished : 0); return -1;
     }
@@ -84,11 +92,11 @@ int speex_ns_process_frame(struct speex_ns* ns, int16_t* pcm, int count) {
     if (measure) for (int i = 0; i < count; ++i) ns->input_energy += (double)pcm[i] * pcm[i];
     if (ns->channels == 1) speex_preprocess_run(ns->state[0], pcm);
     else {
-        int16_t mono[SPEEX_NS_FRAME_SAMPLES];
+        int16_t mono[ns->frame_samples];
         for (int channel = 0; channel < ns->channels; ++channel) {
-            for (int i = 0; i < SPEEX_NS_FRAME_SAMPLES; ++i) mono[i] = pcm[2 * i + channel];
+            for (int i = 0; i < ns->frame_samples; ++i) mono[i] = pcm[2 * i + channel];
             speex_preprocess_run(ns->state[channel], mono);
-            for (int i = 0; i < SPEEX_NS_FRAME_SAMPLES; ++i) pcm[2 * i + channel] = mono[i];
+            for (int i = 0; i < ns->frame_samples; ++i) pcm[2 * i + channel] = mono[i];
         }
     }
     ++ns->frames;
@@ -105,6 +113,25 @@ int speex_ns_process_frame(struct speex_ns* ns, int16_t* pcm, int count) {
     return 0;
 }
 
+int speex_ns_process_delayed(struct speex_ns* ns, int16_t* pcm, int count) {
+    if (!ns || !pcm || count <= 0 || count % ns->channels || ns->finished) {
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "speex-ns: invalid delayed PCM count=%d", count); return -1;
+    }
+    int frame = ns->frame_samples * ns->channels;
+    while (count) {
+        int take = frame - ns->pending;
+        if (take > count) take = count;
+        memcpy(ns->buffer + ns->pending, pcm, (size_t)take * sizeof(*pcm));
+        memcpy(pcm, ns->ready + ns->pending, (size_t)take * sizeof(*pcm));
+        ns->pending += take; pcm += take; count -= take;
+        if (ns->pending == frame) {
+            if (speex_ns_process_frame(ns, ns->buffer, frame)) return -1;
+            int16_t* ready = ns->ready; ns->ready = ns->buffer; ns->buffer = ready; ns->pending = 0;
+        }
+    }
+    return 0;
+}
+
 /* Адаптер произвольных чанков записи; получатель вызывается только для готового PCM. */
 int speex_ns_push(struct speex_ns* ns, const int16_t* pcm, int count, speex_ns_output_fn output, void* arg) {
     if (!pcm || count <= 0 || !output || (ns && (count % ns->channels || ns->finished))) {
@@ -115,7 +142,7 @@ int speex_ns_push(struct speex_ns* ns, const int16_t* pcm, int count, speex_ns_o
         if (!output(arg, pcm, count)) return 0;
         DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "speex-ns: bypass output rejected count=%d", count); return -1;
     }
-    int frame = SPEEX_NS_FRAME_SAMPLES * ns->channels;
+    int frame = ns->frame_samples * ns->channels;
     while (count) {
         int take = frame - ns->pending;
         if (take > count) take = count;
@@ -135,7 +162,7 @@ int speex_ns_push(struct speex_ns* ns, const int16_t* pcm, int count, speex_ns_o
 int speex_ns_finish(struct speex_ns* ns, speex_ns_output_fn output, void* arg) {
     if (!ns || ns->finished) return 0;
     if (!output) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "speex-ns: finish without output"); return -1; }
-    int frame = SPEEX_NS_FRAME_SAMPLES * ns->channels, tail = ns->pending;
+    int frame = ns->frame_samples * ns->channels, tail = ns->pending;
     if (tail) {
         memset(ns->buffer + tail, 0, (size_t)(frame - tail) * sizeof(int16_t));
         ns->pending = 0;

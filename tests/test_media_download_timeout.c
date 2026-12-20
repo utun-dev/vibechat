@@ -1,8 +1,8 @@
 // test_media_download_timeout.c — интеграционный тест watchdog-таймера скачивания
 //
 // Проверяет, что реальный uasync-таймер простоя срабатывает:
-//   - недостижимый автор → групповая рассылка → окно без откликов → done_cb(-1).
-//   - каталог нашёл держателя, который «завис» (нет чанков) → фейловер → done_cb(-1).
+//   - недостижимый автор → групповая рассылка → окно без откликов → ожидание источника до отмены.
+//   - каталог нашёл держателя, который «завис» (нет чанков) → фейловер → ожидание источника до отмены.
 //
 // Таймаут простоя блока укорочен до 100ms, фейковое время не используется —
 // гоняем реальный цикл uasync_poll.
@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "media_members_fixture.h"
+#include "media_cm_fixture.h"
 #include "../src/broadcast.h"
 
 /* Транспорт принимает пакет; недостижимый получатель не отвечает. */
@@ -30,6 +31,16 @@ int __wrap_etcp_route_send_key(struct UTUN_INSTANCE* inst, uint64_t group, const
     queue_dgram_free(entry); queue_entry_free(entry); return 0;
 }
 
+int __wrap_etcp_route_send_datagram_key(struct UTUN_INSTANCE* inst, uint64_t group, const uint8_t dst[32], uint8_t svc,
+                                        const uint8_t* data, size_t len, int mode, uint32_t* seq) {
+    if (cm_grant(inst,group,dst,data,len)) return 0;
+    struct ll_entry* e = ll_alloc_lldgram(len+1);
+    if (!e) return -1;
+    if (seq) *seq = 1;
+    e->dgram[0] = svc; memcpy(e->dgram+1,data,len); e->len = len+1;
+    return __wrap_etcp_route_send_key(inst,group,dst,e,0,mode);
+}
+
 static int G_PASSED = 0, G_FAILED = 0, G_TOTAL = 0;
 #define TEST(n)  do { G_TOTAL++; printf("  %-58s", n); fflush(stdout); } while(0)
 #define OK()     do { G_PASSED++; printf("OK\n"); } while(0)
@@ -37,6 +48,12 @@ static int G_PASSED = 0, G_FAILED = 0, G_TOTAL = 0;
 
 static struct UASYNC* g_ua = NULL;
 static int g_done = 0, g_err = 0;
+
+static void initial_progress(void* arg, int done, int total) {
+    int* count = arg;
+    if (done || total != 1 || g_done) FAIL("unexpected initial progress %d/%d, finished=%d", done, total, g_done);
+    (*count)++;
+}
 
 static void make_uuid(uint8_t b[16]) { for (int i = 0; i < 16; i++) b[i] = (uint8_t)(rand() & 0xFF); }
 
@@ -73,10 +90,20 @@ static void make_result(struct media_index_result* r, int num_blocks) {
     for (int i = 0; i < num_blocks; i++) make_uuid(r->block_ids + i * 16);
 }
 
-static int poll_until_done(int max_ms) {
-    uint64_t end = get_time_tb() + (uint64_t)max_ms * 10;
-    while (!g_done && get_time_tb() < end) uasync_poll(g_ua, 5);
-    return g_done;
+static int wait_then_cancel(struct UTUN_INSTANCE* inst, const uint8_t media[16], int attempts) {
+    uint64_t end = get_time_tb() + 50000;
+    while (!g_done && get_time_tb() < end) {
+        struct media_download* dl = (void*)inst->md.downloads->head->data;
+        struct media_download_block* b = dl->blocks;
+        if (b->waiting_until && !dl->inflight && b->attempts >= attempts) {
+            if (b->state != MD_BLK_WAIT || dl->draining || !dl->watchdog_timer) return 0;
+            b->waiting_until = b->retry_at_tb = get_time_tb();
+            if (md_dl_check_stall(dl, get_time_tb()) || b->waiting_until || !b->wait_step) return 0;
+            return !media_download_cancel(inst, media, NULL, 0) && g_done == 1 && g_err == -2;
+        }
+        uasync_poll(g_ua, 5);
+    }
+    return 0;
 }
 
 int main(void) {
@@ -86,17 +113,19 @@ int main(void) {
     printf("=== test_media_download_timeout ===\n");
     g_ua = uasync_create();
 
-    TEST("unreachable author → discovery deadline → fail"); {
+    TEST("unreachable author → wait → resume → cancel"); {
         struct UTUN_INSTANCE* inst = make_minimal();
         struct TOPO_GROUP* group = topo_groups_find(inst->topo_groups, 0x1234);
         if (broadcast_init(group)) exit(1);
         struct media_index_result r; make_result(&r, 1);
         g_done = 0; g_err = 0;
         media_test_publish(inst->topo_sqlite_db, 0x1234, 0xBADF00D00000001ULL, &r);
-        int rc = media_download_start(inst, 0x1234, &r, "/tmp/utun_mdt_1.bin", "/tmp", media_test_public(0xBADF00D00000001ULL, (uint8_t[32]){0}), done_cb, NULL, NULL, NULL);
+        int progress = 0;
+        int rc = media_download_start(inst, 0x1234, &r, "/tmp/utun_mdt_1.bin", "/tmp",
+            media_test_public(0xBADF00D00000001ULL, (uint8_t[32]){0}), done_cb, NULL, initial_progress, &progress, 0);
         if (rc != 0) { FAIL("start rc=%d", rc); }
-        else if (!g_done && poll_until_done(3000) && g_err != 0) OK();
-        else FAIL("done=%d err=%d", g_done, g_err);
+        else if (wait_then_cancel(inst, r.media_id, 0) && progress == 1) OK();
+        else FAIL("done=%d err=%d initial_progress=%d", g_done, g_err, progress);
 
         media_index_result_free(&r);
         /* нет активной загрузки после finish */
@@ -104,8 +133,8 @@ int main(void) {
         media_delivery_destroy(inst); broadcast_destroy(group); media_test_groups_free(inst); sqlite3_close(inst->topo_sqlite_db); u_free(inst);
     }
 
-    /* ── 2. зависший держатель → фейловер → re-QUERY → fail ── */
-    TEST("stalled holder → failover → fail"); {
+    /* ── 2. зависший держатель → фейловер → re-QUERY → ожидание ── */
+    TEST("stalled holder → failover → wait → cancel"); {
         struct UTUN_INSTANCE* inst = make_minimal();
         char sql[256];
         snprintf(sql, sizeof(sql), "UPDATE peers_%s SET adm_tags='{\"supernode\":\"yes\"}' WHERE node_id=0xBADF00D00000002",
@@ -114,7 +143,7 @@ int main(void) {
         struct media_index_result r; make_result(&r, 1);
         g_done = 0; g_err = 0;
         media_test_publish(inst->topo_sqlite_db, 0x1234, 0xBADF00D00000002ULL, &r);
-        int rc = media_download_start(inst, 0x1234, &r, "/tmp/utun_mdt_2.bin", "/tmp", media_test_public(0xBADF00D00000002ULL, (uint8_t[32]){0}), done_cb, NULL, NULL, NULL);
+        int rc = media_download_start(inst, 0x1234, &r, "/tmp/utun_mdt_2.bin", "/tmp", media_test_public(0xBADF00D00000002ULL, (uint8_t[32]){0}), done_cb, NULL, NULL, NULL, 0);
         if (rc != 0) {
             FAIL("start rc=%d", rc);
         } else {
@@ -131,9 +160,9 @@ int main(void) {
             memcpy(pkt + MEDIA_QUERY_RESP_HDR_SIZE, &e, sizeof(e));
             media_download_handle_query_resp(inst, dl->group_id, dl->query_peer, pkt, sizeof(pkt));
 
-            /* держатель «завис» — чанков нет, watchdog сделает фейловер → попытки → fail */
-            if (poll_until_done(5000) && g_err != 0) OK();
-            else FAIL("done=%d err=%d (expected error after 3 attempts)", g_done, g_err);
+            /* держатель «завис» — чанков нет, watchdog сделает фейловер → попытки → ожидание */
+            if (wait_then_cancel(inst, r.media_id, 3)) OK();
+            else FAIL("done=%d err=%d (expected wait after 3 attempts)", g_done, g_err);
         }
 
         media_index_result_free(&r);

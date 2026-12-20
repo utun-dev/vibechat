@@ -36,10 +36,13 @@ struct TOPO_RECOVERY_CTX;
  * Остановка группы отменяет recovery до освобождения сессий и таблицы узлов. */
 /* Удержать полную запись потерянного узла. downstream — непосредственный кандидат; rtt в единицах 0.1 ms. */
 void topo_recovery_add_node(struct TOPO_GROUP* group, struct TOPO_NODE* identity, int downstream, uint16_t rtt);
+
 /* Запустить собранные попытки после удаления нерабочих путей. */
 void topo_recovery_start(struct TOPO_GROUP* group);
+
 /* Отложить проверку прогресса; повторные уведомления объединяются. */
 void topo_recovery_changed(struct TOPO_GROUP* group);
+
 /* Отменить попытку и освободить контекст; готовые сессии остаются у группы. */
 void topo_recovery_cancel_all(struct TOPO_GROUP* group);
 

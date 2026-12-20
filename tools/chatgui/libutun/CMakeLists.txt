@@ -22,6 +22,22 @@ list(APPEND UASYNC_SOURCES ${UASYNC_SPEEXDSP_SOURCES})
 
 add_library(uasync STATIC ${UASYNC_SOURCES})
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    include(CheckSymbolExists)
+    check_symbol_exists(epoll_pwait2 "sys/epoll.h" HAVE_EPOLL_PWAIT2)
+    if(HAVE_EPOLL_PWAIT2)
+        target_compile_definitions(uasync PUBLIC HAVE_EPOLL_PWAIT2=1)
+    endif()
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(UASYNC_SYSTEMD QUIET IMPORTED_TARGET libsystemd>=240)
+        if(UASYNC_SYSTEMD_FOUND)
+            target_compile_definitions(uasync PRIVATE HAVE_UASYNC_RTKIT)
+            target_link_libraries(uasync PRIVATE PkgConfig::UASYNC_SYSTEMD)
+        endif()
+    endif()
+endif()
+
 target_include_directories(uasync PUBLIC
     ${LIB_DIR}
     ${SRC_DIR}
@@ -82,12 +98,15 @@ set_target_properties(uasync PROPERTIES
     C_STANDARD_REQUIRED ON
 )
 
-# ONNX Runtime (для Silero VAD) — опционально: если найден, включаем VAD.
+# Штатные пакеты VibeChat включают ONNX Runtime для Silero VAD.
 if(CHATGUI_BUILD_USER_ARCHIVE)
     unset(ONNXRUNTIME_INCLUDE_DIR CACHE)
     unset(ONNXRUNTIME_LIB CACHE)
     find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime/onnxruntime_c_api.h PATHS /usr/include NO_DEFAULT_PATH REQUIRED)
     find_library(ONNXRUNTIME_LIB onnxruntime PATHS /usr/lib/${CMAKE_LIBRARY_ARCHITECTURE} NO_DEFAULT_PATH REQUIRED)
+elseif(WIN32 OR CHATGUI_BUILD_DEB)
+    find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime/onnxruntime_c_api.h REQUIRED)
+    find_library(ONNXRUNTIME_LIB onnxruntime REQUIRED)
 else()
     find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime/onnxruntime_c_api.h)
     find_library(ONNXRUNTIME_LIB onnxruntime)
@@ -146,7 +165,7 @@ target_compile_definitions(utun PRIVATE
     USE_SQLITE
 )
 
-# FFmpeg (optional) — FFMPEG_* переменные вычислены в родительском CMakeLists.txt
+# FFmpeg — FFMPEG_* переменные вычислены в родительском CMakeLists.txt
 if(FFMPEG_FOUND)
     target_include_directories(utun PUBLIC ${FFMPEG_INCLUDE_DIRS})
     target_compile_definitions(utun PRIVATE HAVE_FFMPEG)

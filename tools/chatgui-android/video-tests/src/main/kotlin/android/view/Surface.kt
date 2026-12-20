@@ -7,6 +7,7 @@ class Surface() {
     var releaseCalls = 0
         private set
     @Volatile var failures = emptySet<String>()
+    var rendered: ((Long) -> Unit)? = null
     fun release() {
         releaseCalls++
         check("release" !in failures) { "Surface release failed" }

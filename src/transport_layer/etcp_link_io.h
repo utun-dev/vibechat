@@ -5,6 +5,7 @@
 #define ETCP_LINK_IO_H
 #include "../../lib/packet_link_backend.h"
 #include "../../lib/socket_compat.h"
+#include "etcp_rs.h"
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -31,8 +32,10 @@ struct etcp_link_snapshot {
 };
 /* В uasync скопировать описание живого линка без callbacks. 0/-1 с логом; при ошибке out не изменён. */
 int etcp_link_get_snapshot(const struct ETCP_LINK* link, struct etcp_link_snapshot* out);
+
 /* Фабрика встроенного UDP/STCP-адаптера; 0/-1. Не начинает handshake. */
 int etcp_link_io_create(struct ETCP_LINK* link);
+
 /* Привязать произвольный драйвер; успех забирает ctx, отказ сохраняет у вызывающего. */
 int etcp_link_io_bind(struct ETCP_LINK* link, const struct packet_link_driver* driver);
 /* Кодирование протокола независимо от способа доставки байтов. receive забирает entry+dgram. */
@@ -43,20 +46,33 @@ struct etcp_link_codec {
 };
 /* Снять события, освободить очереди; NULL допустим. */
 void etcp_link_io_destroy(struct ETCP_LINK* link);
+
 /* Обновить состояние после события native-транспорта. */
 void etcp_link_io_update(struct ETCP_LINK* link);
+
 /* Заимствованный общий интерфейс; действителен до закрытия/замены адаптера. Отдельно close не вызывать. */
 struct packet_link* etcp_link_io_get(struct ETCP_LINK* link);
+
 /* Готовность для ETCP. До привязки адаптера дополнительного ограничения нет; send создаёт его при необходимости. */
 int etcp_link_io_ready(struct ETCP_LINK* link);
+
 /* Копирует краткоживущий wire-буфер в пакет; >=0 — принято, -2 — занят, -1 — ошибка. */
 int etcp_link_io_send(struct ETCP_LINK* link, const void* bytes, size_t size);
+
+/* Как send, с ordinal и меткой RS для учёта после реального sendto. */
+int etcp_link_io_send_feedback(struct ETCP_LINK* link, const void* bytes, size_t size, uint64_t ordinal, struct etcp_rs_wire_tag rs);
+
 /* Входящий пакет во владении вызывающего; передаёт callback либо освобождает с диагностикой отказа. */
 void etcp_link_io_receive(struct ETCP_LINK* link, struct ll_entry* packet);
+
 /* Общий UDP-сокет получил writable; обслужить ожидающие датаграммы его адаптеров. */
 void etcp_link_io_socket_writable(socket_t socket, void* arg);
+
 /* Размер сетевых заголовков выбранного кодирования; не зависит от драйвера. */
 int etcp_link_network_overhead(const struct ETCP_LINK* link);
+
+/* Помещается ли уже выделенный логический DATA-фрагмент вместе с минимальными заголовками. */
+int etcp_link_data_fits(const struct ETCP_LINK* link, unsigned len);
 #ifdef __cplusplus
 }
 #endif

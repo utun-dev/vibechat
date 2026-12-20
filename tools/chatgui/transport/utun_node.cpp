@@ -109,14 +109,25 @@ void UtunNode::requestStop() {
     if (m_ua) uasync_wakeup(m_ua);
 }
 
+void UtunNode::logShutdown(const char* phase) {
+    bool detached;
+    { std::lock_guard<std::mutex> guard(m_guiStopMutex); detached = m_guiDetached; }
+    DEBUG_INFO(DEBUG_CATEGORY_SYS, "desktop shutdown %s generation=%llu thread=%p stop=%d node_running=%d gui_detached=%d",
+               phase, (unsigned long long)m_generation, (void*)QThread::currentThreadId(), (int)m_stop, (int)m_running, (int)detached);
+}
+
 void UtunNode::stop() {
     if (!m_running) return;
     m_stopping = true;
     detachGuiReaders();
     requestStop();
-    if (m_thread.joinable()) m_thread.join();
+    if (m_thread.joinable()) {
+        logShutdown("joining worker");
+        m_thread.join();
+        logShutdown("worker joined");
+    }
     finalize();
-    m_running = false;
+    logShutdown("GUI finalized");
 }
 
 /* GUI уже закончил текущие чтения; worker может закрыть общий handle после всех direct-слотов. */
@@ -134,7 +145,7 @@ void UtunNode::detachGuiReaders() {
     }
     { std::lock_guard<std::mutex> guard(m_guiStopMutex); m_guiDetached = true; }
     m_guiStopCondition.notify_all();
-    DEBUG_DEBUG(DEBUG_CATEGORY_SYS, "desktop GUI readers detached: generation=%llu", (unsigned long long)m_generation);
+    logShutdown("GUI readers detached");
 }
 
 struct sqlite3* UtunNode::databaseHandle() const {
@@ -401,6 +412,7 @@ void UtunNode::runLoop(std::promise<QString> startup) {
     DEBUG_INFO(DEBUG_CATEGORY_SYS, "desktop services ready: core=%d utun=%d chat=%d tun=%d interface=%s",
                inst->core_started, inst->utun_started, inst->chat_started,
                cfg->global.tun_enabled, cfg->global.tun_ifname);
+    uasync_request_realtime();
     startup.set_value(QString());
 
     const uint64_t generation = m_generation;
@@ -420,6 +432,7 @@ void UtunNode::runLoop(std::promise<QString> startup) {
     uasync_mark_stopped(ua);
     DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "utun_node: poll stopped ua=%p running=%d requested=%d",
                (void*)ua, uasync_is_running(ua), (int)m_stop);
+    logShutdown("checking GUI readers");
 
     {
         std::unique_lock<std::mutex> guard(m_guiStopMutex);
@@ -432,12 +445,12 @@ void UtunNode::runLoop(std::promise<QString> startup) {
         }
     }
 
-    DEBUG_DEBUG(DEBUG_CATEGORY_GENERAL, "runLoop: destroying instance in worker thread");
+    logShutdown("releasing media");
     gui_stream_detach(inst); call_video_port_detach(inst);
     call_audio_destroy(inst); radio_audio_destroy(inst);
+    logShutdown("destroying instance");
     utun_instance_destroy(inst);
-
-    DEBUG_DEBUG(DEBUG_CATEGORY_GENERAL, "runLoop: emitting stopped");
+    logShutdown("instance destroyed, posting stopped");
     QMetaObject::invokeMethod(this, [this, generation] {
         if (generation == m_generation) emit stopped();
         else DEBUG_DEBUG(DEBUG_CATEGORY_SYS, "desktop stale stopped ignored: generation=%llu current=%llu",

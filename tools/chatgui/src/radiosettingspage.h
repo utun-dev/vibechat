@@ -24,6 +24,7 @@ class RadioActivationSettings : public QWidget {
     Q_OBJECT
 public:
     explicit RadioActivationSettings(QWidget* parent = nullptr);
+
     /* Загружает снимок движка; несохранённые изменения и текущая операция не перетираются. */
     void loadSettings();
 private:
@@ -43,20 +44,28 @@ private:
 };
 
 /* Системная вкладка: параметры передачи и одно PTT-сочетание Windows/X11 либо системное назначение Wayland. */
+class QVBoxLayout;
 class RadioSettingsPage : public QWidget {
     Q_OBJECT
 public:
     /* db заимствуется, может быть nullptr; нужна только при loadFromDb. Менеджер hotkeys должен быть инициализирован отдельно. */
-    explicit RadioSettingsPage(DbManager* db, QWidget* parent = nullptr);
+    // shortcutOnly исключает настройки передачи и подписку на состояние аудиодвижка.
+    explicit RadioSettingsPage(DbManager* db, QWidget* parent = nullptr, bool shortcutOnly = false);
+    void applyShortcut(); // Только сочетание и фиксация в памяти, без изменения звука и без записи в БД.
+
     /* Отменяет запись клавиш; видимая portal-вкладка снимает свой запрет portal-PTT. */
     ~RadioSettingsPage() override;
+
     /* Перезагружает параметры передачи, флаг фиксации и сочетание из БД, отменяя запись; portal перечитывает подпись. */
     void loadFromDb();
+
     /* Кодированное физическое сочетание; в режиме portal — пустая строка. */
     QString hotkey() const;
+
     /* Черновик фиксации двойным нажатием только для хоткея; кнопочный PTT не меняет. */
     bool doublePressEnabled() const;
-    /* Сначала сохраняет TX-компрессор/усиление и размер пачки; затем применяет фиксацию и сочетание в памяти менеджера.
+
+    /* На полной вкладке сначала сохраняет эхоподавление, TX-компрессор/усиление и размер пачки; затем применяет фиксацию и сочетание в памяти менеджера.
      * БД не сохраняет, завершения uasync-настроек не ждёт; false оставляет хоткей неприменённым. */
     bool apply();
 
@@ -67,16 +76,18 @@ protected:
 
 private:
     void updatePortalLabels(); // Описание/статус и доступность системной кнопки, только portal-ветка.
+    void addAudioSettings(QVBoxLayout* layout); // Параметры звука и подписка на движок только в полной вкладке.
     void loadAudioSettings(); // Загружает параметры передачи; по stateChanged вызывается только для первого готового снимка.
     bool m_audioLoaded = false; // Получен первый снимок системных настроек передачи.
-    QSpinBox *m_txGain, *m_burstFrames; // Усиление передачи в dB и 1..10 Opus-кадров в пачке.
-    QCheckBox* m_compressor; // Общий переключатель компрессора передачи и VAD.
-    QCheckBox* m_aec; // Независимое от звонка эхоподавление рации.
-    QWidget* m_audioSettings; // Контейнер системных параметров передачи, блокируется на время сохранения.
-    QLabel* m_audioError; // Ошибка чтения/сохранения настроек движка.
+    QSpinBox *m_txGain = nullptr, *m_burstFrames = nullptr; // Усиление передачи в dB и 1..10 Opus-кадров в пачке.
+    QCheckBox* m_aec = nullptr; // Эхоподавление рации независимо от настроек звонков.
+    QCheckBox* m_compressor = nullptr; // Компрессор входа автоматического PTT.
+    QWidget* m_audioSettings = nullptr; // Контейнер системных параметров передачи, блокируется на время сохранения.
+    QLabel* m_audioError = nullptr; // Ошибка чтения/сохранения настроек движка.
     QLabel* m_portalStatus = nullptr; // Дочерняя подпись; ненулевая только в portal-ветке.
     void startCapture(); // Отменяет прежнюю запись и начинает запись единственного сочетания.
     void finishCapture(bool save); // Сохраняет candidate только в черновик либо отменяет; снимает eventFilter/режим записи.
+    void updateCaptureButton(); // Действие записи или отмены, во всплывающем окне — значок и подсказка.
     void updateLabel(); // Показывает физическое сочетание через менеджер.
     DbManager* m_db; // Заимствованная БД, записью hotkeys владеет SettingsDialog.
     PttKeyChord m_chord; // Черновик единственного физического сочетания; пустой для portal.

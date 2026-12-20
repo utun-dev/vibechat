@@ -154,6 +154,7 @@ struct ll_queue {
     struct queue_waiter* waiter_head; // Голова списка ожидающих
     struct queue_waiter* waiter_tail; // Хвост списка ожидающих
     struct queue_waiter_handle* deferred_waiters; // Уже запланированные уведомления
+    struct uasync_work waiter_continue; // Передать очередь следующему ожидающему, если первый оставил её пустой.
     int threshold_max_packets;        // Общий порог: макс. кол-во элементов (по умолчанию 0)
     size_t threshold_max_bytes;       // Общий порог: макс. объём данных (0 = не проверять)
     int waiter_defer;                 // 0=immediate callback, 1=defer via uasync_call_soon
@@ -259,6 +260,8 @@ void queue_resume_callback(struct ll_queue* q);
  *
  * Порог — общий на всю очередь. Все waiters в связном списке используют этот порог.
  * После успешного get/remove при выполнении порога вызывается один следующий waiter из FIFO-списка.
+ * При ожидании пустой очереди с отложенным вызовом, если первый участник не занял
+ * её или отменился, очередь последовательно уведомляет следующих до первой записи.
  * Сам setter старые ожидания не проверяет. Байт-порог использует int_len, зафиксированный при put.
  * По умолчанию: max_packets=0, max_bytes=0 (пустая очередь).
  */

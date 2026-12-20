@@ -35,13 +35,17 @@ enum { CALL_VIDEO_SEND_NEEDS_KEY = -2 };
  * FIFO видеоканала: до 32 кадров, 500мс PTS и CALL_VIDEO_MAX_FRAME байт суммарно.
  * При заторе роутера подача новых входов приостанавливается, очередь и позиция отправки сохраняются. */
 int call_video_send_frame(struct UTUN_INSTANCE *inst, const struct call_video_frame *frame);
+
 /* Повторить доставку router RX после освобождения места платформой; чужой/закрытый id игнорируется. */
 void call_video_resume_receive(struct UTUN_INSTANCE *inst, uint64_t call_id);
+
 /* Decoder потерял references. Запрос отправляется не чаще раза в 500мс и сохраняется до постановки в control-канал. */
 void call_video_request_key(struct UTUN_INSTANCE *inst, uint64_t call_id);
+
 /* Результат последнего полностью полученного поколения, accepted=0/1, 0/-1.
  * Отправка control при необходимости повторяется timer, отдельно от потери references. */
 int call_video_decode_result(struct UTUN_INSTANCE *inst, uint64_t call_id, uint64_t generation, int accepted);
+
 /* После открытия encoder; format — согласованный и фактически проверенный режим.
  * maximum_bps — дополнительный предел регулятора, не выше format.maximum_bps;
  * applied_bps может быть выше maximum_bps (нужно снижение), но не выше envelope.
@@ -52,6 +56,7 @@ int call_video_decode_result(struct UTUN_INSTANCE *inst, uint64_t call_id, uint6
  * applied=0 в rate_applied означает отказ encoder, выключает регулятор до configure_rate. */
 int call_video_configure_rate(struct UTUN_INSTANCE *inst, uint64_t call_id, const struct call_video_format *format,
                               uint32_t applied_bps, uint32_t maximum_bps);
+
 /* 0 — ненулевой результат принят; -1 — stale/неверный результат либо обработанный отказ applied_bps=0. */
 int call_video_rate_applied(struct UTUN_INSTANCE *inst, uint64_t call_id, uint64_t generation,
                             uint64_t request, uint32_t applied_bps);

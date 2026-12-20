@@ -24,11 +24,11 @@ static struct utun_config* parse(const char* text) { return parse_config_from_bu
 
 static void test_values(void) {
     struct utun_config* cfg = parse("");
-    assert(cfg && cfg->global.crypto_tx_threads == 4 && cfg->global.crypto_rx_threads == 4);
+    assert(cfg && cfg->global.router_crypto_threads == 4 && cfg->global.crypto_tx_threads == 4 && cfg->global.crypto_rx_threads == 4);
     assert(cfg && cfg->global.chatserver_storage_unit_size == UINT64_C(100) * 1024 * 1024 &&
         cfg->global.chatserver_storage_total_size == UINT64_C(1024) * 1024 * 1024); free_config(cfg);
-    cfg = parse("[global]\ncrypto_tx_threads=0\ncrypto_rx_threads=64\n");
-    assert(cfg && cfg->global.crypto_tx_threads == 0 && cfg->global.crypto_rx_threads == 64); free_config(cfg);
+    cfg = parse("[global]\nrouter_crypto_threads=64\ncrypto_tx_threads=0\ncrypto_rx_threads=64\n");
+    assert(cfg && cfg->global.crypto_tx_threads == 0 && cfg->global.router_crypto_threads == 64 && cfg->global.crypto_rx_threads == 64); free_config(cfg);
     cfg = parse("[global]\ncrypto_tx_threads=1\ncrypto_rx_threads=0\n");
     assert(cfg && cfg->global.crypto_tx_threads == 1 && cfg->global.crypto_rx_threads == 0); free_config(cfg);
     cfg = parse("[routing]\nmy_subnet=::1/32\nroute_subnet=2001:db8::/0\nroute_subnet=192.0.2.0/0\n"
@@ -90,6 +90,7 @@ static void test_rejections(void) {
 #ifndef __FreeBSD__
         "[tcp_proxy_server]\nfib=2\n",
 #endif
+        "[global]\nrouter_crypto_threads=0\n", "[global]\nrouter_crypto_threads=65\n",
         "[global]\ncrypto_tx_threads=-1\n", "[global]\ncrypto_rx_threads=65\n", "[global]\ncrypto_tx_threads=4x\n",
         "[routing]\nmy_subnet=::1/129\n", "[routing]\nmy_subnet=::1/32junk\n",
         "[routing]\nmy_subnet=127.0.0.1/256\n", "[routing]\nmy_subnet=127.0.0.1/-1\n",

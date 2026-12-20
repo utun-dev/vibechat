@@ -29,6 +29,7 @@ struct packet_link_driver {
  * arg живёт до close. Первое state_changed отложено. TERMINATED необратим, max_packet не меняется. */
 struct packet_link* packet_link_bind(const struct packet_link_driver* driver,
     const struct packet_link_callbacks* callbacks, void* arg);
+
 /* Заимствованное диагностическое имя до close. */
 const char* packet_link_name(const struct packet_link* link);
 #ifdef __cplusplus

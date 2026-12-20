@@ -3,12 +3,16 @@
 #include "etcp_profile.h"
 #include "etcp_connections.h"
 #include "etcp_api.h"
+#include "etcp_packet_stats.h"
 #include "call_ring.h"
 #include "../lib/socket_compat.h"
 #include "../lib/platform_compat.h"
 #include "../lib/getmyip.h"
 #ifndef _WIN32
 #include <net/if.h>
+#ifdef __ANDROID__
+#include <android/multinetwork.h>
+#endif
 #include <endian.h>
 #else
 #include <winsock2.h>
@@ -96,10 +100,9 @@ static void etcp_link_send_init(struct ETCP_LINK* link, uint8_t reset, uint8_t c
 static void etcp_link_init_timer_cbk(void* arg);
 static void burst_resp_timeout_cb(void* arg);
 static int etcp_tcp_send(struct ETCP_DGRAM* dgram);
-static void etcp_process_packet(struct ETCP_SOCKET* e_sock, uint8_t* data, ssize_t recv_len, struct sockaddr_storage addr);
-static void etcp_process_packet_direct(struct ETCP_SOCKET* e_sock, uint8_t* data, ssize_t recv_len, struct sockaddr_storage addr);
+static void etcp_process_packet(struct ETCP_SOCKET* e_sock, uint8_t* data, ssize_t recv_len, struct sockaddr_storage addr, uint64_t read_us);
 static void etcp_process_packet_result(struct ETCP_SOCKET* e_sock, uint8_t* data, ssize_t recv_len,
-    struct sockaddr_storage addr, const struct packet_transport_event* decoded);
+    struct sockaddr_storage addr, uint64_t read_us, const struct packet_transport_event* decoded);
 static int etcp_datagram_send(struct ETCP_DGRAM* dgram);
 static void udp_receive(struct ETCP_LINK* link, struct ll_entry* packet);
 static void stcp_receive(struct ETCP_LINK* link, struct ll_entry* packet);
@@ -140,19 +143,20 @@ static void transport_event(void* arg, const struct packet_transport_event* even
         return;
     }
     if (event->type == PACKET_TRANSPORT_RX) {
-        etcp_process_packet_result(socket, NULL, event->wire_size, event->peer, event);
+        etcp_process_packet_result(socket, NULL, event->wire_size, event->peer, event->received_us, event);
         return;
     }
     struct ETCP_LINK* link = etcp_link_find_by_addr(socket, &event->peer, 0);
     if (link && link->etcp->peer_node_id == event->tag.peer_id && link->etcp->reset_id == event->tag.epoch &&
-        link->local_link_id == event->tag.link_id) {
+        link->local_link_id == event->tag.link_id && link->diagnostic_id == event->tag.link_generation) {
+        if (event->tag.rs.base) etcp_rs_wire_result(link, event->tag.rs, event->error);
         if (event->error) {
             link->send_errors++;
             etcp_tx_failed(link, event->tag.attempt_id, event->error);
         } else {
+            etcp_ack_repeat_sent(link, event->tag.feedback_ordinal);
             link->etcp->crypto_ctx.tx_counter++;
-            link->diagnostic_wire_tx_bytes += event->wire_size;
-            link->etcp->diagnostic_wire_tx_bytes += event->wire_size;
+            etcp_wire_record(link, ETCP_PACKET_TX, event->wire_size);
         }
     }
     /* Освобождается общий кредит: будим также соединения, ещё не получившие собственный слот. */
@@ -170,6 +174,8 @@ int etcp_transport_start(struct UTUN_INSTANCE* instance) {
 // Коллбэк готовности SOCKS5 UDP ASSOCIATE: только логирование (sendto сам ждёт ready).
 static void socks_relay_ready_cb(struct socks_udp* s, int err, void* arg) {
     struct ETCP_SOCKET* e_sock = (struct ETCP_SOCKET*)arg;
+    for (struct ll_entry* e = e_sock->links_queue->head; e; e = e->next)
+        etcp_ack_repeat_carrier_reset(((struct link_queue_entry*)e->data)->link);
     if (e_sock->transport) {
         struct sockaddr_storage relay;
         packet_transport_relay(e_sock->transport, socks_udp_get_relay(s, &relay) ? &relay : NULL);
@@ -196,13 +202,28 @@ static void socks_etcp_read_callback(socket_t sock, void* arg) {
         DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "socks recvfrom failed, error=%zd, sock_err=%d", raw_len, socket_get_error());
         return;
     }
+    uint64_t read_us = get_time_us();
     struct sockaddr_storage src;
     ssize_t plen = socks_udp_unwrap(e_sock->socks_udp, raw, (size_t)raw_len, payload, sizeof(payload), &src);
     if (plen <= 0) {
         DEBUG_WARN(DEBUG_CATEGORY_ETCP, "socks unwrap failed len=%zd from %s", plen, sockaddr_storage_to_str(&relay).str);
         return;
     }
-    etcp_process_packet(e_sock, payload, plen, src);
+    etcp_process_packet(e_sock, payload, plen, src, read_us);
+}
+
+int etcp_peer_path_retired(const struct ETCP_CONN *conn, uint64_t epoch, uint64_t tag) {
+    return conn && tag >> 8 && (uint8_t)tag && conn->retired_peer_paths && conn->retired_peer_epoch == epoch &&
+           conn->retired_peer_paths[(uint8_t)tag] >= tag >> 8;
+}
+
+static int path_tag_new(struct ETCP_LINK *link) {
+    if (link->etcp->next_path_generation == UINT64_MAX >> 8) {
+        DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "[%s] path generation exhausted", link->etcp->log_name);
+        return -1;
+    }
+    link->path_tag = (++link->etcp->next_path_generation << 8) | link->local_link_id;
+    return 0;
 }
 
 // STCP-сервер: новое входящее TCP-соединение → найти/создать ETCP_CONN по node_id
@@ -236,6 +257,11 @@ void tcp_server_on_link(struct stcp_link *link, struct ETCP_SOCKET *tcp_sock) {
         DEBUG_INFO(DEBUG_CATEGORY_ETCP, "tcp_server_on_link: new ETCP_CONN peer=0x%016llx", (unsigned long long)node_id);
     }
 
+    uint64_t peer_tag = stcp_link_get_peer_path_tag(link), peer_epoch = stcp_link_get_peer_reset_id(link);
+    if (etcp_peer_path_retired(conn, peer_epoch, peer_tag)) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] ignored retired STCP path=%llx", conn->log_name, (unsigned long long)peer_tag);
+        stcp_link_close(link); return;
+    }
     const struct sockaddr_storage* ra = stcp_link_get_peer_addr(link);
     if (!ra) ra = stcp_link_get_remote_addr(link);
     struct ETCP_LINK *tlink = etcp_link_new(conn, tcp_sock, ra, 1);
@@ -252,6 +278,7 @@ void tcp_server_on_link(struct stcp_link *link, struct ETCP_SOCKET *tcp_sock) {
     }
     tlink->tcp_link = link;
     tlink->is_server = 1;
+    tlink->peer_path_tag = peer_tag; tlink->peer_path_epoch = peer_epoch;
 
     stcp_link_set_etcp_conn(link, conn);
     stcp_link_set_etcp_link(link, tlink);
@@ -315,6 +342,13 @@ static void etcp_link_send_init(struct ETCP_LINK* link, uint8_t reset, uint8_t c
     DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "link=%p, is_server=%d, reset=%d, collision=%d", link, link ? link->is_server : -1, reset, collision);
     if (!link || !link->etcp || !link->etcp->instance) return;
     if (link->is_tcp) return; // TCP uses STCP handshake instead of ETCP INIT
+    if (!link->pending_init) {
+        if (link->etcp->next_init_seq == UINT64_MAX) {
+            DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "[%s] INIT sequence exhausted", link->etcp->log_name);
+            return;
+        }
+        link->pending_init = ++link->etcp->next_init_seq;
+    }
 
     struct ETCP_DGRAM* dgram = u_malloc(PACKET_DATA_SIZE);
     if (!dgram) {
@@ -329,6 +363,8 @@ static void etcp_link_send_init(struct ETCP_LINK* link, uint8_t reset, uint8_t c
     struct ETCP_INIT_REQUEST_PKT* req = (struct ETCP_INIT_REQUEST_PKT*)dgram->data;
     req->code = reset ? ETCP_INIT_REQUEST : ETCP_INIT_REQUEST_NOINIT;
     wire_write64(req->reset_id,link->etcp->reset_id);
+    wire_write64(req->path_tag, link->path_tag);
+    wire_write64(req->init_seq, link->pending_init);
     wire_write16(req->mtu,link->mtu_local);
     wire_write16(req->keepalive,link->etcp->instance->keepalive_interval);
     wire_write16(req->recovery,link->recovery_interval / 100);
@@ -415,12 +451,13 @@ static void etcp_link_send_init(struct ETCP_LINK* link, uint8_t reset, uint8_t c
         DEBUG_WARN(DEBUG_CATEGORY_ETCP, "[%s] INIT send failed link=%u retry=%u body=%u result=%d",
                    link->etcp->log_name, link->local_link_id, link->init_retry_count, dgram->data_len, sent);
     else if (link->init_retry_count == 0 || link->init_retry_count == 10)
-        DEBUG_INFO(DEBUG_CATEGORY_ETCP, "[%s] INIT submitted link=%u retry=%u reset=%d bytes=%d socket=%s dst=%s",
-                   link->etcp->log_name, link->local_link_id, link->init_retry_count, reset, sent,
-                   link->conn ? link->conn->name : "packet", sockaddr_storage_to_str(&link->remote_addr).str);
+        DEBUG_INFO(DEBUG_CATEGORY_ETCP, "[%s] INIT submitted link=%u retry=%u reset=%d bytes=%d up=%u ts=%u seq=%llu socket=%s dst=%s",
+                   link->etcp->log_name, link->local_link_id, link->init_retry_count, reset, sent, dgram->flag_up, dgram->timestamp,
+                   (unsigned long long)link->pending_init, link->conn ? link->conn->name : "packet", sockaddr_storage_to_str(&link->remote_addr).str);
     else
-        DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] INIT submitted link=%u retry=%u reset=%d bytes=%d",
-                    link->etcp->log_name, link->local_link_id, link->init_retry_count, reset, sent);
+        DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] INIT submitted link=%u retry=%u reset=%d bytes=%d up=%u ts=%u seq=%llu",
+                    link->etcp->log_name, link->local_link_id, link->init_retry_count, reset, sent, dgram->flag_up, dgram->timestamp,
+                    (unsigned long long)link->pending_init);
     u_free(dgram);
 
     link->init_retry_count++;
@@ -431,6 +468,7 @@ static void etcp_link_init_timer_cbk(void* arg) {
     DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "");
     struct ETCP_LINK* link = (struct ETCP_LINK*)arg;
     if (!link || !link->etcp || !link->etcp->instance) return;
+    if (link->policy_retiring) { link->init_timer = NULL; return; }
 
     if ((link->init_retry_count % 10) == 0 && link->init_timeout < INIT_TIMEOUT_MAX) {
         link->init_timeout += link->init_timeout/4 +1;
@@ -439,11 +477,12 @@ static void etcp_link_init_timer_cbk(void* arg) {
     link->init_timer = uasync_set_timeout(link->etcp->instance->ua, link->init_timeout, link, etcp_link_init_timer_cbk, "link_init");
 
     if (link->link_state == LINK_STATE_CONNECTED && link->initialized) { DEBUG_DEBUG(DEBUG_CATEGORY_KEEPALIVE, "[%s] init_timer: SUPPRESSED state=%d init=%d link_status=%d recv_ka=%d remote_ka=%d links_up=%d", link->etcp->log_name, link->link_state, link->initialized, link->link_status, link->recv_keepalive, link->remote_keepalive, link->etcp->links_up); return; }
-    if (link->etcp->links_up > 0) { DEBUG_DEBUG(DEBUG_CATEGORY_KEEPALIVE, "[%s] init_timer: SUPPRESSED (links_up=%d > 0)", link->etcp->log_name, link->etcp->links_up); return; }
+    if (link->etcp->links_up && !link->policy_probe) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_KEEPALIVE, "[%s] init_timer: SUPPRESSED on active session", link->etcp->log_name); return;
+    }
     if (link->etcp->fin_wait) { DEBUG_DEBUG(DEBUG_CATEGORY_KEEPALIVE, "[%s] init_timer: SUPPRESSED (fin_wait)", link->etcp->log_name); return; }
     if (link->is_tcp) { etcp_tcp_link_start_reconnect(link); return; } // TCP uses STCP handshake, not ETCP INIT
-    if (link->etcp->got_initial_pkt == 0) etcp_link_send_init(link,1,0);
-    else etcp_link_send_init(link,0,0);
+    etcp_link_send_init(link, !link->etcp->links_up && !link->etcp->got_initial_pkt, 0);
 }
 
 // Сброс таймера INIT на начальный таймаут (используется при каждом новом handshake).
@@ -463,7 +502,7 @@ static void etcp_link_nat_init_cb(void* arg) {
 // Клиент: переход в handshake — отправить INIT и запустить таймер повторов.
 void etcp_link_enter_init(struct ETCP_LINK* link) {
     DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "");
-    if (!link || link->closing || link->etcp->close_requested) return;
+    if (!link || link->closing || link->policy_retiring || link->etcp->close_requested) return;
     struct ETCP_CONN *conn = link->etcp;
     uint64_t delay = nat_detection_udp_init_delay(conn->instance->nat_det, link);
     if (delay) {
@@ -477,8 +516,9 @@ void etcp_link_enter_init(struct ETCP_LINK* link) {
     int old_state = link->link_state;
     link->link_state = LINK_STATE_HANDSHAKE; // handshake
     etcp_fire_link_status_cbk(link, old_state, link->link_status);
-    if (!etcp_link_is_alive(conn, link) || link->is_server != 0) goto done;
-    int reset = (link->etcp->got_initial_pkt == 0);
+    if (!etcp_link_is_alive(conn, link) || link->is_server != 0 || link->policy_retiring) goto done;
+    int reset = !link->etcp->links_up && !link->etcp->got_initial_pkt;
+    link->pending_init = 0;
     etcp_link_send_init(link, reset, 0);
     etcp_link_restart_init_timer(link);
 done:
@@ -496,8 +536,9 @@ void etcp_link_enter_reinit(struct ETCP_LINK* link) {
     etcp_fire_link_status_cbk(link, old_state, link->link_status);
     if (!etcp_link_is_alive(conn, link)) goto done;
     etcp_on_link_down(conn, link);
-    if (!etcp_link_is_alive(conn, link) || link->is_server != 0) goto done;
+    if (!etcp_link_is_alive(conn, link) || link->is_server != 0 || link->policy_retiring) goto done;
     int reset = (link->etcp->got_initial_pkt == 0);
+    link->pending_init = 0;
     etcp_link_send_init(link, reset, 0);
 
     if (link->keepalive_timer) {// keepalive заменяяется reinit запросами
@@ -657,6 +698,7 @@ static void etcp_link_update_remote_addr(struct ETCP_LINK* link, struct ETCP_SOC
     remove_link_from_queue(link);
     if (e_sock->transport) packet_transport_key(e_sock->transport, &link->remote_addr, NULL);
     link->transport_key_ready = 0;
+    link->init_peer_ip_match = 0;
     memcpy(&link->remote_addr, new_addr, sizeof(struct sockaddr_storage));
     if (insert_link_queue(e_sock, link) < 0)
         DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "[%s] update_remote_addr: re-index FAILED at %s",
@@ -727,6 +769,22 @@ int etcp_find_free_local_link_id(struct ETCP_CONN* etcp) {
     return -1;
 }
 
+
+#ifdef __ANDROID__
+int etcp_android_bind_network(const struct ETCP_SOCKET* sock, socket_t fd) {
+    if (!sock->android_network) return 0;
+    if (android_setsocknetwork(sock->android_network, fd) < 0) {
+        int error = errno;
+        DEBUG_WARN(DEBUG_CATEGORY_SOCKET, "Android network bind failed: socket=%s fd=%d network=%llu err=%d (%s)",
+                   sock->name, fd, (unsigned long long)sock->android_network, error, strerror(error));
+        errno = error;
+        return -1;
+    }
+    DEBUG_DEBUG(DEBUG_CATEGORY_SOCKET, "Android network bound: socket=%s fd=%d network=%llu", sock->name, fd,
+                (unsigned long long)sock->android_network);
+    return 0;
+}
+#endif
 
 // Создание UDP-сокета приёма/отправки кодограмм: bind к interface_addr, настройка буферов,
 // регистрация в uasync и добавление в instance->etcp_sockets.
@@ -830,8 +888,17 @@ struct ETCP_SOCKET* etcp_socket_add(struct UTUN_INSTANCE* instance, struct CFG_S
     }
 #endif
     
-    // Bind to interface if specified (Linux only)
-#ifndef _WIN32
+    // На Android bind(IP) определяет источник, но сам по себе не выбирает маршрут через Wi-Fi.
+#ifdef __ANDROID__
+    e_sock->android_network = server->android_network;
+    if (etcp_android_bind_network(e_sock, e_sock->fd)) {
+        int error = errno;
+        socket_close_wrapper(e_sock->fd);
+        u_free(e_sock);
+        errno = error;
+        return NULL;
+    }
+#elif !defined(_WIN32)
     if (netif_index > 0) {
         char ifname[IF_NAMESIZE];
         if (if_indextoname(netif_index, ifname)) {
@@ -1077,6 +1144,9 @@ struct ETCP_SOCKET* tcp_socket_add(struct UTUN_INSTANCE* instance, struct CFG_SE
     ts->instance = instance;
     ts->is_tcp = 1;
     ts->netif_index = server->netif_index;
+#ifdef __ANDROID__
+    ts->android_network = server->android_network;
+#endif
     ts->reality_enabled = server->reality_enabled;
     ts->fd = SOCKET_INVALID;
     ts->type = instance->config->global.hide_my_sockets ? CFG_SERVER_TYPE_PRIVATE : server->type;
@@ -1114,36 +1184,17 @@ struct ETCP_SOCKET* tcp_socket_add(struct UTUN_INSTANCE* instance, struct CFG_SE
         struct sockaddr_in6* sin6 = (struct sockaddr_in6*)&server->ip;
         memcpy(&ts->local_addr, sin6, sizeof(*sin6));
         ts->interface_addr = ts->local_addr;
-        if (memcmp(&sin6->sin6_addr, &in6addr_any, sizeof(struct in6_addr)) == 0 && server->netif_index > 0) {
-            uint8_t v6addr[16];
-            int got = get_interface_ipv6_addr_nl(server->netif_index, 1, v6addr);
-            if (got != 0) got = get_interface_ipv6_addr_nl(server->netif_index, 0, v6addr);
-            if (got == 0) {
-                struct sockaddr_in6* if6 = (struct sockaddr_in6*)&ts->interface_addr;
-                if6->sin6_family = AF_INET6; memcpy(&if6->sin6_addr, v6addr, 16);
-                if6->sin6_port = sin6->sin6_port;
-            }
-        }
-        if (server->type == CFG_SERVER_TYPE_PUBLIC && memcmp(&sin6->sin6_addr, &in6addr_any, sizeof(struct in6_addr)) == 0) {
-            uint16_t v6if = (server->netif_index > 0) ? server->netif_index : get_default_route_netif_index(AF_INET6);
+        if (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) {
+            uint32_t v6if = server->netif_index;
+            if (!v6if && server->type == CFG_SERVER_TYPE_PUBLIC) v6if = get_default_route_netif_index(AF_INET6);
             if (v6if > 0) {
                 uint8_t v6addr[16];
                 int got = get_interface_ipv6_addr_nl(v6if, 1, v6addr);
                 if (got != 0) got = get_interface_ipv6_addr_nl(v6if, 0, v6addr);
                 if (got == 0) {
                     struct sockaddr_in6* if6 = (struct sockaddr_in6*)&ts->interface_addr;
-                    if6->sin6_family = AF_INET6; memcpy(&if6->sin6_addr, v6addr, 16);
+                    memcpy(&if6->sin6_addr, v6addr, sizeof(v6addr));
                 }
-            }
-            if (ts->interface_addr.ss_family == 0) {
-                struct sockaddr_storage remote; memset(&remote, 0, sizeof(remote));
-                struct sockaddr_in6* rs6 = (struct sockaddr_in6*)&remote;
-                rs6->sin6_family = AF_INET6; rs6->sin6_port = htons(53);
-                inet_pton(AF_INET6, "2001:4860:4860::8888", &rs6->sin6_addr);
-                if (get_outgoing_local_ip(&server->ip, &remote, &ts->interface_addr) == 0)
-                    ((struct sockaddr_in6*)&ts->interface_addr)->sin6_port = sin6->sin6_port;
-                else
-                    ts->interface_addr = ts->local_addr;
             }
         }
     }
@@ -1244,7 +1295,6 @@ static struct ETCP_LINK* link_create(struct ETCP_CONN* etcp, struct ETCP_SOCKET*
     link->ka_announce_attempts = 0;
     link->ka_announce_max_attempts = 0;
     link->ka_fail_count = 0;
-    link->bandwidth = 0; // До первого ACK pacing не задан; исходный burst ограничен начальным DATA-окном.
     link->burst_id = 0;
     link->burst_active = 0;
     link->burst_last_time_tb = 0;
@@ -1254,8 +1304,7 @@ static struct ETCP_LINK* link_create(struct ETCP_CONN* etcp, struct ETCP_SOCKET*
     link->acked_bytes = 0;
     link->acked_packets = 0;
     link->last_ack_time_us = get_time_us();
-    link->bbr_pacing_rate = 0;
-    link->bbr_loss_since_ack = 0;
+    link->bbr_lost_bytes_since_ack = 0;
     link->bbr = u_calloc(1, sizeof(struct bbr));
     if (!link->bbr) {
         u_free(link);
@@ -1273,6 +1322,7 @@ static struct ETCP_LINK* link_create(struct ETCP_CONN* etcp, struct ETCP_SOCKET*
         return NULL;
     }
     link->local_link_id = (uint8_t)free_id;
+    if (path_tag_new(link) < 0) { etcp_tx_link_destroy(link); u_free(link->bbr); u_free(link); return NULL; }
     link->diagnostic_id = ++etcp->diagnostic_next_link_id;
     if (link->bbr) link->bbr->link_id = (uint8_t)free_id;
 
@@ -1300,7 +1350,7 @@ static struct ETCP_LINK* link_create(struct ETCP_CONN* etcp, struct ETCP_SOCKET*
     if (l) l->next = link; else etcp->links = link;
 
     etcp_update_mtu(etcp);
-    etcp_link_update_inflight_lim(link, link->bbr->init_cwnd * etcp->normalizer->frag_size);
+    etcp_tx_link_start_bbr(link);
 
     DEBUG_INFO(DEBUG_CATEGORY_ETCP, "NEW link etcp=[%s] link=%p socket=%s id=%u server=%u mtu=%u tcp=%u DATA_MSS=%u cwnd=%u",
         etcp->log_name, link, driver ? driver->name : conn ? conn->name : "tcp", link->local_link_id, link->is_server, link->mtu, link->is_tcp,
@@ -1400,6 +1450,9 @@ void etcp_link_close(struct ETCP_LINK* link) {
     etcp_link_io_destroy(link);
     struct ETCP_CONN *etcp = link->etcp;
     etcp->callbacks_running++;
+    if (link->policy_close_timer) {
+        uasync_cancel_timeout(etcp->instance->ua, link->policy_close_timer); link->policy_close_timer = NULL;
+    }
     void (*release_hook)(struct ETCP_LINK*, void*) = link->send_hook_release;
     void* hook_context = link->send_hook_ctx;
     link->send_hook = NULL; link->send_hook_ctx = NULL; link->send_hook_release = NULL;
@@ -1575,6 +1628,7 @@ void etcp_tcp_link_start_connect(struct ETCP_LINK *link, struct sockaddr_storage
     /* link->conn опционален: NULL = без локального bind (ОС выбирает source IP/интерфейс).
      * Задан — bind к interface_addr этого сокета (выбор интерфейса/ip). */
     if (addr != &link->remote_addr) memcpy(&link->remote_addr, addr, sizeof(*addr));
+    if (path_tag_new(link) < 0) return;
     link->link_state = LINK_STATE_HANDSHAKE;
     struct stcp_link *sl = stcp_link_connect(link, &link->remote_addr, port);
     if (!sl) {
@@ -1590,7 +1644,7 @@ void etcp_tcp_link_start_connect(struct ETCP_LINK *link, struct sockaddr_storage
 
 // Запланировать реконнект TCP-линка после обрыва (через tcp_reconnect_timer).
 void etcp_tcp_link_start_reconnect(struct ETCP_LINK *link) {
-    if (!link || !link->etcp || !link->etcp->instance || link->is_server) return;
+    if (!link || !link->etcp || !link->etcp->instance || link->is_server || link->policy_retiring) return;
     if (link->closing || link->etcp->close_requested || link->etcp->state == 2) return;
     if (link->tcp_reconnect_timer) return;
     if (link->tcp_link) { stcp_link_close(link->tcp_link); link->tcp_link = NULL; }
@@ -1628,13 +1682,14 @@ static void tcp_link_close_cb(struct stcp_link *sl, int err, void *arg) {
     link->tcp_link = NULL;
     etcp_link_io_update(link);
 
-    if (is_server) {
+    if (is_server || link->policy_retiring) {
         /* Серверный линк: etcp_link_close сам снимает link из списка conn, затем
            стреляет link_status и on_link_down, затем освобождает. Здесь коллбэки
            НЕ стреляем — преждевременный огонь создавал окно реентерабельности, в
            котором реентерабельный etcp_connection_close успевал освободить link,
            а мы после этого закрывали его повторно (use-after-free). */
-        DEBUG_INFO(DEBUG_CATEGORY_ETCP, "[%s] TCP server link %d down err=%d, closing", etcp->log_name, local_link_id, err);
+        DEBUG_INFO(DEBUG_CATEGORY_ETCP, "[%s] TCP link %d down err=%d, closing server=%d retiring=%u",
+            etcp->log_name, local_link_id, err, is_server, link->policy_retiring);
         callring_put(CR_TCPCB_FREE, (uintptr_t)link, 0);
         etcp_link_close(link);
     } else {
@@ -1729,6 +1784,16 @@ static int etcp_datagram_send(struct ETCP_DGRAM* dgram) {
     dgram->link->total_encrypted += dgram->data_len;
     uint8_t plain[PACKET_DATA_SIZE + ETCP_SESSION_HEADER_SIZE + 3];
     size_t plain_len = etcp_encode_plain(dgram, plain);
+    // Включены все секции и padding. Асинхронный и синхронный UDP используют один формат.
+    unsigned udp_bytes = plain_len + SC_NONCE_SIZE + SC_TAG_SIZE + SC_CRC32_SIZE + dgram->noencrypt_len;
+    dgram->line_bytes = udp_ov ? etcp_ethernet_line_bytes(udp_ov + udp_bytes) : 0;
+    uint64_t ordinal = len && dgram->data[0] == ETCP_SECTION_ACK ? dgram->feedback_ordinal : 0;
+    struct etcp_rs_wire_tag rs = {0};
+    if (len && dgram->data[0] == ETCP_SECTION_ACK && dgram->rs_offset) {
+        const uint8_t* block = dgram->data + dgram->rs_offset;
+        rs.n = block[2]; rs.r = block[3];
+        for (unsigned i = 0; i < 8; i++) rs.base |= (uint64_t)block[6 + i] << (8 * i);
+    }
     if (dgram->link->conn && dgram->link->conn->transport && !dgram->link->send_hook) {
         struct ETCP_LINK* link = dgram->link;
         if (publish_udp_key(link)) return -1;
@@ -1737,12 +1802,13 @@ static int etcp_datagram_send(struct ETCP_DGRAM* dgram) {
             packet_transport_relay(link->conn->transport, socks_udp_get_relay(link->conn->socks_udp, &relay) ? &relay : NULL);
         }
         uint64_t attempt_id = dgram->data[0] == ETCP_SECTION_ACK && dgram->attempt ? dgram->attempt->attempt_id : 0;
-        struct packet_transport_tag tag = {link->etcp->peer_node_id, link->etcp->reset_id, attempt_id, link->local_link_id};
+        struct packet_transport_tag tag = {.peer_id = link->etcp->peer_node_id, .epoch = link->etcp->reset_id, .attempt_id = attempt_id,
+            .link_generation = link->diagnostic_id, .feedback_ordinal = ordinal, .link_id = link->local_link_id, .rs = rs};
         int rc = packet_transport_send(link->conn->transport, &link->remote_addr, sc, plain, plain_len,
             dgram->data + len, dgram->noencrypt_len, &tag);
         if (!rc && link->conn->instance->nat_det)
             nat_detection_note_send(link->conn->instance->nat_det, link->conn, &link->remote_addr);
-        return rc ? rc : (int)(plain_len + SC_NONCE_SIZE + SC_TAG_SIZE + SC_CRC32_SIZE + dgram->noencrypt_len);
+        return rc ? rc : (int)udp_bytes;
     }
     if (dgram->payload_len) ETCP_PROFILE_MARK(ETCP_PROF_ENCRYPT_BEGIN, dgram->link->etcp);
     ETCP_PROFILE_STAGE(ETCP_PROF_ENCRYPT);
@@ -1759,7 +1825,7 @@ static int etcp_datagram_send(struct ETCP_DGRAM* dgram) {
     
     if (debug_should_output(DEBUG_LEVEL_DEBUG, DEBUG_CATEGORY_CRYPTO)) log_dump(DEBUG_LEVEL_DEBUG, DEBUG_CATEGORY_CRYPTO, "Encrypted", enc_buf, enc_buf_len + dgram->noencrypt_len);
     
-    int sent = etcp_link_io_send(dgram->link, enc_buf, enc_buf_len + dgram->noencrypt_len);
+    int sent = etcp_link_io_send_feedback(dgram->link, enc_buf, enc_buf_len + dgram->noencrypt_len, ordinal, rs);
     if (sent == -2) return -2;
     if (sent < 0) {
         DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "[%s] packet submission failed link=%u wire=%zu result=%d",
@@ -2084,7 +2150,7 @@ int etcp_send_tcp_ping(struct UTUN_INSTANCE* instance, const uint8_t* peer_pubke
 
     struct stcp_client* cli = stcp_ping_send(instance->ua, addr_str, port, &instance->my_keys, peer_pubkey_bin,
                                              instance->my_ed25519_pubkey, instance->client_type,
-                                             instance->keepalive_interval, timeout_ms, tcp_ping_cb_adapter, a, socks, instance, reality);
+                                             instance->keepalive_interval, timeout_ms, tcp_ping_cb_adapter, a, socks, instance, reality, NULL);
     if (!cli) { u_free(a); return -4; }
     if (out_cli) *out_cli = cli;
     DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "tcp ping to %s:%u timeout=%d", addr_str, (unsigned)port, timeout_ms);
@@ -2253,6 +2319,13 @@ static int handle_pong(struct ETCP_SOCKET* e_sock, struct ETCP_DGRAM* pkt, const
  * Вызывается до переиспользования pkt для ответа, без callbacks; возвращает прежний статус. */
 static int etcp_link_record_rx(struct ETCP_LINK* link, const struct ETCP_DGRAM* pkt) {
     int previous = link->link_status;
+    if (!link->is_tcp && previous != pkt->flag_up) {
+        uint64_t rx = pkt->received_us ? pkt->received_us / 100 : get_time_tb();
+        DEBUG_DEBUG(DEBUG_CATEGORY_CONNECTION,
+            "[%s] UDP reachability link=%u code=0x%02x up=%d->%u peer_ts=%u->%u rx_tb=%llu->%llu",
+            link->etcp->log_name, link->local_link_id, pkt->data[0], previous, pkt->flag_up,
+            link->last_recv_timestamp, pkt->timestamp, (unsigned long long)link->last_recv_local_time, (unsigned long long)rx);
+    }
     link->recv_keepalive = 1;
     link->remote_keepalive = pkt->flag_up;
     link->link_status = link->is_tcp ? 1 : link->remote_keepalive;
@@ -2288,29 +2361,17 @@ static int etcp_link_publish_rx(struct ETCP_LINK* link, int old_state, int old_s
     return etcp_link_is_alive(conn, link);
 }
 
-// Сервер: принять RX INIT, отправить ответ и запустить keepalive даже при неподтверждённом обратном пути.
-static void send_init_response(struct ETCP_SOCKET* e_sock, struct ETCP_DGRAM* pkt, struct ETCP_LINK* link, struct ETCP_CONN* conn, const struct ETCP_INIT_REQUEST_PKT* req, const struct sockaddr_storage* addr, uint8_t send_reset, uint32_t req_src_ip, uint16_t req_src_port, size_t pkt_len) {
-    if (conn->close_requested) { memory_pool_free(conn->instance->pkt_pool, pkt); return; }
-    conn->callbacks_running++;
-    link->active_users++;
-    int old_state = link->link_state, old_status = etcp_link_record_rx(link, pkt);
-    uint8_t client_socket_id = req->socket_id;
-    if (e_sock) link->is_server = 1;
-    link->initialized = 1;
-    link->link_state = LINK_STATE_CONNECTED;
-    if (link->init_timer) { uasync_cancel_timeout(conn->instance->ua, link->init_timer); link->init_timer = NULL; }
+/* Ответ можно выдать повторно без повторного принятия INIT. Вызывающий удерживает conn и link.
+ * Поля запроса сохранены до переиспользования pkt. После отправки pkt освобождён. */
+static void init_reply(struct ETCP_SOCKET* e_sock, struct ETCP_DGRAM* pkt, struct ETCP_LINK* link, const struct sockaddr_storage* addr) {
+    struct ETCP_CONN* conn = link->etcp;
     struct ETCP_INIT_RESPONSE_PKT* resp = (struct ETCP_INIT_RESPONSE_PKT*)pkt->data;
 
-    // Set response code: 0x03 (with reset) or 0x05 (without reset)
-    // response with init (0x03) only if reinit was actually done on server side
-    if (send_reset != 0) {
-        DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "send init_response with reset");
-        resp->code = ETCP_INIT_RESPONSE;  // 0x03 - with reset
-    } else {
-        DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "send init_response without reset");
-        resp->code = ETCP_INIT_RESPONSE_NOINIT;  // 0x05 - without reset
-    }
+    resp->code = link->peer_init_reset ? ETCP_INIT_RESPONSE : ETCP_INIT_RESPONSE_NOINIT;
+    wire_write64(resp->request_epoch, link->peer_path_epoch);
+    wire_write64(resp->init_seq, link->peer_init_seq);
     wire_write64(resp->reset_id,conn->reset_id);
+    wire_write64(resp->path_tag, link->path_tag);
 
     resp->mtu[0]=link->mtu_local>>8;
     resp->mtu[1]=link->mtu_local;
@@ -2327,9 +2388,6 @@ static void send_init_response(struct ETCP_SOCKET* e_sock, struct ETCP_DGRAM* pk
         memset(resp->peer_ipv4, 0, sizeof(resp->peer_ipv4));
         memset(resp->peer_port, 0, sizeof(resp->peer_port));
     }
-    DEBUG_DEBUG(DEBUG_CATEGORY_NAT, "INIT client address claim=%s:%u observed_peer=%s bytes=%zu server_socket=%s client_sid=%u",
-                ip_to_str(&req_src_ip, AF_INET).str, req_src_port, sockaddr_storage_to_str(addr).str, pkt_len,
-                (e_sock ? e_sock->name : "packet"), client_socket_id);
     memcpy(resp->ed25519_pubkey, conn->instance->my_ed25519_pubkey, SC_PUBKEY_SIZE);
     resp->device_type = conn->instance->client_type;
     wire_write16(resp->keepalive,conn->instance->keepalive_interval);
@@ -2356,13 +2414,82 @@ static void send_init_response(struct ETCP_SOCKET* e_sock, struct ETCP_DGRAM* pk
     for (int i=0; i<to_add; i++) pkt->data[xoffset++]=rand();// fill pad
     // padding end
     pkt->data_len=xoffset;
-    DEBUG_INFO(DEBUG_CATEGORY_ETCP, "[%s] INIT_RESPONSE sending (link=%d, mtu=%d, dst=%s)",
-                link->etcp->log_name, link->local_link_id, link->mtu_local,
+    DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] INIT_RESPONSE sending link=%d mtu=%d seq=%llu dst=%s",
+                link->etcp->log_name, link->local_link_id, link->mtu_local, (unsigned long long)link->peer_init_seq,
                 sockaddr_storage_to_str(&link->remote_addr).str);
     if (etcp_encrypt_send(pkt) < 0)
         DEBUG_WARN(DEBUG_CATEGORY_ETCP, "[%s] INIT_RESPONSE send failed link=%u", conn->log_name, link->local_link_id);
 
     memory_pool_free(conn->instance->pkt_pool, pkt);
+}
+
+/* После проверки ключа и формата, до изменения адресов, fin_wait и состояния линка.
+ * Возврат 1 означает, что повтор обработан и pkt уже освобождён. */
+static int init_repeated(struct ETCP_SOCKET* socket, struct ETCP_DGRAM* pkt, struct ETCP_LINK* link, const struct sockaddr_storage* addr) {
+    if (!link || link->is_tcp || !link->peer_init_seq) return 0;
+    const struct ETCP_INIT_REQUEST_PKT* req = (const struct ETCP_INIT_REQUEST_PKT*)pkt->data;
+    if (link->peer_path_epoch != wire_read64(req->reset_id) || link->peer_path_tag != wire_read64(req->path_tag)) return 0;
+    uint64_t seq = wire_read64(req->init_seq);
+    if (seq > link->peer_init_seq) return 0;
+    struct ETCP_CONN* conn = link->etcp;
+    if (seq < link->peer_init_seq || conn->close_requested || link->closing) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] ignored stale INIT link=%u seq=%llu last=%llu", conn->log_name, link->local_link_id,
+                    (unsigned long long)seq, (unsigned long long)link->peer_init_seq);
+        memory_pool_free(conn->instance->pkt_pool, pkt);
+        return 1;
+    }
+    // Смена адреса или сокета требует штатной проверки перепривязки NAT.
+    if (socket && (socket != link->conn || !sockaddr_equal(&link->remote_addr, addr))) return 0;
+    DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] duplicate INIT link=%u seq=%llu flag_up=%u retained_up=%u, resending response",
+                conn->log_name, link->local_link_id, (unsigned long long)seq, pkt->flag_up, link->link_status);
+    conn->callbacks_running++;
+    link->active_users++;
+    // При одностороннем обрыве реальные повторы подтверждают только входящее направление.
+    if (!link->link_status) {
+        uint64_t now = pkt->received_us ? pkt->received_us / 100 : get_time_tb();
+        if (now > link->last_recv_local_time) {
+            link->recv_keepalive = 1;
+            link->last_recv_local_time = now;
+            etcp_keepalive_watch_rx(link);
+        }
+    }
+    init_reply(socket, pkt, link, addr);
+    etcp_link_release(link);
+    conn->callbacks_running--;
+    return 1;
+}
+
+// Сервер: принять RX INIT, отправить ответ и запустить keepalive даже при неподтверждённом обратном пути.
+static void send_init_response(struct ETCP_SOCKET* e_sock, struct ETCP_DGRAM* pkt, struct ETCP_LINK* link, struct ETCP_CONN* conn, const struct ETCP_INIT_REQUEST_PKT* req, const struct sockaddr_storage* addr, uint8_t send_reset, uint32_t req_src_ip, uint16_t req_src_port, size_t pkt_len) {
+    if (conn->close_requested) { memory_pool_free(conn->instance->pkt_pool, pkt); return; }
+    conn->callbacks_running++;
+    link->active_users++;
+    int old_state = link->link_state, old_status = etcp_link_record_rx(link, pkt);
+    uint8_t client_socket_id = req->socket_id;
+    if (e_sock) {
+        link->is_server = 1;
+        /* src_ipv4 живёт в запросе только до записи ответа в тот же буфер. Для LAN достаточно результата сравнения. */
+        int match = 0;
+        if (addr->ss_family == AF_INET && req_src_ip)
+            match = req_src_ip == ((const struct sockaddr_in*)addr)->sin_addr.s_addr ? 1 : -1;
+        if (!link->initialized || match != link->init_peer_ip_match)
+            DEBUG_DEBUG(DEBUG_CATEGORY_CONNECTION, "[%s] UDP INIT link=%u peer interface vs source IP: %s",
+                conn->log_name, link->local_link_id, match > 0 ? "match" : match < 0 ? "different" : "not supplied");
+        link->init_peer_ip_match = match;
+    }
+    uint64_t tag = wire_read64(req->path_tag), epoch = wire_read64(req->reset_id);
+    if (link->peer_path_tag != tag || link->peer_path_epoch != epoch) link->peer_close_pending = 0;
+    link->peer_path_tag = tag; link->peer_path_epoch = epoch;
+    link->initialized = 1;
+    link->link_state = LINK_STATE_CONNECTED;
+    if (link->init_timer) { uasync_cancel_timeout(conn->instance->ua, link->init_timer); link->init_timer = NULL; }
+    DEBUG_DEBUG(DEBUG_CATEGORY_NAT, "INIT client address claim=%s:%u observed_peer=%s bytes=%zu server_socket=%s client_sid=%u",
+                ip_to_str(&req_src_ip, AF_INET).str, req_src_port, sockaddr_storage_to_str(addr).str, pkt_len,
+                (e_sock ? e_sock->name : "packet"), client_socket_id);
+    link->pending_init = 0;
+    link->peer_init_seq = wire_read64(req->init_seq);
+    link->peer_init_reset = send_reset;
+    init_reply(e_sock, pkt, link, addr);
     if (!conn->initialized) etcp_conn_ready(conn);
     if (etcp_link_is_alive(conn, link)) {
         DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] INIT accepted link=%u status=%u recv=%u remote=%u", conn->log_name,
@@ -2391,15 +2518,35 @@ static int handle_init_response_client(struct ETCP_SOCKET* e_sock, struct ETCP_D
         return 46;
     }
     struct ETCP_CONN* conn = link->etcp;
-    int old_state = link->link_state, old_status = etcp_link_record_rx(link, pkt);
     uint64_t resp_reset_id = wire_read64(resp->reset_id);
+    uint64_t tag = wire_read64(resp->path_tag);
+    if ((tag && (!(tag >> 8) || (uint8_t)tag != resp->link_id)) || etcp_peer_path_retired(conn, resp_reset_id, tag)) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] ignored invalid/retired INIT_RESPONSE path=%llx", conn->log_name, (unsigned long long)tag);
+        return 46;
+    }
+    uint64_t seq = wire_read64(resp->init_seq);
+    if (!link->pending_init || seq != link->pending_init || wire_read64(resp->request_epoch) != conn->reset_id) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] ignored stale INIT_RESPONSE link=%u seq=%llu pending=%llu current_epoch=%d",
+            conn->log_name, link->local_link_id, (unsigned long long)seq, (unsigned long long)link->pending_init,
+            wire_read64(resp->request_epoch) == conn->reset_id);
+        memory_pool_free(conn->instance->pkt_pool, pkt);
+        return 0;
+    }
+    link->pending_init = 0;
+    int old_state = link->link_state, old_status = etcp_link_record_rx(link, pkt);
+    if (link->peer_path_tag != tag || link->peer_path_epoch != resp_reset_id) {
+        link->peer_init_seq = 0;
+        link->peer_close_pending = 0;
+        link->init_peer_ip_match = 0;
+    }
+    link->peer_path_tag = tag; link->peer_path_epoch = resp_reset_id;
     DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "INIT_RESPONSE rid=%016llx", (unsigned long long)resp_reset_id);
     etcp_conn_apply_peer_reset_id(link->etcp, resp_reset_id);
     link->mtu_remote = remote_mtu;
     if (link->mtu_remote > PACKET_DATA_MAX_MTU) link->mtu_remote = PACKET_DATA_MAX_MTU;
     link->mtu = link->mtu_local < link->mtu_remote ? link->mtu_local : link->mtu_remote;
     etcp_update_mtu(link->etcp);
-    link->remote_link_id = resp->link_id;
+    etcp_rx_set_remote_link_id(link, resp->link_id);
     link->remote_socket_id = resp->remote_socket_id;
     link->remote_only_local = resp->only_local;
     link->remote_type = resp->type;
@@ -2468,21 +2615,26 @@ void etcp_connections_read_callback_socket(socket_t sock, void* arg) {
         DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "recvfrom failed, error=%zd, sock_err=%d", recv_len, socket_get_error());
         return;
     }
-    etcp_process_packet(e_sock, data, recv_len, addr);
+    etcp_process_packet(e_sock, data, recv_len, addr, get_time_us());
 }
 
 /* Неизвестный UDP endpoint проходит прежний INIT/bootstrap; известный — общий packet_link. */
-static void etcp_process_packet(struct ETCP_SOCKET* sock, uint8_t* data, ssize_t size, struct sockaddr_storage addr) {
+static void etcp_process_packet(struct ETCP_SOCKET* sock, uint8_t* data, ssize_t size, struct sockaddr_storage addr, uint64_t read_us) {
     struct ETCP_LINK* link = etcp_link_find_by_addr(sock, &addr, 0);
-    if (!link || !link->io) { etcp_process_packet_direct(sock, data, size, addr); return; }
-    struct ll_entry* p = ll_alloc_lldgram(size);
-    if (!p) { DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "UDP packet RX allocation failed size=%zd", size); return; }
-    memcpy(p->dgram, data, size); p->len = size;
+    if (!link || !link->io) { etcp_process_packet_result(sock, data, size, addr, read_us, NULL); return; }
+    struct ll_entry* p = queue_entry_new(sizeof(read_us));
+    if (!p) { DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "UDP RX entry allocation failed size=%zd", size); return; }
+    p->dgram = u_malloc(size);
+    if (!p->dgram) { DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "UDP RX buffer allocation failed size=%zd", size); queue_entry_free(p); return; }
+    memcpy(p->data, &read_us, sizeof(read_us));
+    memcpy(p->dgram, data, size); p->len = p->memlen = size;
     etcp_link_io_receive(link, p);
 }
 
 static void udp_receive(struct ETCP_LINK* link, struct ll_entry* entry) {
-    etcp_process_packet_direct(link->conn, entry->dgram, entry->len, link->remote_addr);
+    uint64_t read_us = 0;
+    if (entry->size >= sizeof(read_us)) memcpy(&read_us, entry->data, sizeof(read_us));
+    etcp_process_packet_result(link->conn, entry->dgram, entry->len, link->remote_addr, read_us, NULL);
     queue_dgram_free(entry); queue_entry_free(entry);
 }
 
@@ -2538,12 +2690,13 @@ static void bound_receive(struct ETCP_LINK* link, struct ll_entry* entry) {
                 conn->log_name, link->local_link_id, entry->len, length, pkt->data[0], pkt->flag_up);
     if (pkt->data[0] == ETCP_INIT_REQUEST || pkt->data[0] == ETCP_INIT_REQUEST_NOINIT) {
         const struct ETCP_INIT_REQUEST_PKT* req = (const struct ETCP_INIT_REQUEST_PKT*)pkt->data;
-        if (pkt->data_len < ETCP_INIT_REQ_SIZE || !req->link_id ||
+        if (pkt->data_len < ETCP_INIT_REQ_SIZE || !req->link_id || !wire_read64(req->init_seq) ||
             wire_read16(req->mtu) < SC_ENCRYPT_OVERHEAD + ETCP_PAYLOAD_HEADER_SIZE + ACK_REZERV + 3) {
             DEBUG_WARN(DEBUG_CATEGORY_ETCP, "[%s] packet channel invalid INIT", conn->log_name); goto done;
         }
         if (sc_identity_check("ETCP channel INIT", conn->crypto_ctx.peer_public_key, req->ed25519_pubkey)) goto done;
-        link->remote_link_id = req->link_id;
+        if (init_repeated(NULL, pkt, link, &link->remote_addr)) { pkt = NULL; goto done; }
+        etcp_rx_set_remote_link_id(link, req->link_id);
         link->mtu_remote = wire_read16(req->mtu);
         link->mtu = link->mtu_local < link->mtu_remote ? link->mtu_local : link->mtu_remote;
         link->peer_device_type = req->device_type;
@@ -2584,13 +2737,8 @@ done:
 // 46 - расшифрованный пакет слишком маленький (< 3 байта)
 // 55 - не удалось создать подключение
 // 66 - не удалось создать линк
-static void etcp_process_packet_direct(struct ETCP_SOCKET* e_sock, uint8_t* data,
-    ssize_t recv_len, struct sockaddr_storage addr) {
-    etcp_process_packet_result(e_sock, data, recv_len, addr, NULL);
-}
-
 static void etcp_process_packet_result(struct ETCP_SOCKET* e_sock, uint8_t* data, ssize_t recv_len,
-    struct sockaddr_storage addr, const struct packet_transport_event* decoded) {
+    struct sockaddr_storage addr, uint64_t read_us, const struct packet_transport_event* decoded) {
     ETCP_PROFILE_SCOPE(ETCP_PROF_RX_INGRESS);
     DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "");
 
@@ -2600,6 +2748,9 @@ static void etcp_process_packet_result(struct ETCP_SOCKET* e_sock, uint8_t* data
     struct ETCP_DGRAM* pkt = memory_pool_alloc(e_sock->instance->pkt_pool);
     if (!pkt) { DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "pkt_pool exhausted, dropping packet from %s", sockaddr_storage_to_str(&addr).str); return; }
     memset(pkt, 0, sizeof(*pkt));
+    pkt->udp_read_us = read_us;
+    unsigned overhead = addr.ss_family == AF_INET6 ? IP_UDP_OVERHEAD_V6 : IP_UDP_OVERHEAD_V4;
+    pkt->line_bytes = etcp_ethernet_line_bytes(overhead + recv_len);
     size_t pkt_len=0;
     int errorcode=0;
     struct secure_channel sc;
@@ -2618,8 +2769,7 @@ static void etcp_process_packet_result(struct ETCP_SOCKET* e_sock, uint8_t* data
                 memory_pool_free(e_sock->instance->pkt_pool, pkt); return;
             }
             link->etcp->crypto_ctx.rx_counter++;
-            link->diagnostic_wire_rx_bytes += decoded->wire_size;
-            link->etcp->diagnostic_wire_rx_bytes += decoded->wire_size;
+            etcp_wire_record(link, ETCP_PACKET_RX, decoded->wire_size);
             errorcode = etcp_packet_decrypted(e_sock, pkt, link, pkt_len);
             if (errorcode) goto ec_fr;
             return;
@@ -2804,18 +2954,24 @@ init_ready:
     uint64_t peer_id = sc_derive_node_id_from_pubkey(sc.peer_public_key);
     int local_master = memcmp(e_sock->instance->my_ed25519_pubkey, req->ed25519_pubkey, SC_PUBKEY_SIZE) < 0;
     uint64_t reset_id = wire_read64(req->reset_id);
+    uint64_t tag = wire_read64(req->path_tag);
     uint16_t mtu = wire_read16(req->mtu);
-    if (!req->link_id || mtu < ETCP_MIN_UDP_MTU(addr.ss_family)) {
-        DEBUG_WARN(DEBUG_CATEGORY_ETCP, "INIT_REQUEST invalid path: link_id=%u MTU=%u minimum=%u from=%s",
-            req->link_id, mtu, (unsigned)ETCP_MIN_UDP_MTU(addr.ss_family), sockaddr_storage_to_str(&addr).str);
+    if (!req->link_id || !wire_read64(req->init_seq) || (tag && (!(tag >> 8) || (uint8_t)tag != req->link_id)) ||
+        mtu < ETCP_MIN_UDP_MTU(addr.ss_family)) {
+        DEBUG_WARN(DEBUG_CATEGORY_ETCP, "INIT_REQUEST invalid path: link_id=%u seq=%llu MTU=%u minimum=%u from=%s",
+            req->link_id, (unsigned long long)wire_read64(req->init_seq), mtu, (unsigned)ETCP_MIN_UDP_MTU(addr.ss_family),
+            sockaddr_storage_to_str(&addr).str);
         errorcode = 7; goto ec_fr;
     }
-    uint16_t src_port = wire_read16(req->src_port);
     DEBUG_INFO(DEBUG_CATEGORY_ETCP, "INIT received: peer=%s mtu=%u link=%u sock=%u rid=%016llx src=%s",
                sc_public_key_hex(req->ed25519_pubkey, (char[65]){0}), mtu, req->link_id, req->socket_id,
                (unsigned long long)reset_id, sockaddr_storage_to_str(&addr).str);
 
     struct ETCP_CONN* conn = instance_find_conn_by_key(e_sock->instance, sc.peer_public_key);
+    if (etcp_peer_path_retired(conn, reset_id, tag)) {
+        DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] ignored retired UDP INIT path=%llx", conn->log_name, (unsigned long long)tag);
+        memory_pool_free(e_sock->instance->pkt_pool, pkt); return;
+    }
     if (conn && !nat_detection_udp_init_allowed(e_sock->instance->nat_det, conn, e_sock, &addr)) {
         DEBUG_DEBUG(DEBUG_CATEGORY_NAT, "[%s] NAT defers INIT reply on socket=%s from=%s",
                     conn->log_name, e_sock->name, sockaddr_storage_to_str(&addr).str);
@@ -2853,6 +3009,8 @@ init_ready:
             sc_public_key_hex(req->ed25519_pubkey, (char[65]){0}), sockaddr_storage_to_str(&addr).str);
     }
 
+    struct ETCP_LINK* existing_link = etcp_link_find_by_remote_id(conn, req->link_id);
+    if (init_repeated(e_sock, pkt, existing_link, &addr)) return;
     if (conn->fin_wait) {
         DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] received INIT during fin_wait, clearing", conn->log_name);
         conn->fin_wait = 0;
@@ -2863,8 +3021,6 @@ init_ready:
 
     // Check if link already exists (for CHANNEL_INIT recovery)
 
-    struct ETCP_LINK* existing_link = etcp_link_find_by_remote_id(conn, req->link_id);
-
     /* Правила 1+2: найден по id, линк down, адрес сменился */
     if (existing_link && existing_link->link_status == 0
         && !sockaddr_equal(&existing_link->remote_addr, &addr)) {
@@ -2873,8 +3029,8 @@ init_ready:
             /* Правило 2: своп remote_link_id, дальше работаем с L_addr */
             uint8_t id_old = existing_link->remote_link_id;
             uint8_t id_swap = L_addr->remote_link_id;
-            existing_link->remote_link_id = id_swap;
-            L_addr->remote_link_id = id_old;
+            etcp_rx_set_remote_link_id(existing_link, id_swap);
+            etcp_rx_set_remote_link_id(L_addr, id_old);
             DEBUG_INFO(DEBUG_CATEGORY_CONNECTION, "[%s] swap remote_link_id: id=%u @ %s <-> id=%u @ %s",
                        conn->log_name, id_old, sockaddr_storage_to_str(&existing_link->remote_addr).str,
                        id_swap, sockaddr_storage_to_str(&L_addr->remote_addr).str);
@@ -2932,7 +3088,7 @@ init_ready:
             goto create_new_link;
         }
         // Link exists - reuse it for recovery
-        link->remote_link_id = req->link_id;
+        etcp_rx_set_remote_link_id(link, req->link_id);
         link->remote_socket_id = req->socket_id;
         link->remote_only_local = req->only_local;
         link->remote_type = req->type;
@@ -2962,8 +3118,8 @@ init_ready:
 
             if (req->code == ETCP_INIT_REQUEST) {
                 if (conn->got_initial_pkt) {
-                    DEBUG_INFO(DEBUG_CATEGORY_ETCP, "[%s] INIT_REQUEST on existing link: code=0x%02x got_init=%d → reinit",
-                               conn->log_name, req->code, conn->got_initial_pkt);
+                    DEBUG_DEBUG(DEBUG_CATEGORY_ETCP, "[%s] repeated INIT_REQUEST link=%u up=%u same_epoch=%d",
+                                conn->log_name, link->local_link_id, pkt->flag_up, reset_id == conn->peer_reset_id);
                     // Повтор INIT не сбрасывает поток. Новая эпоха требует session challenge.
                 }
                 send_reset = 0;
@@ -2993,7 +3149,7 @@ create_new_link:
             }
             errorcode = 66; goto ec_fr;
         }
-        link->remote_link_id = req->link_id;
+        etcp_rx_set_remote_link_id(link, req->link_id);
         link->remote_socket_id = req->socket_id;
         link->remote_only_local = req->only_local;
         link->remote_type = req->type;
@@ -3075,7 +3231,7 @@ int etcp_packet_decrypted(struct ETCP_SOCKET* e_sock, struct ETCP_DGRAM* pkt,
     if (etcp_session_receive(link->etcp,pkt->data,pkt->data_len)) {
         memory_pool_free(conn->instance->pkt_pool,pkt); goto done;
     }
-    if (pkt->data[0] == ETCP_SESSION_DATA || pkt->data[0] <= 1) {
+    if (pkt->data[0] == ETCP_SESSION_DATA || pkt->data[0] == ETCP_SESSION_DATA_OLD || pkt->data[0] <= 1) {
         if (!etcp_session_accept_data(link->etcp,pkt->data,pkt->data_len)) {
             memory_pool_free(conn->instance->pkt_pool,pkt); goto done;
         }

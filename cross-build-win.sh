@@ -211,7 +211,7 @@ SRC_SOURCES=(
     transport_layer/pkt_normalizer.c transport_layer/packet_dump.c transport_layer/etcp_api.c
     control_server.c
     firewall.c eim_nat.c nat_transport.c transport_layer/dummynet.c
-    etcp_router.c route_crypto.c
+    etcp_router.c route_crypto.c route_workers.c
     proxy/udp_proxy.c proxy/socks_proxy.c proxy/http_proxy.c
     lwip_tcp/lwip_pbuf.c
 )

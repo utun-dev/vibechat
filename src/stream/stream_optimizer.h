@@ -85,6 +85,9 @@ int stream_optimizer_configure(struct stream_optimizer *optimizer, const struct 
 
 // Скопировать статистику; optimizer и info обязательны.
 void stream_optimizer_info(struct stream_optimizer *optimizer, struct stream_selection_info *info);
+struct stream_startup_delivery;
+/* Снимок очередей основных DATA-выдач для начального догона. */
+void stream_optimizer_startup_delivery(struct stream_optimizer *optimizer, struct stream_startup_delivery *delivery);
 
 // ── Уведомления от Merkle/BGP и relay ──
 

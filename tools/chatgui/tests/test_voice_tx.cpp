@@ -2,6 +2,7 @@
 extern "C" {
 #include "utun_instance.h"
 #include "radio/radio_audio.h"
+#include "radio/radio.h"
 #include "call/call_audio.h"
 #include "opus_codec.h"
 #include "debug_config.h"
@@ -67,8 +68,11 @@ static void check_packet(opus_codec_encoder_t* encoder, const int16_t* pcm, size
         REQUIRE(audio_compressor_process_frame(compressor, pcm, amplified.data(), 960 * channels) == 0);
         pcm = amplified.data();
     }
-    uint8_t data[1024]; int size = opus_codec_encode(encoder, pcm, 960, data, sizeof(data));
+    // VBR учитывает доступную ёмкость, особенно при резком росте битрейта.
+    uint8_t data[RADIO_MAX_OPUS]; int size = opus_codec_encode(encoder, pcm, 960, data, sizeof(data));
     REQUIRE(size > 0 && index < packets.size());
+    if (packets[index].size() != size_t(size) || memcmp(packets[index].data(), data, size))
+        fprintf(stderr, "Opus mismatch frame=%zu expected=%d actual=%zu cap=%zu\n", index, size, packets[index].size(), sizeof(data));
     REQUIRE(packets[index].size() == (size_t)size && !memcmp(packets[index].data(), data, size));
 }
 
@@ -555,6 +559,7 @@ static void test_shared_speech_growth() {
 int main() {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN);
     UTUN_INSTANCE instance{}; instance.ua = uasync_create(); REQUIRE(instance.ua);
+    REQUIRE(radio_init_instance(&instance) == 0);
     REQUIRE(radio_audio_init(&instance) == 0 && call_audio_init(&instance) == 0);
     REQUIRE(radio_audio_start(7, 0) == 0 && radio_audio_capture_start(7, 1, 0) == 0);
     std::array<int16_t, 1920> input{};
@@ -577,6 +582,22 @@ int main() {
     REQUIRE(events == std::vector<char>({'B','M','M','F'}));
     tail.fill(0); memcpy(tail.data(), input.data(), 100 * sizeof(int16_t)); check_packet(encoder, tail.data(), 0);
     tail.fill(0); memcpy(tail.data(), input.data() + 100, 100 * sizeof(int16_t)); check_packet(encoder, tail.data(), 1);
+    debug_set_category_level(DEBUG_CATEGORY_RADIO, DEBUG_LEVEL_INFO);
+    // Меняем битрейт между частями одного 20-мс кадра. Сравниваем с непрерывным эталонным Opus.
+    packets.clear(); events.clear();
+    radio_audio_talk_begin(7);
+    for (int kbps : {16, 96, 128, 32}) {
+        REQUIRE(radio_audio_feed_pcm(7, input.data(), 320) == 0);
+        REQUIRE(chat_setting_set(&instance, "radio_opus_bitrate", std::to_string(kbps).c_str()) == 0);
+        REQUIRE(chat_setting_set(&instance, "radio_opus_bitrate", "129") == -2);
+        REQUIRE(radio_audio_feed_pcm(7, input.data()+320, 640) == 0);
+        uasync_poll(instance.ua, 0);
+        REQUIRE(opus_codec_encoder_bitrate_set(encoder, kbps * 1000) == 0);
+        check_packet(encoder, input.data(), packets.size()-1);
+    }
+    radio_audio_talk_end(7); uasync_poll(instance.ua,0);
+    REQUIRE(events == std::vector<char>({'B','M','M','M','M','F'}));
+    debug_set_category_level(DEBUG_CATEGORY_RADIO, DEBUG_LEVEL_WARN);
     opus_codec_encoder_destroy(encoder);
     // Capture teardown завершает принятую серию до FIN; следующее capture не получает старый хвост.
     packets.clear(); events.clear();
@@ -663,6 +684,6 @@ int main() {
     uasync_poll(instance.ua, 0);
     REQUIRE(last_call_timing.pts_us == 124000000 && last_call_timing.epoch == 2);
     call_audio_stop(); opus_codec_encoder_destroy(encoder);
-    call_audio_destroy(&instance); radio_audio_destroy(&instance); uasync_destroy(instance.ua, 0);
+    call_audio_destroy(&instance); radio_audio_destroy(&instance); radio_destroy_instance(&instance); uasync_destroy(instance.ua, 0);
     puts("voice TX: exact Opus tail, rapid bursts, discontinuity, capture policy, final mute PASS");
 }

@@ -12,7 +12,8 @@ data class StreamBufferNode(val name: String, val durationUs: Long?, val frames:
     val time: String get() = durationUs?.let { String.format(Locale.ROOT, "%.1f", it / 1_000_000.0).removeSuffix(".0") + "S" } ?: "?"
 }
 
-/** Native JSON содержит до 32 nodes с flags known/stale/down (биты 1/2/4), us/frames/name и self.
+/** Native JSON содержит до 32 nodes с байтом STREAM_TELEMETRY flags, us/frames/name и self.
+ * UI использует биты known/stale/down (1/2/4); старшие биты описывают сетевые метрики и известность числа кадров.
  * lag_ms/lag_valid/waiting_live описывают подтверждённое отставание и ожидание свежего KEY без остановки показа.
  * fromNative дописывает локальный playback reserveUs (null — неизвестно); tempoMilli=1000 — 1x.
  * Некорректный JSON/отрицательные счётчики бросают ошибку caller; тот сохраняет прежнюю телеметрию и логирует её. */
@@ -27,15 +28,15 @@ data class StreamPlaybackTelemetry(val nodes: List<StreamBufferNode> = emptyList
             val lag = json.getLong("lag_ms")
             val lagValid = json.getBoolean("lag_valid")
             val waiting = json.getBoolean("waiting_live")
-            require(lag >= 0 && (!waiting || lagValid))
+            require(lag >= 0 && (!waiting || lagValid)) { "lag_ms=$lag valid=$lagValid waiting_live=$waiting" }
             val array = json.getJSONArray("nodes")
-            require(array.length() <= 32)
+            require(array.length() <= 32) { "telemetry nodes=${array.length()} exceeds 32" }
             val nodes = List(array.length()) { index ->
                 val row = array.getJSONObject(index)
                 val flags = row.getInt("flags")
                 val duration = row.getLong("us")
                 val frames = row.getLong("frames")
-                require(flags in 0..7 && duration >= 0 && frames >= 0)
+                require(flags in 0..255 && duration >= 0 && frames >= 0) { "node=$index flags=$flags us=$duration frames=$frames" }
                 StreamBufferNode(row.getString("name"), duration.takeIf { flags and 1 != 0 }, frames,
                     stale = flags and 2 != 0, down = flags and 4 != 0)
             } + StreamBufferNode(json.getString("self"), reserveUs)

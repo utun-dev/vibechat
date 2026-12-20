@@ -201,6 +201,63 @@ class MediaAudioSessionTest {
         assertEquals(AudioManager.MODE_NORMAL, audio.mode)
     }
 
+    @Test fun lowLatencyKeepsOneMicrophoneAndDoesNotWaitForTheSecondHalfOfARadioFrame() {
+        start()
+        val radio = subscribe()
+        val old = AndroidMicrophoneCapture.opened.last()
+        val stream = owner.subscribe("stream", lowLatency = true).also { subscriptions.add(it); drain() }
+        val mic = AndroidMicrophoneCapture.opened.last()
+        assertTrue(old.closed && mic.lowLatency && mic.stereo)
+        assertFalse(old.accept(MicrophoneCapture.Frame(ShortArray(1920), System.nanoTime(), 0, generation = old.generation)))
+        val start = System.nanoTime()
+        fun send(i: Int) = assertTrue(mic.accept(MicrophoneCapture.Frame(ShortArray(960) { 42 }, start + i * 10_000_000L,
+            i * 480L, generation = mic.generation)))
+        fun next(sub: MicrophoneCapture.Subscription): MicrophoneCapture.Frame {
+            repeat(50) { (sub.poll() as? MicrophoneCapture.Frame)?.takeIf { it.hasCapture }?.let { return it } }
+            error("Capture timeout consumer=${sub.name}")
+        }
+        send(0)
+        val first = next(stream)
+        assertEquals(960, first.pcm.size)
+        assertTrue(first.createdNs - first.timeNs in 10_000_000L until MediaCaptureTimeline.RESERVE_NS)
+        assertFalse(radio.framePending)
+        send(1)
+        val second = next(stream)
+        assertEquals(first.timeNs + 10_000_000L, second.timeNs)
+        val full = next(radio)
+        assertEquals(first.sequence, full.sequence); assertArrayEquals(first.pcm + second.pcm, full.pcm)
+        stream.close(); drain()
+        assertSame(mic, AndroidMicrophoneCapture.opened.last()); assertFalse(mic.closed)
+        radio.close(); drain()
+        assertTrue(mic.closed)
+        subscribe()
+        assertFalse(AndroidMicrophoneCapture.opened.last().lowLatency)
+    }
+
+    @Test fun readyMicrophoneWakesSharedReaderBeforeSilenceTimeout() {
+        start()
+        val radio = subscribe()
+        val stream = subscribe("stream")
+        val mic = AndroidMicrophoneCapture.opened.last()
+        val start = System.nanoTime()
+        repeat(2) { index ->
+            assertTrue(mic.accept(MicrophoneCapture.Frame(ShortArray(1920) { 42 }, start + index * MediaCaptureTimeline.PERIOD_NS,
+                index * 960L, generation = mic.generation)))
+        }
+        fun captured(sub: MicrophoneCapture.Subscription): MicrophoneCapture.Frame {
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (System.nanoTime() < until) {
+                val frame = sub.poll() as? MicrophoneCapture.Frame ?: continue
+                if (frame.hasCapture) return frame
+            }
+            error("No microphone PCM for ${sub.name}")
+        }
+        val output = captured(stream)
+        assertEquals(output.sequence, captured(radio).sequence)
+        val age = output.createdNs - output.timeNs
+        assertTrue("PCM ageNs=$age", age in MediaCaptureTimeline.PERIOD_NS until MediaCaptureTimeline.RESERVE_NS)
+    }
+
     @Test fun oldCaptureCallbacksAndFramesCannotAffectReplacement() {
         start(); subscribe()
         val old = AndroidMicrophoneCapture.opened.last()

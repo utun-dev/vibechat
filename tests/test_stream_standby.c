@@ -7,21 +7,46 @@
 static int probe_open(struct STREAM_HANDLE *, struct stream_address, uint8_t, uint64_t, struct STREAM_RECEIVE **);
 static int local_get(struct UTUN_INSTANCE *, const struct stream_descriptor *, struct stream_local *);
 static int receive_info(struct STREAM_RECEIVE *, struct stream_receive_info *);
+static enum stream_receive_state receive_peer(const struct STREAM_RECEIVE *, struct stream_address *);
+static enum stream_receive_progress receive_progress(struct STREAM_RECEIVE *, uint64_t, const struct stream_path **);
 #define stream_probe_open probe_open
 #define stream_local_get local_get
 #define stream_receive_get_info receive_info
+#define stream_receive_peer receive_peer
+#define stream_receive_get_progress receive_progress
 #include "../src/stream/stream_optimizer.c"
 #undef stream_probe_open
 #undef stream_local_get
 #undef stream_receive_get_info
+#undef stream_receive_peer
+#undef stream_receive_get_progress
 
 #define CHECK(x) do { if (!(x)) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "standby line=%d: %s", __LINE__, #x); exit(1); } } while (0)
 #define CANDIDATES 256
 static unsigned queried[CANDIDATES + 1], opened, local_busy;
-static char probe_token;
+static struct stream_receive_info probe_info;
 
+/* Фикстура хранит только снимок INFO, без приватного состояния сетевого receive. */
 static int receive_info(struct STREAM_RECEIVE *receive, struct stream_receive_info *info) {
     CHECK(receive && info); *info = *(struct stream_receive_info *)receive; return STREAM_OK;
+}
+
+static enum stream_receive_state receive_peer(const struct STREAM_RECEIVE *receive, struct stream_address *peer) {
+    const struct stream_receive_info *info = (const struct stream_receive_info *)receive;
+    *peer = info ? info->peer : (struct stream_address){{0}};
+    return info ? info->state : STREAM_RECEIVE_CLOSED;
+}
+
+/* Свежесть DATA задаётся снимком, без реальных часов и истории сетевой выдачи. */
+static enum stream_receive_progress receive_progress(struct STREAM_RECEIVE *receive, uint64_t now, const struct stream_path **path) {
+    const struct stream_receive_info *info = (const struct stream_receive_info *)receive;
+    (void)now;
+    if (path) *path = NULL;
+    if (!info || info->state != STREAM_RECEIVE_ACTIVE || info->close_requested) return STREAM_PROGRESS_INACTIVE;
+    if (!info->blocks) return info->last_available == UINT64_MAX ? STREAM_PROGRESS_IDLE : STREAM_PROGRESS_STALLED;
+    if (!info->metrics_valid || info->metrics.stopped) return STREAM_PROGRESS_STALLED;
+    if (path) *path = &info->path;
+    return STREAM_PROGRESS_DATA;
 }
 
 static int local_get(struct UTUN_INSTANCE *inst, const struct stream_descriptor *d, struct stream_local *local) {
@@ -32,7 +57,7 @@ static int probe_open(struct STREAM_HANDLE *h, struct stream_address peer, uint8
     uint64_t id = ((unsigned)peer.ed[0] << 8) | peer.ed[1];
     (void)h; CHECK(id && id <= CANDIDATES && sub < 255 && seq == 42 && !*out);
     if (local_busy) return STREAM_LOCAL_BUSY;
-    queried[id]++; opened++; *out = (struct STREAM_RECEIVE *)&probe_token; return STREAM_OK;
+    queried[id]++; opened++; *out = (struct STREAM_RECEIVE *)&probe_info; return STREAM_OK;
 }
 
 static void test_scan(unsigned parts) {
@@ -126,19 +151,26 @@ static void test_unknown_score(void) {
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] unknown chain RTT is refreshed before ordinary score migration");
 }
 
-/* Разные непосредственные поставщики не скрывают общего предка; считаются именно различные живые RS-части. */
-static void test_dependencies(void) {
+/* Сверяет снимок для одного шага; ошибка показывает, какая из трёх метрик разошлась. */
+static void check_dependencies(const struct stream_optimizer *o, const char *phase, unsigned working, unsigned maximum, int protected_fec) {
+    if (o->info.working_parts == working && o->info.maximum_dependency == maximum && o->info.protected_by_fec == protected_fec) return;
+    DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "standby dependencies phase=%s r=%u working=%u/%u maximum=%u/%u protected=%d/%d (actual/expected)",
+        phase, o->descriptor.r, o->info.working_parts, working, o->info.maximum_dependency, maximum, o->info.protected_by_fec, protected_fec);
+    exit(1);
+}
+
+/* Разные поставщики не скрывают общего предка; каждый r проверяется на отдельном оптимизаторе. */
+static void test_dependencies(unsigned redundancy) {
     struct stream_receive_info flows[4] = {0}; struct stream_selection picks[4] = {0};
     struct stream_dependency dependencies[4 * (STREAM_PATH_MAX - 1)];
-    struct stream_optimizer o = {.descriptor = {.source = STREAM_TEST_ADDR(1), .n = 4, .r = 1}, .selected = picks,
+    struct stream_optimizer o = {.descriptor = {.source = STREAM_TEST_ADDR(1), .n = 4, .r = redundancy}, .selected = picks,
         .dependencies = dependencies, .settings = {.score_hysteresis_ms = 20}, .startup_complete = 1};
     for (unsigned sub = 0; sub < 4; sub++) {
         flows[sub] = (struct stream_receive_info){.state = STREAM_RECEIVE_ACTIVE, .blocks = 10, .metrics_valid = 1,
             .peer = STREAM_TEST_ADDR(20 + sub), .info_ms = 1000, .path = {.count = 3, .nodes = {STREAM_TEST_ADDR(1), STREAM_TEST_ADDR(10), STREAM_TEST_ADDR(20 + sub)}}, .rtt_valid = 1, .path_rtt_valid = 1};
         picks[sub].current = (struct STREAM_RECEIVE *)&flows[sub];
     }
-    dependencies_refresh(&o);
-    CHECK(o.info.working_parts == 4 && o.info.maximum_dependency == 4 && !o.info.protected_by_fec);
+    dependencies_refresh(&o); check_dependencies(&o, "shared ancestor", 4, 4, 0);
     CHECK(dependency_parts(&o, STREAM_TEST_ADDR(10), 0) == 3 && dependency_parts(&o, STREAM_TEST_ADDR(1), 0) == 0);
     struct stream_offer offers[2] = {{0}}; struct stream_supplier suppliers[2] = {{0}};
     for (unsigned i = 0; i < 2; i++) {
@@ -153,20 +185,18 @@ static void test_dependencies(void) {
     offers[1].info.accepting = 1; offers[1].info.path_rtt_ms = 100;
     CHECK(supplier_choose(&o, 0, 42, STREAM_TEST_ADDR(20), 2000) == &suppliers[0]);
     for (unsigned sub = 0; sub < 4; sub++) flows[sub].path.nodes[1] = STREAM_TEST_ADDR(10 + sub);
-    dependencies_refresh(&o); CHECK(o.info.maximum_dependency == 1 && o.info.protected_by_fec);
+    dependencies_refresh(&o); check_dependencies(&o, "independent paths", 4, 1, redundancy != 0);
     flows[3].metrics.stopped = 1; dependencies_refresh(&o);
-    CHECK(o.info.working_parts == 3 && !o.info.protected_by_fec); // m=k, потерять ещё одну часть нельзя.
-    o.descriptor.r = 2; dependencies_refresh(&o); CHECK(o.info.protected_by_fec); // Неполный набор m=3,k=2 защищён.
+    check_dependencies(&o, "one stopped", 3, 1, redundancy == 2); // m=3 переживает ещё один отказ только при k=2.
     picks[3].replacement = (struct STREAM_RECEIVE *)&flows[0]; dependencies_refresh(&o);
-    CHECK(o.info.working_parts == 3 && o.info.maximum_dependency == 1); // Перекрытие не создаёт новую RS-часть.
-    flows[2].close_requested = 1; dependencies_refresh(&o); CHECK(!o.info.protected_by_fec);
+    check_dependencies(&o, "replacement overlap", 3, 1, redundancy == 2); // Перекрытие не создаёт новую RS-часть.
+    flows[2].close_requested = 1; dependencies_refresh(&o); check_dependencies(&o, "second closing", 2, 1, 0);
     flows[2].close_requested = 0; flows[3].metrics.stopped = 0;
     for (unsigned sub = 0; sub < 4; sub++) flows[sub].path.nodes[1] = STREAM_TEST_ADDR(10);
-    dependencies_refresh(&o); CHECK(!o.info.protected_by_fec && o.info.maximum_dependency == 4); // Upstream поменял путь.
+    dependencies_refresh(&o); check_dependencies(&o, "changed upstream", 4, 4, 0);
     for (unsigned sub = 0; sub < 4; sub++) flows[sub].path.count = 1;
-    dependencies_refresh(&o); CHECK(o.info.protected_by_fec && !o.info.maximum_dependency); // Автор не является промежуточным узлом.
-    o.descriptor.r = 0; dependencies_refresh(&o); CHECK(!o.info.protected_by_fec);
-    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] full paths: common ancestor, independent branches, partial m/k, overlap, path change, r=0");
+    dependencies_refresh(&o); check_dependencies(&o, "direct author", 4, 0, redundancy != 0);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] full paths r=%u: common ancestor, independent branches, partial m/k, overlap, direct author", redundancy);
 }
 
 /* Для скачка нужны k разных частей: разные последние KEY допустимы только при доказанном общем диапазоне. */
@@ -253,7 +283,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--profile")) profile_cost();
     else {
         CHECK(argc == 1);
-        test_scan(1); test_standby(); test_backoff(); test_unknown_score(); test_dependencies(); test_live_key(); test_delivery_phase();
+        test_scan(1); test_standby(); test_backoff(); test_unknown_score();
+        for (unsigned redundancy = 0; redundancy <= 2; redundancy++) test_dependencies(redundancy);
+        test_live_key(); test_delivery_phase();
     }
     CHECK(u_get_allocated_count() == before);
     return 0;

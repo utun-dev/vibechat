@@ -57,6 +57,7 @@ extern "C" {
 #define ETCPMON_CMD_GET_DEBUG_CONFIG 0x07   /* Request current debug levels */
 #define ETCPMON_CMD_SET_DEBUG_CONFIG 0x08   /* Set debug levels (byte array) */
 #define ETCPMON_CMD_SUBSCRIBE_NODES   0x09   /* Subscribe to node changes */
+#define ETCPMON_CMD_GET_TIMELINE     0x0a   /* Срез выбранного пира по монотонным часам ядра, без payload. */
 
 /* Server -> Client responses */
 #define ETCPMON_RSP_CONN_LIST       0x81    /* Connection list response */
@@ -67,6 +68,7 @@ extern "C" {
 #define ETCPMON_RSP_NODE_INFO_END   0x86    /* End of node list (no payload) */
 #define ETCPMON_RSP_NODE_REMOVED    0x88    /* Node removed (payload: uint64_t node_id) */
 #define ETCPMON_RSP_ACTION_RESULT  0x89    /* Action result text response */
+#define ETCPMON_RSP_TIMELINE       0x8a    /* timeline_header, затем timeline_link до конца кадра. */
 #define ETCPMON_RSP_ERROR           0xFF    /* Error response */
 
 /* Error codes for RSP_ERROR */
@@ -97,6 +99,27 @@ struct etcpmon_msg_header {
 /* CMD_SELECT_CONN: Select connection to monitor */
 struct etcpmon_cmd_select {
     uint64_t peer_node_id;  /* ID выбранного соединения; 0 снимает выбор, SELECT не подтверждается */
+};
+
+/* Один момент для всех путей. queued/unacked/budget/head относятся ко всему соединению.
+ * Число путей задаётся длиной кадра. Порядок записей может меняться между срезами. */
+struct etcpmon_timeline_header {
+    uint64_t time_us, connection_id, queued_bytes;
+    uint32_t unacked_bytes, budget_bytes, head_bytes;
+};
+
+/* Счётчики накопительные. Дельты сравнивать только внутри одного connection_id/generation/epoch.
+ * DATA TX и локальный RX включают повторы. loss_* — физические попытки, о потере которых уведомлён BBR.
+ * retries — повторные попытки, фактически отправленные именно по этому пути. window_blocks — отказы выбора по окну/лимиту попыток.
+ * event_seq и reason относятся к последнему событию BBR, event_us — его время на той же шкале. */
+struct etcpmon_timeline_link {
+    uint64_t generation, wire_tx, wire_rx, data_tx, data_rx, acked, retries, loss_rto, loss_gap, loss_rs, window_blocks;
+    uint64_t pacing_blocks, io_blocks, eligible, chosen;
+    uint64_t event_seq, event_us, last_rtt_us, wait_value, wait_threshold;
+    uint32_t epoch, path, up, io_ready, pacer_wait, flight_bytes, flight_packets, cwnd_bytes, model_cwnd_bytes;
+    uint32_t pacing_Bps, srtt_us, min_rtt_us, rto_us;
+    uint32_t safe_Bps, safe_cwnd, rx_ref_us, rx_extra_us, rx_jitter_us, rx_marks;
+    char phase[16], reason[24], wait_reason[32], forward_rate_reason[32]; // Последнее событие и условие ожидания на последнем ACK.
 };
 
 /* CMD_ACTION: Execute action command */
@@ -147,9 +170,9 @@ struct etcpmon_rsp_socket_list {
 /* ETCP Connection metrics */
 struct etcpmon_etcp_metrics {
     uint64_t peer_node_id;            /* Connection identifier */
-    uint32_t rtt_last;              /* Last RTT (0.1ms units) */
-    uint32_t rtt_avg_10;            /* Average RTT over 10 packets */
-    uint32_t jitter;                /* Jitter (max-min RTT) */
+    uint32_t rtt_last;              /* Минимум TIMESTAMP RTT рабочих линков, 0,1 мс. */
+    uint32_t max_link_rtt_tb;       /* Максимум TIMESTAMP RTT всех линков при последнем замере, 0,1 мс. */
+    uint32_t jitter;                /* Средний удвоенный EWMA изменения RTT линков, 0,1 мс. */
     uint64_t bytes_sent_total;      /* Total bytes sent */
     uint32_t retrans_count;         /* Retransmission count */
     uint32_t ack_count;             /* ACK packets received */
@@ -223,6 +246,7 @@ struct etcpmon_etcp_metrics {
 };
 
 /* Link metrics */
+#define ETCPMON_NO_MIN_RTT UINT32_MAX // Значение bbr_min_rtt_tb без замера, в том числе без модели.
 struct etcpmon_link_metrics {
     uint8_t  local_link_id;         /* Local link identifier */
     uint8_t  status;                /* 1 = up, 0 = down */
@@ -235,8 +259,8 @@ struct etcpmon_link_metrics {
     uint32_t bandwidth;             /* Configured bandwidth (Kbps) */
     uint32_t nat_changes_count;     /* NAT address changes */
     uint32_t rtt_last;              /* Last RTT (0.1ms units) */
-    uint32_t rtt_avg10;             /* Сейчас BBR min_rtt_us / 100 (0.1 мс), 0 без BBR; не среднее 10 RTT */
-    uint32_t tt_last;               /* Last transmit time (0.1ms units) */
+    uint32_t bbr_min_rtt_tb;        /* minRTT DATA в тактах 0,1 мс. 0 — измерено меньше 100 мкс. */
+    uint32_t rel_tt_last;           /* Оценка relTT по TIMESTAMP с базой 100 мс, шаг 0,1 мс. */
 
     /* Timer flags (1 = active, 0 = NULL) */
     uint8_t  init_timer_active;
@@ -258,9 +282,9 @@ struct etcpmon_link_metrics {
     uint8_t  bbr_full_bw_reached; /* startup completed? 0/1 */
     uint8_t  bbr_loss_in_round;   /* loss in current round? 0/1 */
     uint32_t bbr_pacing_rate;     /* bytes/sec */
-    uint32_t bbr_min_rtt_us;      /* min RTT (microseconds) */
+    uint32_t bbr_min_rtt_us;      /* Точный минимум DATA, мкс. 0 без модели, UINT32_MAX до первого замера. */
     uint32_t bbr_bw_hi;           /* max bandwidth estimate (bytes/sec, converted from BW_UNIT scale) */
-    uint32_t bbr_bw_lo;           /* conservative bandwidth estimate (bytes/sec) */
+    uint32_t bbr_bw_lo;           /* Предел после потерь, Б/с, 0 без ограничения. */
     uint32_t bbr_inflight_hi;     /* upper inflight bound (bytes) */
     uint32_t bbr_inflight_lo;     /* lower inflight bound (bytes) */
     uint16_t bbr_pacing_gain;     /* pacing gain (BBR_UNIT fixed-point: 710=2.77x, 192=0.75x) */

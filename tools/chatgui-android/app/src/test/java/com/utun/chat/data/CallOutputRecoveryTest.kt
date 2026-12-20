@@ -4,6 +4,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CallOutputRecoveryTest {
+    @Test fun sharingChangeAndExclusiveLossTrySharedBeforeAudioTrack() {
+        val p = CallOutputRecovery()
+        assertTrue(p.route(7, true))
+        assertTrue(p.tryExclusive)
+        assertFalse(p.route(7, true))
+        assertTrue(p.failed())
+        assertFalse(p.tryExclusive)
+        assertTrue(p.tryFast)
+        assertFalse(p.route(7, true))
+        assertTrue(p.failed())
+        assertFalse(p.tryFast)
+        assertTrue(p.route(7, false))
+        assertTrue(p.tryFast)
+        assertFalse(p.tryExclusive)
+        assertFalse(p.route(7, false))
+        assertTrue(p.route(7, true))
+        assertTrue(p.tryExclusive)
+    }
+
     @Test fun routeChangeRestoresFastAttemptButDuplicateConfirmationDoesNot() {
         val p = CallOutputRecovery()
         assertTrue(p.route(3)); assertTrue(p.tryFast)

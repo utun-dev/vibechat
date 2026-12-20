@@ -34,7 +34,7 @@ static unsigned max_wire;
 static struct ll_entry *held, *saved_data, *saved_ack, *saved_hello, *saved_confirm;
 static struct ll_entry* delayed_confirm[2];
 static uint64_t confirm_due_tb[2];
-static int delay_confirm;
+static int delay_confirm_tb;
 
 static void release(struct ll_entry* e) { if (e) { queue_dgram_free(e); queue_entry_free(e); } }
 static struct ll_entry* copy_packet(const struct ll_entry* e) {
@@ -79,9 +79,9 @@ static void wire(int from, struct ll_queue* q) {
     if (!e) return;
     if (e->len < DIRECT_BODY_OFF) { release(e); return; }
     struct SVC_ROUTE_HDR* h = (struct SVC_ROUTE_HDR*)e->dgram;
-    if (e->dgram[DIRECT_COUNT_OFF] != 1) { failed = 1; release(e); return; } /* every source retry starts afresh */
+    if ((e->dgram[DIRECT_COUNT_OFF] & 0x7f) != 1) { failed = 1; release(e); return; } /* every source retry starts afresh */
     if (drop_wire) { release(e); return; }
-    int data = e->len > DIRECT_BODY_OFF;
+    int data = !(h->flags & ~ROUTER_FLAG_DATA_ACK) && e->len > DIRECT_BODY_OFF + ((e->dgram[DIRECT_COUNT_OFF] & 0x80) ? 4 : 0);
     if (!data && h->flags == ROUTER_FLAG_START && !saved_hello && from == 0) saved_hello = copy_packet(e);
     if (!data && h->flags == (ROUTER_FLAG_START | ROUTER_FLAG_RST) && !saved_confirm && from == 0) saved_confirm = copy_packet(e);
     int* drop = NULL;
@@ -89,8 +89,8 @@ static void wire(int from, struct ll_queue* q) {
     if (!data && h->flags == ROUTER_FLAG_RST) drop = &drop_challenge[from];
     if (!data && h->flags == (ROUTER_FLAG_START | ROUTER_FLAG_RST)) drop = &drop_confirm[from];
     if (drop && *drop) { --*drop; handshake_drops++; release(e); return; }
-    if (delay_confirm && !data && h->flags == (ROUTER_FLAG_START | ROUTER_FLAG_RST)) {
-        if (!delayed_confirm[from]) { delayed_confirm[from] = e; confirm_due_tb[from] = get_time_tb() + 8000; }
+    if (delay_confirm_tb && !data && h->flags == (ROUTER_FLAG_START | ROUTER_FLAG_RST)) {
+        if (!delayed_confirm[from]) { delayed_confirm[from] = e; confirm_due_tb[from] = get_time_tb() + delay_confirm_tb; }
         else release(e);
         return;
     }
@@ -122,7 +122,7 @@ static int setup(void) {
     drop_data = drop_ack = drop_all_ack = reorder = duplicated = dropped_data = dropped_ack = handshake_drops = closed_in_handler = 0;
     memset(drop_hello, 0, sizeof(drop_hello)); memset(drop_challenge, 0, sizeof(drop_challenge)); memset(drop_confirm, 0, sizeof(drop_confirm));
     drop_wire = 0;
-    delay_confirm = 0; memset(delayed_confirm, 0, sizeof(delayed_confirm));
+    delay_confirm_tb = 0; memset(delayed_confirm, 0, sizeof(delayed_confirm));
     max_wire = 0; held = saved_data = saved_ack = saved_hello = saved_confirm = NULL;
     for (int i = 0; i < 2; i++) {
         struct UTUN_INSTANCE* inst = &ep[i].inst;
@@ -215,12 +215,138 @@ static int transfer(void) {
            4*COUNT, backpressure, dropped_data, dropped_ack, duplicated, rc(0,0)->c_retrans_done, max_wire);
     return 0;
 }
+// Встречный ответ должен подтвердить сразу обе DATA. Просроченный ответ не отменяет отдельный ACK.
+static int duplex_ack(void) {
+    REQUIRE(setup() == 0);
+    REQUIRE(send_one(0,0) == 0 && wait_settled(0,0) == 0);
+    struct ETCP_ROUTER_CONN *a = rc(0,0), *b = rc(1,0);
+    uint32_t separate = b->c_ack_sent;
+    REQUIRE(separate == 1 && !a->confirm_nonce);
+    a->tx_seq = a->tx_sent = a->tx_acked = UINT32_MAX-1;
+    b->rx_seq = b->last_sent_ack_seq = UINT32_MAX-1;
+    REQUIRE(send_one(0,0) == 0 && send_one(0,0) == 0);
+    for (int i = 0; i < 6 && ep[1].received[0] != 3; i++) step();
+    REQUIRE(b->rx_seq == 0 && b->ack_timer && b->c_ack_sent == separate);
+    REQUIRE(send_one(1,0) == 0);
+    REQUIRE(wait_settled(0,0) == 0 && wait_settled(1,0) == 0);
+    REQUIRE(a->tx_acked == 0 && b->c_ack_carried == 1 && !b->ack_timer && b->c_ack_sent == separate);
+    REQUIRE(!a->c_retrans_done && !b->c_retrans_done);
+    REQUIRE(send_one(0,0) == 0 && send_one(0,0) == 0 && wait_settled(0,0) == 0);
+    REQUIRE(b->c_ack_sent == separate + 1 && b->last_sent_ack_seq == 2 && !b->ack_timer);
+    printf("  duplex wrapped ACKs=%u standalone=%u retrans=%u\n", b->c_ack_carried, b->c_ack_sent, a->c_retrans_done);
+    cleanup(); return 0;
+}
+
+// Теряем DATA с подтверждением. Ретрансмит исходной DATA получает обычный ACK, дубликат сервису не выдаётся.
+static int lost_duplex_ack(void) {
+    REQUIRE(setup() == 0);
+    REQUIRE(send_one(0,0) == 0);
+    for (int i = 0; i < 20 && !ep[1].received[0]; i++) step();
+    struct ETCP_ROUTER_CONN *a = rc(0,0), *b = rc(1,0);
+    REQUIRE(b->rx_seq == 1 && b->ack_timer);
+    REQUIRE(send_one(1,0) == 0);
+    drop_wire = 1;
+    step();
+    drop_wire = 0;
+    REQUIRE(b->c_ack_carried == 1 && !b->c_ack_sent && !ep[0].received[0] && !a->tx_acked);
+    REQUIRE(wait_settled(0,0) == 0 && wait_settled(1,0) == 0);
+    REQUIRE(b->c_retrans_done && ep[0].received[0] == 1 && ep[1].received[0] == 1);
+    cleanup(); return 0;
+}
+
 static int loss_reorder(void) {
     REQUIRE(setup() == 0); drop_data = 1; drop_ack = 2; reorder = 1;
     REQUIRE(transfer() == 0); REQUIRE(dropped_data == 1 && dropped_ack == 2 && duplicated == 1);
     REQUIRE(rc(0,0)->c_retrans_done > 0); REQUIRE(max_wire < 20);
     cleanup(); return 0;
 }
+static int start_intervals(void) {
+    const struct { uint16_t rtt; uint32_t first; } cases[] = {
+        {0, 3000}, {UINT16_MAX, 3000}, {1, 1000}, {500, 1000}, {875, 1750}, {40000, 80000}
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        REQUIRE(setup() == 0);
+        ep[0].conn.rtt_last = cases[i].rtt;
+        REQUIRE(send_one(0,0) == 0);
+        struct ETCP_ROUTER_CONN* c = rc(0,0);
+        REQUIRE(c->handshake_interval_tb == cases[i].first && ep[0].conn.send_input_q->count == 1);
+        test_clock_run_for(ua, cases[i].first - 100);
+        REQUIRE(ep[0].conn.send_input_q->count == 1);
+        test_clock_run_for(ua, 200);
+        REQUIRE(ep[0].conn.send_input_q->count == 2);
+        REQUIRE(c->handshake_interval_tb == (cases[i].first > 40000 ? cases[i].first : 2 * cases[i].first));
+        cleanup();
+    }
+    REQUIRE(setup() == 0);
+    REQUIRE(send_one(0,0) == 0);
+    test_clock_run_for(ua, 150000);
+    REQUIRE(rc(0,0)->handshake_interval_tb == 40000);
+    REQUIRE(ep[0].conn.send_input_q->count >= 7 && ep[0].conn.send_input_q->count <= 9);
+    ep[0].conn.rtt_last = 900;
+    etcp_router_conn_restart(&ep[0].inst, TOPO_GROUP_UTUN, ep[1].inst.node_id, svc_base);
+    REQUIRE(rc(0,0)->handshake_interval_tb == 1800);
+    cleanup(); return 0;
+}
+
+static int start_via_relay(void) {
+    REQUIRE(setup() == 0);
+    struct TOPO_GROUPS groups = {.instance = &ep[0].inst};
+    ep[0].inst.topo_groups = &groups;
+    groups.group_list = queue_new(ua, 16, 0, 8, "groups");
+    struct TOPO_GROUP* group = (void*)queue_entry_new(sizeof(*group) - sizeof(struct ll_entry));
+    REQUIRE(groups.group_list && group);
+    group->instance = groups.instance;
+    group->group_id = TOPO_GROUP_UTUN;
+    group->group_type = TOPO_GROUP_TYPE_UTUN;
+    group->nodes = queue_new(ua, 16, offsetof(struct TOPO_GROUP_NODE, node_id) - sizeof(struct ll_entry), 8, "nodes");
+    REQUIRE(group->nodes);
+    queue_data_put_with_index(groups.group_list, &group->ll);
+    struct TOPO_GROUP_NODE* node = (void*)queue_entry_new(sizeof(*node) - sizeof(struct ll_entry));
+    REQUIRE(node);
+    node->node_id = ep[1].inst.node_id;
+    uint32_t short31;
+    REQUIRE(!topo_address_short(ep[1].inst.my_ed25519_pubkey, &short31));
+    topo_address_attach(group, node, ep[1].inst.my_ed25519_pubkey, short31);
+    queue_data_put_with_index(group->nodes, &node->ll);
+    struct ETCP_CONN* relay = &ep[0].alternate;
+    relay->links_up = 1;
+    relay->rtt_last = 200;
+    uint8_t x_priv[32], ed_priv[32];
+    REQUIRE(sc_identity_generate(relay->crypto_ctx.peer_public_key, x_priv, relay->peer_ed25519_pubkey, ed_priv) == SC_OK);
+    relay->peer_node_id = sc_derive_node_id_from_pubkey(relay->crypto_ctx.peer_public_key);
+    struct topo_hop hops[] = {{.id = node->node_id}, {.id = relay->peer_node_id}};
+    memcpy(hops[0].ed, node->ed25519, 32);
+    memcpy(hops[1].ed, relay->peer_ed25519_pubkey, 32);
+    REQUIRE(topo_group_add_path(node, relay, hops, 2, 650) == 0);
+    REQUIRE(send_one(0,0) == 0);
+    REQUIRE(rc(0,0)->handshake_interval_tb == 1700);
+    REQUIRE(relay->send_input_q->count == 1);
+    REQUIRE(topo_group_add_path(node, relay, hops, 2, UINT16_MAX) == 0);
+    REQUIRE(send_one(0,1) == 0);
+    REQUIRE(rc(0,1)->handshake_interval_tb == 3000);
+    topo_address_detach(group, node);
+    topo_nodeq_clear_paths(node);
+    queue_entry_free(queue_data_get(group->nodes)); queue_free(group->nodes);
+    queue_entry_free(queue_data_get(groups.group_list)); queue_free(groups.group_list);
+    ep[0].inst.topo_groups = NULL;
+    cleanup(); return 0;
+}
+
+static int slow_confirm(void) {
+    const int delays[] = {10000, 30000, 50000, 99000};
+    for (unsigned i = 0; i < sizeof(delays) / sizeof(*delays); i++) {
+        REQUIRE(setup() == 0);
+        delay_confirm_tb = delays[i];
+        REQUIRE(send_one(0,0) == 0 && send_one(1,0) == 0);
+        uint64_t deadline = get_time_tb() + delay_confirm_tb;
+        while (get_time_tb() < deadline && !failed) step();
+        REQUIRE(wait_settled(0,0) == 0 && wait_settled(1,0) == 0);
+        for (int j = 0; j < 2; j++) REQUIRE(!rc(j,0)->handshake_timer && !rc(j,0)->handshake_interval_tb);
+        cleanup();
+    }
+    return 0;
+}
+
 static int handshake_loss(void) {
     REQUIRE(setup() == 0);
     for (int i = 0; i < 2; i++) drop_hello[i] = drop_challenge[i] = drop_confirm[i] = 1;
@@ -262,20 +388,20 @@ static int reinit_retains(void) {
     etcp_router_unbind(inst, svc_base);
     cleanup(); return 0;
 }
-/* Confirm800мс при повторах START300мс воспроизводит зацикливание из Windows/SM лога. */
+/* Задержка CONFIRM на 800 мс воспроизводит зацикливание из лога Windows/SM. */
 static int delayed_handshake(void) {
-    REQUIRE(setup() == 0); delay_confirm = 1;
+    REQUIRE(setup() == 0); delay_confirm_tb = 8000;
     REQUIRE(send_one(0,0) == 0); REQUIRE(send_one(1,0) == 0);
     REQUIRE(wait_settled(0,0) == 0); REQUIRE(wait_settled(1,0) == 0);
     REQUIRE(rc(0,0)->peer_reset_id == rc(1,0)->reset_id && rc(1,0)->peer_reset_id == rc(0,0)->reset_id);
     REQUIRE(!ep[0].notified[0] && !ep[1].notified[0]);
-    delay_confirm = 0;
+    delay_confirm_tb = 0;
     for (int i = 0; i < 2; ++i) if (delayed_confirm[i]) {
         struct ll_entry* e = delayed_confirm[i]; delayed_confirm[i] = NULL; inject(1-i, e);
     }
     // Перезапуск одной стороны после работавшего звонка: вторая должна принять новую эпоху с тем же поздним confirm.
     etcp_router_conn_restart(&ep[0].inst, TOPO_GROUP_UTUN, ep[1].inst.node_id, svc_base);
-    delay_confirm = 1;
+    delay_confirm_tb = 8000;
     REQUIRE(send_one(0,0) == 0); REQUIRE(wait_settled(0,0) == 0);
     REQUIRE(rc(1,0)->peer_reset_id == rc(0,0)->reset_id);
     REQUIRE(ep[0].notified[0] == 1 && ep[1].notified[0] == 1);
@@ -285,7 +411,7 @@ static int delayed_handshake(void) {
 static struct ll_entry* candidate_packet(uint64_t peer_epoch, uint8_t flags, uint64_t nonce) {
     struct ll_entry* e = copy_packet(saved_hello);
     struct SVC_ROUTE_HDR* h = (struct SVC_ROUTE_HDR*)e->dgram;
-    h->reset_id = peer_epoch; h->peer_reset_id = rc(1,0)->reset_id; h->flags = flags; h->challenge = nonce;
+    h->reset_id = peer_epoch; h->peer_reset_id = rc(1,0)->reset_id; h->flags = flags; h->challenge = flags == ROUTER_FLAG_START ? 123 : nonce;
     return e;
 }
 
@@ -323,6 +449,26 @@ static int challenge_lifetime(void) {
     REQUIRE(c->peer_reset_id == previous);
     inject(1, candidate_packet(candidate, ROUTER_FLAG_START | ROUTER_FLAG_RST, c->pending_challenge));
     REQUIRE(c->peer_reset_id == candidate && ep[1].notified[0] == 1 && !c->pending_challenge);
+    cleanup(); return 0;
+}
+
+// Потеря состояния приёмника без доставки CLOSE. Отправитель узнаёт об этом
+// только из ответа на DATA. Он должен проверить новую эпоху и уведомить сервис.
+static int missing_session(void) {
+    REQUIRE(setup() == 0 && send_one(0,0) == 0 && wait_settled(0,0) == 0);
+    uint64_t old = rc(1,0)->reset_id;
+    etcp_router_conn_close(rc(1,0));
+    struct ll_entry* close = queue_data_get(ep[1].conn.send_input_q);
+    REQUIRE(close && (((struct SVC_ROUTE_HDR*)close->dgram)->flags & ROUTER_FLAG_CLOSE));
+    release(close);
+    REQUIRE(send_one(0,0) == 0);
+    uint64_t deadline = get_time_tb() + 10000;
+    while (!ep[0].notified[0] && get_time_tb() < deadline) step();
+    REQUIRE(ep[0].notified[0] == 1 && rc(1,0)->reset_id != old);
+    REQUIRE(rc(0,0)->peer_reset_id == rc(1,0)->reset_id && rc(1,0)->peer_reset_id == rc(0,0)->reset_id);
+    REQUIRE(ep[1].received[0] == 1);
+    ep[0].sent[0] = 1;
+    REQUIRE(send_one(0,0) == 0 && wait_settled(0,0) == 0);
     cleanup(); return 0;
 }
 
@@ -415,6 +561,141 @@ static int no_route_restore(void) {
     REQUIRE(ep[0].notified[0] == 0 && ep[1].notified[0] == 0);
     cleanup(); return 0;
 }
+/* Виртуальный транспорт без BGP, потери последнего пути подаём как событие группы. */
+static void lose_last_path(void) {
+    struct TOPO_GROUP group = {.instance = &ep[0].inst, .group_id = TOPO_GROUP_UTUN, .group_type = TOPO_GROUP_TYPE_CHAT};
+    ((struct conn_queue_entry*)ep[0].route->data)->conn = NULL;
+    etcp_router_chat_route_lost(&group, ep[1].inst.my_ed25519_pubkey);
+}
+
+static int group_route_recovery(void) {
+    REQUIRE(!setup());
+    REQUIRE(!send_one(0,0) && !wait_settled(0,0));
+    uint64_t epoch = rc(0,0)->reset_id;
+    REQUIRE(!send_one(0,1)); // Второй сервис ещё не согласовал эпоху.
+    lose_last_path();
+    REQUIRE(!send_one(0,0));
+    uint64_t deadline = rc(0,0)->route_deadline_tb;
+    REQUIRE(deadline && rc(0,1)->route_deadline_tb && !rc(0,1)->handshake_timer);
+    test_clock_run_for(ua, 5000);
+    lose_last_path();
+    REQUIRE(rc(0,0)->route_deadline_tb == deadline && rc(0,0)->reset_id == epoch);
+    ((struct conn_queue_entry*)ep[0].route->data)->conn = &ep[0].alternate;
+    REQUIRE(!wait_settled(0,0) && !wait_settled(0,1));
+    REQUIRE(!rc(0,0)->route_deadline_tb && rc(0,0)->reset_id == epoch && !ep[0].notified[0] && !ep[0].notified[1]);
+    cleanup();
+    REQUIRE(!setup() && !send_one(0,0));
+    lose_last_path();
+    test_clock_run_for(ua, 81000);
+    REQUIRE(!ep[0].inst.router_conns->count && ep[0].notified[0] == 1);
+    cleanup();
+    /* Маршрут появился, но ответ на START по нему не пришёл. Срок восстановления не продлевается. */
+    REQUIRE(!setup() && !send_one(0,0));
+    lose_last_path();
+    deadline = rc(0,0)->route_deadline_tb;
+    test_clock_run_for(ua, 5000);
+    ((struct conn_queue_entry*)ep[0].route->data)->conn = &ep[0].alternate;
+    test_clock_run_for(ua, 5000);
+    REQUIRE(!rc(0,0)->no_route && rc(0,0)->handshake_timer && rc(0,0)->route_deadline_tb == deadline);
+    test_clock_run_for(ua, 71000);
+    REQUIRE(!ep[0].inst.router_conns->count && ep[0].notified[0] == 1);
+    cleanup();
+    const uint8_t fresh[] = {ETCP_RT_ID_FILE_TRANSFER, ETCP_RT_ID_MEDIA_DELIVERY, ETCP_RT_ID_CALL_AUDIO, ETCP_RT_ID_CALL_VIDEO};
+    for (unsigned i = 0; i < sizeof(fresh); i++) {
+        svc_base = fresh[i];
+        REQUIRE(!setup() && !send_one(0,0));
+        lose_last_path();
+        REQUIRE(!ep[0].inst.router_conns->count && ep[0].notified[0] == 1);
+        cleanup();
+    }
+    svc_base = SVC;
+    return 0;
+}
+
+/* Краткая остановка доставки и потеря нескольких соседних DATA в одной эпохе. */
+static int burst_recovery(void) {
+    for (int burst = 1; burst <= 3; burst++) {
+        REQUIRE(!setup() && !send_one(0,0) && !wait_settled(0,0));
+        uint64_t epoch = rc(0,0)->reset_id;
+        uint64_t start = get_time_tb();
+        drop_wire = 1;
+        for (int i = 0; i < burst; i++) {
+            REQUIRE(!send_one(0,0));
+            for (int tick = 0; tick < 40; tick++) step();
+        }
+        REQUIRE(rc(0,0)->inflight_q->count == burst);
+        drop_wire = 0;
+        REQUIRE(!send_one(0,0));
+        test_clock_run_for(ua, 1000 + (burst - 1) * 2000);
+        REQUIRE(!rc(0,0)->c_retrans_done);
+        REQUIRE(!wait_settled(0,0));
+        REQUIRE(rc(0,0)->reset_id == epoch && !ep[0].notified[0] && !ep[1].notified[0]);
+        printf("  lost=%d elapsed_ms=%llu retries=%u\n", burst, (unsigned long long)((get_time_tb() - start) / 10),
+               rc(0,0)->c_retrans_done);
+        REQUIRE(get_time_tb() - start < 30000);
+        cleanup();
+    }
+    return 0;
+}
+
+/* Трасса 50 узлов, n04 -> n02. Повторы 2..7 идут пачкой, но приём подтверждается частями. */
+static int retry_series(int split) {
+    REQUIRE(!setup() && !send_one(0,0) && !wait_settled(0,0));
+    struct ETCP_ROUTER_CONN *c = rc(0,0);
+    uint64_t epoch = c->reset_id, start = get_time_tb();
+    static const unsigned offsets[] = {0, 40, 71, 119, 190, 281, 529, 755, 786};
+    drop_wire = 1;
+    for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        while (get_time_tb() - start < offsets[i] * 10U) step();
+        REQUIRE(!send_one(0,0));
+    }
+    while (get_time_tb() - start < 10000) step();
+    REQUIRE(c->inflight_q->count == 9 && !c->c_retrans_done);
+    drop_wire = 0;
+    // ACK за первый повтор задержался. К его приходу истёк RTO только у №2–7.
+    while (get_time_tb() - start < 27000) {
+        test_clock_poll(ua, 1);
+        wire(0, ep[0].conn.send_input_q);
+    }
+    REQUIRE(c->c_retrans_done == 1 && c->tx_acked == 1);
+    // Забрать повторы из нижней очереди. При разделении задержать последние три в пути.
+    struct ll_entry* delayed[3];
+    unsigned count = 0;
+    while (get_time_tb() - start < 27400) {
+        test_clock_poll(ua, 1);
+        struct ll_entry* e = ep[0].conn.send_input_q->head;
+        if (split && e && ((struct SVC_ROUTE_HDR*)e->dgram)->seq >= 5) {
+            REQUIRE(count < 3);
+            delayed[count++] = queue_data_get(ep[0].conn.send_input_q);
+        } else wire(0, ep[0].conn.send_input_q);
+        wire(1, ep[1].conn.send_input_q);
+    }
+    REQUIRE(count == (split ? 3 : 0) && c->tx_acked == 8 - count && c->c_retrans_done == 7);
+    REQUIRE(!send_one(0,0));
+    // Без разделения снимаем состояние до RTO №8, с разделением — после него.
+    while (get_time_tb() - start < (split ? 27700U : 27490U)) step();
+    REQUIRE(ep[1].received[0] == 8 - count && rc(1,0)->recv_q->count == 1);
+    for (unsigned i = 0; i < count; i++) inject(1, delayed[i]);
+    while (c->tx_acked < 8 && get_time_tb() - start < 28000) step();
+    REQUIRE(c->tx_acked == 8 && c->inflight_q->head);
+    const struct ROUTER_INFLIGHT* oldest = (const void*)c->inflight_q->head;
+    REQUIRE(oldest->seq == 8 && oldest->send_count == 1);
+    printf("  split=%d ack=%u age_ms=%llu retries=%u\n", split, c->tx_acked,
+           (unsigned long long)((get_time_tb() - oldest->last_sent_tb) / 10), c->c_retrans_done);
+    REQUIRE(c->retrans_due_tb == oldest->last_sent_tb + ROUTER_RETRANS_MIN_TB);
+    REQUIRE(!wait_settled(0,0));
+    printf("  split=%d elapsed_ms=%llu retries=%u received=%u\n",
+           split, (unsigned long long)((get_time_tb() - start) / 10), c->c_retrans_done, ep[1].received[0]);
+    REQUIRE(c->reset_id == epoch && !ep[0].notified[0] && !ep[1].notified[0]);
+    REQUIRE(get_time_tb() - start < 30000 && c->c_retrans_done == 9);
+    cleanup(); return 0;
+}
+
+static int split_series(void) {
+    REQUIRE(!retry_series(0));
+    return retry_series(1);
+}
+
 static int timeout_with_duplicate_ack(void) {
     REQUIRE(setup() == 0); drop_all_ack = 1; REQUIRE(send_one(0,0) == 0);
     uint64_t started = get_time_tb(), deadline = started+100000, last_dup = 0;
@@ -677,7 +958,7 @@ static int size_bounds(void) {
     uint8_t* data = u_calloc(1, PKTNORM_MAX_DGRAM_SIZE);
     REQUIRE(data);
     /* Два адреса в заголовке и весь список переходов могут потребовать полного ключа. */
-    size_t used = ROUTER_FIXED_FIELDS + ROUTER_MAX_ENCODED_BODY + 1; /* счётчик переходов */
+    size_t used = ROUTER_FIXED_FIELDS + ROUTER_MAX_ENCODED_BODY + 1 + sizeof(uint32_t); /* число переходов и очередь */
     uint8_t ed[SC_PUBKEY_SIZE] = {0};
     for (unsigned i = 0; i < 2 + ROUTER_MAX_VISITED; i++) {
         ed[0] = i;
@@ -729,6 +1010,34 @@ static void lazy_ready(struct ETCP_ROUTER_CONN* c, void* arg) {
     if (p->close) etcp_router_conn_close(c);
     else if (send_one(0, 0)) failed = 1;
 }
+
+/* Два сервиса ждут один выход. Если первый откажется от отправки, нового
+ * get из уже пустой очереди не будет. Второй должен уйти без встречного пакета. */
+static int skipped_sender(void) {
+    REQUIRE(!setup());
+    for (int i = 0; i < 2; i++) REQUIRE(!send_one(0,i) && !wait_settled(0,i));
+    struct ETCP_ROUTER_CONN *first = rc(0,0), *second = rc(0,1);
+    struct ll_queue* q = ep[0].conn.send_input_q;
+    for (int cancel = 0; cancel < 2; cancel++) {
+        struct lazy_producer p = {0};
+        REQUIRE(!q->count && !queue_data_put(q,queue_entry_new(0)));
+        REQUIRE(!etcp_router_request_send(first,&p.request,lazy_ready,&p));
+        REQUIRE(!send_one(0,1));
+        REQUIRE(first->send_waiter.internal && second->send_waiter.internal);
+        release(queue_data_get(q));
+        REQUIRE(first->send_waiter.call_soon_id && second->send_waiter.internal);
+        if (cancel) etcp_router_cancel_request(&p.request);
+        else first->peer_receive_blocked = 1;
+        test_clock_run_for(ua,1000);
+        REQUIRE(!p.calls && q->count == 1 && second->tx_sent == second->tx_seq);
+        first->peer_receive_blocked = 0;
+        etcp_router_cancel_request(&p.request);
+        REQUIRE(!wait_settled(0,1) && ep[1].received[0] == 1);
+    }
+    cleanup();
+    return 0;
+}
+
 static int lazy_send_requests(void) {
     REQUIRE(setup() == 0);
     struct ETCP_ROUTER_CONN *c = rc(0, 0);
@@ -791,11 +1100,21 @@ int main(void) {
     const char* log = getenv("ROUTER_TEST_LOG");
     if (log) { debug_enable_file_output(log, 1); debug_set_category_level(DEBUG_CATEGORY_ETCPROUTE, DEBUG_LEVEL_DEBUG); }
     struct { const char* name; int (*run)(void); } tests[] = {
+        {"last CHAT route lost with active, unopened and service-owned queues", group_route_recovery},
+        {"short freeze and consecutive DATA losses", burst_recovery},
+        {"split cumulative ACKs over a run of retransmissions", split_series},
+        {"next service sends when the first becomes busy or cancels after drain", skipped_sender},
         {"lazy producer readiness, route switch, cancellation, restart and close", lazy_send_requests},
+        {"reply carries cumulative ACK through seq wrap, idle fallback", duplex_ack},
+        {"lost reply carrying cumulative ACK", lost_duplex_ack},
         {"loss/reorder/duplicate and duplex multiplexing", loss_reorder}, {"lost HELLO/challenge/confirm", handshake_loss},
-        {"800ms confirm survives 300ms retries and peer restart", delayed_handshake},
+        {"immediate START, RTT floor, fallback, backoff and restart", start_intervals},
+        {"START counts both legs of relay RTT", start_via_relay},
+        {"simultaneous confirm after 1, 3, 5 and 9.9 seconds", slow_confirm},
+        {"800ms confirm survives retries and peer restart", delayed_handshake},
         {"challenge nonce reuse, competing candidate, expiry and old echo", challenge_lifetime},
         {"ACK bounds and no false progress", ack_bounds}, {"transport reinit retains inflight", reinit_retains},
+        {"lost CLOSE and DATA at restarted receiver", missing_session},
         {"restart rejects old DATA/ACK/CLOSE/HELLO/confirm", stale_session}, {"sequence wraparound", wraparound},
         {"waiter lifetime after route switch", waiter_lifetime}, {"service closes during delivery", close_from_handler}, {"route switch while old next hop blocked", route_switch},
         {"no route then restore without data loss", no_route_restore}, {"duplicate ACK cannot prevent timeout", timeout_with_duplicate_ack},

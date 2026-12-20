@@ -48,6 +48,9 @@ val prepareLicenses by tasks.registering(Sync::class) {
 }
 tasks.named("preBuild") { dependsOn(prepareLicenses) }
 
+// Включается только по явному запросу сборки, обычный APK не собирает метрики.
+val chatProfile = providers.gradleProperty("chatProfile").orNull == "true"
+
 android {
     namespace = "com.utun.chat"
     compileSdk = 36
@@ -64,6 +67,7 @@ android {
 
     defaultConfig {
         applicationId = "com.utun.chat"
+        buildConfigField("boolean", "CHAT_PROFILE", chatProfile.toString())
         testInstrumentationRunner = "com.utun.chat.BlePeerProbe"
         minSdk = 26
         targetSdk = 36
@@ -73,6 +77,7 @@ android {
         externalNativeBuild {
             cmake {
                 arguments("-DANDROID_STL=c++_static")
+                if (chatProfile) arguments("-DUTUN_CHAT_PROFILE=ON")
             }
         }
         ndk {
@@ -86,6 +91,7 @@ android {
     }
 
     // Общие TGS-анимации с desktop-чатгуи, без копирования ресурсов.
+    sourceSets["main"].java.srcDir("../../camera_gpu_probe/shared")
     sourceSets["main"].assets.srcDir("../../chatgui/resources/animations")
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/licenses/assets"))
     sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/sharedImages/res"))
@@ -93,6 +99,15 @@ android {
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
+        }
+    }
+
+    // Изолированный стенд вывода без запуска ChatApplication и без замены установленного клиента.
+    if (providers.gradleProperty("fileDisplayProbe").orNull == "true") {
+        buildTypes.getByName("debug").applicationIdSuffix = ".displayprobe"
+        sourceSets.getByName("debug").apply {
+            manifest.srcFile("src/displayProbe/AndroidManifest.xml")
+            java.srcDir("src/displayProbe/java")
         }
     }
 

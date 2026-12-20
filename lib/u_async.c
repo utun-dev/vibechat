@@ -5,6 +5,10 @@
 #define _GNU_SOURCE 1
 #endif
 
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
+
 #include "u_async.h"
 #include "platform_compat.h"
 #include "debug_config.h"
@@ -41,10 +45,11 @@ struct timeout_node {
     const char* name;
     void* arg;
     timeout_callback_t callback;
-    uint64_t expiration_ms; // absolute expiration time in milliseconds
+    uint64_t expiration_us; // Абсолютный срок в шкале get_time_us(); UINT64_MAX — неактивный резерв.
     struct UASYNC* ua;      // Pointer back to uasync instance for counter updates
     struct uasync_work work; // FIFO для однократного call_soon.
-    int reusable;            // Запись остаётся в heap до явной отмены.
+    unsigned reusable : 1;   // Запись остаётся в heap до явной отмены.
+    unsigned precise : 1;    // Абсолютный срок задан в мкс, без округления при постановке.
     size_t heap_index;       // Position in timeout_heap (SIZE_MAX if not in heap)
 };
 
@@ -85,6 +90,42 @@ static void socket_array_destroy(struct socket_array* sa);
 static int socket_array_add(struct socket_array* sa, int fd, socket_callback_t read_cbk, socket_callback_t write_cbk, socket_callback_t except_cbk, const char* name, void* user_data);
 static int socket_array_remove(struct socket_array* sa, int fd);
 static struct socket_node* socket_array_get(struct socket_array* sa, int fd);
+
+#ifdef __linux__
+// Обычный event loop не зависит от RTKit и не подтягивает libsystemd при линковке.
+static _Thread_local void (*rt_checkpoint)(void);
+
+void uasync_realtime_set_checkpoint(void (*callback)(void)) { rt_checkpoint = callback; }
+void uasync_realtime_checkpoint(void) { if (rt_checkpoint) rt_checkpoint(); }
+#endif
+
+static void uasync_report_slow_callback(const struct UASYNC* ua, const char* kind, const char* name, const void* callback,
+                                       uint64_t started_us, uint64_t started_cpu_ns) {
+    uint64_t elapsed_us = get_time_us() - started_us;
+    if (elapsed_us < ua->slow_callback_us) return;
+    uint64_t cpu_ns;
+    long long cpu_us = -1;
+    if (started_cpu_ns != UINT64_MAX && uasync_thread_cpu_ns(&cpu_ns) == 0 && cpu_ns >= started_cpu_ns)
+        cpu_us = (long long)((cpu_ns - started_cpu_ns) / 1000);
+    DEBUG_WARN(DEBUG_CATEGORY_SYS, "uasync slow callback ua=%p kind=%s name=\"%s\" callback=%p wall_us=%llu cpu_us=%lld threshold_us=%u",
+               (const void*)ua, kind, name, callback, (unsigned long long)elapsed_us, cpu_us, ua->slow_callback_us);
+}
+
+/* Сохраняем имя и адрес до вызова: callback вправе удалить таймер или сокет. */
+#define UASYNC_DISPATCH(ua, kind, name, callback, ...) do { \
+    uasync_realtime_checkpoint(); \
+    const struct UASYNC* profile_loop = (ua); \
+    if (!profile_loop->slow_callback_us) { (callback)(__VA_ARGS__); break; } \
+    char label[80]; \
+    const char* source_name = (name); \
+    snprintf(label, sizeof(label), "%.79s", source_name ? source_name : "-"); \
+    const void* address = (const void*)(callback); \
+    uint64_t cpu_ns; \
+    if (uasync_thread_cpu_ns(&cpu_ns) != 0) cpu_ns = UINT64_MAX; \
+    uint64_t started_us = get_time_us(); \
+    (callback)(__VA_ARGS__); \
+    uasync_report_slow_callback(profile_loop, kind, label, address, started_us, cpu_ns); \
+} while (0)
 
 // No global instance - each module must use its own struct UASYNC instance
 
@@ -337,9 +378,23 @@ static void socket_force_unregister(struct UASYNC* ua, int fd) {
 }
 
 /* Вызвать обработчик с исходным типом дескриптора. На Windows socket_t шире int. */
-static int socket_dispatch_exception(struct socket_node* node) {
-    if (node->except_cbk_sock) node->except_cbk_sock(node->sock, node->user_data);
-    else if (node->except_cbk) node->except_cbk(node->fd, node->user_data);
+static void socket_dispatch_read(struct UASYNC* ua, struct socket_node* node) {
+    if (!node->enable_read) return;
+    if (node->type == SOCKET_NODE_TYPE_SOCK) {
+        if (node->read_cbk_sock) UASYNC_DISPATCH(ua, "read", node->name, node->read_cbk_sock, node->sock, node->user_data);
+    } else if (node->read_cbk) UASYNC_DISPATCH(ua, "read", node->name, node->read_cbk, node->fd, node->user_data);
+}
+
+static void socket_dispatch_write(struct UASYNC* ua, struct socket_node* node) {
+    if (!node->enable_write) return;
+    if (node->type == SOCKET_NODE_TYPE_SOCK) {
+        if (node->write_cbk_sock) UASYNC_DISPATCH(ua, "write", node->name, node->write_cbk_sock, node->sock, node->user_data);
+    } else if (node->write_cbk) UASYNC_DISPATCH(ua, "write", node->name, node->write_cbk, node->fd, node->user_data);
+}
+
+static int socket_dispatch_exception(struct UASYNC* ua, struct socket_node* node) {
+    if (node->except_cbk_sock) UASYNC_DISPATCH(ua, "except", node->name, node->except_cbk_sock, node->sock, node->user_data);
+    else if (node->except_cbk) UASYNC_DISPATCH(ua, "except", node->name, node->except_cbk, node->fd, node->user_data);
     else return 0;
     return 1;
 }
@@ -440,7 +495,7 @@ static void process_posted_tasks(struct UASYNC* ua) {
         DEBUG_TRACE(DEBUG_CATEGORY_SYS, "uasync: executing post task=%p arg=%p", (void*)t, t->arg);
 
         if (t->callback) {
-            t->callback(t->arg);
+            UASYNC_DISPATCH(ua, "post", NULL, t->callback, t->arg);
         }
         u_free(t);
     }
@@ -492,7 +547,7 @@ void uasync_cancel_work(struct uasync_work* work) {
 
 static void run_soon_once(void* arg) {
     struct timeout_node* node = arg;
-    if (node->callback) node->callback(node->arg);
+    if (node->callback) UASYNC_DISPATCH(node->ua, "call_soon", NULL, node->callback, node->arg);
     uasync_release_soon(node);
 }
 
@@ -503,7 +558,8 @@ void process_immediate_queue(struct UASYNC* ua) {
         struct uasync_work* work = ua->immediate_queue_head;
         if (last - work->sequence > UINT64_MAX / 2) break;
         uasync_cancel_work(work);
-        work->callback(work->arg);
+        if (work->callback == run_soon_once) run_soon_once(work->arg);
+        else UASYNC_DISPATCH(ua, "work", NULL, work->callback, work->arg);
     }
 }
 
@@ -512,24 +568,24 @@ void uasync_drain_immediate(struct UASYNC* ua) {
 }
 
 // Process expired timeouts with safe cancellation
-static void process_timeouts(struct UASYNC* ua) {
+static void process_timeouts(struct UASYNC* ua, uint64_t wait_return_us) {
     if (!ua) return;
 
     process_immediate_queue(ua);
     
     if (!ua->timeout_heap) return;
     
-    uint64_t now_ms = get_time_us() / 1000;
+    uint64_t now_us = get_time_us();
     
     while (1) {
         TimeoutEntry entry;
         if (timeout_heap_peek(ua->timeout_heap, &entry) != 0) break;
-        if (entry.expiration > now_ms) break;
+        if (entry.expiration > now_us) break;
         
         struct timeout_node* node = entry.data;
         if (node->reusable) {
             uasync_timer_set(node, -1);
-            node->callback(node->arg);
+            UASYNC_DISPATCH(ua, "timer", node->name, node->callback, node->arg);
             continue;
         }
         // Pop the expired timeout
@@ -547,9 +603,12 @@ static void process_timeouts(struct UASYNC* ua) {
         void* arg = node ? node->arg : NULL;
         
         if (node && node->callback) {
-            DEBUG_DEBUG(DEBUG_CATEGORY_TIMERS, "timer expired: name=%s node=%p callback=%p arg=%p expiration=%llu",
+            DEBUG_DEBUG(DEBUG_CATEGORY_TIMERS, "timer expired: name=%s node=%p callback=%p arg=%p expiration_us=%llu",
                         name, node, (void*)callback, arg, (unsigned long long)entry.expiration);
-            node->callback(node->arg);
+            if (node->precise) DEBUG_TRACE(DEBUG_CATEGORY_TIMERS, "timer dispatch name=%s node=%p deadline_us=%llu wait_return_us=%llu callback_us=%llu",
+                        name, (void*)node, (unsigned long long)entry.expiration,
+                        (unsigned long long)wait_return_us, (unsigned long long)get_time_us());
+            UASYNC_DISPATCH(ua, "timer", name, callback, arg);
         }
         if (node && memory_pool_is_freed(ua->timeout_pool, node))
             DEBUG_ERROR(DEBUG_CATEGORY_TIMERS, "timer freed inside callback: ua=%p name=%s node=%p callback=%p arg=%p",
@@ -565,21 +624,22 @@ static void process_timeouts(struct UASYNC* ua) {
 }
 
 // -1 позволяет poll спать до события, включая случай только неактивных резервов.
-static int next_timeout_ms(struct UASYNC* ua) {
-    TimeoutEntry entry;
-    if (timeout_heap_peek(ua->timeout_heap, &entry) != 0 || entry.expiration == UINT64_MAX) return -1;
-    uint64_t now_ms = get_time_us() / 1000;
-    if (entry.expiration <= now_ms) return 0;
-    uint64_t delta = entry.expiration - now_ms;
-    return delta > INT_MAX ? INT_MAX : (int)delta;
+static int timeout_wait_ms(uint64_t deadline_us) {
+    if (deadline_us == UINT64_MAX) return -1;
+    uint64_t now_us = get_time_us();
+    if (deadline_us <= now_us) return 0;
+    uint64_t delta = deadline_us - now_us;
+    uint64_t ms = delta / 1000 + (delta % 1000 != 0);
+    return ms > INT_MAX ? INT_MAX : (int)ms;
 }
 
-static uint64_t timeout_expiration_ms(int timeout_tb) {
+static uint64_t rounded_deadline_us(int timeout_tb) {
     uint64_t us = get_time_us();
-    return timeout_tb ? (us + (uint64_t)timeout_tb * 100 + 999) / 1000 : us / 1000;
+    return timeout_tb ? (us + (uint64_t)timeout_tb * 100 + 999) / 1000 * 1000 : us / 1000 * 1000;
 }
 
-static struct timeout_node* create_timer(struct UASYNC* ua, int timeout_tb, void* arg, timeout_callback_t callback, const char* name) {
+static struct timeout_node* create_timer(struct UASYNC* ua, uint64_t deadline_us, int precise,
+                                         void* arg, timeout_callback_t callback, const char* name) {
     if (!ua || !ua->timeout_heap || !callback) {
         DEBUG_ERROR(DEBUG_CATEGORY_TIMERS, "cannot create timer %s: invalid loop or callback", name ? name : "");
         return NULL;
@@ -592,31 +652,38 @@ static struct timeout_node* create_timer(struct UASYNC* ua, int timeout_tb, void
     ua->timer_alloc_count++;
     node->name = name ? name : "";
     node->arg = arg; node->callback = callback; node->ua = ua;
-    node->reusable = timeout_tb < 0;
-    node->expiration_ms = node->reusable ? UINT64_MAX : timeout_expiration_ms(timeout_tb);
-    if (debug_should_output(DEBUG_LEVEL_DEBUG, DEBUG_CATEGORY_TIMERS) && name && strncmp(name, "ncd_connect", 11) == 0) {
-        DEBUG_DEBUG(DEBUG_CATEGORY_TIMERS, "set_timeout name=%s tb=%d expiration_ms=%llu",
-                    name, timeout_tb, (unsigned long long)node->expiration_ms);
-    }
+    node->reusable = deadline_us == UINT64_MAX;
+    node->precise = precise != 0;
+    node->expiration_us = deadline_us;
     
     // Add to heap
-    if (timeout_heap_push(ua->timeout_heap, node->expiration_ms, node, &node->heap_index) != 0) {
-        DEBUG_ERROR(DEBUG_CATEGORY_TIMERS, "uasync_set_timeout: failed to push to heap");
+    if (timeout_heap_push(ua->timeout_heap, deadline_us, node, &node->heap_index) != 0) {
+        DEBUG_ERROR(DEBUG_CATEGORY_TIMERS, "timer heap insert failed name=%s deadline_us=%llu", node->name, (unsigned long long)deadline_us);
         memory_pool_free(ua->timeout_pool, node);
         ua->timer_free_count++;  // Balance the alloc counter
         return NULL;
     }
+    if (debug_should_output(DEBUG_LEVEL_DEBUG, DEBUG_CATEGORY_TIMERS) && name && strncmp(name, "ncd_connect", 11) == 0)
+        DEBUG_DEBUG(DEBUG_CATEGORY_TIMERS, "set_timeout name=%s expiration_us=%llu", name, (unsigned long long)deadline_us);
     
     return node;
 }
 
 void* uasync_set_timeout(struct UASYNC* ua, int timeout_tb, void* arg, timeout_callback_t callback, const char* name) {
     if (timeout_tb < 0) { DEBUG_ERROR(DEBUG_CATEGORY_TIMERS, "invalid timeout=%d", timeout_tb); return NULL; }
-    return create_timer(ua, timeout_tb, arg, callback, name);
+    return create_timer(ua, rounded_deadline_us(timeout_tb), 0, arg, callback, name);
+}
+
+void* uasync_set_timeout_at_us(struct UASYNC* ua, uint64_t deadline_us, void* arg, timeout_callback_t callback, const char* name) {
+    if (deadline_us == UINT64_MAX) {
+        DEBUG_ERROR(DEBUG_CATEGORY_TIMERS, "invalid absolute timer deadline: name=%s", name ? name : "");
+        return NULL;
+    }
+    return create_timer(ua, deadline_us, 1, arg, callback, name);
 }
 
 struct timeout_node* uasync_reserve_timer(struct UASYNC* ua, void* arg, timeout_callback_t callback, const char* name) {
-    return create_timer(ua, -1, arg, callback, name);
+    return create_timer(ua, UINT64_MAX, 0, arg, callback, name);
 }
 
 void uasync_timer_set(struct timeout_node* timer, int timeout_tb) {
@@ -624,15 +691,15 @@ void uasync_timer_set(struct timeout_node* timer, int timeout_tb) {
         DEBUG_ERROR(DEBUG_CATEGORY_TIMERS, "invalid reserved timer=%p delay=%d", (void*)timer, timeout_tb);
         return;
     }
-    uint64_t expiration = timeout_tb < 0 ? UINT64_MAX : timeout_expiration_ms(timeout_tb);
-    if (expiration == timer->expiration_ms) return;
-    timer->expiration_ms = expiration;
+    uint64_t expiration = timeout_tb < 0 ? UINT64_MAX : rounded_deadline_us(timeout_tb);
+    if (expiration == timer->expiration_us) return;
+    timer->expiration_us = expiration;
     timeout_heap_reschedule(timer->ua->timeout_heap, timer->heap_index, expiration);
     DEBUG_TRACE(DEBUG_CATEGORY_TIMERS, "reserved timer %s delay_tb=%d", timer->name, timeout_tb);
 }
 
 int uasync_timer_armed(const struct timeout_node* timer) {
-    return timer && timer->expiration_ms != UINT64_MAX;
+    return timer && timer->expiration_us != UINT64_MAX;
 }
 
 struct timeout_node* uasync_reserve_soon(struct UASYNC* ua, void* user_arg, timeout_callback_t callback) {
@@ -652,7 +719,7 @@ struct timeout_node* uasync_reserve_soon(struct UASYNC* ua, void* user_arg, time
     node->arg = user_arg;
     node->callback = callback;
     node->ua = ua;
-    node->expiration_ms = 0;
+    node->expiration_us = 0;
     node->heap_index = SIZE_MAX;
     return node;
 }
@@ -699,7 +766,7 @@ err_t uasync_cancel_timeout(struct UASYNC* ua, void* t_id) {
     if (node->heap_index == SIZE_MAX || node->heap_index >= ua->timeout_heap->size ||
         ua->timeout_heap->heap[node->heap_index].data != node) {
         DEBUG_DEBUG(DEBUG_CATEGORY_TIMERS, "uasync_cancel_timeout: not found in heap: ua=%p, t_id=%p, node=%p, expires=%llu ms", 
-                    ua, t_id, node, (unsigned long long)node->expiration_ms);
+                    ua, t_id, node, (unsigned long long)node->expiration_us);
         return ERR_FAIL;
     }
     
@@ -998,23 +1065,15 @@ static void process_epoll_events(struct UASYNC* ua, struct epoll_event* events, 
             continue;
         }
         DEBUG_DEBUG(DEBUG_CATEGORY_SOCKET, "epoll event: fd=%d generation=%u flags=0x%x", fd, gen, flags);
-        if ((flags & EPOLLIN) && node->enable_read) {
-            if (node->type == SOCKET_NODE_TYPE_SOCK) {
-                if (node->read_cbk_sock) node->read_cbk_sock(node->sock, node->user_data);
-            } else if (node->read_cbk) node->read_cbk(node->fd, node->user_data);
-        }
+        if (flags & EPOLLIN) socket_dispatch_read(ua, node);
         /* Callback может удалить/заменить сокет, отключить write или переместить массив. */
         node = socket_array_get(ua->sockets, fd);
         if (!node || node->gen != gen) continue;
-        if ((flags & EPOLLOUT) && node->enable_write) {
-            if (node->type == SOCKET_NODE_TYPE_SOCK) {
-                if (node->write_cbk_sock) node->write_cbk_sock(node->sock, node->user_data);
-            } else if (node->write_cbk) node->write_cbk(node->fd, node->user_data);
-        }
+        if (flags & EPOLLOUT) socket_dispatch_write(ua, node);
         node = socket_array_get(ua->sockets, fd);
         if (!node || node->gen != gen) continue;
         if (flags & (EPOLLERR | EPOLLHUP | EPOLLPRI)) {
-            if (!socket_dispatch_exception(node) && (flags & (EPOLLERR | EPOLLHUP))) {
+            if (!socket_dispatch_exception(ua, node) && (flags & (EPOLLERR | EPOLLHUP))) {
                 DEBUG_WARN(DEBUG_CATEGORY_SOCKET, "socket HUP/ERR without except handler: fd=%d name=%s flags=0x%x — unregister",
                            fd, node->name, flags);
                 socket_force_unregister(ua, fd);
@@ -1025,7 +1084,11 @@ static void process_epoll_events(struct UASYNC* ua, struct epoll_event* events, 
 #endif
 
 // CPU-часы читаются только в потоке владельца, включая системное время этого потока.
-static int uasync_thread_cpu_ns(uint64_t* value) {
+int uasync_thread_cpu_ns(uint64_t* value) {
+    if (!value) {
+        DEBUG_ERROR(DEBUG_CATEGORY_SYS, "uasync CPU clock missing destination");
+        return -1;
+    }
 #ifdef _WIN32
     FILETIME created, exited, kernel, user;
     if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) {
@@ -1140,6 +1203,32 @@ err_t uasync_get_load(struct UASYNC* ua, struct uasync_load* load) {
     return ERR_OK;
 }
 
+#if HAS_EPOLL
+// Обычные таймеры уже округлены при постановке. Повторное округление сна может пропустить
+// и ближайший срок, и точный таймер сразу за ним. Бюджет poll ограничивает оба варианта ожидания.
+static int wait_epoll(struct UASYNC* ua, struct epoll_event* events, int count, int timeout_ms, uint64_t deadline_us, uint64_t now_us) {
+#ifdef HAVE_EPOLL_PWAIT2
+    if (timeout_ms > 0 && deadline_us != UINT64_MAX && !ua->epoll_ms_only) {
+        uint64_t left = deadline_us > now_us ? deadline_us - now_us : 0;
+        if (!left) timeout_ms = 0;
+        else if (left < (uint64_t)timeout_ms * 1000) {
+            struct timespec limit = {left / 1000000, (left % 1000000) * 1000};
+            int n = epoll_pwait2(ua->epoll_fd, events, count, &limit, NULL);
+            if (n >= 0 || (errno != ENOSYS && errno != EPERM)) return n;
+            ua->epoll_ms_only = 1;
+            DEBUG_WARN(DEBUG_CATEGORY_SYS, "epoll_pwait2 unavailable errno=%d, using epoll_wait for this loop", errno);
+            int remaining_ms = timeout_wait_ms(deadline_us);
+            if (remaining_ms < timeout_ms) timeout_ms = remaining_ms;
+        }
+    }
+#else
+    (void)deadline_us;
+    (void)now_us;
+#endif
+    return epoll_wait(ua->epoll_fd, events, count, timeout_ms);
+}
+#endif
+
 static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
     process_immediate_queue(ua);
 
@@ -1151,7 +1240,9 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
 
     // После stop ещё разрешён неблокирующий проход для teardown и удаления отменённых таймеров.
     if (__atomic_load_n(&ua->stop, __ATOMIC_ACQUIRE)) timeout_tb = 0;
-    int timeout_ms = next_timeout_ms(ua);
+    TimeoutEntry next;
+    uint64_t deadline_us = timeout_heap_peek(ua->timeout_heap, &next) == 0 ? next.expiration : UINT64_MAX;
+    int timeout_ms = timeout_wait_ms(deadline_us);
     if (timeout_tb >= 0) {
         int requested_ms = timeout_tb / 10 + (timeout_tb % 10 != 0);
         if (timeout_ms < 0 || requested_ms < timeout_ms) timeout_ms = requested_ms;
@@ -1169,9 +1260,10 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
         int max_events = 64;
         
         uint64_t wait_start_us = get_time_us();
-        int ret = epoll_wait(ua->epoll_fd, events, max_events, timeout_ms);
+        int ret = wait_epoll(ua, events, max_events, timeout_ms, deadline_us, wait_start_us);
         int saved_errno = errno;
         uasync_load_after_wait(ua, wait_start_us);
+        uint64_t wait_return_us = ua->last_poll_exit_us;
         if (ret < 0) {
             if (saved_errno == EINTR) {
                 DEBUG_DEBUG(DEBUG_CATEGORY_SYS, "epoll_wait→EINTR");
@@ -1187,7 +1279,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
         }
         
         /* Process timeouts that may have expired during poll or socket processing */
-        process_timeouts(ua);
+        process_timeouts(ua, wait_return_us);
         return;
     }
 #endif
@@ -1216,7 +1308,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
 #endif
         }
         uasync_load_after_wait(ua, wait_start_us);
-        process_timeouts(ua);
+        process_timeouts(ua, ua->last_poll_exit_us);
         return;
     }
 
@@ -1254,14 +1346,18 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
         if (s > max_fd) max_fd = s;
     }
     
-    struct timeval tv;
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    
     uint64_t wait_start_us = get_time_us();
-    int ret = select((int)max_fd + 1, &read_fds, &write_fds, &except_fds, timeout_ms < 0 ? NULL : &tv);
+    int64_t select_wait_us = (int64_t)timeout_ms * 1000;
+    if (select_wait_us > 0 && deadline_us != UINT64_MAX && ((struct timeout_node*)next.data)->precise) {
+        uint64_t remaining = deadline_us > wait_start_us ? deadline_us - wait_start_us : 0;
+        if (remaining < (uint64_t)select_wait_us) select_wait_us = (int64_t)remaining;
+    }
+    struct timeval tv = {0};
+    if (select_wait_us > 0) { tv.tv_sec = (long)(select_wait_us / 1000000); tv.tv_usec = (long)(select_wait_us % 1000000); }
+    int ret = select((int)max_fd + 1, &read_fds, &write_fds, &except_fds, select_wait_us < 0 ? NULL : &tv);
     int saved_error = ret < 0 ? WSAGetLastError() : 0;
     uasync_load_after_wait(ua, wait_start_us);
+    uint64_t wait_return_us = ua->last_poll_exit_us;
     
     if (ret < 0) {
         int err = saved_error;
@@ -1298,7 +1394,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
             int cb_called = 0;
 
             if (has_except) {
-                socket_dispatch_exception(node);
+                socket_dispatch_exception(ua, node);
                 cb_called++;
             }
 
@@ -1307,15 +1403,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
                     node = &ua->sockets->sockets[idx];
                     if (!node->active || node->gen != generation) continue;
                 }
-                if (node->type == SOCKET_NODE_TYPE_SOCK) {
-                    if (node->read_cbk_sock && node->enable_read) {
-                        node->read_cbk_sock(node->sock, node->user_data);
-                    }
-                } else {
-                    if (node->read_cbk && node->enable_read) {
-                        node->read_cbk(node->fd, node->user_data);
-                    }
-                }
+                socket_dispatch_read(ua, node);
                 cb_called++;
             }
 
@@ -1324,15 +1412,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
                     node = &ua->sockets->sockets[idx];
                     if (!node->active || node->gen != generation) continue;
                 }
-                if (node->type == SOCKET_NODE_TYPE_SOCK) {
-                    if (node->write_cbk_sock && node->enable_write) {
-                        node->write_cbk_sock(node->sock, node->user_data);
-                    }
-                } else {
-                    if (node->write_cbk && node->enable_write) {
-                        node->write_cbk(node->fd, node->user_data);
-                    }
-                }
+                socket_dispatch_write(ua, node);
                 cb_called++;
             }
         }
@@ -1344,7 +1424,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
         if (rebuild_poll_fds(ua) < 0) {
             // Нарушение внутреннего инварианта не должно оставлять поток без wakeup.
             process_posted_tasks(ua);
-            process_timeouts(ua);
+            process_timeouts(ua, 0);
             return;
         }
     }
@@ -1353,6 +1433,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
     int ret = poll(ua->poll_fds, ua->poll_fds_count, timeout_ms);
     int saved_errno = errno;
     uasync_load_after_wait(ua, wait_start_us);
+    uint64_t wait_return_us = ua->last_poll_exit_us;
     if (ret < 0) {
         if (saved_errno == EINTR) {
             return;
@@ -1391,15 +1472,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
 
             /* Read readiness BEFORE error — avoid losing data on combined IN+ERR/HUP events */
             if (ua->poll_fds[i].revents & POLLIN) {
-                if (node->type == SOCKET_NODE_TYPE_SOCK) {
-                    if (node->read_cbk_sock && node->enable_read) {
-                        node->read_cbk_sock(node->sock, node->user_data);
-                    }
-                } else {
-                    if (node->read_cbk && node->enable_read) {
-                        node->read_cbk(node->fd, node->user_data);
-                    }
-                }
+                socket_dispatch_read(ua, node);
                 cb_called++;
             }
 
@@ -1410,15 +1483,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
                     if (!node) node = socket_array_get_by_sock(ua->sockets, fd);
                     if (!node || node->gen != generation) continue;
                 }
-                if (node->type == SOCKET_NODE_TYPE_SOCK) {
-                    if (node->write_cbk_sock && node->enable_write) {
-                        node->write_cbk_sock(node->sock, node->user_data);
-                    }
-                } else {
-                    if (node->write_cbk && node->enable_write) {
-                        node->write_cbk(node->fd, node->user_data);
-                    }
-                }
+                socket_dispatch_write(ua, node);
                 cb_called++;
             }
 
@@ -1430,7 +1495,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
                     if (!node || node->gen != generation) continue;
                 }
                 /* Treat as exceptional condition */
-                if (!socket_dispatch_exception(node)) {
+                if (!socket_dispatch_exception(ua, node)) {
                     DEBUG_WARN(DEBUG_CATEGORY_SOCKET, "socket HUP/ERR/NVAL without except handler: fd=%d rev=0x%x name='%s' type=%s r=%p w=%p — unregister",
                                fd, ua->poll_fds[i].revents, node->name ? node->name : "?",
                                node->type == SOCKET_NODE_TYPE_SOCK ? "SOCK" : "FD",
@@ -1448,7 +1513,7 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
                     if (!node) node = socket_array_get_by_sock(ua->sockets, fd);
                     if (!node || node->gen != generation) continue;
                 }
-                socket_dispatch_exception(node);
+                socket_dispatch_exception(ua, node);
                 cb_called++;
             }
         }
@@ -1457,12 +1522,13 @@ static void uasync_poll_once(struct UASYNC* ua, int timeout_tb) {
     
     /* Process posted tasks and timeouts that may have expired during poll */
     process_posted_tasks(ua);
-    process_timeouts(ua);
+    process_timeouts(ua, wait_return_us);
 }
 
 
 void uasync_poll(struct UASYNC* ua, int timeout_tb) {
     if (!ua || !ua->sockets || !ua->timeout_heap) return;
+    uasync_realtime_checkpoint();
     uasync_update_load(ua);
     uasync_poll_once(ua, timeout_tb);
     uasync_update_load(ua);
@@ -1495,6 +1561,19 @@ struct UASYNC* uasync_create(void) {
         socket_platform_cleanup(); return NULL;
     }
     ua->epoll_fd = -1; ua->wakeup_pipe[0] = ua->wakeup_pipe[1] = -1; ua->poll_fds_dirty = 1;
+    const char* slow = getenv("UTUN_UASYNC_SLOW_MS");
+    if (slow && *slow) {
+        char* end;
+        errno = 0;
+        unsigned long ms = strtoul(slow, &end, 10);
+        if (*slow < '0' || *slow > '9' || *end || errno || ms > UINT_MAX / 1000)
+            DEBUG_WARN(DEBUG_CATEGORY_SYS, "uasync invalid UTUN_UASYNC_SLOW_MS='%s'", slow);
+        else if (ms) {
+            ua->slow_callback_us = (unsigned int)ms * 1000;
+            DEBUG_WARN(DEBUG_CATEGORY_SYS, "uasync slow callback monitoring enabled ua=%p threshold_us=%u poll=%p",
+                       (void*)ua, ua->slow_callback_us, (void*)uasync_poll);
+        }
+    }
     ua->sockets = socket_array_create(16);
     if (!ua->sockets) { DEBUG_ERROR(DEBUG_CATEGORY_SYS, "uasync socket array allocation failed"); goto fail; }
     ua->timeout_heap = timeout_heap_create(16);
@@ -1597,7 +1676,7 @@ void uasync_print_resources(struct UASYNC* ua, const char* prefix) {
     
     // Показать активные таймеры
     if (ua->timeout_heap) {
-        uint64_t now_ms = get_time_us() / 1000;
+        uint64_t now_us = get_time_us();
         size_t active = 0, reserved = 0, deleted = 0;
         for (size_t i = 0; i < ua->timeout_heap->size; i++) {
             const TimeoutEntry* entry = &ua->timeout_heap->heap[i];
@@ -1610,8 +1689,8 @@ void uasync_print_resources(struct UASYNC* ua, const char* prefix) {
                 DEBUG_INFO(DEBUG_CATEGORY_SYS, "   Timer RESERVED: node=%p name='%s'", (void*)node, node->name);
             } else {
                 active++;
-                DEBUG_INFO(DEBUG_CATEGORY_SYS, "   Timer ACTIVE: node=%p name='%s' exp=%llu remain=%lldms",
-                           (void*)node, node->name, (unsigned long long)entry->expiration, (long long)entry->expiration - (long long)now_ms);
+                DEBUG_INFO(DEBUG_CATEGORY_SYS, "   Timer ACTIVE: node=%p name='%s' exp_us=%llu remain_us=%lld",
+                           (void*)node, node->name, (unsigned long long)entry->expiration, (long long)entry->expiration - (long long)now_us);
             }
         }
         DEBUG_INFO(DEBUG_CATEGORY_SYS, "   Timers in heap: active=%zu reserved=%zu deleted=%zu total=%zu",

@@ -16,7 +16,7 @@ struct test_connection_loss {
     struct UTUN_INSTANCE* instance; // Заимствованный локальный instance, NULL после destroy.
     uint64_t peer_id;              // ID удалённого узла, чьи линки перехватываются.
     struct ETCP_LINK* only;        // NULL — все линки, иначе только этот; указатель не удерживает link.
-    struct ETCP_LINK* spared;      // Этот линк пропускается даже при совпадении only; NULL — без исключения.
+    struct ETCP_SOCKET* spared;    // Клиентский UDP-путь к peer на этом сокете instance пропускаем и после смены линка.
     int blocked;                  // Ненулевое значение включает заданную потерю.
     unsigned links;               // Накопленное число установок hook, не текущее количество живых линков.
     unsigned long long dropped;   // Число отброшенных отправок, не байты; сохраняется между set.
@@ -25,7 +25,8 @@ struct test_connection_loss {
 static ssize_t test_loss_send(socket_t fd, const void* buf, size_t len, const struct sockaddr* addr,
                               socklen_t addr_len, struct ETCP_LINK* link, void* arg) {
     struct test_connection_loss* loss = arg;
-    if (loss->blocked && (!loss->only || loss->only == link) && loss->spared != link) {
+    int spared = loss->spared && !link->is_server && loss->spared == link->conn;
+    if (loss->blocked && (!loss->only || loss->only == link) && !spared) {
         loss->dropped++;
         return (ssize_t)len;
     }
@@ -50,10 +51,11 @@ static void test_loss_init(struct test_connection_loss* loss, struct UTUN_INSTAN
         test_loss_link(conn, link, 0, 0, loss);
 }
 
-// Изменить фильтр без сброса статистики. Заимствованные only/spared сбрасывать до освобождения соответствующих линков.
-static void test_loss_set(struct test_connection_loss* loss, int blocked, struct ETCP_LINK* only, struct ETCP_LINK* spared) {
+// Изменить фильтр без сброса статистики. only действует до освобождения линка.
+// spared — заимствованный сокет с единственным клиентским путём к peer, NULL блокирует и его.
+static void test_loss_set(struct test_connection_loss* loss, int blocked, struct ETCP_LINK* only, struct ETCP_SOCKET* spared) {
     loss->blocked = blocked; loss->only = only; loss->spared = spared;
-    DEBUG_INFO(DEBUG_CATEGORY_BGP, "test partition: peer=%016llx blocked=%d only=%p spared=%p links=%u dropped=%llu",
+    DEBUG_INFO(DEBUG_CATEGORY_BGP, "test partition: peer=%016llx blocked=%d only=%p spared_socket=%p links=%u dropped=%llu",
                (unsigned long long)loss->peer_id, blocked, (void*)only, (void*)spared, loss->links, loss->dropped);
 }
 

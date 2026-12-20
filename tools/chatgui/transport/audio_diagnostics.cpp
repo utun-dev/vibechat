@@ -369,6 +369,18 @@ void run() {
 }
 } // namespace
 
+#ifdef _WIN32
+int64_t audio_wasapi_qpc_us(uint64_t qpc100ns) {
+    static const auto frequency = [] { LARGE_INTEGER f{}; return QueryPerformanceFrequency(&f) ? f.QuadPart : 0; }();
+    LARGE_INTEGER qpc{};
+    if (!qpc100ns || !frequency || !QueryPerformanceCounter(&qpc)) return 0;
+    const int64_t now = int64_t(wallNow() / 1000);
+    const auto ticks = qpc.QuadPart;
+    const int64_t now100ns = ticks / frequency * 10000000 + ticks % frequency * 10000000 / frequency;
+    return now + (int64_t(qpc100ns) - now100ns) / 10;
+}
+#endif
+
 void audio_diag_start(void) {
     if (running.load()) return;
     writePosition = 0; readPosition = 0; lost = 0;

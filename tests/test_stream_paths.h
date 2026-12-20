@@ -33,6 +33,25 @@ static void paths_raw(struct ETCP_CONN *conn, struct ll_entry *entry) {
     failover.handlers[node](conn, entry);
 }
 
+/* Различаем отсутствие DATA и выдачу, где идут только устаревшие части уже декодированных пачек. */
+static void paths_check_selection(const struct stream_selection_info *s, unsigned dependency) {
+    int protected = dependency == 2;
+    if (s->providers == 2 && s->working_parts == 4 && s->maximum_dependency == dependency && s->protected_by_fec == protected) return;
+    uint64_t now = get_time_tb() / 10;
+    DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "path selection providers=%u/2 working=%u/4 dependency=%u/%u protected=%d/%d migrations=%llu next=%llu",
+        s->providers, s->working_parts, s->maximum_dependency, dependency, s->protected_by_fec, protected,
+        (unsigned long long)s->migrations, (unsigned long long)failover.next_seq);
+    for (unsigned peer = 2; peer <= 3; peer++) for (unsigned sub = 0; sub < 4; sub++) {
+        struct STREAM_RECEIVE *f = failover_flow(4, peer, sub);
+        if (!f) continue;
+        const struct stream_receive_info *info = &f->info;
+        DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "path selection relay=%u sub=%u blocks=%llu next=%llu data_next=%llu gaps=%llu progress_ms=%llu now_ms=%llu",
+            peer, sub, (unsigned long long)info->blocks, (unsigned long long)info->next, (unsigned long long)info->data_next,
+            (unsigned long long)info->gaps, (unsigned long long)info->progress_ms, (unsigned long long)now);
+    }
+    CHECK(0);
+}
+
 static void test_paths(void) {
     memset(&failover, 0, sizeof(failover)); failover.tail = &failover.held;
     struct stream_parameters parameters = {.n = 4, .r = 2, .block_size = STREAM_RS_DEFAULT_SIZE};
@@ -79,7 +98,7 @@ static void test_paths(void) {
     CHECK(paths_delayed && !selection.migrations && !failover.gaps);
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] fresh INFO and zero-based lag cannot hide slower same-index DATA, delayed=%u", paths_delayed);
     paths_delay_overlap = 0; failover_run(8000, 1); CHECK(stream_selection_get_info(viewer, &selection) == STREAM_OK);
-    CHECK(selection.providers == 2 && selection.working_parts == 4 && selection.maximum_dependency == 4 && !selection.protected_by_fec);
+    paths_check_selection(&selection, 4);
     paths_hold_ancestor = failover.hold_source = 1; failover_run(250, 1); unsigned delivered = failover.data;
     failover_run(350, 1); CHECK(failover.data == delivered && !failover.gaps);
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] two live suppliers share ancestor: protected=0, ancestor outage stops all four parts");
@@ -91,7 +110,7 @@ static void test_paths(void) {
         CHECK(stream_receive_open(relays[2], stream_address_read(nodes[0]->my_ed25519_pubkey), sub, local.next, &up[2][sub]) == STREAM_OK);
     }
     failover_run(3000, 1); CHECK(stream_selection_get_info(viewer, &selection) == STREAM_OK);
-    CHECK(selection.providers == 2 && selection.working_parts == 4 && selection.maximum_dependency == 2 && selection.protected_by_fec);
+    paths_check_selection(&selection, 2);
     delivered = failover.data; paths_hold_ancestor = failover.hold_source = 1; failover_run(2500, 1);
     CHECK(failover.data >= delivered + 20 && !failover.gaps);
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] changed DATA path creates independence: ancestor outage preserves decode, frames=%u GAP=0",

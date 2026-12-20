@@ -163,19 +163,20 @@ private slots:
         QVERIFY(source.isValid() && other.isValid());
         QVERIFY(other.data(MemberListModel::RadioSpeakingRole).toBool());
         QListView view; AccountDelegate delegate;
+        auto palette = view.palette(); palette.setColor(QPalette::PlaceholderText, QColor("#9E9E9E")); view.setPalette(palette);
         view.setModel(&model); view.setItemDelegate(&delegate); view.resize(340, 160); view.show(); QTest::qWait(30);
         int accepted = -2;
         connect(&delegate, &AccountDelegate::radioMuteRequested, &view, [&](const QModelIndex&) {
             accepted = gui_bridge_toggle_member_radio_mute(probe.channel.toUtf8().constData(), mute_ed);
         });
-        const QRect row = view.visualRect(source); const QPoint button(row.right() - 18, row.center().y());
+        const QRect row = view.visualRect(source); const QPoint button(row.right() - 40, row.center().y());
         auto iconImage = [&] {
-            return view.viewport()->grab().toImage().copy(QRect(row.right() - 31, row.center().y() - 14, 28, 28));
+            return view.viewport()->grab().toImage().copy(QRect(row.right() - 51, row.center().y() - 14, 24, 28));
         };
         auto iconHasColor = [&](const QColor& color) {
             const QImage image = view.viewport()->grab().toImage();
             for (int y = row.top(); y <= row.bottom(); ++y)
-                for (int x = row.right() - 31; x < row.right() - 3; ++x) if (image.pixelColor(x, y) == color) return true;
+                for (int x = row.right() - 51; x < row.right() - 27; ++x) if (image.pixelColor(x, y) == color) return true;
             return false;
         };
         QVERIFY(iconHasColor(QColor("#9E9E9E"))); QVERIFY(!iconHasColor(QColor("#4CAF50")));
@@ -196,13 +197,13 @@ private slots:
             const QColor color = image.pixelColor(x, y);
             return color.red() > color.green() + 50;
         };
-        QVERIFY(redPixel(mutedSpeaking, 21, 5)); // Красное перечёркивание правее корпуса динамика.
-        QVERIFY(redPixel(mutedSpeaking, 23, 13)); // Волна видна и при локальном mute.
+        QVERIFY(redPixel(mutedSpeaking, 17, 20)); // Красное перечёркивание правее корпуса динамика.
+        QVERIFY(redPixel(mutedSpeaking, 18, 13)); // Волна видна и при локальном mute.
         post_talk(group, senderKey(42), false);
         QTRY_VERIFY(!source.data(MemberListModel::RadioSpeakingRole).toBool());
         const QImage mutedSilent = iconImage();
         QVERIFY(mutedSilent != mutedSpeaking);
-        QVERIFY(redPixel(mutedSilent, 21, 5)); QVERIFY(!redPixel(mutedSilent, 23, 13));
+        QVERIFY(redPixel(mutedSilent, 17, 20)); QVERIFY(!redPixel(mutedSilent, 18, 13));
         QVERIFY(other.data(MemberListModel::RadioSpeakingRole).toBool());
         QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, button);
         QCOMPARE(accepted, 0); QTRY_COMPARE_WITH_TIMEOUT(probe.results.size(), 2, 3000); QVERIFY(probe.results[1]);
@@ -226,7 +227,7 @@ private slots:
         QVERIFY(self.isValid());
         model.setRadioState(group, true, true); QVERIFY(self.data(MemberListModel::RadioSpeakingRole).toBool());
         const QRect selfRow = view.visualRect(self);
-        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(selfRow.right() - 17, selfRow.center().y()));
+        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(selfRow.right() - 40, selfRow.center().y()));
         QCOMPARE(probe.results.size(), 2); // Собственный динамик не переключает mute.
         model.setRadioState(group, true, false); QVERIFY(!self.data(MemberListModel::RadioSpeakingRole).toBool());
 

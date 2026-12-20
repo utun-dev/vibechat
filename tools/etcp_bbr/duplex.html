@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ETCP · Дуплекс и подтверждения</title>
+<style>
+*{box-sizing:border-box}body{max-width:1120px;margin:32px auto;padding:0 20px;font:16px/1.5 system-ui;color:#162f46;background:#f2f6fa}
+h1,h2,p{margin:8px 0}h1{font-size:clamp(23px,4vw,36px)}h2{font-size:20px}p,small{color:#49657b}
+section{margin:20px 0;background:white;border:1px solid #d6e1ea;border-radius:14px;padding:20px;overflow:auto}
+nav{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:15px 0}
+select{font:inherit;padding:5px;border:1px solid #abc;border-radius:5px;background:white;color:inherit;max-width:100%}
+.old{color:#8f4c18}.new{color:#007264}strong{font-variant-numeric:tabular-nums}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:15px}
+th,td{border-bottom:1px solid #e4e9ef;padding:8px;text-align:right}th{color:#3e5a71}
+th:first-child,td:first-child{text-align:left;white-space:nowrap}td span{display:block}
+svg{width:100%;min-width:500px;display:block;font:14px system-ui;fill:#48657c}
+</style>
+<main>
+<small>ETCP / BBR · Тест bidirectional</small>
+<h1>Сколько полосы занимают ACK в дуплексе</h1>
+<p id="info"></p>
+<section><h2>Медианы по направлениям</h2>
+<p><strong class="old">До</strong> и <strong class="new">после</strong> в каждой ячейке. В режиме двух путей полезная скорость общая.</p>
+<table><thead><tr><th>Линия</th><th>Трафик ACK<br>%</th><th>ACK<br>кбит/с</th><th>Отдельно<br>пак./с</th>
+<th>В DATA<br>пак./с</th><th>Секция в DATA<br>байт</th><th>Ожидание<br>мкс</th><th>Доставка<br>кбит/с</th></tr></thead>
+<tbody id="summary"></tbody></table>
+<p>Для отдельного ACK учитываем весь кадр Ethernet. В DATA и служебных пакетах считаем добавленные байты ACK и ACK_REPEAT
+сверх обязательного заголовка. Повторный список уже входит в общий расход.
+Скорости в пакетах показывают число датаграмм, каждая может подтвердить несколько отправок.</p></section>
+<section><h2>Распределение по направлениям</h2>
+<nav><select id="path" aria-label="Линия"></select><select id="metric" aria-label="Метрика"></select>
+<strong class="old">До</strong><strong class="new">После</strong></nav>
+<svg viewBox="0 0 960 280" id="chart" role="img" aria-label="Значения по процентилям"></svg>
+<p>Значения каждой серии упорядочены от меньшего к большему. В центре медиана, по краям минимум и максимум.
+Для полезной скорости большее значение лучше. Таблица отдельных замеров сохранена в duplex.csv.</p></section>
+</main>
+<script>
+const data=__DATA__;
+const lines=['2 Мбит/с · 20 мс','8 Мбит/с · 80 мс','2 + 8 · путь 2','2 + 8 · путь 8'];
+const labels={cost:'Трафик ACK, %',ack_kbps:'ACK, кбит/с',separate:'Отдельные ACK, пак./с',piggy:'DATA с ACK, пак./с',
+              repeat_kbps:'Из них ACK_REPEAT, кбит/с',repeat_piggy_kbps:'ACK_REPEAT в DATA, кбит/с',
+              size:'Подтверждения в DATA, байт',hold:'Ожидание ACK, мкс',app:'Полезная скорость, кбит/с',retries:'Повторы, шт.'};
+const el=id=>document.getElementById(id);
+const fmt=x=>x==null?'—':x.toLocaleString('ru-RU',{maximumFractionDigits:2});
+const byVersion=[0,1].map(v=>data.filter(r=>r.version===v));
+const count=rows=>new Set(rows.map(r=>r.run)).size;
+const failures=byVersion.map(rows=>count(rows.filter(r=>r.failed)));
+el('info').textContent=count(byVersion[0])+' пар прогонов, обе стороны. Хотя бы один порог нарушен в '+failures[0]+
+    ' прогонах до изменения и в '+failures[1]+' после. Все замеры включены в сравнение.';
+const groups=[[1,0],[2,1],[3,0],[3,1]].map(([mask,path])=>byVersion.map(rows=>rows.filter(r=>r.mask===mask&&r.path===path)));
+const values=(group,key)=>group.map(rows=>rows.map(r=>r[key]).filter(Number.isFinite).sort((a,b)=>a-b));
+function median(a){
+    const n=a.length;
+    return n?(a[Math.floor(n/2)]+a[Math.floor((n-1)/2)])/2:null;
+}
+for(const [i,name] of lines.entries()){
+    el('path').add(new Option(name,i));
+    const row=el('summary').insertRow();
+    row.insertCell().textContent=name;
+    for(const key of Object.keys(labels).slice(0,7)){
+        const [a,b]=values(groups[i],key).map(median);
+        row.insertCell().innerHTML='<span class="old">'+fmt(a)+'</span><strong class="new">'+fmt(b)+'</strong>';
+    }
+}
+for(const [key,name] of Object.entries(labels))el('metric').add(new Option(name,key));
+function draw(){
+    const series=values(groups[el('path').selectedIndex],el('metric').value);
+    const all=series.flat(),chart=el('chart');
+    if(!all.length){chart.innerHTML='<text x="100" y="130">Нет измерений</text>';return}
+    const min=Math.min(...all),max=Math.max(...all);
+    const lo=Math.max(0,min-(max-min)*.05),hi=max>min?max+(max-min)*.05:lo+1;
+    const y=v=>234-210*(v-lo)/(hi-lo);
+    let s='';
+    for(let i=0;i<=4;i++){
+        const v=lo+(hi-lo)*i/4,x=94+i*205;
+        s+='<path stroke="#dfebef" d="M94 '+y(v)+'h820M'+x+' 24v210"/>';
+        s+='<text x="82" y="'+(y(v)+5)+'" text-anchor="end">'+fmt(v)+'</text>';
+        s+='<text x="'+x+'" y="260" text-anchor="middle">'+(i*25)+'%</text>';
+    }
+    series.forEach((a,i)=>{
+        const pts=a.map((v,j)=>(94+820*j/Math.max(1,a.length-1))+','+y(v)).join(' ');
+        s+='<polyline stroke="'+['#a86024','#008879'][i]+'" stroke-width="2.6" fill="none" points="'+pts+'"/>';
+    });
+    chart.innerHTML=s;
+}
+el('path').onchange=el('metric').onchange=draw;
+draw();
+</script></html>

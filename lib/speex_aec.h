@@ -71,8 +71,15 @@ void speex_aec_feed_playback(speex_aec_t* aec, const int16_t* pcm, int count);
  */
 int speex_aec_process_capture(speex_aec_t* aec, const int16_t* pcm, int count, int16_t* out);
 
+/* Необязательный спектральный фильтр остаточного эха для моно захвата. Настройка выполняется вне callback.
+ * После process_capture с действительным референсом можно обработать его выход in-place.
+ * Общий NS и AGC не включаются. Возврат 0 или -1 при ошибке. */
+int speex_aec_enable_residual(speex_aec_t* aec);
+int speex_aec_process_residual(speex_aec_t* aec, int16_t* pcm, int count);
+
 /* Актуальная глубина линии задержки (кадров) — для диагностики дрейфа. */
 int speex_aec_delay_fill(const speex_aec_t* aec);
+
 /* Под той же блокировкой, что feed/process; выводить снимок вне callback. */
 void speex_aec_get_stats(const speex_aec_t* aec, uint32_t* overruns, uint32_t* underruns);
 

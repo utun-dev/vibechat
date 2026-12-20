@@ -5,7 +5,7 @@ package com.utun.chat.data
  * Выход принадлежит worker до успешного close; новые inputs ждут cleanup, не открывая второй AudioTrack.
  */
 internal object StreamAudioMixer {
-    data class OutputState(val played: Long = 0, val leadUs: Long = 0)
+    data class OutputState(val played: Long = 0, val leadUs: Long = 0, val trackUnderruns: Int = 0, val ready: Boolean = false)
     @Volatile var output = OutputState()
         private set
     private val lock = Any()
@@ -61,14 +61,20 @@ internal object StreamAudioMixer {
         var audio: StreamAudioOutput? = null
         var generated = 0L
         try {
-            val device = StreamAudioOutput(log = { LogManager.addLog("INFO", "stream", "mixer $it") }); audio = device
+            // Общий AudioTrack открывается один раз. Не прерываем остальные источники при смене политики.
+            val device = StreamAudioOutput(log = { LogManager.addLog("INFO", "stream", "mixer $it") })
+            audio = device
             val mix = StreamMixBuffer()
             try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             catch (e: Exception) { LogManager.addLog("WARN", "stream", "mixer audio priority unavailable: ${e.message}") }
             LogManager.addLog("INFO", "stream", "mixer started: ready PCM only, blockFrames=${mix.frames}")
             while (true) {
                 val current = synchronized(lock) {
-                    if (inputs.isEmpty()) null else snapshot
+                    if (inputs.isEmpty()) {
+                        // С этого момента новый зритель получит другой AudioTrack, даже если close() задержится.
+                        output = OutputState()
+                        null
+                    } else snapshot
                 } ?: break
                 device.step(System.nanoTime(), hold = false, pull = {
                     mix.clear()
@@ -78,8 +84,8 @@ internal object StreamAudioMixer {
                         generated += mix.frames
                         mix.finish()
                     } else null
-                }, finished = { false })
-                output = OutputState(device.played, device.leadUs)
+                }, finished = { false }, lowLatency = current.any { it.lowLatency })
+                output = OutputState(device.played, device.leadUs, device.trackUnderruns, device.ready)
                 Thread.sleep(5)
             }
         } catch (e: Exception) {
@@ -88,6 +94,7 @@ internal object StreamAudioMixer {
                 for (input in inputs) input.outputFailure = e.message ?: "Audio output failed"
                 inputs.clear()
                 snapshot = emptyList()
+                output = OutputState()
             }
         } finally {
             var delay = 250L
@@ -100,7 +107,7 @@ internal object StreamAudioMixer {
                 delay = (delay * 2).coerceAtMost(30_000)
             }
             synchronized(lock) {
-                output = OutputState(); worker = null
+                worker = null
                 // Новые inputs могли прийти во время cleanup; до SDK ACK второго устройства не было.
                 if (inputs.isNotEmpty()) {
                     val next = Thread(::run, "stream-mixer"); worker = next
@@ -116,33 +123,46 @@ internal object StreamAudioMixer {
     }
 }
 
-/** Независимые Opus/SoundTouch, темп и PTS. Audio worker готовит PCM вне lock; mixer потребляет SPSC.
+/** Независимые декодеры Opus и LC3plus, темп и PTS. Audio worker готовит PCM вне lock; mixer потребляет SPSC.
  * Каждый 10ms блок общего выхода отражён в своей шкале, включая тишину при starvation.
  * Reset создаёт новый Input с новой origin; AudioTrack и остальные источники продолжают играть. */
-internal class StreamMixedPlayback(val id: Long, pts: Long, private val audioEnabled: Boolean, private val wake: () -> Unit) {
+internal class StreamMixedPlayback @JvmOverloads constructor(
+    val id: Long, pts: Long, private val audioEnabled: Boolean, private val wake: () -> Unit,
+    private val stripes: Int = 0, private val audioCodec: Int = 0, private val localSource: Boolean = false
+) {
+    val lowLatency get() = StreamPlayerEngine.policy.lowLatency(stripes)
     data class Diagnostics(val pcmFrames: Int, val underruns: Long, val silenceFrames: Long)
     private val lock = Any()
     private val initialPts = pts
     private var handle = 0L
     private val timeline = StreamMixTimeline()
     private var started = false
+    private var outputNotified = false
     private var ended = false
     private var endFrame: Long? = null
+    private var lastMediaFrame = 0L
     private var fadeFrames = 0
     private val pcm = ShortArray(960)
+    private val rendered = IntArray(4)
     private var underruns = 0L
     private var silentFrames = 0L
+    private var recovering = false
     private var observedUnderruns = 0L
     @Volatile var outputFailure: String? = null
     /** Владелец сохраняет пассивный объект до native create и регистрации mixer input. */
     fun start() {
         check(handle == 0L) { "Mixed playback already started id=$id" }
-        handle = NativeLib.streamPlaybackCreate(id, initialPts, audioEnabled)
+        handle = NativeLib.streamPlaybackCreate(id, initialPts, audioEnabled, lowLatency, stripes, audioCodec, localSource)
         check(handle != 0L) { "Stream playback create failed id=$id" }
         if (audioEnabled) StreamAudioMixer.attach(this)
     }
 
     val leadUs: Long get() = if (audioEnabled) StreamAudioMixer.output.leadUs else 0
+    /** До подтверждения запуска AudioTrack прогреваем выход тишиной. Позиция каждого эфира ещё не меняется. */
+    val outputReady: Boolean get() {
+        outputFailure?.let { error(it) }
+        return !audioEnabled || StreamAudioMixer.output.ready
+    }
     val empty: Boolean get() = synchronized(lock) { handle == 0L || NativeLib.streamPlaybackEmpty(handle) }
     val needsInput: Boolean get() = synchronized(lock) { handle != 0L && NativeLib.streamPlaybackNeedsInput(handle) }
     val drained: Boolean get() = synchronized(lock) {
@@ -152,7 +172,8 @@ internal class StreamMixedPlayback(val id: Long, pts: Long, private val audioEna
     val description: String get() = synchronized(lock) {
         "mixed=$audioEnabled origin=${timeline.origin} written=${timeline.frames} " +
             "played=${timeline.played(StreamAudioMixer.output.played)} leadUs=$leadUs " +
-            "pcmFrames=${NativeLib.streamPlaybackBuffered(handle)} underruns=$underruns silentFrames=$silentFrames"
+            "pcmFrames=${NativeLib.streamPlaybackBuffered(handle)} underruns=$underruns silentFrames=$silentFrames " +
+            "trackUnderruns=${StreamAudioMixer.output.trackUnderruns}"
     }
     val diagnostics: Diagnostics get() = synchronized(lock) {
         Diagnostics(NativeLib.streamPlaybackBuffered(handle), underruns, silentFrames)
@@ -160,12 +181,19 @@ internal class StreamMixedPlayback(val id: Long, pts: Long, private val audioEna
 
     // Только audio worker; он же закрывает handle, поэтому DSP не нуждается в consumer lock.
     fun prepare(): Int { check(handle != 0L); return NativeLib.streamPlaybackPrepare(handle) }
-    fun feed(pts: Long, packet: ByteArray): Int {
-        check(handle != 0L); return NativeLib.streamPlaybackFeed(handle, pts, packet)
+    fun feed(pts: Long, packet: ByteArray, vadActive: Boolean): Int {
+        check(handle != 0L); return NativeLib.streamPlaybackFeed(handle, pts, packet, vadActive)
     }
     fun finish() {
         synchronized(lock) { check(handle != 0L); ended = true }
         NativeLib.streamPlaybackFinish(handle)
+    }
+
+    /** До первого update mixer ещё не читает PCM. Сохраняем декодер и подключение к общему AudioTrack. */
+    fun advanceStart(pts: Long) = synchronized(lock) {
+        check(!started && !ended && handle != 0L && NativeLib.streamPlaybackAdvanceStart(handle, pts)) {
+            "Cannot advance unplayed audio id=$id pts=$pts started=$started ended=$ended"
+        }
     }
 
     fun update(now: Long, available: Long, guard: Long, sourceFinished: Boolean = false): LongArray? = synchronized(lock) {
@@ -173,22 +201,31 @@ internal class StreamMixedPlayback(val id: Long, pts: Long, private val audioEna
         started = true
         val starved = underruns != observedUnderruns
         observedUnderruns = underruns
-        NativeLib.streamPlaybackUpdate(handle, now, timeline.played(StreamAudioMixer.output.played), available, guard, starved, sourceFinished)
+        NativeLib.streamPlaybackUpdate(handle, now, timeline.played(StreamAudioMixer.output.played), available, guard, starved, lowLatency, sourceFinished)
     }
 
-    /** Mixer не блокирует чужой input ожиданием media; недостающее заменяется тишиной только этого источника. */
+    /** Mixer не ждёт media; локальная маскировка принадлежит только этому источнику. */
     fun mix(buffer: StreamMixBuffer, firstOutputFrame: Long): Boolean = synchronized(lock) {
-        if (handle == 0L || !started || !audioEnabled || outputFailure != null) return false
+        if (handle == 0L || !audioEnabled || outputFailure != null) return false
         try {
-            val buffering = NativeLib.streamPlaybackBuffering(handle)
-            val count = NativeLib.streamPlaybackPull(handle, pcm, buffer.frames, Long.MAX_VALUE)
+            if (!started) {
+                if (stripes == 0 || !lowLatency) return false
+                // Запускаем устройство одновременно с видеодекодером. Не трогаем PCM, PTS и origin участника.
+                if (!outputNotified && outputReady) {
+                    outputNotified = true
+                    LogManager.addLog("DEBUG", "stream", "mixer output warmed id=$id leadUs=$leadUs")
+                    wake()
+                }
+                return true
+            }
+            val count = NativeLib.streamPlaybackRender(handle, pcm, buffer.frames, !ended, rendered)
             check(count >= 0) { "Ready PCM pull failed" }
             fadeFrames = buffer.add(pcm, fadeFrames, count)
-            if (ended && endFrame == null && NativeLib.streamPlaybackEmpty(handle)) endFrame = timeline.frames + count
-            if (count < buffer.frames) {
-                NativeLib.streamPlaybackSilence(handle, buffer.frames - count)
-                if (!ended && !buffering) { underruns++; silentFrames += buffer.frames - count }
-            }
+            if (rendered[0] > 0) lastMediaFrame = timeline.frames + rendered[1] + rendered[0]
+            if (ended && endFrame == null && NativeLib.streamPlaybackEmpty(handle)) endFrame = lastMediaFrame
+            if (rendered[3] != 0) { underruns++; recovering = true }
+            else if (rendered[0] > 0 || rendered[1] > 0 || ended) recovering = false
+            if (recovering) silentFrames += buffer.frames - count
             timeline.append(firstOutputFrame, buffer.frames)
             wake()
             true

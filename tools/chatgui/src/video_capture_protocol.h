@@ -6,18 +6,78 @@
 #include <QDataStream>
 #include <QLocalSocket>
 #include <QByteArray>
+#include <QSet>
+#include <array>
 #include <functional>
+#include "camera_controls.h"
 
 namespace VideoCaptureProtocol {
-/* GUI -> worker: Configure(bool,QByteArray device,qint32 w/h/fps,quint8 kind,bool cursor), Quit(), Ack(),
+/* GUI -> worker: Configure(bool,QByteArray device,qint32 w/h/fps,quint8 kind,bool cursor,quint8 stripes,quint16 y[3],
+ * bool usbFpsPriority,qint32 outputFps[,QString mediaLink]), Quit(), Ack(),
  * Buffer(QString name,quint32 capacity), Refresh(). Worker -> GUI:
- * Devices(count,[name,id,count_modes,quint8 kind,QSize,modes(w,h,fps)]), Frame(qint64 pts/correction,qint32 w/h),
- * Stage/Error(QString), Heartbeat(). Usage call/stream выбирается аргументом запуска.
+ * Devices(bool hasDevice[,name,id,count_modes,quint8 kind,QSize,modes(w,h,fps)]), Frame(qint64 pts/correction,qint32 w/h),
+ * Stage/Error(QString), Heartbeat(), DroppedFrame() без удерживаемого слота. Пустой Devices завершает снимок каталога.
+ * Direct USB передаёт сжатое видео через mediaLink. UsbProgress() подтверждает захват независимо от видимости окна.
+ * UsbExposure(QByteArray) сохраняет резерв временных настроек до SET_CUR. Пустой резерв означает возврат настроек.
+ * UsbPreview(quint64 frame,quint8 slot,qint64 pts,quint8 divisor) публикует RGB32 в начале полноразмерного слота.
+ * Ширина и высота делятся на divisor (1 или 2), строки без отступов. Получатель освобождает слот через UsbAck.
+ * Usage выбирается аргументом запуска.
  * Buffer/Devices используют поколение 0; остальные — поколение конфигурации/подтверждаемого кадра. */
-enum Type : quint8 { Configure = 1, Quit, Ack, Devices, Frame, Stage, Error, Buffer, Heartbeat, Refresh };
+enum Type : quint8 { Configure = 1, Quit, Ack, Devices, Frame, Stage, Error, Buffer, Heartbeat, Refresh, UsbStripe, UsbDrop, UsbAck,
+    CameraControlRequest, CameraControlReply, DroppedFrame, UsbProgress, UsbPreview, UsbMediaError, UsbExposure };
+enum class UsbDropCause : quint8 { UsbError, DecodeOverrun };
 constexpr quint32 FrameBytes = 1920 * 1080 * 4; /* Буфер Call; Stream согласует буфер до MaxFrameBytes. */
 constexpr quint32 MaxFrameBytes = 4096u * 4096u * 4u; /* Проверяемый верхний предел RGB32. */
 constexpr quint32 MaxPacket = 65536;           /* Максимум тела IPC-пакета, без префикса длины. */
+constexpr unsigned UsbSlots = 2;               /* Каждый слот содержит плотно упакованный RGB32 всего кадра. */
+constexpr int MaxDevices = 128, MaxDeviceModes = 4096; // Один пакет Devices на устройство, включая все его режимы.
+constexpr int MaxCameraControls = 128, MaxCameraOptions = 64, MaxControlString = 128, MaxControlError = 512;
+
+/* CameraControlRequest(quint64 request, quint32 id, qint32 value); id=0 только читает.
+ * CameraControlReply(quint64 request, bool more, QString error, quint16 count, controls...).
+ * Разбивает snapshot по целым контролам, чтобы не увеличивать MaxPacket для остальных сообщений. */
+inline void writeCameraControl(QDataStream& out, const CameraControl& control) {
+    out << control.id << control.label.left(MaxControlString) << quint8(control.kind) << quint8(control.unit)
+        << control.value << control.minimum << control.maximum << control.step << control.writable << quint8(control.choices.size());
+    for (const auto& option : control.choices) out << option.value << option.label.left(MaxControlString);
+}
+
+inline bool readCameraControl(QDataStream& in, CameraControl& control) {
+    quint8 kind = 0, unit = 0, count = 0;
+    in >> control.id >> control.label >> kind >> unit >> control.value >> control.minimum >> control.maximum
+        >> control.step >> control.writable >> count;
+    if (in.status() != QDataStream::Ok || !control.id || control.label.isEmpty() || control.label.size() > MaxControlString
+        || kind > quint8(CameraControlKind::Choice) || unit > quint8(CameraControlUnit::ExposureLog2Seconds)
+        || control.step <= 0 || control.minimum > control.maximum || count > MaxCameraOptions
+        || (kind == quint8(CameraControlKind::Choice) ? !count : count != 0)) return false;
+    control.kind = CameraControlKind(kind); control.unit = CameraControlUnit(unit);
+    QSet<qint32> values;
+    for (quint8 i = 0; i < count; ++i) {
+        CameraControlOption option;
+        in >> option.value >> option.label;
+        if (in.status() != QDataStream::Ok || option.label.size() > MaxControlString || values.contains(option.value)) return false;
+        values.insert(option.value); control.choices.append(std::move(option));
+    }
+    return true;
+}
+
+inline bool directUsb(const QByteArray& id) { return id.startsWith("uvc-usb:"); }
+
+/* В USB-пакетах (quint64 frame, quint8 slot) всегда предшествуют данным.
+ * UsbStripe продолжает (qint64 pts, quint8 index, quint8 count), UsbDrop содержит quint8 UsbDropCause, UsbAck — только frame/slot.
+ * Worker пишет один раз в строки кадра. UsbAck возвращает весь слот после получения последней полосы или UsbDrop. */
+inline bool validStripes(const QByteArray& id, int width, int height, unsigned count, const std::array<quint16, 3>& y) {
+    if (count && (!directUsb(id) || count > 4)) return false;
+    if (directUsb(id) && quint64(width) * height * 4 * UsbSlots > MaxFrameBytes) return false;
+    unsigned previous = 0;
+    for (unsigned i = 0; i < y.size(); ++i) {
+        if (i + 1 < count) {
+            if (y[i] % 2 || y[i] < previous + 16 || y[i] + 16 > height) return false;
+            previous = y[i];
+        } else if (y[i]) return false;
+    }
+    return true;
+}
 
 /* Чётные размеры от 16: длинная сторона <=1920, короткая <=1080; учитывает обе ориентации и YUV420. */
 inline bool validSize(int width, int height) {

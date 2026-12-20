@@ -18,8 +18,10 @@ class StreamPortalCapture : public QObject {
 public:
     // parent владеет объектом по правилам QObject; создание не начинает системный выбор экрана.
     explicit StreamPortalCapture(QObject* parent = nullptr);
+
     // GUI-поток, вне frameReady/PipeWire callbacks: из обработчика кадра использовать deleteLater.
     ~StreamPortalCapture() override;
+
     // Начать асинхронный выбор: showCursor=true требует Embedded=2, false — Hidden=1; fallback режима отсутствует.
     // На служебные этапы отведено 30с, на первый кадр 8с; ожидание пользователя на Start не ограничено.
     // Успех — frameReady; отказ/отмена выбора — errorOccurred. Повтор активного start завершает захват ошибкой;
@@ -30,11 +32,13 @@ signals:
     // PTS из PipeWire переводится нс→мкс; при отсутствии допустимого PTS остаётся значение Qt по умолчанию.
     // Не уничтожать capture синхронно из этого сигнала: PipeWire-буфер возвращается после выхода из обработчиков.
     void frameReady(const QVideoFrame& frame);
+
     // Единственная терминальная ошибка с причиной, после очистки; для новой попытки нужен новый объект.
     void errorOccurred(const QString& error);
 private slots:
     // Обработать только Response текущего request path; старые ответы/состояние Failed игнорируются.
     void response(uint code, const QVariantMap& results, const QDBusMessage& message);
+
     // Системное Session.Closed завершает захват ошибкой.
     void sessionClosed();
 private:

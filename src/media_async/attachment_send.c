@@ -5,6 +5,7 @@
 #include <openssl/rand.h>
 #include "../../lib/mem.h"
 #include "../../lib/debug_config.h"
+#include "../../lib/file_io.h"
 #include "../../lib/platform_compat.h"
 #include "../../lib/audio_compressor.h"
 #include "../utun_instance.h"
@@ -73,21 +74,10 @@ void attachment_send_discard(void* arg) {
 static void attachment_prepare_work(void* arg) {
     struct attachment_send_req* req = arg;
     req->error = -1;
-    char parent[1024]; snprintf(parent, sizeof(parent), "%s", req->output);
-    for (char* p = parent + 1; *p; p++) {
-        if (*p != '/') continue;
-#ifdef _WIN32
-        if (p == parent + 2 && parent[1] == ':') continue; /* Корень C:/ уже существует; mkdir("C:") может вернуть EACCES. */
-#endif
-        *p = 0;
-        int rc = utun_mkdir(parent, 0700);
-        int error = errno;
-        if (rc && error != EEXIST) {
-            DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment: mkdir failed directory=%s output=%s errno=%d error=%s target=%s request=%llu",
-                        parent, req->output, error, strerror(error), req->target, (unsigned long long)req->request_id);
-            goto done;
-        }
-        *p = '/';
+    if (file_io_mkdir_parents(req->output, 0700)) {
+        DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment: mkdir failed output=%s target=%s request=%llu",
+                    req->output, req->target, (unsigned long long)req->request_id);
+        goto done;
     }
     DEBUG_DEBUG(DEBUG_CATEGORY_MEDIA, "attachment: parent directories ready output=%s target=%s request=%llu",
                 req->output, req->target, (unsigned long long)req->request_id);
@@ -97,10 +87,10 @@ static void attachment_prepare_work(void* arg) {
             if (audio_compressor_flush(req->compressor) != 0) goto done;
             pcm = audio_compressor_output(req->compressor); count = audio_compressor_output_size(req->compressor);
         }
-        req->error = voice_file_encode(pcm, count, 48000, 1, req->preset, req->output, &req->info);
+        req->error = voice_file_encode_progress(pcm, count, 48000, 1, req->preset, req->output, &req->info, &req->preparation.progress);
     } else if (req->transcode) req->error = 0; /* FFmpeg worker стартует после создания каталога. */
     else {
-        req->error = ma_copy_file(req->source, req->output);
+        req->error = ma_copy_file_progress(req->source, req->output, &req->preparation.progress);
     }
 done:
     if (req->temporary_source && !req->transcode && remove(req->source) && errno != ENOENT) {
@@ -120,6 +110,7 @@ static void attachment_free(struct attachment_send_req* req) {
 }
 
 static void attachment_publish(struct attachment_send_req* req, int error) {
+    chat_preparation_stop(&req->preparation, -1);
     attachment_release_pcm(req); /* Submit мог завершиться ошибкой до запуска work. */
     int asynchronous = req->owned || (req->inst && db_async_can_write(req->inst->db_worker));
     int live = (!req->owned || as_alive(req->owned->owner)) && req->publisher_epoch &&
@@ -219,7 +210,8 @@ static void attachment_video_done(void* arg, int error, const struct video_info*
 static void attachment_prepared(struct attachment_send_req* req, int error) {
     if (!error && !req->error && req->transcode) {
         if (req->owned) req->owned->phase = AS_IO;
-        if (!video_transcode_start(attachment_service_workers(req->inst), req->inst->ua, req->source, req->output, attachment_video_done, req)) return;
+        if (!video_transcode_start_progress(attachment_service_workers(req->inst), req->inst->ua, req->source, req->output,
+                                            attachment_video_done, req, &req->preparation.progress)) return;
         if (req->owned) req->owned->phase = AS_IDLE;
         error = -1;
     }
@@ -383,6 +375,16 @@ static struct attachment_send_owned* as_register(struct attachment_send_req* req
     }
     return owned;
 }
+static int preparation_current(void* arg) {
+    struct attachment_send_req* req = arg;
+    return req->owned ? as_current(req->owned) : req->publisher_epoch == attachment_service_owner_epoch(req->inst, publisher(req));
+}
+
+static void prepare_submit(struct attachment_send_req* req) {
+    chat_preparation_watch(&req->preparation, req->inst, req->is_dm, req->target, req->id, preparation_current, req, 0);
+    media_async_submit(attachment_service_workers(req->inst), req->inst->ua, attachment_prepare_work, req, attachment_prepare_done, req);
+}
+
 static void as_start(struct attachment_send_req* request) {
     struct attachment_send_owned* owned = request->owned;
     if (!as_current(owned)) { attachment_publish(request, MEDIA_ASYNC_CANCELLED); return; }
@@ -396,14 +398,15 @@ static void as_start(struct attachment_send_req* request) {
         if (!owned->destination) { DEBUG_ERROR(DEBUG_CATEGORY_MEDIA, "attachment: output reservation refused target=%s", request->target);
             attachment_publish(request, -1); return; }
     }
-    owned->phase = AS_IO; chat_event_attachment(request->inst, request->is_dm, request->target, request->id, 0);
-    media_async_submit(attachment_service_workers(request->inst), request->inst->ua, attachment_prepare_work, request, attachment_prepare_done, request);
+    owned->phase = AS_IO;
+    prepare_submit(request);
 }
 void attachment_send_quiesce(struct UTUN_INSTANCE* inst) {
     struct attachment_send_state* state = inst && ATTACHMENTS(inst) ? ATTACHMENTS(inst)->attachment_sends : NULL; if (!state || state->closing) return;
     state->closing = 1; if (state->retry) uasync_cancel_timeout(inst->ua, state->retry); state->retry = NULL;
     for (struct attachment_send_owned* owned = state->requests; owned;) {
         struct attachment_send_owned* next = owned->next;
+        chat_preparation_stop(&owned->request->preparation, -1);
         if (owned->phase == AS_RETRY_RELEASE) as_free(owned->request); /* Payload уже передан следующему владельцу. */
         else if (owned->phase == AS_RETRY_ACQUIRE || owned->phase == AS_RETRY_CHECK)
             attachment_publish(owned->request, MEDIA_ASYNC_CANCELLED);
@@ -470,6 +473,5 @@ void attachment_send_trampoline(void* arg) {
             req->dm_paths_held |= 2;
         }
     }
-    chat_event_attachment(req->inst, req->is_dm, req->target, req->id, 0);
-    media_async_submit(attachment_service_workers(req->inst), req->inst->ua, attachment_prepare_work, req, attachment_prepare_done, req);
+    prepare_submit(req);
 }

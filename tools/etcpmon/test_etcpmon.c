@@ -109,7 +109,7 @@ static void test_graph_values(void) {
     etcpmon_client_init(&graph_client);
     struct etcpmon_client* previous = app.client;
     app.client = &graph_client;
-    struct etcpmon_link_metrics link = {.inflight_lim_bytes = 64000, .bbr_bw_hi = 900000, .bbr_min_rtt_us = 12300};
+    struct etcpmon_link_metrics link = {.inflight_lim_bytes = 64000, .bbr_bw_hi = 900000, .bbr_min_rtt_us = 12300, .bbr_min_rtt_tb = 123};
     struct etcpmon_rsp_metrics metrics = {0};
     graph_client.last_links = &link; graph_client.last_links_count = 1;
     etcpmon_client_add_to_history(&graph_client, &metrics);
@@ -124,6 +124,27 @@ static void test_graph_values(void) {
         GetWindowTextA(app.hChannelValue[GRAPH_METRIC_MIN_RTT], text, sizeof(text));
         assert(!strcmp(text, "12.3 ms"));
     }
+    wchar_t text[256];
+    etcpmon_gui_update_metrics(&app, &metrics, &link, 1);
+    assert(SendMessageW(app.hListLinks, LB_GETTEXT, 1, (LPARAM)text) > 0);
+    assert(wcsstr(text, L"BBR minRTT=12.3 ms"));
+    link.bbr_min_rtt_us = UINT32_MAX;
+    link.bbr_min_rtt_tb = ETCPMON_NO_MIN_RTT;
+    etcpmon_gui_update_metrics(&app, &metrics, &link, 1);
+    assert(SendMessageW(app.hListLinks, LB_GETTEXT, 1, (LPARAM)text) > 0);
+    assert(wcsstr(text, L"BBR minRTT=\u2014"));
+    etcpmon_client_add_to_history(&graph_client, &metrics);
+    assert(graph_client.history.values[GRAPH_METRIC_MIN_RTT][1] == 0);
+    UpdateChannelValues(&app, 1);
+    wchar_t absent[8];
+    GetWindowTextW(app.hChannelValue[GRAPH_METRIC_MIN_RTT], absent, 8);
+    assert(absent[0] == L'\u2014' && !absent[1]);
+    link.bbr_min_rtt_us = 42; link.bbr_min_rtt_tb = 0;
+    etcpmon_gui_update_metrics(&app, &metrics, &link, 1);
+    assert(SendMessageW(app.hListLinks, LB_GETTEXT, 1, (LPARAM)text) > 0);
+    assert(wcsstr(text, L"BBR minRTT=0.0 ms"));
+    etcpmon_client_add_to_history(&graph_client, &metrics);
+    assert(graph_client.history.values[GRAPH_METRIC_MIN_RTT][2] > 0);
     graph_client.history.head = 0; graph_client.last_links_count = 0;
     etcpmon_client_add_to_history(&graph_client, &metrics);
     for (int i = 0; i < GRAPH_METRIC_COUNT; i++) assert(graph_client.history.values[i][0] == 0);
@@ -206,7 +227,9 @@ int main(void) {
         0, 0, 400, 100, app.hWndMain, (HMENU)IDC_LIST_CONNECTIONS, GetModuleHandle(NULL), NULL);
     app.hListSockets = CreateWindowExA(0, "LISTBOX", "", WS_CHILD,
         0, 100, 400, 100, app.hWndMain, (HMENU)IDC_LIST_SOCKETS, GetModuleHandle(NULL), NULL);
-    assert(app.hListConnections && app.hListSockets);
+    app.hListLinks = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD, 0, 0, 400, 100,
+                                     app.hWndMain, NULL, GetModuleHandle(NULL), NULL);
+    assert(app.hListConnections && app.hListSockets && app.hListLinks);
     for (int i = 0; i < GRAPH_METRIC_COUNT; i++) {
         app.hChannelValue[i] = CreateWindowExA(0, "EDIT", "", WS_CHILD, 0, 0, 100, 20,
             app.hWndMain, (HMENU)(UINT_PTR)(IDC_CH_VALUE_0 + i), GetModuleHandle(NULL), NULL);

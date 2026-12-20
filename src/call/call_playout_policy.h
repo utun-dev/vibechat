@@ -48,6 +48,7 @@ struct call_playout_policy {
             reserve_ms = std::max(required, reserve_ms - StepMs); last_lower_ms = now_ms;
         }
     }
+
     // Реальная нехватка/смена устройства отменяет уверенность; повторный старт не расходует старый малый резерв.
     void recover(int64_t now_ms, int maximum_ms) {
         reserve_ms = std::min(maximum_ms, std::max(CALL_JITTER_STARTUP_MS, reserve_ms + StepMs));

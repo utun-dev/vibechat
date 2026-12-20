@@ -38,9 +38,11 @@ extern "C" void radio_audio_playback_progress(uint64_t, uint64_t position, uint6
     output_delay = delay; output_position = position;
 }
 static std::atomic<bool> mediaReady{true};
+static std::atomic<bool> delayThirdBlock{false};
 extern "C" int call_audio_render_pcm(uint64_t, int16_t* out, int count, call_audio_render* state) {
     *state = {CALL_AUDIO_WAITING, 0};
     if (!mediaReady) return 0;
+    while (delayThirdBlock && pulls == 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     *state = {CALL_AUDIO_SPEECH, count};
     for (int i = 0; i < count; ++i) out[i] = rampPlayback ? int(playbackSource++ % 16000) - 8000 : 1000;
     ++pulls; return count;
@@ -330,7 +332,12 @@ static void noise_suppression() {
 /* Radio не производит тишину без RX; подготовленный и частично проигранный PCM удерживает output. */
 static void radio_output_demand() {
     reset(); pulls = 0; output_position = 0; radioOutputNeeded = false;
-    VoiceAudioIo voice;
+    unsigned observed = 0;
+    VoiceAudioIo voice([&](bool tx, const int16_t* pcm, unsigned frames, int channels) {
+        REQUIRE(!tx && frames == 960 && channels == 2);
+        REQUIRE(pcm[0] == 1000 && pcm[1] == 2000);
+        ++observed;
+    });
     REQUIRE(voice.start(VoiceAudioIo::Kind::Radio, 78));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     REQUIRE(!voice.outputDemanded() && pulls == 0);
@@ -343,6 +350,7 @@ static void radio_output_demand() {
     voice.mix(out, 100, now_us(), true);
     REQUIRE(voice.outputDemanded()); // Очередь пуста, но второй блок проигран только частично.
     voice.mix(out, 860, now_us(), true);
+    REQUIRE(observed == 2); // Частичный вывод второго блока не повторяет его в спектре.
     REQUIRE(!voice.outputDemanded());
 
     radioOutputNeeded = true;
@@ -359,9 +367,38 @@ static void radio_output_demand() {
     puts("radio output demand: idle, core wake, queued/partial PCM drain, reset and call retention PASS");
 }
 
+// Два блока речи, один пустой квант и поздний третий блок. Номер отсчёта закодирован в амплитуде.
+static void delayed_voice_block() {
+    VoiceAudioIo voice;
+    pulls = 0; playbackSource = 0; rampPlayback = true; delayThirdBlock = true;
+    REQUIRE(voice.start(VoiceAudioIo::Kind::Call, 80, 40));
+    await([] { return pulls == 2; });
+    std::array<float, 60> out{};
+    auto tick = [&] {
+        out.fill(.5f);
+        voice.mix(out.data(), 30, now_us(), false, 30, true, true);
+    };
+    bool started = false;
+    await([&] {
+        if (!started) { tick(); started = out[0] != .5f; }
+        return started;
+    });
+    REQUIRE(out[0] == .5f - 8000 / 32768.f);
+    for (unsigned i = 1; i < 64; ++i) tick();
+    tick();
+    REQUIRE(std::all_of(out.begin(), out.end(), [](float v) { return v == .5f; }));
+    delayThirdBlock = false;
+    await([] { return pulls >= 4; });
+    tick();
+    REQUIRE(out[0] == .5f + (1950 - 8000) / 32768.f && out[59] == .5f + (1979 - 8000) / 32768.f);
+    voice.stop(); rampPlayback = false;
+    puts("ALSA voice deadline: skipped exactly 30 stale frames after a missed quantum PASS");
+}
+
 int main() {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN);
     radio_output_demand();
+    delayed_voice_block();
     {
         VoiceAudioIo cold;
         mediaReady = false; pulls = 0; output_position = 0;
@@ -413,7 +450,12 @@ int main() {
         }
         clock.reset(); REQUIRE(clock.map(123, 900000) == 900000);
     }
-    VoiceAudioIo voice;
+    std::atomic<unsigned> observedTx = 0;
+    VoiceAudioIo voice([&](bool tx, const int16_t* pcm, unsigned frames, int channels) {
+        if (tx && talking) {
+            REQUIRE(channels == 1 && pcm[0] == 1234); observedTx += frames;
+        }
+    });
     REQUIRE(!voice.start(VoiceAudioIo::Kind::Call, 1, 15));
     REQUIRE(!voice.start(VoiceAudioIo::Kind::Call, 1, 100));
     for (auto kind : {VoiceAudioIo::Kind::Call, VoiceAudioIo::Kind::Radio}) {
@@ -454,6 +496,7 @@ int main() {
     voice.capture(pcm.data(), 360, 0); voice.setPtt(false); voice.capture(pcm.data(), 360, 0);
     await([] { return blocks.load() >= 3; }); voice.stopCapture();
     REQUIRE(capture.size() == 960 && transmitted.size() == 360 && !talking);
+    REQUIRE(observedTx == 360); // Только участок между маркерами PTT.
     reset(); REQUIRE(voice.startCapture(1, false, 0));
     voice.setPtt(true); voice.capture(pcm.data(), 120, 0); voice.setPtt(false); voice.stopCapture();
     REQUIRE(capture.size() == 120 && transmitted.size() == 120 && !talking);

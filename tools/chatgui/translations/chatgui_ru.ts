@@ -3,10 +3,317 @@
 <TS version="2.1" language="ru_RU" sourcelanguage="en_US">
 <context>
     <name>ChatGui</name>
+    <message><source>Music analyzer</source><translation>Музыкальный анализатор</translation></message>
+    <message><source> cm</source><translation> см</translation></message>
+    <message><source>3D view</source><translation>3D-сцена</translation></message>
+    <message><source>Apply</source><translation>Применить</translation></message>
+    <message><source>%1 × %2 at %3 FPS. Change the mode in the broadcast window.</source><translation>%1 × %2 при %3 FPS. Режим можно изменить в окне трансляции.</translation></message>
+    <message><source>No capture modes reported by the camera.</source><translation>Камера не сообщила доступные режимы захвата.</translation></message>
+    <message><source>Preview is limited to %1 FPS.</source><translation>Предпросмотр ограничен %1 кадрами в секунду.</translation></message>
+    <message><source>3D · %1 triangulated joints · hollow points estimated</source><translation>3D · триангуляция для %1 точек · пустые кружки обозначают оценку</translation></message>
+    <message><source>Add camera</source><translation>Добавить камеру</translation></message>
+    <message><source>All four cameras are in use</source><translation>Все четыре камеры заняты</translation></message>
+    <message><source>Approximate 3D from one camera</source><translation>Приблизительная 3D-сцена по одной камере</translation></message>
+    <message><source>Approximate 3D · camera %1</source><translation>Приблизительная 3D-сцена · камера %1</translation></message>
+    <message><source>Broadcast ended</source><translation>Трансляция завершена</translation></message>
+    <message><source>Camera %1</source><translation>Камера %1</translation></message>
+    <message><source>Camera already added</source><translation>Камера уже добавлена</translation></message>
+    <message><source>Camera geometry in slot order</source><translation>Геометрия камер по порядку номеров</translation></message>
+    <message><source>Camera geometry loaded in slot order</source><translation>Параметры камер загружены по порядку номеров</translation></message>
+    <message><source>Channel unavailable</source><translation>Канал недоступен</translation></message>
+    <message><source>Clear rig</source><translation>Сбросить схему</translation></message>
+    <message><source>Delay</source><translation>Задержка</translation></message>
+    <message><source>Drag to rotate, scroll to zoom</source><translation>Потяните для поворота, прокрутите для изменения масштаба</translation></message>
+    <message><source>Estimation failed. Check the video log.</source><translation>Ошибка распознавания. Подробности в журнале video.</translation></message>
+    <message><source>Estimation stopped</source><translation>Распознавание остановлено</translation></message>
+    <message><source>Excluded</source><translation>Исключена</translation></message>
+    <message><source>Extra hold time after automatic network compensation</source><translation>Дополнительная задержка после автоматической компенсации сети</translation></message>
+    <message><source>Invalid camera geometry</source><translation>Некорректные параметры камер</translation></message>
+    <message><source>Load rig…</source><translation>Загрузить схему…</translation></message>
+    <message><source>Loading models…</source><translation>Загрузка моделей…</translation></message>
+    <message><source>Local cameras</source><translation>Локальные камеры</translation></message>
+    <message><source>Max lag vs fastest</source><translation>Разброс от самой быстрой</translation></message>
+    <message><source>No active sources</source><translation>Нет активных источников</translation></message>
+    <message><source>No recent frames</source><translation>Нет свежих кадров</translation></message>
+    <message><source>Remove camera</source><translation>Убрать камеру</translation></message>
+    <message><source>Retrying on CPU…</source><translation>Повтор на процессоре…</translation></message>
+    <message><source>Select up to four cameras or broadcasts</source><translation>Выберите до четырёх камер или трансляций</translation></message>
+    <message><source>Start estimation</source><translation>Начать распознавание</translation></message>
+    <message><source>Stop estimation</source><translation>Остановить распознавание</translation></message>
+    <message><source>Waiting for frames…</source><translation>Ожидание кадров…</translation></message>
+    <message><source>IPv6 is link-local only. Available on this network segment.</source><translation>IPv6 только link-local. Доступен в пределах одного сегмента сети.</translation></message>
+    <message><source>No listening sockets</source><translation>Нет слушающих сокетов</translation></message>
+    <message><source>Interfaces</source><translation>Интерфейсы</translation></message>
+    <message><source>Step %1 s</source><translation>Шаг %1 с</translation></message>
+    <message><source>unknown</source><translation>неизвестно</translation></message>
+    <message><source>NAT not determined</source><translation>NAT не определён</translation></message>
+    <message><source>; inbound open</source><translation>; вход открыт</translation></message>
+    <message><source>; inbound filtered</source><translation>; вход ограничен</translation></message>
+    <message><source>; inbound untested</source><translation>; вход не проверен</translation></message>
+    <message><source>Connection order</source><translation>Порядок подключения</translation></message>
+    <message><source>IP addresses</source><translation>IP-адреса</translation></message>
+    <message><source>Listening sockets</source><translation>Слушающие сокеты</translation></message>
+    <message><source>↓ From the node     ↑ To the node</source><translation>↓ От узла     ↑ К узлу</translation></message>
+    <message><source>Local network</source><translation>Локальная сеть</translation></message>
+    <message><source>Both IPs are local. The neighbor IP matches its advertised interface.</source><translation>Оба IP локальные. Адрес соседа совпадает с заявленным им IP интерфейса.</translation></message>
+    <message><source>Direct IP. Incoming connections have not been tested.</source><translation>Прямой IP. Вход ещё не проверен.</translation></message>
+    <message><source>NAT detected. Its type is unknown. Strict NAT is assumed.</source><translation>Тип NAT неизвестен. Пока считаем его строгим.</translation></message>
+    <message><source>Not enough data. Strict NAT is assumed.</source><translation>Недостаточно данных. Пока считаем NAT строгим.</translation></message>
+    <message><source>Strict NAT</source><translation>Строгий NAT</translation></message>
+    <message><source>Only this node can initiate a direct connection.</source><translation>Только исходящие подключения. Узел должен начать соединение первым.</translation></message>
+    <message><source>EIM punch</source><translation>EIM с пробоем</translation></message>
+    <message><source>Both nodes must send packets to each other first (hole punching).</source><translation>Оба узла должны отправить пакеты друг другу, чтобы открыть вход (hole punching).</translation></message>
+    <message><source>Open EIM</source><translation>Открытый EIM</translation></message>
+    <message><source>NAT accepts incoming packets without hole punching.</source><translation>NAT пропускает входящие пакеты без пробоя.</translation></message>
+    <message><source>Direct IP</source><translation>Прямой IP</translation></message>
+    <message><source>The node accepts incoming connections on its own IP address without NAT.</source><translation>Узел принимает подключения на свой IP-адрес без NAT.</translation></message>
+    <message><source>No NAT. Incoming packets require prior contact.</source><translation>NAT нет. Для входящих пакетов нужен предварительный исходящий контакт.</translation></message>
+    <message><source>EIM detected. Incoming connections have not been tested.</source><translation>Обнаружен EIM. Доступность входящих ещё не проверена.</translation></message>
+    <message><source>Local links to %1 · %2</source><translation>Линки до узла %1 · %2</translation></message>
+    <message><source>Direct connection</source><translation>Прямое соединение</translation></message>
+    <message><source>Selected link</source><translation>Выбранный линк</translation></message>
+    <message><source>Addresses and connections</source><translation>Адреса и подключения</translation></message>
+    <message><source>No NAT</source><translation>Без NAT</translation></message>
+    <message><source>Route RTT</source><translation>RTT пути</translation></message>
+    <message><source>Loss</source><translation>Потери</translation></message>
+    <message><source>Show full route</source><translation>Показать весь маршрут</translation></message>
+    <message><source>Via nodes: %1</source><translation>Посредников — %1</translation></message>
+    <message><source>This device</source><translation>Это устройство</translation></message>
+    <message><source>Route unavailable</source><translation>Маршрут недоступен</translation></message>
+    <message><source>Local links to %1</source><translation>Линки до узла %1</translation></message>
+    <message><source>RTT %1 · Jitter %2 · Loss %3</source><translation>RTT %1 · Джиттер %2 · Потери %3</translation></message>
+    <message><source>BGP route</source><translation>Маршрут BGP</translation></message>
+    <message><source>NAT types</source><translation>Типы NAT</translation></message>
+    <message><source>Speed</source><translation>Скорость</translation></message>
+    <message><source>Normal speed</source><translation>Обычная</translation></message>
+    <message><source>In player</source><translation>В плеере</translation></message>
+    <message><source>Previous video</source><translation>Предыдущее видео</translation></message>
+    <message><source>Next video</source><translation>Следующее видео</translation></message>
+    <message><source>No previous video</source><translation>Нет предыдущего видео</translation></message>
+    <message><source>No next video</source><translation>Нет следующего видео</translation></message>
+    <message><source>Downloading video…</source><translation>Загрузка видео…</translation></message>
+    <message><source>Downloading video · %1%</source><translation>Загрузка видео · %1%</translation></message>
+    <message><source>Skip</source><translation>Пропустить</translation></message>
+    <message><source>Searching for video…</source><translation>Поиск видео…</translation></message>
+    <message><source>Waiting for source…</source><translation>Ожидание источника…</translation></message>
+    <message><source>Waiting for key…</source><translation>Ожидание ключа…</translation></message>
+    <message><source>Verifying file…</source><translation>Проверка файла…</translation></message>
+    <message><source>Decrypting file…</source><translation>Расшифровка файла…</translation></message>
+    <message><source>Download failed</source><translation>Ошибка загрузки</translation></message>
+    <message><source>Access denied</source><translation>Доступ запрещён</translation></message>
+    <message><source>Message unavailable</source><translation>Сообщение недоступно</translation></message>
+    <message><source>Chat archived</source><translation>Чат в архиве</translation></message>
+    <message><source>File verification failed</source><translation>Файл не прошёл проверку</translation></message>
+    <message><source>Cannot read history</source><translation>Не удалось прочитать историю</translation></message>
+    <message><source>Chat stopped</source><translation>Чат остановлен</translation></message>
+    <message><source>Video unavailable</source><translation>Видео недоступно</translation></message>
+    <message><source>Previous frame</source><translation>Предыдущий кадр</translation></message>
+    <message><source>Next frame</source><translation>Следующий кадр</translation></message>
+    <message numerus="yes"><source>%1 · %n frames · ≈%2 s</source><translation>
+        <numerusform>%1 · %n кадр · ≈%2 с</numerusform>
+        <numerusform>%1 · %n кадра · ≈%2 с</numerusform>
+        <numerusform>%1 · %n кадров · ≈%2 с</numerusform>
+    </translation></message>
+    <message><source>%1 GB</source><translation>%1 ГБ</translation></message>
+    <message><source>Repeat fragment</source><translation>Повтор фрагмента</translation></message>
+    <message><source>Video smoothing (RIFE)</source><translation>Плавность видео (RIFE)</translation></message>
+    <message><source>Frame cache</source><translation>Кеш кадров</translation></message>
+    <message><source>Audio compressor · %1</source><translation>Компрессор звука · %1</translation></message>
+    <message><source>Maximum gain</source><translation>Макс. усиление</translation></message>
+    <message><source>Off</source><translation>Выкл.</translation></message>
+    <message><source>%1 dB</source><translation>%1 дБ</translation></message>
+    <message><source>Playback speed</source><translation>Скорость воспроизведения</translation></message>
+    <message><source>Show video above controls</source><translation>Показать видео над панелью управления</translation></message>
+    <message><source>Overlay controls on video</source><translation>Показать панель управления поверх видео</translation></message>
+    <message><source>Mini player</source><translation>Мини-плеер</translation></message>
+    <message><source>Space</source><translation>Пробел</translation></message>
+    <message><source>Seek</source><translation>Перемотка</translation></message>
+    <message><source>North</source><translation>Север</translation></message>
+    <message><source>Graphite</source><translation>Графит</translation></message>
+    <message><source>Clouds</source><translation>Облака</translation></message>
+    <message><source>Advanced settings</source><translation>Расширенные настройки</translation></message>
+    <message><source>Back</source><translation>Назад</translation></message>
+    <message><source>Search settings</source><translation>Поиск по настройкам</translation></message>
+    <message><source>Other chat members see this name.</source><translation>Это имя увидят другие участники чата.</translation></message>
+    <message><source>No matches</source><translation>Ничего не найдено</translation></message>
+    <message><source>In the group header</source><translation>В заголовке группы</translation></message>
+    <message><source>On each device</source><translation>У каждого устройства</translation></message>
+    <message><source>Device call buttons</source><translation>Кнопки вызова</translation></message>
+    <message><source>Failed to save device call buttons.</source><translation>Не удалось сохранить расположение кнопок вызова.</translation></message>
+    <message><source>Press the shortcut twice to keep talking. Press it again to stop.</source><translation>Дважды нажмите сочетание для передачи без удерживания. Ещё одно нажатие завершит её.</translation></message>
+    <message><source>PTT shortcut</source><translation>Горячая клавиша PTT</translation></message>
+    <message><source>Could not save the PTT shortcut.</source><translation>Не удалось сохранить горячую клавишу PTT.</translation></message>
+    <message><source>Press the keys together and release them. Esc cancels recording.</source><translation>Нажмите нужные клавиши одновременно и отпустите. Esc отменяет запись.</translation></message>
+    <message><source>Hold PTT</source><translation>Удерживать PTT</translation></message>
+    <message><source>Listening</source><translation>Приём</translation></message>
+    <message><source>Stop listening</source><translation>Выключить рацию</translation></message>
+    <message><source>Right-click to set the PTT shortcut.</source><translation>Нажмите правой кнопкой, чтобы настроить горячую клавишу PTT.</translation></message>
+    <message><source>My profile</source><translation>Мой профиль</translation></message>
+    <message><source>Radio echo cancellation</source><translation>Эхоподавление рации</translation></message>
+    <message numerus="yes"><source>%n member(s)</source><translation><numerusform>%n участник</numerusform><numerusform>%n участника</numerusform><numerusform>%n участников</numerusform></translation></message>
+    <message><source> · %1 online</source><translation> · %1 в сети</translation></message>
+    <message><source>Sound, calls, radio, network and storage</source><translation>Звук, звонки, рация, сеть и хранилище</translation></message>
+    <message><source>Online · %1     Offline · %2</source><translation>В сети · %1     Не в сети · %2</translation></message>
+    <message><source>Today</source><translation>Сегодня</translation></message>
+    <message><source>Yesterday</source><translation>Вчера</translation></message>
+    <message><source>On air</source><translation>В эфире</translation></message>
+    <message numerus="yes"><source>%n device(s)</source><translation><numerusform>%n устройство</numerusform><numerusform>%n устройства</numerusform><numerusform>%n устройств</numerusform></translation></message>
+    <message><source>Member files</source><translation>Файлы участника</translation></message>
+    <message><source>Minimize</source><translation>Свернуть</translation></message>
+    <message><source>Maximize</source><translation>Развернуть</translation></message>
+    <message><source>Restore</source><translation>Восстановить</translation></message>
+    <message><source>Quick filter</source><translation>Быстрый фильтр</translation></message>
+    <message><source>Groups and boards</source><translation>Группы и доски</translation></message>
+    <message><source>Management</source><translation>Управление</translation></message>
+    <message><source>On this device</source><translation>На этом устройстве</translation></message>
+    <message><source>Delete from device</source><translation>Удалить с устройства</translation></message>
+    <message><source>All devices</source><translation>Все устройства</translation></message>
+    <message><source>You</source><translation>Это вы</translation></message>
+    <message><source>Copy text</source><translation>Копировать текст</translation></message>
+    <message><source>Unable to start playback</source><translation>Не удаётся начать воспроизведение</translation></message>
+    <message><source>The video decoder cannot keep up with the live stream. Close other apps that use the GPU or ask the broadcaster to lower the resolution or frame rate.</source><translation>Видеодекодер не успевает обрабатывать кадры трансляции. Попробуйте закрыть другие приложения, использующие видеокарту, или попросите автора снизить разрешение или частоту кадров.</translation></message>
+    <message><source>Tiles</source><translation>Плитки</translation></message>
+    <message><source>Speaker</source><translation>Говорящий</translation></message>
+    <message><source>Waiting for speech…</source><translation>Ожидание речи…</translation></message>
+    <message><source>Pinned #%1</source><translation>Закреплено № %1</translation></message>
+    <message><source>Auto</source><translation>Авто</translation></message>
+    <message><source>#%1 · %2</source><translation>№ %1 · %2</translation></message>
+    <message><source>Shared playback settings</source><translation>Общие настройки воспроизведения</translation></message>
+    <message><source>Additional graphs</source><translation>Дополнительные графики</translation></message>
+    <message><source>Audio buffers</source><translation>Буферы аудио</translation></message>
+    <message><source>Before decode</source><translation>До декодирования</translation></message>
+    <message><source>Clock reserve</source><translation>Запас по часам показа</translation></message>
+    <message><source>Clock reserve %1 · Target %2 · Before decode %3 · Until DXGI submit %4</source><translation>Запас %1 · Цель %2 · До декодирования %3 · До передачи в DXGI %4</translation></message>
+    <message><source>Clock reserve %1 · Target %2 · Before decode %3 · Until EGL swap %4</source><translation>Запас %1 · Цель %2 · До декодирования %3 · До смены буфера EGL %4</translation></message>
+    <message><source>Clock reserve %1 · Target %2 · Before decode %3 · Until paint %4</source><translation>Запас %1 · Цель %2 · До декодирования %3 · До отрисовки %4</translation></message>
+    <message><source>DXGI submit</source><translation>Передача в DXGI</translation></message>
+    <message><source>Deadline late %1 · GPU wait %2</source><translation>Опоздание %1 · Ожидание GPU %2</translation></message>
+    <message><source>EGL swap</source><translation>Смена буфера EGL</translation></message>
+    <message><source>Move the pointer over the graphs to inspect a sample.</source><translation>Наведите указатель на графики, чтобы посмотреть значения отсчёта.</translation></message>
+    <message><source>PCM</source><translation>PCM</translation></message>
+    <message><source>RGB ready %1 · PCM %2 · Device %3</source><translation>Готово RGB %1 · PCM %2 · Устройство %3</translation></message>
+    <message><source>RX losses · No measurement</source><translation>Потери при приёме · Нет замера</translation></message>
+    <message><source>RX losses · RS recovered %1 · Not recovered %2 · %3 · Connections %4/%5</source><translation>Потери при приёме · Восстановлено RS %1 · Не восстановлено %2 · %3 · Соединения %4/%5</translation></message>
+    <message><source>Sample at cursor</source><translation>Отсчёт под курсором</translation></message>
+    <message><source>Skipped frame (upper mark)</source><translation>Пропущенный кадр (верхняя риска)</translation></message>
+    <message><source>Submitted to DXGI %1 · %2</source><translation>Передан в DXGI %1 · %2</translation></message>
+    <message><source>Swapped in EGL %1 · %2</source><translation>Выведен через EGL %1 · %2</translation></message>
+    <message><source>Time since output</source><translation>С последнего вывода</translation></message>
+    <message><source>Until video output</source><translation>До вывода видео</translation></message>
+    <message><source>Video buffers</source><translation>Буферы видео</translation></message>
+    <message><source>Video output interval</source><translation>Интервал вывода видео</translation></message>
+    <message><source>Video target</source><translation>Целевой запас видео</translation></message>
+    <message><source>pkts</source><translation>пак.</translation></message>
+    <message><source>System audio</source><translation>Системный звук</translation></message>
+    <message><source>Receiver graphs</source><translation>Графики приёмника</translation></message>
+    <message><source>Receiver graphs — %1</source><translation>Графики приёмника — %1</translation></message>
+    <message><source>Graph time range</source><translation>Интервал графиков</translation></message>
+    <message><source>Pause graph</source><translation>Остановить прокрутку</translation></message>
+    <message><source>Resume graph</source><translation>Возобновить прокрутку</translation></message>
+    <message><source>Waiting for receiver samples…</source><translation>Ожидание выборок приёмника…</translation></message>
+    <message><source>Waiting for stream RX</source><translation>Ожидание счётчика RX потока</translation></message>
+    <message><source>Could not start receiver sampling</source><translation>Не удалось запустить измерение</translation></message>
+    <message><source>Receiver sampling ended</source><translation>Сбор выборок завершён</translation></message>
+    <message><source>Target %1 samples/s · %2 ms per sample</source><translation>Цель — %1 выборок/с · шаг %2 мс</translation></message>
+    <message><source>Provisional rate</source><translation>Начальная оценка частоты</translation></message>
+    <message><source>Buffer reserves</source><translation>Запасы буферов</translation></message>
+    <message><source>Stream DATA received per sample</source><translation>Байты DATA потока за отсчёт</translation></message>
+    <message><source>No KEY</source><translation>Без KEY</translation></message>
+    <message><source>Full KEY</source><translation>Полный KEY</translation></message>
+    <message><source>Partial KEY</source><translation>Частичный KEY (от 1 полосы)</translation></message>
+    <message><source>Source PTS interval</source><translation>Интервал по времени источника (PTS)</translation></message>
+    <message><source>Frame assembly interval</source><translation>Интервал сборки кадров</translation></message>
+    <message><source>Decoded frame interval</source><translation>Интервал готовности RGB</translation></message>
+    <message><source>Qt paint interval</source><translation>Интервал отрисовки в Qt</translation></message>
+    <message><source>Bottom marks: assembled frames</source><translation>Риски снизу — собранные кадры</translation></message>
+    <message><source>Bottom marks: painted frames</source><translation>Риски снизу — отрисованные кадры</translation></message>
+    <message><source>Assembled %1 · %2</source><translation>Собран %1 · %2</translation></message>
+    <message><source>Painted %1 · %2</source><translation>Отрисован %1 · %2</translation></message>
+    <message><source>Time since previous sample</source><translation>Время от предыдущей выборки</translation></message>
+    <message><source>Video reserve</source><translation>Запас видео</translation></message>
+    <message><source>Extra audio reserve</source><translation>Добавка к запасу аудио</translation></message>
+    <message><source>Audio device</source><translation>Аудиоустройство</translation></message>
+    <message><source>RGB ready</source><translation>Готовые RGB-кадры</translation></message>
+    <message><source>Source PTS</source><translation>PTS источника</translation></message>
+    <message><source>Complete frame</source><translation>Кадр собран</translation></message>
+    <message><source>Decoded RGB</source><translation>RGB готов</translation></message>
+    <message><source>Qt paint</source><translation>Отрисовано в Qt</translation></message>
+    <message><source>Time since paint</source><translation>С последней отрисовки</translation></message>
+    <message><source>Dotted markers — gap (red), mode change (purple), lost measurements (orange). * Upper scale compressed.</source><translation>Пунктир — разрыв (красный), смена режима (фиолетовый), пропуск замеров (оранжевый). * Верх шкалы сжат.</translation></message>
+    <message><source>ms*</source><translation>мс*</translation></message>
+    <message><source>%1 B in %2</source><translation>%1 Б за %2</translation></message>
+    <message><source>2 samples: %1 B in %2</source><translation>2 выборки — %1 Б за %2</translation></message>
+    <message><source>RX %1 · Sample %2 · Deviation %3 ms</source><translation>RX %1 · Интервал %2 · Отклонение %3 мс</translation></message>
+    <message><source>Video %1 · RGB ready %2 · PCM %3 · Device %4</source><translation>Видео %1 · Готово RGB %2 · PCM %3 · Устройство %4</translation></message>
+    <message><source>Direct ALSA output, shared microphone</source><translation>Вывод ALSA, общий микрофон</translation></message>
+    <message><source>Direct ALSA output and microphone</source><translation>Вывод и микрофон напрямую через ALSA</translation></message>
+    <message><source>Active audio devices switch when you save these settings.</source><translation>Активные аудиоустройства переключатся при сохранении настроек.</translation></message>
+    <message><source>Retry opening audio devices</source><translation>Повторить открытие аудиоустройств</translation></message>
+    <message><source>Click to retry opening the selected audio devices.</source><translation>Нажмите, чтобы повторить открытие выбранных аудиоустройств.</translation></message>
+    <message><source>The selected audio output is unavailable.</source><translation>Выбранный аудиовыход недоступен.</translation></message>
+    <message><source>Microphone: %1</source><translation>Микрофон: %1</translation></message>
+    <message><source>Audio output: %1</source><translation>Аудиовыход: %1</translation></message>
+    <message><source>The ALSA playback device is busy.</source><translation>Устройство воспроизведения ALSA занято.</translation></message>
+    <message><source>Access to the ALSA playback device was denied.</source><translation>Нет доступа к устройству воспроизведения ALSA.</translation></message>
+    <message><source>This output has no direct ALSA device.</source><translation>Для выбранного выхода нет прямого устройства ALSA.</translation></message>
+    <message><source>Could not start direct ALSA playback (error %1).</source><translation>Не удалось запустить прямое воспроизведение ALSA (ошибка %1).</translation></message>
+    <message><source>Direct ALSA playback stopped unexpectedly.</source><translation>Прямое воспроизведение ALSA неожиданно остановилось.</translation></message>
+    <message><source>The WaveRT playback device is busy.</source><translation>Устройство воспроизведения WaveRT занято.</translation></message>
+    <message><source>Access to the WaveRT playback device was denied.</source><translation>Нет доступа к устройству воспроизведения WaveRT.</translation></message>
+    <message><source>Could not open WaveRT playback.</source><translation>Не удалось открыть выход WaveRT.</translation></message>
+    <message><source>Could not start WaveRT playback.</source><translation>Не удалось запустить воспроизведение WaveRT.</translation></message>
+    <message><source>WaveRT playback stopped unexpectedly.</source><translation>Воспроизведение WaveRT неожиданно остановилось.</translation></message>
+    <message><source>Using shared WASAPI audio.</source><translation>Используется общий режим WASAPI.</translation></message>
+    <message><source>Using system audio.</source><translation>Используется системный звук.</translation></message>
+    <message><source>System audio is also unavailable.</source><translation>Системный звук тоже недоступен.</translation></message>
+    <message><source>Exclusive output unavailable. Using system audio.</source><translation>Монопольный выход недоступен. Используется системный звук.</translation></message>
+    <message><source>Exclusive and system output are unavailable.</source><translation>Монопольный и системный выходы недоступны.</translation></message>
+    <message><source>Linux audio mode</source><translation>Режим аудио Linux</translation></message>
+    <message><source>Test audio latency</source><translation>Измерить задержку звука</translation></message>
+    <message><source>Finish</source><translation>Завершить</translation></message>
+    <message><source>Last measurement interrupted by an audio glitch.</source><translation>Последний замер прерван из-за сбоя звука.</translation></message>
+    <message><source>Save the WaveRT setting before testing.</source><translation>Перед проверкой сохраните настройку WaveRT.</translation></message>
+    <message><source>Remove your headphones and place the microphone near the speaker. Short tones will repeat until you press Finish. This test measures local audio input and output. No audio is saved or sent. Start the test?</source><translation>Снимите наушники и положите микрофон рядом с динамиком. Короткие сигналы будут повторяться, пока вы не нажмёте «Завершить». Тест измеряет задержку местного ввода и вывода звука. Звук не сохраняется и не передаётся по сети. Начать тест?</translation></message>
+    <message><source>Opening audio devices…</source><translation>Открываем аудиоустройства…</translation></message>
+    <message><source>%1 s · Measurements %2 · No response %3 · Interrupted %4</source><translation>%1 с · Замеров %2 · Без отклика %3 · Прервано %4</translation></message>
+    <message><source>Last probe · %1 ms</source><translation>Последняя проба · %1 мс</translation></message>
+    <message><source>No reliable signal. Check the microphone position and volume.</source><translation>Нет уверенного отклика. Проверьте положение микрофона и громкость.</translation></message>
+    <message><source>Waiting for the first signal…</source><translation>Ожидаем первый сигнал…</translation></message>
+    <message><source>Last %1 measurements · Median %2 ms · P95 %3 ms · Range %4–%5 ms</source><translation>Последние замеры (%1) · Медиана %2 мс · P95 %3 мс · Диапазон %4–%5 мс</translation></message>
+    <message><source>Input gaps %1 · Device XRUNs %2 · Analysis windows lost %3</source><translation>Разрывы входа %1 · Срывы устройства %2 · Потери окон анализа %3</translation></message>
+    <message><source>Glitches · Input gaps %1 · Mixer underruns %2 (%3 ms) · Device XRUNs %4</source><translation>Глитчи · Разрывы входа %1 · Недоборы микшера %2 (%3 мс) · Срывы устройства %4</translation></message>
+    <message><source>Queue %1 ms · Overflow %2 ms · Skipped %3 ms · Analysis windows lost %4</source><translation>Очередь %1 мс · Переполнение %2 мс · Пропущено %3 мс · Потеряно окон анализа %4</translation></message>
+    <message><source>Test finished.</source><translation>Тест завершён.</translation></message>
+    <message><source>Stop playback and microphone use before testing.</source><translation>Перед тестом остановите воспроизведение и освободите микрофон.</translation></message>
+    <message><source>Audio devices are unavailable.</source><translation>Аудиоустройства недоступны.</translation></message>
+    <message><source>Selected audio device is unavailable.</source><translation>Выбранное аудиоустройство недоступно.</translation></message>
+    <message><source>Select a microphone instead of a playback monitor.</source><translation>Выберите микрофон вместо монитора воспроизведения.</translation></message>
+    <message><source>Could not start the audio mixer.</source><translation>Не удалось запустить микшер.</translation></message>
+    <message><source>Could not start the microphone.</source><translation>Не удалось включить микрофон.</translation></message>
+    <message><source>Selected audio route is unavailable.</source><translation>Выбранный аудиотракт недоступен.</translation></message>
+    <message><source>Could not open the selected audio devices.</source><translation>Не удалось открыть выбранные аудиоустройства.</translation></message>
+    <message><source>Audio route changed. Restart the test.</source><translation>Изменился аудиотракт. Запустите тест ещё раз.</translation></message>
+    <message><source>Audio device stopped responding.</source><translation>Аудиоустройство перестало отвечать.</translation></message>
+    <message><source>Last direct capture attempt: %1</source><translation>Последняя попытка прямого захвата: %1</translation></message>
+    <message><source>Direct microphone capture unavailable</source><translation>Прямой захват микрофона недоступен</translation></message>
+    <message><source>The microphone is busy.</source><translation>Микрофон занят.</translation></message>
+    <message><source>This input has no direct ALSA device.</source><translation>Для этого входа нет прямого устройства ALSA.</translation></message>
+    <message><source>Access to the ALSA device was denied.</source><translation>Нет доступа к устройству ALSA.</translation></message>
+    <message><source>Could not start direct ALSA capture (error %1).</source><translation>Не удалось запустить прямой захват ALSA (ошибка %1).</translation></message>
+    <message><source>Try again</source><translation>Попробовать снова</translation></message>
+    <message><source>Switch to system capture</source><translation>Переключиться на системный захват</translation></message>
+    <message><source>System capture is active for this session.</source><translation>В этой сессии используется системный захват.</translation></message>
+    <message><source>System capture could not be started.</source><translation>Не удалось запустить системный захват.</translation></message>
+    <message><source>Microphone capture was not started.</source><translation>Захват микрофона не запущен.</translation></message>
     <message><source>Only verified members can post.</source><translation>Писать могут только проверенные участники.</translation></message>
     <message><source>You are not a member of this group.</source><translation>Вы не состоите в этой группе.</translation></message>
     <message><source>Waiting for membership confirmation…</source><translation>Ожидается подтверждение вступления…</translation></message>
     <message><source>Confirm your recovered actions to post.</source><translation>Подтвердите восстановленные действия, чтобы писать.</translation></message>
+    <message><source>Waiting for your signed history…</source><translation>Ожидаем восстановления вашей цепочки…</translation></message>
+    <message><source>A conflict in your signed history prevents posting.</source><translation>Запись заблокирована из-за конфликта в вашей цепочке.</translation></message>
+    <message><source>Signed history conflict</source><translation>Конфликт в вашей цепочке</translation></message>
+    <message><source>Your signed history in %1 conflicts at block %2. Posting here is blocked. Block this key on this device for all groups?</source><translation>В группе «%1» обнаружен конфликт в вашей цепочке на блоке №%2. Запись в эту группу заблокирована. Заблокировать ключ на этом устройстве для всех групп?</translation></message>
+    <message><source>Keep key for other groups</source><translation>Оставить ключ для других групп</translation></message>
     <message><source>You do not have permission to post in this group.</source><translation>У вас нет права писать в эту группу.</translation></message>
     <message><source>Write permission is unavailable.</source><translation>Право записи недоступно.</translation></message>
     <message><source>Checking write permission…</source><translation>Проверяется право записи…</translation></message>
@@ -19,10 +326,10 @@
     <message><source>Delete as moderator</source><translation>Удалить как модератор</translation></message>
     <message><source>Delete this message for everyone in the group?</source><translation>Удалить это сообщение у всех участников группы?</translation></message>
     <message><source>Could not delete message. It may have changed.</source><translation>Не удалось удалить сообщение. Возможно, оно изменилось.</translation></message>
-    <message><source>Group permissions</source><translation>Права в группе</translation></message>
-    <message><source>Only verified members can post, react and vote</source><translation>Писать, ставить реакции и голосовать могут только подтверждённые участники</translation></message>
-    <message><source>Allow members to edit their own messages</source><translation>Разрешить правку своих сообщений</translation></message>
-    <message><source>Allow members to delete their own messages</source><translation>Разрешить удаление своих сообщений</translation></message>
+    <message><source>Group permissions</source><translation>Права участников</translation></message>
+    <message><source>Only verified members can post, react and vote</source><translation>Только проверенные могут писать, ставить реакции и голосовать</translation></message>
+    <message><source>Allow members to edit their own messages</source><translation>Разрешить менять свои сообщения</translation></message>
+    <message><source>Allow members to delete their own messages</source><translation>Разрешить удалять свои сообщения</translation></message>
     <message><source>The group changed. Review the refreshed permissions and apply again.</source><translation>Группа изменилась. Проверьте обновлённые права и подтвердите снова.</translation></message>
     <message><source>Group permissions saved.</source><translation>Права в группе сохранены.</translation></message>
     <message><source>Could not save group permissions.</source><translation>Не удалось сохранить права в группе.</translation></message>
@@ -130,7 +437,7 @@
     <message><source>Failed to update automatic startup. Check access to your user configuration directory.</source><translation>Не удалось изменить автозапуск. Проверьте доступ к каталогу пользовательских настроек.</translation></message>
     <message><source>Dismiss</source><translation>Убрать уведомление</translation></message>
     <message><source>Allow sending clipboard to group members</source><translation>Разрешить отправку буфера обмена участникам группы</translation></message>
-    <message><source>Group name and clipboard permissions</source><translation>Название группы и разрешение буфера обмена</translation></message>
+    <message><source>Group name and clipboard permissions</source><translation>Название и буфер обмена</translation></message>
     <message><source>Group settings saved</source><translation>Настройки группы сохранены</translation></message>
     <message><source>Could not save group settings</source><translation>Не удалось сохранить настройки группы</translation></message>
     <message><source>The group changed. Review the settings and try again.</source><translation>Группа изменилась. Проверьте настройки и повторите.</translation></message>
@@ -337,6 +644,8 @@ Type: %2</source><translation>%1 отправил(а) вам буфер обме
     <message><source>Could not save edit. The message may have changed. Reopen it to retry.</source><translation>Не удалось сохранить правку. Возможно, сообщение уже изменено. Откройте его заново.</translation></message>
     <message><source>Watch all active streams</source><translation>Смотреть все активные трансляции</translation></message>
     <message><source>All active streams</source><translation>Все активные трансляции</translation></message>
+    <message><source>Show myself</source><translation>Показывать себя</translation></message>
+    <message><source>Your stream is hidden</source><translation>Ваша трансляция скрыта</translation></message>
     <message><source>Waiting for active streams…</source><translation>Ожидание активных трансляций…</translation></message>
     <message><source>Stream list temporarily unavailable</source><translation>Список трансляций временно недоступен</translation></message>
     <message><source>Active streams: %1</source><translation>Активных трансляций: %1</translation></message>
@@ -368,7 +677,7 @@ Group: %2</source><translation>Входящий вызов по рации от 
     <message><source>Calling %1 by radio
 Group: %2</source><translation>Вызов %1 по рации
 Группа: %2</translation></message>
-    <message><source>Edit config</source><translation>Редактировать конфиг</translation></message>
+    <message><source>Edit config</source><translation>Открыть файл настроек</translation></message>
     <message><source>Could not open the configuration file in a text editor:
 %1</source><translation>Не удалось открыть конфиг в текстовом редакторе:
 %1</translation></message>
@@ -419,13 +728,14 @@ Group: %2</source><translation>Вызов %1 по рации
     <message><source>The audio device was disconnected. Select a microphone and start again.</source><translation>Аудиоустройство отключено. Выберите микрофон и запустите трансляцию снова.</translation></message>
     <message><source>Could not start the microphone. Select another microphone or disable stream audio.</source><translation>Не удалось запустить микрофон. Выберите другой микрофон или отключите передачу звука.</translation></message>
     <message><source>The microphone is not delivering audio. Select another microphone or disable stream audio.</source><translation>Микрофон не передаёт аудиоданные. Выберите другой микрофон или отключите передачу звука.</translation></message>
-    <message><source>Hardware encoding is unavailable. CPU encoding was declined.</source><translation>Аппаратное кодирование недоступно. Вы отказались от кодирования на CPU.</translation></message>
+    <message><source>Hardware encoding failed to start in this video mode. CPU encoding was declined.</source><translation>Не удалось запустить аппаратный кодер в этом режиме видео. Вы отказались от кодирования на CPU.</translation></message>
     <message><source>Waiting for permission to encode on the CPU…</source><translation>Ожидание разрешения на кодирование на CPU…</translation></message>
     <message><source>Could not start video encoding for %1. Choose another codec or video mode.</source><translation>Не удалось запустить кодирование %1. Выберите другой кодек или режим видео.</translation></message>
     <message><source>Hardware encoding is unavailable</source><translation>Аппаратное кодирование недоступно</translation></message>
-    <message><source>Hardware encoding for %1 is unavailable in the selected video mode. Check the graphics driver or choose another codec.
+    <message><source>Hardware encoder check failed</source><translation>Не удалось проверить аппаратный кодер</translation></message>
+    <message><source>Could not start hardware encoding for %1 in the selected video mode.
 
-Use CPU encoding instead? This may cause high CPU usage and slow down the computer.</source><translation>Аппаратное кодирование %1 недоступно в выбранном режиме видео. Проверьте драйвер видеокарты или выберите другой кодек.
+Use CPU encoding instead? This may cause high CPU usage and slow down the computer.</source><translation>Не удалось запустить аппаратное кодирование %1 в выбранном режиме видео.
 
 Перейти на кодирование на CPU? Это может сильно загрузить процессор и замедлить компьютер.</translation></message>
     <message><source>Welcome to vibechat</source><translation>Добро пожаловать в vibechat</translation></message>
@@ -458,10 +768,40 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Diagnostics</source><translation>Диагностика</translation></message>
     <message><source>Audio graphs</source><translation>Графики аудио</translation></message>
     <message><source>Network Traffic</source><translation>Сетевой трафик</translation></message>
+    <message><source>Packet sizes · All connections</source><translation>Размеры пакетов · Все подключения</translation></message>
+    <message><source>Waiting for packet size samples</source><translation>Ожидание замера размеров пакетов</translation></message>
+    <message><source>Packets in the last second</source><translation>Пакетов за последнюю секунду</translation></message>
+    <message><source>Over %1 B · TX %2 · RX %3</source><translation>Свыше %1 Б · TX %2 · RX %3</translation></message>
+    <message><source>%1–%2 B · TX %3 · RX %4</source><translation>%1–%2 Б · TX %3 · RX %4</translation></message>
     <message><source>Connecting</source><translation>Подключение</translation></message>
-    <message><source>Last 30 seconds · TX / RX averaged over 1 second · Click legend to show or hide a series</source><translation>Последние 30 секунд · TX / RX — среднее за секунду · Нажмите на легенду, чтобы показать или скрыть серию</translation></message>
-    <message><source>All links: inflight / TX / RX</source><translation>Все линки: inflight / TX / RX</translation></message>
+    <message><source>Last 30 seconds · TX solid, RX dashed (1 s average) · Loss bars count packets per tick</source><translation>Последние 30 секунд · TX сплошной, RX пунктиром (среднее за секунду) · Потери в пакетах за такт</translation></message>
+    <message><source>All links. Hide CONN to show the losses of enabled links only.</source><translation>Все линки. Скройте CONN, чтобы видеть потери только выбранных линков.</translation></message>
+    <message><source>RX packet losses</source><translation>Потери при приёме</translation></message>
+    <message><source>packets per tick</source><translation>пакетов за такт</translation></message>
+    <message><source>RS recovered</source><translation>Восстановлено RS</translation></message>
+    <message><source>Not recovered</source><translation>Не восстановлено</translation></message>
     <message><source>Inflight</source><translation>Данные в полёте</translation></message>
+    <message><source>BBR · cwnd dashed · inflight_hi dotted</source><translation>BBR · cwnd пунктиром · inflight_hi точками</translation></message>
+    <message><source>Loss during probe</source><translation>Потери во время пробы</translation></message>
+    <message><source>Delivery rate stopped growing</source><translation>Скорость доставки перестала расти</translation></message>
+    <message><source>Previous congestion bound reached</source><translation>Достигнута прежняя граница перегруза</translation></message>
+    <message><source>RTT measurement</source><translation>Измерение RTT</translation></message>
+    <message><source>Bounds updated after loss</source><translation>Границы обновлены после потерь</translation></message>
+    <message><source>Loss during startup</source><translation>Потери при разгоне</translation></message>
+    <message><source>Queue delay during startup</source><translation>Задержка в очереди при разгоне</translation></message>
+    <message><source>Model reset</source><translation>Сброс модели</translation></message>
+    <message><source>Forward queue detected</source><translation>Обнаружена очередь в прямом направлении</translation></message>
+    <message><source>Forward loss above baseline</source><translation>Потери в прямом направлении выше фона</translation></message>
+    <message><source>Probe feedback expired</source><translation>Ответ на пробу не пришёл вовремя</translation></message>
+    <message><source>Probe step confirmed</source><translation>Шаг пробы подтверждён</translation></message>
+    <message><source>No queued data</source><translation>Нет данных для пробы</translation></message>
+    <message><source>Forward queue drained</source><translation>Очередь в прямом направлении осушена</translation></message>
+    <message><source>&#10;Forward delay +%1 ms · Jitter %2 ms · Missing %3 / p95 %4</source><translation>&#10;Прямая задержка +%1 мс · Джиттер %2 мс · Пропуски %3 / p95 %4</translation></message>
+    <message><source>&#10;cwnd %1 → %2 B · Inflight %3 B · Window limited %4</source><translation>&#10;cwnd %1 → %2 Б · В полёте %3 Б · Упор в окно: %4</translation></message>
+    <message><source>&#10;RTT %1 ms · Delivery sample %2 B/s&#10;Loss sample %3 B / threshold %4 B · %5</source><translation>&#10;RTT %1 мс · Замер доставки %2 Б/с&#10;Потери в замере %3 Б / порог %4 Б · %5</translation></message>
+    <message><source>&#10;Probe %1 ms · %2 ACK rounds · hi %3 → %4 B&#10;ACK bytes %5 · Window limited %6 · At hi %7&#10;Probe losses %8 B · %9</source><translation>&#10;Проба %1 мс · Раундов ACK: %2 · hi %3 → %4 Б&#10;Подтверждено %5 Б · При упоре в окно %6 Б · При упоре в hi %7 Б&#10;Потери за пробу %8 Б · %9</translation></message>
+    <message><source>Yes</source><translation>Да</translation></message>
+    <message><source>No</source><translation>Нет</translation></message>
     <message><source>Waiting for network statistics</source><translation>Ожидание сетевой статистики</translation></message>
     <message><source>Network core unavailable</source><translation>Сетевое ядро недоступно</translation></message>
     <message><source>Unable to collect network statistics</source><translation>Не удалось получить сетевую статистику</translation></message>
@@ -498,7 +838,73 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Call video: maximum bitrate</source><translation>Видеозвонок: максимальный битрейт</translation></message>
     <message><source>Video bitrate adapts to the connection within this range. Default: 300–4000 kbit/s.</source><translation>Битрейт видео подстраивается под связь в заданном диапазоне. По умолчанию: 300–4000 кбит/с.</translation></message>
     <message><source>Could not save the call video bitrate range.</source><translation>Не удалось сохранить диапазон битрейта видеозвонка.</translation></message>
+    <message><source>Could not save audio settings.</source><translation>Не удалось сохранить настройки звука.</translation></message>
     <message><source>Broadcast stream</source><translation>Трансляция</translation></message>
+    <message><source>Preview</source><translation>Предпросмотр</translation></message>
+    <message><source>Signal</source><translation>Сигнал</translation></message>
+    <message><source>Not live</source><translation>Не в эфире</translation></message>
+    <message><source>Camera latency test</source><translation>Тест задержки камеры</translation></message>
+    <message><source>%1 fps · stream up to %2 fps</source><translation>%1 FPS · эфир до %2 FPS</translation></message>
+    <message><source>Selected camera mode is unavailable</source><translation>Выбранный режим камеры недоступен</translation></message>
+    <message><source>Camera settings</source><translation>Настройки камеры</translation></message>
+    <message><source>Prioritize frame rate</source><translation>Приоритет частоты кадров</translation></message>
+    <message><source>JPEG decoding</source><translation>Декодирование JPEG</translation></message>
+    <message><source>Hardware (GPU)</source><translation>Аппаратное (GPU)</translation></message>
+    <message><source>Software (CPU)</source><translation>Программное (CPU)</translation></message>
+    <message><source>During streaming, unavailable GPU decoding falls back to CPU. The video encoder is selected separately.</source><translation>Если в эфире аппаратное декодирование недоступно, JPEG декодирует процессор. Видеокодировщик выбирается отдельно.</translation></message>
+    <message><source>Temporarily limits exposure to the output frame period. Some cameras lock manual mode and may produce a darker image.</source><translation>Временно ограничивает выдержку периодом выходного кадра. На некоторых камерах при этом доступен только ручной режим, и изображение может стать темнее.</translation></message>
+    <message><source>Camera settings are available once the camera is ready.</source><translation>Настройки станут доступны, когда камера начнёт передавать изображение.</translation></message>
+    <message><source>Reading camera settings…</source><translation>Чтение настроек камеры…</translation></message>
+    <message><source>Applying camera setting…</source><translation>Применение настройки камеры…</translation></message>
+    <message><source>Camera settings: %1</source><translation>Настройки камеры: %1</translation></message>
+    <message><source>Camera controls are unavailable.</source><translation>Управление этой камерой недоступно.</translation></message>
+    <message><source>This camera does not expose adjustable settings.</source><translation>Драйвер этой камеры не предоставляет изменяемых настроек.</translation></message>
+    <message><source>This camera value is not available.</source><translation>Это значение недоступно для камеры.</translation></message>
+    <message><source>Too many camera controls.</source><translation>Слишком много параметров камеры.</translation></message>
+    <message><source>Autofocus</source><translation>Автофокус</translation></message>
+    <message><source>Focus</source><translation>Фокус</translation></message>
+    <message><source>Focus mode</source><translation>Режим фокусировки</translation></message>
+    <message><source>Exposure mode</source><translation>Режим экспозиции</translation></message>
+    <message><source>Exposure time</source><translation>Выдержка</translation></message>
+    <message><source>Shutter priority</source><translation>Приоритет выдержки</translation></message>
+    <message><source>Aperture priority</source><translation>Приоритет диафрагмы</translation></message>
+    <message><source>Automatic exposure (aperture priority)</source><translation>Автоэкспозиция (приоритет диафрагмы)</translation></message>
+    <message><source>Could not save camera settings.</source><translation>Не удалось сохранить настройки камеры.</translation></message>
+    <message><source>Automatic white balance</source><translation>Автоматический баланс белого</translation></message>
+    <message><source>White balance temperature</source><translation>Цветовая температура</translation></message>
+    <message><source>White balance mode</source><translation>Режим баланса белого</translation></message>
+    <message><source>Manual</source><translation>Вручную</translation></message>
+    <message><source>Iris</source><translation>Диафрагма</translation></message>
+    <message><source>Zoom</source><translation>Приближение</translation></message>
+    <message><source>Pan</source><translation>Поворот</translation></message>
+    <message><source>Tilt</source><translation>Наклон</translation></message>
+    <message><source>Roll</source><translation>Крен</translation></message>
+    <message><source>Gain</source><translation>Усиление</translation></message>
+    <message><source>Brightness</source><translation>Яркость</translation></message>
+    <message><source>Contrast</source><translation>Контрастность</translation></message>
+    <message><source>Saturation</source><translation>Насыщенность</translation></message>
+    <message><source>Sharpness</source><translation>Резкость</translation></message>
+    <message><source>Hue</source><translation>Оттенок</translation></message>
+    <message><source>Gamma</source><translation>Гамма</translation></message>
+    <message><source>Color enable</source><translation>Цветное изображение</translation></message>
+    <message><source>Backlight compensation</source><translation>Компенсация контрового света</translation></message>
+    <message><source>%1 s</source><translation>%1 с</translation></message>
+    <message><source>OBS troubleshooting guide</source><translation>Диагностика OBS</translation></message>
+    <message><source>OBS sync queue: %1 frames · %2 MiB
+Oldest frame waiting: %3 / %4
+Input age: audio %5 · video %6
+Dropped: timeout %7 · audio gap %8 · memory %9</source><translation>Очередь OBS: %1 кадр. · %2 МиБ
+Ожидание старейшего кадра: %3 / %4
+Возраст на входе: звук %5 · видео %6
+Пропуски: таймаут %7 · разрыв звука %8 · память %9</translation></message>
+    <message><source>OBS is not connected</source><translation>OBS не подключён</translation></message>
+    <message><source>Check that the VibeChat bridge is loaded in OBS and both apps run as the same user. The virtual camera is not needed.</source><translation>Проверьте, что плагин VibeChat загружен в OBS и оба приложения запущены от одного пользователя. Виртуальная камера не нужна.</translation></message>
+    <message><source>OBS has no audio</source><translation>Нет звука OBS</translation></message>
+    <message><source>Check the OBS mixer, track selection and mute. The bridge sends track 1 by default. Check the L/R meters in VibeChat before starting.</source><translation>Проверьте микшер OBS, выбор дорожки и mute. По умолчанию плагин передаёт дорожку №1. До старта проверьте индикаторы L/R в VibeChat.</translation></message>
+    <message><source>Delay and dropped frames</source><translation>Задержка и пропуски кадров</translation></message>
+    <message><source>Input age is time from the OBS timestamp to arrival in VibeChat. It is not the internal OBS buffer or viewer latency. Video waits for matching audio for up to one second. A growing queue or timeout drops mean audio is arriving late. Memory drops indicate a full local queue.</source><translation>Возраст на входе — время от метки OBS до получения данных в VibeChat. Это не внутренний буфер OBS и не задержка у зрителя. Видео ждёт соответствующий звук до одной секунды. Рост очереди и пропуски по таймауту означают, что звук опаздывает. Пропуски по памяти означают, что локальная очередь переполнена.</translation></message>
+    <message><source>If picture and sound still disagree</source><translation>Если звук и картинка всё ещё расходятся</translation></message>
+    <message><source>Check OBS rendering and audio buffering in the OBS log. Try lower resolution or FPS. Test with a visible clap and adjust the source sync offset in OBS if needed. For diagnosis, look for [vibechat-obs] in the OBS log and enable stream=debug in VibeChat.</source><translation>Проверьте рендеринг и буферизацию звука в журнале OBS. Попробуйте снизить разрешение или FPS. Проверьте рассинхрон хлопком в кадре и при необходимости настройте смещение синхронизации источника в OBS. Для диагностики ищите [vibechat-obs] в журнале OBS и включите stream=debug в VibeChat.</translation></message>
     <message><source>Manage stream</source><translation>Управление трансляцией</translation></message>
     <message><source>Select a screen in the system dialog</source><translation>Выберите экран в системном диалоге</translation></message>
     <message><source>Video capture stopped</source><translation>Захват видео остановлен</translation></message>
@@ -511,11 +917,99 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Frame rate</source><translation>Частота кадров</translation></message>
     <message><source>Original resolution</source><translation>Исходное разрешение</translation></message>
     <message><source>%1 fps</source><translation>%1 кадр/с</translation></message>
+    <message><source>%1 fps (from %2 fps)</source><translation>%1 FPS (из %2 FPS)</translation></message>
     <message><source>Audio source</source><translation>Источник звука</translation></message>
+    <message><source>Enable RTLA</source><translation>Включить RTLA</translation></message>
+    <message><source>RTLA enabled</source><translation>RTLA включён</translation></message>
+    <message><source>Mute also affects RTLA</source><translation>Кнопка Mute глушит и RTLA</translation></message>
+    <message><source>When unchecked, Mute only silences the microphone.</source><translation>Если снять флажок, Mute глушит только микрофон.</translation></message>
+    <message><source>Mute microphone only</source><translation>Глушить только микрофон</translation></message>
+    <message><source>Mute OBS only</source><translation>Глушить только OBS</translation></message>
+    <message><source>OBS (plugin not connected)</source><translation>OBS (плагин не подключён)</translation></message>
+    <message><source>The OBS plugin is not connected.</source><translation>Плагин OBS не подключён.</translation></message>
+    <message><source>OBS is available only in normal latency mode.</source><translation>OBS доступен только в режиме обычной задержки.</translation></message>
+    <message><source>Stereo audio level</source><translation>Уровень стереозвука</translation></message>
+    <message><source>Stereo peak level (−60 to 0 dBFS)</source><translation>Пиковый уровень стереозвука (от −60 до 0 dBFS)</translation></message>
+    <message><source>Could not start OBS capture.</source><translation>Не удалось запустить захват OBS.</translation></message>
+    <message><source>OBS plugin disconnected.</source><translation>Плагин OBS отключился.</translation></message>
+    <message><source>OBS is not sending video.</source><translation>OBS не передаёт видео.</translation></message>
+    <message><source>OBS is not sending audio.</source><translation>OBS не передаёт звук.</translation></message>
+    <message><source>Preparing the new stream source…</source><translation>Подготовка нового источника трансляции…</translation></message>
+    <message><source>Timed out waiting for the new stream source.</source><translation>Истекло время ожидания нового источника трансляции.</translation></message>
+    <message><source>Timed out waiting for the new source's key frame.</source><translation>Истекло время ожидания ключевого кадра нового источника.</translation></message>
+    <message><source>Wait for the current source to be ready.</source><translation>Дождитесь готовности текущего источника.</translation></message>
+    <message><source>Could not publish the new source's key frame.</source><translation>Не удалось опубликовать ключевой кадр нового источника.</translation></message>
+    <message><source>Could not enable audio for the new source.</source><translation>Не удалось включить звук нового источника.</translation></message>
+    <message><source>RTLA settings · enabled</source><translation>Настройки RTLA · включён</translation></message>
+    <message><source>RTLA settings · disabled</source><translation>Настройки RTLA · выключен</translation></message>
+    <message><source>No microphone</source><translation>Без микрофона</translation></message>
+    <message><source>RTLA settings</source><translation>Настройки RTLA</translation></message>
+    <message><source>Listener name</source><translation>Имя приёмника</translation></message>
+    <message><source>Port</source><translation>Порт</translation></message>
+    <message><source>Listen address</source><translation>Адрес приёма</translation></message>
+    <message><source>Minimum reserve</source><translation>Минимальный запас</translation></message>
+    <message><source>Maximum delay</source><translation>Максимальная задержка</translation></message>
+    <message><source>Clear counters</source><translation>Сбросить счётчики</translation></message>
+    <message><source>Source</source><translation>Источник</translation></message>
+    <message><source>State</source><translation>Состояние</translation></message>
+    <message><source>Buffer depth (ms)</source><translation>Запас PCM (мс)</translation></message>
+    <message><source>Incoming sources</source><translation>Входящие источники</translation></message>
+    <message><source>No incoming sources</source><translation>Нет входящих источников</translation></message>
+    <message><source>Jit ms</source><translation>Джит. мс</translation></message>
+    <message><source>Recov.</source><translation>Восст.</translation></message>
+    <message><source>Minimum reserve: %1 ms · Maximum delay: %2 ms</source><translation>Минимальный запас: %1 мс · Максимальная задержка: %2 мс</translation></message>
+    <message><source>Use Left/Right for minimum reserve, Shift+Left/Right for maximum delay.</source><translation>Стрелки влево/вправо меняют минимальный запас, с Shift — максимальную задержку.</translation></message>
+    <message><source>Jitter (ms)</source><translation>Джиттер (мс)</translation></message>
+    <message><source>Underrun</source><translation>Нехватки</translation></message>
+    <message><source>Recovered</source><translation>Восстановлено</translation></message>
+    <message><source>Lost</source><translation>Потеряно</translation></message>
+    <message><source>Enter a valid IPv4 address and UDP port.</source><translation>Введите корректный IPv4-адрес и порт UDP.</translation></message>
+    <message><source>Enter a single-line name of up to 32 UTF-8 bytes.</source><translation>Введите имя в одну строку, не более 32 байт UTF-8.</translation></message>
+    <message><source>Could not start the RTLA receiver.</source><translation>Не удалось запустить приёмник RTLA.</translation></message>
+    <message><source>RTLA listener is off</source><translation>Приём RTLA выключен</translation></message>
+    <message><source>Opening %1…</source><translation>Открываем %1…</translation></message>
+    <message><source>Could not listen on %1 (OS error %2)</source><translation>Не удалось открыть %1 (ошибка ОС %2)</translation></message>
+    <message><source>Listening on %1</source><translation>Приём на %1</translation></message>
+    <message><source>Listening on %1 · Waiting for UDP audio</source><translation>Приём на %1 · Ожидание UDP-аудио</translation></message>
+    <message><source>RTLA discovery unavailable (OS error %1)</source><translation>Обнаружение RTLA недоступно (ошибка ОС %1)</translation></message>
+    <message><source>Maximum delay is shorter than one audio block.</source><translation>Максимальная задержка короче одного аудиоблока.</translation></message>
+    <message><source>Starved</source><translation>Нехватка PCM</translation></message>
+    <message><source>Playing</source><translation>Играет</translation></message>
+    <message><source>Buffering</source><translation>Буферизация</translation></message>
+    <message><source>%1–%2 ms · %3 ms average</source><translation>%1–%2 мс · в среднем %3 мс</translation></message>
+    <message><source>%1 dBFS</source><translation>%1 дБFS</translation></message>
     <message><source>No audio</source><translation>Без звука</translation></message>
     <message><source>Turn stream audio on</source><translation>Включить звук трансляции</translation></message>
     <message><source>Turn stream audio off</source><translation>Выключить звук трансляции</translation></message>
     <message><source>Show mouse cursor</source><translation>Показывать курсор мыши</translation></message>
+    <message><source>Microphone activation</source><translation>Активация микрофона</translation></message>
+    <message><source>By levels</source><translation>По уровням</translation></message>
+    <message><source>Microphone open</source><translation>Микрофон открыт</translation></message>
+    <message><source>Waiting to attenuate</source><translation>Удержание перед приглушением</translation></message>
+    <message><source>Microphone fading</source><translation>Микрофон затухает</translation></message>
+    <message><source>Microphone attenuated</source><translation>Микрофон приглушён</translation></message>
+    <message><source>Attenuation outside speech</source><translation>Ослабление вне речи</translation></message>
+    <message><source>Microphone opening time</source><translation>Время открытия микрофона</translation></message>
+    <message><source>Closing time after partial opening</source><translation>Время спада при неполном открытии</translation></message>
+    <message><source>Attenuation delay after speech</source><translation>Задержка приглушения после речи</translation></message>
+    <message><source>Applies only if the microphone fully opened during speech.</source><translation>Действует, только если микрофон полностью открылся во время речи.</translation></message>
+    <message><source>VAD speech start threshold</source><translation>Порог начала речи</translation></message>
+    <message><source>VAD speech hold threshold</source><translation>Порог удержания речи</translation></message>
+    <message><source>Start %1% · Hold %2%</source><translation>Начало %1% · удержание %2%</translation></message>
+    <message><source>Solid mark: speech start threshold. Dashed mark: speech hold threshold.</source><translation>Сплошная отметка — порог начала речи, пунктирная — порог её удержания.</translation></message>
+    <message><source>Detection: —</source><translation>Распознавание: —</translation></message>
+    <message><source>Detection: Speech</source><translation>Распознавание: речь</translation></message>
+    <message><source>Detection: No speech</source><translation>Распознавание: нет речи</translation></message>
+    <message><source>Reset quiet level</source><translation>Сброс тишины</translation></message>
+    <message><source>Measure the quiet level again from now.</source><translation>Заново измерить уровень тишины с текущего момента.</translation></message>
+    <message><source>Microphone RMS in 300–1500 Hz. Input above quiet uses 500 ms. Graph: ±40 dB.</source><translation>Уровень микрофона в полосе 300–1500 Гц. Вход над тишиной считается за 500 мс. График ±40 дБ.</translation></message>
+    <message><source>VAD off</source><translation>VAD выкл.</translation></message>
+    <message><source>No microphone signal</source><translation>Нет сигнала микрофона</translation></message>
+    <message><source>VAD: Speech</source><translation>VAD: речь</translation></message>
+    <message><source>VAD: Holding</source><translation>VAD: ожидание</translation></message>
+    <message><source>VAD: Fading</source><translation>VAD: затухание</translation></message>
+    <message><source>VAD: Attenuated</source><translation>VAD: приглушён</translation></message>
+    <message><source>Microphone muted</source><translation>Микрофон выключен</translation></message>
     <message><source>Change cursor visibility before starting screen sharing</source><translation>Показ курсора можно изменить до начала трансляции экрана</translation></message>
     <message><source>Screen capture failed: %1</source><translation>Ошибка захвата экрана: %1</translation></message>
     <message><source>Could not capture the mouse cursor</source><translation>Не удалось захватить курсор мыши</translation></message>
@@ -523,7 +1017,16 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Original resolution · %1 fps</source><translation>Исходное разрешение · %1 кадр/с</translation></message>
     <message><source>No supported video modes</source><translation>Нет поддерживаемых режимов видео</translation></message>
     <message><source>Frame rate is limited by the camera and the selected stream mode</source><translation>Частота кадров ограничена возможностями камеры и выбранным режимом трансляции</translation></message>
+    <message><source>Normal</source><translation>Обычный</translation></message>
+    <message><source>Stream latency</source><translation>Задержка трансляции</translation></message>
+    <message><source>Low latency · whole frame</source><translation>Низкая задержка · без полос</translation></message>
+    <message><source>Low latency · 4 stripes</source><translation>Низкая задержка · 4 полосы</translation></message>
+    <message><source>Low</source><translation>Низ.</translation></message>
+    <message><source>Invalid low latency video settings</source><translation>Неподходящие настройки для низкой задержки</translation></message>
+    <message><source>LC3plus is required for low latency audio.</source><translation>Для звука с низкой задержкой нужна библиотека LC3plus.</translation></message>
     <message><source>Video codec</source><translation>Видеокодек</translation></message>
+    <message><source>Stop the stream before changing the low latency codec.</source><translation>Остановите трансляцию перед сменой кодека в режиме низкой задержки.</translation></message>
+    <message><source>Could not start low latency encoding with %1: %2</source><translation>Не удалось запустить кодирование с низкой задержкой через %1: %2</translation></message>
     <message><source>Video bitrate</source><translation>Битрейт видео</translation></message>
     <message><source>Automatic</source><translation>Автоматически</translation></message>
     <message><source>Camera</source><translation>Камера</translation></message>
@@ -553,6 +1056,7 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Change the audio source before starting the stream</source><translation>Наличие аудиодорожки можно изменить до запуска трансляции</translation></message>
     <message><source>Could not open the selected video source</source><translation>Не удалось открыть выбранный источник видео</translation></message>
     <message><source>Video settings were restored: %1</source><translation>Настройки видео восстановлены: %1</translation></message>
+    <message><source>The hardware encoder rejected the new bitrate.</source><translation>Аппаратный энкодер отклонил новый битрейт.</translation></message>
     <message><source>Audio encoder initialization failed</source><translation>Не удалось запустить кодировщик звука</translation></message>
     <message><source>Audio encoding failed</source><translation>Ошибка кодирования звука</translation></message>
     <message><source>Stream publication failed</source><translation>Ошибка отправки трансляции</translation></message>
@@ -560,6 +1064,18 @@ Use CPU encoding instead? This may cause high CPU usage and slow down the comput
     <message><source>Video capture requires Qt Multimedia and FFmpeg</source><translation>Для захвата видео нужны Qt Multimedia и FFmpeg</translation></message>
     <message><source>Current video bitrate: %1 Mbit/s</source><translation>Текущий битрейт видео: %1 Мбит/с</translation></message>
     <message><source>CPU overloaded: publication is losing frames. Use Auto bitrate or lower video quality.</source><translation>CPU перегружен: публикация теряет кадры. Включите «Авто» для битрейта или снизьте качество видео.</translation></message>
+    <message><source>Video is not keeping up with the selected frame rate. Try lowering the frame rate or video quality.</source><translation>Видео не успевает за заданной частотой кадров. Попробуйте снизить частоту кадров или качество видео.</translation></message>
+    <message><source>Stream error</source><translation>Ошибка трансляции</translation></message>
+    <message><source>CPU overloaded</source><translation>CPU перегружен</translation></message>
+    <message><source>Frames dropping</source><translation>Пропуски кадров</translation></message>
+    <message><source>Frames lost in USB capture</source><translation>Потери кадров при USB-захвате</translation></message>
+    <message><source>Other dropped frames</source><translation>Остальные потери кадров</translation></message>
+    <message><source>ETCP retransmissions</source><translation>Повторные передачи ETCP</translation></message>
+    <message><source>Encoding latency: %1</source><translation>Задержка кодирования: %1</translation></message>
+    <message><source>Time from the camera frame start until all encoded strips are ready, excluding network transmission.</source><translation>От начала кадра с камеры до готовности всех закодированных полос, без передачи по сети.</translation></message>
+    <message><source>Video: %1 · Audio: %2 · RS: %3
+ETCP queue: %4 · Inflight: %5</source><translation>Видео: %1 · Звук: %2 · RS: %3
+Очередь ETCP: %4 · Inflight: %5</translation></message>
     <message><source>Video queue: %1 · Inflight: %2 · Send buffer: %3
 ACK, all connections, last second: %4</source><translation>Очередь видео: %1 · В полёте: %2 · Буфер отправки: %3
 ACK всех подключений за секунду: %4</translation></message>
@@ -569,12 +1085,53 @@ ACK всех подключений за секунду: %4</translation></messa
     <message><source>Stream volume</source><translation>Громкость трансляции</translation></message>
     <message><source>Volume</source><translation>Громкость</translation></message>
     <message><source>Low latency</source><translation>Низкая задержка</translation></message>
+    <message><source>Additional playback reserve</source><translation>Дополнительный запас воспроизведения</translation></message>
+    <message><source>%1 ms</source><translation>%1 мс</translation></message>
+    <message><source>Show statistics</source><translation>Показать статистику</translation></message>
+    <message><source>Hide statistics</source><translation>Скрыть статистику</translation></message>
+    <message><source>Waiting for statistics…</source><translation>Ожидание статистики…</translation></message>
+    <message><source>Latency stage</source><translation>Этап задержки</translation></message>
+    <message><source>End to end</source><translation>Итого</translation></message>
+    <message><source>Capture</source><translation>Захват</translation></message>
+    <message><source>Wait before encoding</source><translation>Ожидание кодирования</translation></message>
+    <message><source>Encode</source><translation>Кодирование</translation></message>
+    <message><source>Wait for media block</source><translation>Сборка медиаблока</translation></message>
+    <message><source>Block to viewer</source><translation>Доставка медиаблока</translation></message>
+    <message><source>Wait before decoding</source><translation>Ожидание декодирования</translation></message>
+    <message><source>Decode</source><translation>Декодирование</translation></message>
+    <message><source>Prepare PCM / image</source><translation>Подготовка PCM / кадра</translation></message>
+    <message><source>Wait for write / submission</source><translation>Ожидание вывода</translation></message>
+    <message><source>Device / Qt paint</source><translation>Аудиовыход / отрисовка Qt</translation></message>
+    <message><source>PCM wait / image submission</source><translation>Ожидание PCM / передача кадра</translation></message>
+    <message><source>Audio route</source><translation>Аудиовыход</translation></message>
+    <message><source>Selected audio reserve</source><translation>Выбранный запас аудио</translation></message>
+    <message><source>PCM target</source><translation>Цель очереди PCM</translation></message>
+    <message><source>Behind live audio</source><translation>Отставание звука от эфира</translation></message>
+    <message><source>Audio tempo</source><translation>Темп звука</translation></message>
+    <message><source>Separate output</source><translation>Отдельный выход</translation></message>
+    <message><source>System output</source><translation>Системный выход</translation></message>
+    <message><source>PCM queue</source><translation>Очередь PCM</translation></message>
+    <message><source>Device queue</source><translation>Заполнено на выходе</translation></message>
+    <message><source>▤ Output capacity</source><translation>▤ Ёмкость выхода</translation></message>
+    <message><source>Local audio delay</source><translation>Локальная задержка звука</translation></message>
+    <message><source>Local audio delay from block readiness to output. Last 10 seconds. Red marks audio dropouts.</source><translation>Задержка звука от готовности блока у зрителя до аудиовыхода. Последние 10 секунд. Красным отмечены разрывы.</translation></message>
+    <message><source>Maximum delay · %1</source><translation>Максимальная задержка · %1</translation></message>
+    <message><source>Current delay · %1</source><translation>Текущая задержка · %1</translation></message>
+    <message><source>Node</source><translation>Узел</translation></message>
+    <message><source>Reserve</source><translation>Запас</translation></message>
+    <message><source>Jitter</source><translation>Джиттер</translation></message>
+    <message><source>Order</source><translation>Порядок</translation></message>
+    <message><source>ETCP loss</source><translation>Потери ETCP</translation></message>
     <message><source>Off: Low glitches (+0.5 s, 30 s history). Applies to all viewers.</source><translation>Действует для всех трансляций. В выключенном режиме плеер добавляет 0,5 с буфера и учитывает задержки за последние 30 с.</translation></message>
     <message><source>Fullscreen</source><translation>Полный экран</translation></message>
+    <message><source>Mirror</source><translation>Зеркало</translation></message>
+    <message><source>Mirror video in this window only</source><translation>Отразить видео только в этом окне</translation></message>
     <message><source>Close player</source><translation>Закрыть просмотр</translation></message>
     <message><source>Live</source><translation>Прямой эфир</translation></message>
     <message><source>Stream ended</source><translation>Трансляция завершена</translation></message>
     <message><source>Waiting for a key frame…</source><translation>Ожидание ключевого кадра…</translation></message>
+    <message><source>Waiting for the sender queue…</source><translation>Ждём, пока передающий узел разгрузит очередь…</translation></message>
+    <message><source>Preparing live playback…</source><translation>Готовим кадры у границы эфира…</translation></message>
     <message><source>Live video playback requires FFmpeg</source><translation>Для просмотра трансляций необходим FFmpeg</translation></message>
     <message><source>Stream decoder allocation failed</source><translation>Не удалось выделить память для просмотра трансляции</translation></message>
     <message><source>Could not connect to the stream</source><translation>Не удалось подключиться к трансляции</translation></message>
@@ -585,6 +1142,11 @@ ACK всех подключений за секунду: %4</translation></messa
     <message><source>The stream source is offline</source><translation>Источник трансляции не в сети</translation></message>
     <message><source>The group is closed</source><translation>Группа закрыта</translation></message>
     <message><source>Could not continue the stream</source><translation>Не удалось продолжить просмотр трансляции</translation></message>
+    <message><source>Incompatible stream version. Update the broadcaster and player.</source><translation>Несовместимая версия трансляции. Обновите передатчик и плеер.</translation></message>
+    <message><source>%1–%2 ms</source><translation>%1–%2 мс</translation></message>
+    <message><source>✓ in order · ↕ reordered · — unavailable</source><translation>✓ по порядку · ↕ порядок нарушен · — нет данных</translation></message>
+    <message><source>yes</source><translation>да</translation></message>
+    <message><source>no</source><translation>нет</translation></message>
     <message><source>Invalid stream timestamp</source><translation>Некорректное время кадра трансляции</translation></message>
     <message><source>Stream audio decoder failed</source><translation>Ошибка декодирования звука трансляции</translation></message>
     <message><source>Stream video decoder failed</source><translation>Ошибка декодирования видео трансляции</translation></message>
@@ -598,6 +1160,7 @@ ACK всех подключений за секунду: %4</translation></messa
     <message><source>You left the group.</source><translation>Вы покинули группу.</translation></message>
     <message><source>Could not leave the group.</source><translation>Не удалось покинуть группу.</translation></message>
     <message><source>My files</source><translation>Мои файлы</translation></message>
+    <message><source>MP3 Player</source><translation>MP3-плеер</translation></message>
     <message><source>Invite by node link</source><translation>Пригласить по ссылке узла</translation></message>
     <message>
         <source>Selection copied. Paste it in your file manager.</source>
@@ -1014,7 +1577,7 @@ ACK всех подключений за секунду: %4</translation></messa
     <message>
         <location filename="../src/settingsdialog.cpp" line="+10"/>
         <source>Ask before joining</source>
-        <translation>Спрашивать перед присоединением</translation>
+        <translation>Спрашивать меня</translation>
     </message>
     <message>
         <location filename="../src/ptt_portal.cpp" line="+131"/>
@@ -1083,7 +1646,7 @@ ACK всех подключений за секунду: %4</translation></messa
     <message>
         <location filename="../src/channelsettingsdialog.cpp" line="+39"/>
         <source>Auto-play voice messages on receive</source>
-        <translation>Автоматически воспроизводить полученные голосовые сообщения</translation>
+        <translation>Автовоспроизведение голосовых сообщений</translation>
     </message>
     <message>
         <location filename="../src/storagesettingspage.cpp" line="+5"/>
@@ -1524,6 +2087,8 @@ Buffer drops: %7 · Underruns: %8</source>
         <source>Failed to apply radio settings. Check that the core and configuration file are available; see the radio log for details.</source>
         <translation>Не удалось применить настройки рации. Проверьте доступность ядра и файла конфигурации; подробности в логе radio.</translation>
     </message>
+    <message><source>To connect through this device, the recipient needs its IP address and port. Turn off “Hide my sockets” in Network settings? This publishes your socket addresses to group members and allows incoming connections. The network will restart and the invitation will continue.</source><translation>Чтобы подключиться через это устройство, получателю нужны его IP-адрес и порт. Отключить «Скрывать мои сокеты» в настройках сети? Адреса сокетов станут видны участникам групп, и устройство сможет принимать входящие подключения. Сеть перезапустится, и создание приглашения продолжится.</translation></message>
+    <message><source>Failed to save network settings.</source><translation>Не удалось сохранить настройки сети.</translation></message>
     <message><source>Could not create a link through this node. “Hide my sockets” is enabled in Network settings.</source><translation>Не удалось создать ссылку через этот узел. В настройках сети включено «Скрывать мои сокеты».</translation></message>
     <message>
         <location filename="../src/invitedialog.cpp" line="+157"/>
@@ -1765,7 +2330,7 @@ Buffer drops: %7 · Underruns: %8</source>
         <location filename="../src/dminvitedialog.cpp" line="-58"/>
         <location filename="../src/inviteby.cpp" line="-140"/>
         <source>Invite</source>
-        <translation>Пригласить</translation>
+        <translation>Пригласить участника</translation>
     </message>
     <message>
         <location filename="../src/invitedialog.cpp" line="-100"/>
@@ -1797,7 +2362,7 @@ Buffer drops: %7 · Underruns: %8</source>
     <message>
         <location filename="../src/settingsdialog.cpp" line="+14"/>
         <source>Join requests:</source>
-        <translation>Запросы на присоединение:</translation>
+        <translation>Приглашения в группы</translation>
     </message>
     <message>
         <location filename="../src/ptt_hotkey_manager.cpp" line="+200"/>
@@ -2103,7 +2668,7 @@ with per-link BBR statistics</source>
     <message>
         <location line="-1"/>
         <source>Play sound on incoming message</source>
-        <translation>Звук при получении сообщения</translation>
+        <translation>Звук новых сообщений</translation>
     </message>
     <message>
         <location filename="../src/audiodevicesettingspage.cpp" line="-98"/>
@@ -2115,6 +2680,12 @@ with per-link BBR statistics</source>
         <source>Port:</source>
         <translation>Порт:</translation>
     </message>
+    <message><source>Copying attachment…</source><translation>Копирование вложения…</translation></message>
+    <message><source>Preparing video…</source><translation>Подготовка видео…</translation></message>
+    <message><source>Encoding audio…</source><translation>Кодирование аудио…</translation></message>
+    <message><source>Encrypting attachment…</source><translation>Шифрование вложения…</translation></message>
+    <message><source>Calculating checksum…</source><translation>Расчёт контрольной суммы…</translation></message>
+    <message><source>Signing blocks…</source><translation>Подпись блоков…</translation></message>
     <message>
         <location filename="../src/inputbar.cpp" line="-1"/>
         <source>Preparing media…</source>
@@ -2311,7 +2882,7 @@ with per-link BBR statistics</source>
     <message>
         <location filename="../src/accountlist.cpp" line="+305"/>
         <source>Send message</source>
-        <translation>Написать сообщение</translation>
+        <translation>Написать личное сообщение</translation>
     </message>
     <message>
         <location filename="../src/memberpropsdialog.cpp" line="+67"/>
@@ -2860,8 +3431,8 @@ Directories: %5</source>
         <source>%1 bytes</source>
         <translation>%1 байт</translation>
     </message>
-    <message><source>Upload avatar</source><translation>Загрузить аватарку</translation></message>
-    <message><source>Remove avatar</source><translation>Убрать аватарку</translation></message>
+    <message><source>Upload avatar</source><translation>Изменить фото</translation></message>
+    <message><source>Remove avatar</source><translation>Удалить фото</translation></message>
     <message><source>Avatar:</source><translation>Аватарка:</translation></message>
     <message><source>No avatar</source><translation>Нет аватарки</translation></message>
     <message><source>Choose avatar</source><translation>Выбор аватарки</translation></message>
@@ -2879,9 +3450,9 @@ Directories: %5</source>
     <message><source>Cannot prepare avatar: %1</source><translation>Не удалось подготовить аватарку: %1</translation></message>
     <message><source>Avatar upload failed: %1</source><translation>Не удалось загрузить аватарку: %1</translation></message>
     <message><source>Avatar updated</source><translation>Аватарка обновлена</translation></message>
-    <message><source>Upload group avatar</source><translation>Загрузить аватарку группы</translation></message>
-    <message><source>Remove group avatar</source><translation>Убрать аватарку группы</translation></message>
-    <message><source>Group avatar: up to 16 KiB. Changes apply immediately and require the group key.</source><translation>Аватарка группы: до 16 КиБ. Изменения применяются сразу и требуют ключ группы.</translation></message>
+    <message><source>Upload group avatar</source><translation>Изменить фото</translation></message>
+    <message><source>Remove group avatar</source><translation>Удалить фото</translation></message>
+    <message><source>Group avatar: up to 16 KiB. Changes apply immediately and require the group key.</source><translation>Фото до 16 КиБ. Меняется сразу, нужен ключ группы.</translation></message>
     <message><source>Preparing group avatar…</source><translation>Подготовка аватарки группы…</translation></message>
     <message><source>Saving group avatar…</source><translation>Сохранение аватарки группы…</translation></message>
     <message><source>Cannot update group avatar</source><translation>Не удалось изменить аватарку группы</translation></message>
@@ -3503,8 +4074,8 @@ See log:
         <translation>Ключ заблокирован. Перезапустите приложение, чтобы создать новый ключ.</translation>
     </message>
     <message>
-        <source>Actions from your key were recovered in %1. This can happen after restoring an older copy of the database. Are these your actions?</source>
-        <translation>В группе «%1» восстановились действия, подписанные вашим ключом. Такое возможно после восстановления старой копии базы. Это ваши действия?</translation>
+        <source>Are these your actions in %1? Once all recovered actions are confirmed, pending actions will be added to the end of this history.</source>
+        <translation>Это ваши действия в группе «%1»? После подтверждения всех восстановленных действий ожидающие отправки записи добавятся в конец этой цепочки.</translation>
     </message>
     <message>
         <source>Sent a message</source>
@@ -3554,6 +4125,54 @@ See log:
         <source>Block this key</source>
         <translation>Заблокировать ключ</translation>
     </message>
+    <message>
+        <source>Live microphone processing</source>
+        <translation>Обработка микрофона в реальном времени</translation>
+    </message>
+    <message>
+        <source>Speex echo cancellation (stereo reference)</source>
+        <translation>Эхоподавление Speex (стереореференс)</translation>
+    </message>
+    <message>
+        <source>Speex postfilter (noise and residual echo)</source>
+        <translation>Постфильтр Speex (шум и остаточное эхо)</translation>
+    </message>
+    <message>
+        <source>Suppress high-frequency spikes (up to 25 dB)</source>
+        <translation>Приглушать всплески высоких частот (до 25 дБ)</translation>
+    </message>
+    <message>
+        <source>Compressor before speech detection</source>
+        <translation>Компрессор перед детектором речи</translation>
+    </message>
+    <message>
+        <source>Increase live gain only during speech</source>
+        <translation>Повышать усиление микрофона только при речи</translation>
+    </message>
+    <message>
+        <source>Live microphone output compressor</source>
+        <translation>Выходной компрессор микрофона</translation>
+    </message>
+    <message>
+        <source>Only controls gain growth, not mute or auto-PTT. Applies to calls, radio and the broadcast microphone.</source>
+        <translation>Управляет только ростом усиления, не выключает звук и не меняет авто-PTT. Действует в звонках, рации и на микрофоне трансляции.</translation>
+    </message>
+    <message>
+        <source>Voice message noise suppression (Speex)</source>
+        <translation>Шумоподавление голосовых сообщений (Speex)</translation>
+    </message>
+    <message>
+        <source>Applies to the next voice message recording. Turning off removes the filter and its delay.</source>
+        <translation>Действует со следующей записи голосового сообщения. При выключении убирается фильтр и его задержка.</translation>
+    </message>
+    <message>
+        <source>Target level applies to calls, radio, broadcasts and voice messages. Speech-only gain below applies to voice messages.</source>
+        <translation>Целевой уровень применяется в звонках, рации, трансляциях и голосовых сообщениях. Настройка роста усиления ниже относится к голосовым сообщениям.</translation>
+    </message>
+    <message>
+        <source>Compressor before automatic PTT detection</source>
+        <translation>Компрессор перед детектором авто-PTT</translation>
+    </message>
 </context>
 <context>
     <name>DevgroupDialog</name>
@@ -3593,6 +4212,9 @@ See log:
     <message><source>Accepting will end stream playback and open the radio channel.</source><translation>При принятии вызова просмотр трансляции завершится и откроется канал рации.</translation></message>
     <message><source>Your broadcast will continue.</source><translation>Ваша трансляция продолжится.</translation></message>
     <message><source>At least %1 s behind live. Waiting to catch up.</source><translation>Отставание от эфира: не менее %1 с. Ожидаем восстановления.</translation></message>
+    <message><source>Stripes: %1</source><translation>Полосы: %1</translation></message>
+    <message><source>Hardware decoding is unavailable. The CPU is decoding the video.</source><translation>Аппаратное декодирование недоступно. Видео декодирует процессор (CPU).</translation></message>
+    <message><source>The GPU could not decode all stripes. The CPU is decoding %1 of %2.</source><translation>Видеокарта не смогла декодировать все полосы. Процессор (CPU) декодирует %1 из %2.</translation></message>
 </context>
 <context>
     <name>BlockchainWindow</name>
@@ -3668,5 +4290,301 @@ See log:
     <message><source>Refresh to continue.</source><translation>Обновите список, чтобы продолжить.</translation></message>
     <message><source>Blockchain changed. Refresh to continue.</source><translation>Цепочка изменилась. Обновите список, чтобы продолжить.</translation></message>
     <message><source>Could not read the blockchain.</source><translation>Не удалось прочитать блокчейн.</translation></message>
+</context>
+<context>
+    <name>Mp3SpectrumWidget</name>
+    <message><source>Playback spectrum</source><translation>Спектр воспроизведения</translation></message>
+    <message><source>Bass</source><translation>Бас</translation></message>
+    <message><source>Mid</source><translation>Середина</translation></message>
+    <message><source>High</source><translation>Верх</translation></message>
+    <message><source>%1 · %2 Hz</source><translation>%1 · %2 Гц</translation></message>
+    <message><source>%1–%2 Hz</source><translation>%1–%2 Гц</translation></message>
+</context>
+<context>
+    <name>Mp3PlayerWindow</name>
+    <message><source>Analyzer</source><translation>Анализатор</translation></message>
+    <message><source> dB</source><translation> дБ</translation></message>
+    <message><source>Close</source><translation>Закрыть</translation></message>
+    <message><source>MP3 Player — %1</source><translation>MP3-плеер — %1</translation></message>
+    <message><source>Turn player on</source><translation>Включить плеер</translation></message>
+    <message><source>Connected listeners</source><translation>Подключённые слушатели</translation></message>
+    <message><source>Connected listeners: %1</source><translation>Подключённые слушатели: %1</translation></message>
+    <message><source>Turn player off</source><translation>Выключить плеер</translation></message>
+    <message><source>Could not read the saved player state. %1</source><translation>Не удалось прочитать сохранённое состояние плеера. %1</translation></message>
+    <message><source>Could not save the player state. %1</source><translation>Не удалось сохранить состояние плеера. %1</translation></message>
+    <message><source>Playback position</source><translation>Позиция воспроизведения</translation></message>
+    <message><source>Play one track</source><translation>Один трек без повтора</translation></message>
+    <message><source>Repeat track</source><translation>Повтор одного трека</translation></message>
+    <message><source>Repeat playlist</source><translation>Плейлист по кругу</translation></message>
+    <message><source>Shuffle playlist on repeat</source><translation>Случайный порядок по кругу</translation></message>
+    <message><source>Next track</source><translation>Следующий трек</translation></message>
+    <message><source>Play</source><translation>Воспроизвести</translation></message>
+    <message><source>Pause</source><translation>Пауза</translation></message>
+    <message><source>Volume</source><translation>Громкость</translation></message>
+    <message><source>Playlist</source><translation>Плейлист</translation></message>
+    <message><source>Add MP3 files</source><translation>Добавить файлы MP3</translation></message>
+    <message><source>Add MP3 folder</source><translation>Добавить папку с MP3</translation></message>
+    <message><source>Remove selected tracks</source><translation>Удалить выделенные треки</translation></message>
+    <message><source>MP3 files (*.mp3 *.MP3)</source><translation>Файлы MP3 (*.mp3 *.MP3)</translation></message>
+    <message><source>No track playing</source><translation>Нет играющего трека</translation></message>
+    <message><source>Could not read the playlist. %1</source><translation>Не удалось прочитать плейлист. %1</translation></message>
+    <message><source>Could not play %1.</source><translation>Не удалось воспроизвести %1.</translation></message>
+    <message><source>Could not save the playlist. %1</source><translation>Не удалось сохранить плейлист. %1</translation></message>
+    <message><source>Could not remove the cached copy of %1. %2</source><translation>Не удалось удалить копию %1 из кеша. %2</translation></message>
+    <message><source>Importing MP3 files…</source><translation>Импорт файлов MP3…</translation></message>
+    <message><source>Identical files skipped: %1</source><translation>Пропущено одинаковых файлов: %1</translation></message>
+    <message><source>No MP3 files found.</source><translation>Файлы MP3 не найдены.</translation></message>
+    <message><source>More errors: %1</source><translation>Ещё ошибок: %1</translation></message>
+    <message><source>Import into another group failed for some files.</source><translation>Не все файлы удалось импортировать в другую группу.</translation></message>
+</context>
+<context>
+    <name>Mp3GroupPlayer</name>
+    <message><source>Analyzer</source><translation>Анализатор</translation></message>
+    <message><source>Reconnecting…</source><translation>Переподключение…</translation></message>
+</context>
+<context>
+    <name>Mp3DuckControls</name>
+    <message><source>Attenuate on stream VAD</source><translation>Приглушать при речи в трансляции</translation></message>
+    <message><source>Hold after speech</source><translation>Удержание после речи</translation></message>
+    <message><source>Off</source><translation>Выкл.</translation></message>
+    <message><source>%1 dB</source><translation>%1 дБ</translation></message>
+    <message><source>%1 s</source><translation>%1 с</translation></message>
+</context>
+
+<context>
+    <name>CameraLatencyPanel</name>
+    <message><source>The camera cannot see the whole reference square. Aim it at the two squares on the left.</source><translation>Камера не видит исходный квадрат целиком. Наведите её на два квадрата слева.</translation></message>
+    <message><source>The camera cannot see the feedback square. Enlarge the window or move the camera closer.</source><translation>Камера не видит квадрат отклика. Увеличьте окно или приблизьте камеру.</translation></message>
+    <message><source>The markers are too small, overlap or are too far apart vertically. Aim the camera straight at the window.</source><translation>Метки слишком малы, перекрываются или расположены на разной высоте. Направьте камеру прямо на окно.</translation></message>
+    <message><source>One of the test squares has too little contrast against its frame. Adjust the angle or screen brightness.</source><translation>У одной из тестовых меток слишком мало контраста с фоном. Измените угол или яркость экрана.</translation></message>
+    <message><source>No reliable optical response within 800 ms. Check that the camera sees both squares on the left.</source><translation>Нет различимого отклика в пределах 800 мс. Убедитесь, что камера видит два квадрата слева.</translation></message>
+    <message><source>The camera stopped delivering frames.</source><translation>Камера перестала выдавать кадры.</translation></message>
+    <message><source>The markers moved or lost contrast. Keep the camera and window still.</source><translation>Метки сместились или потеряли контраст. Не двигайте камеру и окно.</translation></message>
+    <message><source>Aim the camera at the two squares on the left. Finding the markers…</source><translation>Наведите камеру на два квадрата слева. Идёт поиск меток…</translation></message>
+    <message><source>Checking the brightness and response. Keep the camera still.</source><translation>Проверяем яркость и отклик. Не двигайте камеру.</translation></message>
+    <message><source>%1 accepted · %2 missed · %3/%4 transitions · Frame step %5 ms</source><translation>%1 принято · %2 пропущено · %3/%4 переходов · Шаг кадра %5 мс</translation></message>
+    <message><source>Last %1 ms · Median %2 ms · </source><translation>Последний %1 мс · Медиана %2 мс · </translation></message>
+    <message><source> · P95 %1 ms</source><translation> · P95 %1 мс</translation></message>
+    <message><source> · Incomplete</source><translation> · Неполный результат</translation></message>
+    <message><source>Measured between the two squares on the left. The last transition is between %1 and %2 ms.</source><translation>Измеряется отклик между двумя квадратами слева. Последний переход в интервале от %1 до %2 мс.</translation></message>
+    <message><source>Screen %1 Hz · Camera %2 FPS</source><translation>Экран %1 Гц · Камера %2 кадр/с</translation></message>
+    <message><source>Feedback on screen ≥%1 FPS</source><translation>Отклик на экране ≥%1 кадр/с</translation></message>
+    <message><source>Feedback on screen %1 FPS</source><translation>Отклик на экране %1 кадр/с</translation></message>
+    <message><source>Qt feedback paint %1 FPS</source><translation>Отрисовка отклика Qt %1 кадр/с</translation></message>
+    <message><source>Repeat test</source><translation>Повторить тест</translation></message>
+</context>
+<context>
+    <name>MemberRouteWidget</name>
+    <message><source>You</source><translation>Вы</translation></message>
+</context>
+<context>
+    <name>AudioPath</name>
+    <message><source>Latest</source><translation>Последняя</translation></message>
+    <message><source>Last probe</source><translation>Последняя проба</translation></message>
+    <message><source>Before reading microphone</source><translation>До чтения микрофона</translation></message>
+    <message><source>After writing to output</source><translation>После записи в выход</translation></message>
+    <message><source> over 2 s · %1–%2 frames (%3–%4)</source><translation> за 2 с · %1–%2 кадров (%3–%4)</translation></message>
+    <message><source> over %1 · %2…%3 dBFS</source><translation> за %1 · %2…%3 дБFS</translation></message>
+    <message><source>Jitter</source><translation>Джиттер</translation></message>
+    <message><source>Stream</source><translation>Трансляция</translation></message>
+    <message><source>RT · low latency</source><translation>RT · низкая задержка</translation></message>
+    <message><source>Stereo · 20 ms frame</source><translation>Стерео · кадр 20 мс</translation></message>
+    <message><source>20 ms frame</source><translation>Кадр 20 мс</translation></message>
+    <message><source>Show microphone levels without recording or playback</source><translation>Показать сигнал микрофона без записи и воспроизведения</translation></message>
+    <message><source>Microphone history position</source><translation>Позиция в истории микрофона</translation></message>
+    <message><source>Enable compressor and microphone graph</source><translation>Включить компрессор и график микрофона</translation></message>
+    <message><source>Microphone unavailable</source><translation>Микрофон недоступен</translation></message>
+    <message><source>Could not read the microphone signal</source><translation>Не удалось получить сигнал микрофона</translation></message>
+    <message><source>Latency test in progress</source><translation>Идёт тест задержки</translation></message>
+    <message><source>Waiting for microphone…</source><translation>Ожидание сигнала…</translation></message>
+    <message><source>Press Microphone to see the signal</source><translation>Нажмите «Микрофон», чтобы увидеть сигнал</translation></message>
+    <message><source>Poll</source><translation>Опрос</translation></message>
+    <message><source>Queued %1</source><translation>В очереди %1</translation></message>
+    <message><source>Minimum %1</source><translation>Минимум %1</translation></message>
+    <message><source>Minimum %1 · current target %2</source><translation>Минимум %1 · текущая цель %2</translation></message>
+    <message><source>Capture</source><translation>Забор</translation></message>
+    <message><source> ms</source><translation> мс</translation></message>
+    <message><source>Microphone</source><translation>Микрофон</translation></message>
+    <message><source>Speakers</source><translation>Динамики</translation></message>
+    <message><source>Auto</source><translation>Авто</translation></message>
+    <message><source>Broadcast</source><translation>Эфир</translation></message>
+    <message><source>Calls</source><translation>Звонки</translation></message>
+    <message><source>Voice notes</source><translation>Голосовые</translation></message>
+    <message><source>Audio driver</source><translation>Аудиодрайвер</translation></message>
+    <message><source>Shared input and output</source><translation>Общий ввод и вывод</translation></message>
+    <message><source>ALSA · output, shared input</source><translation>ALSA · выход, общий вход</translation></message>
+    <message><source>ALSA · direct input and output</source><translation>ALSA · прямой ввод и вывод</translation></message>
+    <message><source>WASAPI · system output</source><translation>WASAPI · системный выход</translation></message>
+    <message><source>WaveRT · direct access</source><translation>WaveRT · прямой доступ</translation></message>
+    <message><source>System audio</source><translation>Системный звук</translation></message>
+    <message><source>Recording device</source><translation>Устройство записи</translation></message>
+    <message><source>Playback device</source><translation>Устройство воспроизведения</translation></message>
+    <message><source>Results and device checks</source><translation>Измерения и проверка устройств</translation></message>
+    <message><source>Mute output</source><translation>Отключить звук</translation></message>
+    <message><source>Collapse or expand compressor</source><translation>Свернуть или развернуть компрессор</translation></message>
+    <message><source>More options</source><translation>Дополнительные параметры</translation></message>
+    <message><source>Test signal</source><translation>Звуковая метка</translation></message>
+    <message><source>Radio</source><translation>Рация</translation></message>
+    <message><source>Master volume</source><translation>Общая громкость</translation></message>
+    <message><source>Minimum decoded PCM reserve</source><translation>Минимальный запас готового PCM</translation></message>
+    <message><source>Minimum DMA output reserve</source><translation>Минимальный запас вывода DMA</translation></message>
+    <message><source>Max gain</source><translation>Макс. усиление</translation></message>
+    <message><source>Rise rate</source><translation>Скорость роста</translation></message>
+    <message><source>Target level</source><translation>Целевой уровень</translation></message>
+    <message><source>Lookback</source><translation>История</translation></message>
+    <message><source>Lookahead</source><translation>Упреждение</translation></message>
+    <message><source>Grow only on speech</source><translation>Рост только при речи</translation></message>
+    <message><source>Echo cancellation</source><translation>Эхоподавление</translation></message>
+    <message><source>Postfilter</source><translation>Постфильтр</translation></message>
+    <message><source>HF peaks</source><translation>ВЧ-пики</translation></message>
+    <message>
+        <source>Speex reduces background noise in the microphone signal by up to 30 dB.&#10;When AEC is on, it also reduces residual echo.&#10;It waits for the next audio block, adding 10 ms of latency.</source>
+        <translation>Speex подавляет фоновый шум микрофона (до 30 дБ).&#10;При включённом AEC он также ослабляет остаточное эхо.&#10;Фильтр ждёт следующий блок звука и добавляет 10 мс задержки.</translation>
+    </message>
+    <message>
+        <source>When speaker audio spikes at 4 kHz or above, the filter briefly&#10;reduces high frequencies in the microphone signal by up to 25 dB.&#10;This reduces echo without waiting for the next audio block.</source>
+        <translation>При всплесках от 4 кГц в звуке из динамиков фильтр ненадолго&#10;приглушает высокие частоты в сигнале микрофона (до 25 дБ).&#10;Это уменьшает эхо без ожидания следующего блока звука.</translation>
+    </message>
+    <message><source>Gain before VAD</source><translation>Усиление перед VAD</translation></message>
+    <message><source>Compressor</source><translation>Компрессор</translation></message>
+    <message><source>Noise filter</source><translation>Фильтр шума</translation></message>
+    <message><source> dB</source><translation> дБ</translation></message>
+    <message><source>Bitrate</source><translation>Битрейт</translation></message>
+    <message><source> kbps</source><translation> кбит/с</translation></message>
+    <message><source>filled</source><translation>занято</translation></message>
+    <message><source>chunk</source><translation>порция</translation></message>
+    <message><source> fr · </source><translation> кадр. · </translation></message>
+    <message><source>Ring</source><translation>Кольцо</translation></message>
+    <message><source>Access</source><translation>Доступ</translation></message>
+    <message><source>Shared</source><translation>Общий</translation></message>
+    <message><source>Period</source><translation>Период</translation></message>
+    <message><source>Read</source><translation>Чтение</translation></message>
+    <message><source>Write</source><translation>Запись</translation></message>
+    <message><source>Sound and microphone</source><translation>Звук и микрофон</translation></message>
+    <message><source>48 kHz</source><translation>48 кГц</translation></message>
+    <message><source> · active</source><translation> · активен</translation></message>
+    <message><source> · idle</source><translation> · ожидание</translation></message>
+    <message><source>Latency test</source><translation>Тест задержки</translation></message>
+    <message><source>Results</source><translation>Замеры</translation></message>
+    <message><source>Detected</source><translation>Принято</translation></message>
+    <message><source>Median</source><translation>Медиана</translation></message>
+    <message><source>Disrupted</source><translation>Со сбоем</translation></message>
+    <message><source>Output</source><translation>Выход</translation></message>
+    <message><source>Buffer motion · ×0.001</source><translation>Движение буферов · ×0,001</translation></message>
+    <message><source>Filled</source><translation>Занято</translation></message>
+    <message><source>Input</source><translation>Вход</translation></message>
+    <message><source>No DSP block</source><translation>Без сборки DSP</translation></message>
+    <message><source>10 ms block¹</source><translation>Блок 10 мс¹</translation></message>
+    <message><source>AEC reference · output</source><translation>Опора AEC · с выхода</translation></message>
+    <message><source>AEC disabled</source><translation>AEC отключено</translation></message>
+    <message><source>Decoder</source><translation>Декодер</translation></message>
+    <message><source>Queue</source><translation>Очередь</translation></message>
+    <message><source>Stereo</source><translation>Стерео</translation></message>
+    <message><source>Stream reserve</source><translation>Запас эфира</translation></message>
+    <message><source>Direct marker</source><translation>Метка напрямую</translation></message>
+    <message><source>Block %1</source><translation>Блок %1</translation></message>
+    <message><source>Mixer</source><translation>Микшер</translation></message>
+    <message><source>Probe</source><translation>Метка</translation></message>
+    <message><source>≥40 ms</source><translation>≥40 мс</translation></message>
+    <message><source>Test · PCM</source><translation>Тест · PCM</translation></message>
+    <message><source>Min · stream</source><translation>Мин. · эфир</translation></message>
+    <message><source>Prebuffer</source><translation>До старта</translation></message>
+    <message><source>System</source><translation>Система</translation></message>
+    <message><source>Reserve</source><translation>Запас</translation></message>
+    <message><source>System output</source><translation>Системный выход</translation></message>
+    <message><source>Echo · AEC</source><translation>Эхо · AEC</translation></message>
+    <message><source>Off</source><translation>Выключено</translation></message>
+    <message><source>+10 ms</source><translation>+10 мс</translation></message>
+    <message><source>Up to −25 dB</source><translation>До −25 дБ</translation></message>
+    <message><source>From output</source><translation>С выхода</translation></message>
+    <message><source>Encoder · </source><translation>Кодер · </translation></message>
+    <message><source>1.25 ms frame · %1 bytes</source><translation>Кадр 1,25 мс · %1 байт</translation></message>
+    <message><source>Call</source><translation>Звонок</translation></message>
+    <message><source>Voice message</source><translation>Голосовое сообщение</translation></message>
+    <message><source>Processing applies to the next recording.</source><translation>Обработка применяется со следующей записи.</translation></message>
+    <message><source>Direct PCM chunks when voice activation permits.</source><translation>Прямые порции PCM, если их допускает голосовая активация.</translation></message>
+    <message><source>¹ Block assembly takes up to 10 ms.</source><translation>¹ Сборка блока занимает до 10 мс.</translation></message>
+    <message><source> Postfilter adds 10 ms.</source><translation> Постфильтр добавляет ещё 10 мс.</translation></message>
+    <message><source>Bypass</source><translation>Обход</translation></message>
+    <message><source>No lookahead</source><translation>Без упреждения</translation></message>
+    <message><source>Pause</source><translation>Пауза</translation></message>
+    <message><source> dBFS</source><translation> дБFS</translation></message>
+    <message><source>Gain</source><translation>Усиление</translation></message>
+    <message><source>6 s</source><translation>6 с</translation></message>
+    <message><source>Out</source><translation>Вых</translation></message>
+    <message><source>In</source><translation>Вх</translation></message>
+    <message><source>×/s</source><translation>×/с</translation></message>
+    <message><source>Analysis window</source><translation>Окно анализа</translation></message>
+    <message><source>Speech detector · VAD</source><translation>Детектор речи · VAD</translation></message>
+    <message><source>Gain limit</source><translation>Предел усиления</translation></message>
+    <message><source>Gating gain growth does not mute the microphone.</source><translation>Ограничение роста в паузах не выключает микрофон.</translation></message>
+    <message><source>Latency, ms</source><translation>Задержка, мс</translation></message>
+    <message><source>Sample</source><translation>Замер</translation></message>
+    <message><source>Glitch</source><translation>Сбой</translation></message>
+    <message><source>No response</source><translation>Нет отклика</translation></message>
+    <message><source>Probe %1 · %2</source><translation>Метка %1 · %2</translation></message>
+</context>
+<context>
+    <name>MusicWindow</name>
+    <message><source>Phrase start</source><translation>Начало квадрата</translation></message>
+    <message><source>Music analyzer</source><translation>Музыкальный анализатор</translation></message>
+    <message><source>MP3 · Host</source><translation>MP3 · Ведущий</translation></message>
+    <message><source>MP3 · Listener</source><translation>MP3 · Слушатель</translation></message>
+    <message><source>Microphone</source><translation>Микрофон</translation></message>
+    <message><source>Listen to microphone</source><translation>Слушать микрофон</translation></message>
+    <message><source>Drive from rhythm and, when available, DEAM. Green shows drive (0–100), violet shows DEAM (1–9).</source><translation>Оценка заводности по ритму и модели DEAM, когда она доступна. Зелёная линия показывает энергетику (0–100), сиреневая — оценку DEAM (1–9).</translation></message>
+    <message><source>Drive</source><translation>Энергетика</translation></message>
+    <message><source>Bars per phrase</source><translation>Тактов в квадрате</translation></message>
+    <message><source>Anchor the current beat, or click a past beat on the chart</source><translation>Отметьте текущую долю или щёлкните на предыдущей доле карты</translation></message>
+    <message><source>Auto</source><translation>Авто</translation></message>
+    <message><source>History ×%1</source><translation>История ×%1</translation></message>
+    <message><source>Input changed. Start listening again.</source><translation>Вход изменился. Включите микрофон заново.</translation></message>
+    <message><source>Microphone busy or unavailable</source><translation>Микрофон занят или недоступен</translation></message>
+    <message><source>Cannot open microphone</source><translation>Не удалось открыть микрофон</translation></message>
+    <message><source>Stop microphone</source><translation>Выключить микрофон</translation></message>
+    <message><source>Local analysis only · no recording or playback</source><translation>Только локальный анализ без записи и воспроизведения</translation></message>
+    <message><source>Model error · attacks only</source><translation>Ошибка модели · только атаки</translation></message>
+    <message><source>Waiting for microphone…</source><translation>Ожидание микрофона…</translation></message>
+    <message><source>Waiting for audio</source><translation>Ожидание звука</translation></message>
+    <message><source>Loading models · attacks available</source><translation>Загрузка моделей · атаки доступны</translation></message>
+    <message><source>Analyzing…</source><translation>Анализ…</translation></message>
+    <message><source>Loading xumx · frequency bands</source><translation>Загрузка xumx · частотные полосы</translation></message>
+    <message><source>Onsets</source><translation>Атаки</translation></message>
+    <message><source>Frequency bands</source><translation>Частотные полосы</translation></message>
+    <message><source>%1 ms compute</source><translation>расчёт %1 мс</translation></message>
+</context>
+<context>
+    <name>Music::Chart</name>
+    <message><source>Instrument levels and rhythmic activity</source><translation>Уровни инструментов и ритмическая активность</translation></message>
+    <message><source>Finding pulse…</source><translation>Поиск ритма…</translation></message>
+    <message><source>Manual</source><translation>Вручную</translation></message>
+    <message><source>Predicting</source><translation>Прогноз</translation></message>
+    <message><source>Estimated</source><translation>Оценка</translation></message>
+    <message><source>Auto</source><translation>Авто</translation></message>
+    <message><source>Bar %1/%2   Beat %3   ·   %4</source><translation>Такт %1/%2   Доля %3   ·   %4</translation></message>
+    <message><source>Playing</source><translation>Ритм</translation></message>
+    <message><source>Break</source><translation>Брейк</translation></message>
+    <message><source>Breakdown</source><translation>Яма</translation></message>
+    <message><source>Beat returns</source><translation>Возврат</translation></message>
+    <message><source>Quiet</source><translation>Тишина</translation></message>
+    <message><source>Fading</source><translation>Затухание</translation></message>
+    <message><source>Drums</source><translation>Ударные</translation></message>
+    <message><source>Bass</source><translation>Бас</translation></message>
+    <message><source>Vocals</source><translation>Вокал</translation></message>
+    <message><source>Other</source><translation>Остальное</translation></message>
+    <message><source>Low</source><translation>Низкие</translation></message>
+    <message><source>Low mids</source><translation>Низкая серед.</translation></message>
+    <message><source>High mids</source><translation>Верх. серед.</translation></message>
+    <message><source>High</source><translation>Высокие</translation></message>
+    <message><source>Kick</source><translation>Бочка</translation></message>
+    <message><source>Snare</source><translation>Снейр</translation></message>
+    <message><source>● Strength</source><translation>● Сила удара</translation></message>
+    <message><source>%1 s   ·   Probability %2%</source><translation>%1 с   ·   Вероятность %2%</translation></message>
+    <message><source>Hit at %1 s   ·   Probability %2%   ·   Strength %3%</source><translation>Удар на %1 с   ·   Вероятность %2%   ·   Сила %3%</translation></message>
+    <message><source>Hi-hat</source><translation>Хэты</translation></message>
+    <message><source>Drive</source><translation>Энергетика</translation></message>
+    <message><source>Now</source><translation>Сейчас</translation></message>
+    <message><source>−%1 s</source><translation>−%1 с</translation></message>
+    <message><source>%1 s   ·   Drive %2/100   ·   %3</source><translation>%1 с   ·   Энергетика %2/100   ·   %3</translation></message>
 </context>
 </TS>

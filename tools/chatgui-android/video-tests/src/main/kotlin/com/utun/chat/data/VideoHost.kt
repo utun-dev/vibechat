@@ -3,6 +3,7 @@ package com.utun.chat.data
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.Image
+import android.media.AudioTrack
 import android.util.Size
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ConcurrentHashMap
@@ -16,6 +17,7 @@ object LogManager {
     fun addLog(level: String, category: String, message: String) {
         entries.add(Entry(level, category, message)); System.err.println("[$level] [$category] $message")
     }
+    fun videoTrace(message: () -> String) = videoTrace(message())
     fun videoTrace(message: String) { addLog("DEBUG", "video", message) }
     fun videoDebug(message: String) { addLog("DEBUG", "video", message) }
 }
@@ -63,39 +65,70 @@ internal class CallVideoCodec(val format: CallVideoFormat, var bitrate: Int, val
         StreamVideoCodec.fromId(format.codec).decoderFormat(format.width, format.height, format.rotation, config)
 } }
 
+/** Аппаратный референс AEC не входит в host playback. */
+internal object AndroidMicDsp {
+    class Output {
+        fun accepted(track: AudioTrack, pcm: ShortArray, offset: Int, samples: Int) {}
+        fun close() {}
+    }
+}
+
 object NativeLib {
     fun streamPlaybackBuffering(handle: Long): Boolean = false
     fun callAudioClock(id: Long, now: Long, out: LongArray): Boolean { out[5] = 1; return true }
     fun setChatSetting(name: String, value: String) {}
     fun isReady() = true
+    fun streamStripe(id: Long, pts: Long, key: Boolean, full: Boolean, data: ByteArray, revision: Long,
+                     width: Int, height: Int, rotation: Int, audio: Boolean, codec: Int, count: Int, lane: Int, sensorUs: Long, inputUs: Long): Int {
+        HostStreams.access("feed")
+        HostStreams.parts.add(HostStreams.Part(revision, width, height, count, lane, key))
+        return 1
+    }
     fun streamOpen(id: Long, group: String, source: String = "", width: Int = 0, height: Int = 0, rotation: Int = 0,
-        audio: Boolean = true, videoCodec: Int = 1, epoch: Long = 0) = HostStreams.open(id)
+        audio: Boolean = true, videoCodec: Int = 1, epoch: Long = 0, fastVideo: Boolean = false, stripes: Int = 0) = HostStreams.open(id)
     fun streamStop(id: Long) = HostStreams.stop(id)
     fun streamSignalCreate(id: Long) = HostStreams.createSignal()
     fun streamSignalClose(handle: Long) = HostStreams.closeSignal(handle)
     fun streamSignalNotify(handle: Long) = HostStreams.notifySignal(handle)
     fun streamSignalWait(handle: Long, timeout: Int) = HostStreams.waitSignal(handle)
-    fun streamStatus(id: Long): LongArray? = if (HostStreams.status)
-        longArrayOf(10_000_000, 10_000_000, 10_000_000, 1000, 1, if (HostStreams.audioEnabled) 3 else 1) else null
+    fun streamStatus(id: Long): LongArray? {
+        if (!HostStreams.status) return null
+        val edge = if (HostStreams.liveStartUs == 0L) HostStreams.edgeUs else System.nanoTime() / 1000 - HostStreams.liveStartUs
+        return longArrayOf(edge, edge, edge, 1000, 1, if (HostStreams.audioEnabled) 3 else 1,
+            HostStreams.stripes.toLong(), HostStreams.audioCodec.toLong(), 0, 1, 1, 1, 0)
+    }
     fun streamPull(id: Long, position: Long, video: Int, audioAhead: Long, count: Int): ByteArray? {
-        HostStreams.onPull(); HostStreams.access("pull"); return HostStreams.records.poll()
+        HostStreams.onPull(); HostStreams.access("pull")
+        if (HostStreams.liveStartUs > 0 && video == 0) return null
+        return HostStreams.records.poll()
     }
     fun streamTelemetry(id: Long): ByteArray? = null
     fun streamResync(id: Long): Boolean { HostStreams.access("resync"); HostStreams.resyncs.incrementAndGet(); return true }
-    fun streamPlaybackCreate(id: Long, pts: Long, audio: Boolean) = HostStreams.createPlayback(audio)
+    fun streamPlaybackCreate(id: Long, pts: Long, audio: Boolean, lowLatency: Boolean, stripes: Int, codec: Int, local: Boolean) =
+        HostStreams.createPlayback(audio).also { HostStreams.playbackPts[it] = pts }
+    fun streamPlaybackAdvanceStart(handle: Long, pts: Long): Boolean {
+        check(pts > HostStreams.playbackPts.getValue(handle))
+        HostStreams.playbackPts[handle] = pts
+        return true
+    }
     fun streamPlaybackClose(handle: Long) = HostStreams.closePlayback(handle)
     fun streamPlaybackEmpty(handle: Long) = true
     fun streamPlaybackNeedsInput(handle: Long) = true
     fun streamPlaybackBuffered(handle: Long) = 0
     fun streamPlaybackPrepare(handle: Long) = 0
-    fun streamPlaybackFeed(handle: Long, pts: Long, packet: ByteArray): Int {
+    fun streamPlaybackFeed(handle: Long, pts: Long, packet: ByteArray, vadActive: Boolean): Int {
         HostStreams.access("feed"); HostStreams.audioFeeds.incrementAndGet(); return 0
     }
     fun streamPlaybackFinish(handle: Long) {}
-    fun streamPlaybackPull(handle: Long, pcm: ShortArray, frames: Int, limit: Long) = frames
-    fun streamPlaybackSilence(handle: Long, frames: Int) {}
-    fun streamPlaybackUpdate(handle: Long, now: Long, played: Long, ready: Long, guard: Long, starved: Boolean, sourceFinished: Boolean = false): LongArray {
-        HostStreams.access("update"); return longArrayOf(1000 + played * 1_000_000 / 48_000, 0, 0, 1000, 0, 1, 0, 0, 3, 0, 0)
+    fun streamPlaybackRender(handle: Long, pcm: ShortArray, frames: Int, allowGap: Boolean, result: IntArray): Int {
+        result.fill(0); result[0] = frames
+        return frames
+    }
+    fun streamPlaybackUpdate(handle: Long, now: Long, played: Long, ready: Long, guard: Long, starved: Boolean, lowLatency: Boolean, sourceFinished: Boolean): LongArray {
+        HostStreams.access("update")
+        val pts = HostStreams.playbackPts.getValue(handle)
+        HostStreams.firstClockPts.compareAndSet(-1, pts)
+        return longArrayOf(pts + played * 1_000_000 / 48_000, 0, 0, 1000, 0, 1, 0, 0, 3, 0, 0)
     }
     fun streamSetAudioEnabled(id: Long, enabled: Boolean): Boolean { HostStreams.access("audio enabled"); return true }
     fun streamVideoRate(id: Long, automatic: Boolean, nominal: Int, minimum: Int): Int {
@@ -103,11 +136,34 @@ object NativeLib {
         return if (automatic && HostStreams.videoRateTarget > 0) HostStreams.videoRateTarget.coerceIn(minimum, nominal) else nominal
     }
     fun streamFeed(id: Long, video: Boolean, pts: Long, key: Boolean, data: ByteArray, revision: Long = 0, width: Int = 0,
-        height: Int = 0, rotation: Int = 0, audio: Boolean = true, codec: Int = 1): Int { HostStreams.access("feed"); return 1 }
-    fun streamOpusCreate(encode: Boolean) = HostStreams.createOpus()
-    fun streamOpusClose(handle: Long) = HostStreams.closeOpus(handle)
-    fun streamOpusEncode(handle: Long, pcm: ShortArray, compressor: RadioCompressorSettings): ByteArray? {
-        HostStreams.access("opus encode"); check(handle in HostStreams.opuses); return byteArrayOf(1)
+        height: Int = 0, rotation: Int = 0, audio: Boolean = true, codec: Int = 1, vadActive: Boolean = false, singleStripe: Boolean = false): Int {
+        HostStreams.access("feed")
+        if (video) HostStreams.frames.add(Triple(revision, rotation, key))
+        else HostStreams.audioPackets.add(pts to data.first())
+        return 1
+    }
+    fun streamFeedDelta(id: Long, pts: Long, data: java.nio.ByteBuffer, offset: Int, length: Int,
+        revision: Long, width: Int, height: Int, rotation: Int, audio: Boolean, codec: Int,
+        stripes: Int, lane: Int, sensorUs: Long, inputUs: Long): Int {
+        HostStreams.access("feed")
+        check(data.isDirect && data.position() == offset && data.remaining() == length)
+        HostStreams.deltas.add(ByteArray(length).also { data.duplicate().get(it) })
+        if (stripes > 1) HostStreams.parts.add(HostStreams.Part(revision, width, height, stripes, lane, false))
+        HostStreams.frames.add(Triple(revision, rotation, false))
+        return 1
+    }
+    fun streamAudioEncoderCreate(lc3plus: Boolean) = HostStreams.createAudioEncoder(lc3plus)
+    fun streamAudioEncoderReset(handle: Long): Boolean {
+        HostStreams.access("audio encoder reset")
+        return handle in HostStreams.audioEncoders.keys
+    }
+    fun streamAudioEncoderClose(handle: Long) = HostStreams.closeAudioEncoder(handle)
+    fun streamAudioEncode(handle: Long, pcm: ShortArray, compressor: RadioCompressorSettings, vad: BooleanArray): ByteArray? {
+        HostStreams.access("audio encode")
+        val lc3plus = HostStreams.audioEncoders.getValue(handle)
+        check(pcm.size == if (lc3plus) 960 else 1920) { "Invalid microphone block size=${pcm.size} lc3plus=$lc3plus" }
+        HostStreams.onAudioEncode()
+        return if (lc3plus) ByteArray(320) { pcm.first().toByte() } else byteArrayOf(pcm.first().toByte())
     }
 }
 

@@ -494,7 +494,25 @@ int dm_store_receipt_apply(sqlite3* db, const uint8_t self_ed[32], const uint8_t
             sc_public_key_hex(receipt + DM_FACT_AUTHOR_OFF, author_hex), sc_public_key_hex(self_ed, self_hex)); return SQLITE_AUTH;
     }
     char conv[21]; snprintf(conv, sizeof(conv), "%llu", (unsigned long long)update.conv);
-    const char* stage = "outbox prepare";
+    /* Закрытие на S должно пережить и удаление outbox, и удаление самой беседы.
+     * Назначение создано по проверенному списку устройств, принимаем только подписанный факт его точного тела. */
+    const char* stage = "mailbox completion";
+    rc = sqlite3_prepare_v2(db, "UPDATE dm_mail_assignments SET receipt=?,retry_at=0"
+        " WHERE sender=? AND recipient=? AND seq=? AND conv_id=? AND body_hash=? AND grouped=? AND receipt IS NULL", -1, &st, NULL);
+    if (!rc) rc = sqlite3_bind_blob(st, 1, receipt, DM_RECEIPT_SIZE, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 2, self_ed, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 3, receipt + DM_FACT_RECIPIENT_OFF, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_int64(st, 4, (sqlite3_int64)update.seq);
+    if (!rc) rc = sqlite3_bind_text(st, 5, conv, -1, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_blob(st, 6, receipt + DM_ACK_HASH_OFF, 32, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_int(st, 7, !memcmp(receipt, DM_ACK_GROUPS, 8));
+    if (!rc) rc = sqlite3_step(st);
+    if (rc != SQLITE_DONE) goto error;
+    int assigned = sqlite3_changes(db);
+    rc = sqlite3_finalize(st); st = NULL; if (rc) goto error;
+    if (assigned) DEBUG_DEBUG(DEBUG_CATEGORY_DM, "DM receipt prepared FINAL conv=%s seq=%llu copies=%d",
+        conv, (unsigned long long)update.seq, assigned);
+    stage = "outbox prepare";
     rc = sqlite3_prepare_v2(db, "SELECT body FROM dm_outbox WHERE conv_id=? AND seq=?", -1, &st, NULL);
     if (rc != SQLITE_OK) goto error;
     stage = "outbox bind"; rc = sqlite3_bind_text(st, 1, conv, -1, SQLITE_STATIC); if (rc != SQLITE_OK) goto error;

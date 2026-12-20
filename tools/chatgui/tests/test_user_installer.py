@@ -19,6 +19,7 @@ with tempfile.TemporaryDirectory(prefix='vibechat-user-tests-') as temporary:
     shutil.copytree(source / 'installer/user', archive)
     (archive / 'bin').mkdir()
     shutil.copy2('/bin/true', archive / 'bin/vibechat')
+    shutil.copy2('/bin/true', archive / 'bin/vibechat-motion')
     (archive / 'licenses').mkdir()
     (archive / 'licenses/LICENSE').write_text('fixture\n')
     (archive / 'icon.png').write_bytes(b'fixture')

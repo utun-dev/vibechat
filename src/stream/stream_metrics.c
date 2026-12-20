@@ -91,17 +91,27 @@ int stream_metrics_observe(struct stream_metrics *m, uint64_t seq, uint16_t time
     return STREAM_OK;
 }
 
-/* Скорость суммируется по объёму и времени, а не усреднением частных rates разных интервалов. */
-int stream_metrics_poll(struct stream_metrics *m, uint64_t now_ms, struct stream_metric_snapshot *snapshot) {
-    if (!m || !snapshot) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "metrics poll invalid arguments"); return STREAM_ERR_ARGUMENT; }
-    if (m->initialized && now_ms < m->last_receive_ms) {
+int stream_metrics_check_progress(struct stream_metrics *m, uint64_t now_ms) {
+    if (!m) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "metrics progress null context"); return STREAM_ERR_ARGUMENT; }
+    if (!m->initialized) return STREAM_WAIT;
+    if (now_ms < m->last_receive_ms) {
         DEBUG_WARN(DEBUG_CATEGORY_STREAM, "metrics poll clock regression now=%llu previous=%llu",
                    (unsigned long long)now_ms, (unsigned long long)m->last_receive_ms);
         return STREAM_ERR_STATE;
     }
-    struct stream_metric_snapshot result = {0};
-    if (!m->initialized) { *snapshot = result; return STREAM_WAIT; }
     metrics_detect_stop(m, now_ms);
+    return STREAM_OK;
+}
+
+/* Скорость суммируется по объёму и времени, а не усреднением частных rates разных интервалов. */
+int stream_metrics_poll(struct stream_metrics *m, uint64_t now_ms, struct stream_metric_snapshot *snapshot) {
+    if (!snapshot) { DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "metrics poll snapshot missing"); return STREAM_ERR_ARGUMENT; }
+    int status = stream_metrics_check_progress(m, now_ms);
+    if (status != STREAM_OK) {
+        if (status == STREAM_WAIT) *snapshot = (struct stream_metric_snapshot){0};
+        return status;
+    }
+    struct stream_metric_snapshot result = {0};
     result.lag_ms = m->lag_ms;
     result.expected_interval_ms = m->expected_interval_ms;
     result.progress_age_ms = now_ms - m->last_receive_ms;

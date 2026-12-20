@@ -8,12 +8,22 @@
 #include "../db/db_manager.h"
 #include "../src/inputbar.h"
 #include "../src/messagedelegate.h"
+#include "../src/chatview.h"
+#include "../src/group_attachment_roles.h"
 #include "../src/messagelist.h"
+#include "../src/channellist.h"
+#include "../src/mp3_player_window.h"
 #include "../src/sound_manager.h"
 #include "../src/radio_audio_engine.h"
 #include "../src/stream_publish_window.h"
+#include "../src/streamgrid_window.h"
 #include "../src/imageviewer_window.h"
+#include "../src/videoplayer_engine.h"
 #include "../src/videoplayer_window.h"
+#include "../src/video_controls.h"
+#include <csignal>
+#include <QCryptographicHash>
+#include <QSlider>
 #ifdef HAVE_STREAM_CAPTURE
 #include "stream_capture_fixture.h"
 #endif
@@ -22,12 +32,16 @@
 #include <QJsonDocument>
 #include <QtTest>
 #include <QTemporaryDir>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QFile>
 #include <QTextEdit>
 #include <QLineEdit>
 #include <QRadioButton>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QDialog>
+#include <QCloseEvent>
 #include <QMenu>
 #include <QListView>
 #include <QLabel>
@@ -36,6 +50,7 @@
 #include <QStandardItemModel>
 #include <QPainter>
 #include <QScopeGuard>
+#include <QTimer>
 #include <algorithm>
 #include <atomic>
 #include <thread>
@@ -66,19 +81,36 @@ static std::atomic<bool> watching{false};
 static std::atomic<int> failAllocation{0};
 static std::mutex allocationMutex;
 static std::map<void*, const char*> outstanding;
+static bool bridgeAllocation(const char* source) { return strstr(source, "/gui_bridge_impl.cpp:") != nullptr; }
 static void track(void* pointer, const char* source) {
-    if (!pointer || !watching || (!strstr(source, "/gui_bridge_impl.cpp:") && !strstr(source, "/mainwindow.cpp:") &&
+    if (!pointer || !watching || (!bridgeAllocation(source) && !strstr(source, "/mainwindow.cpp:") &&
         !strstr(source, "/messagelist.cpp:") && !strstr(source, "/messagefeedback.cpp:") &&
         !strstr(source, "/test_desktop_commands.cpp:"))) return;
     std::lock_guard<std::mutex> lock(allocationMutex); outstanding.emplace(pointer, source);
 }
+
+/* Учитываем только опубликованные post, выделенные GUI-мостом при включённом наблюдении. */
+static unsigned pendingBridgePosts(UASYNC* ua) {
+    unsigned count = 0;
+    pthread_mutex_lock(&ua->posted_lock);
+    {
+        std::lock_guard<std::mutex> lock(allocationMutex);
+        for (auto* task = ua->posted_tasks_head; task; task = task->next) {
+            const auto it = outstanding.find(task);
+            if (it != outstanding.end() && bridgeAllocation(it->second)) ++count;
+        }
+    }
+    pthread_mutex_unlock(&ua->posted_lock);
+    return count;
+}
+
 extern "C" void* __real_u_malloc_impl(uint32_t, const char*);
 extern "C" void* __wrap_u_malloc_impl(uint32_t bytes, const char* source) {
     void* pointer = __real_u_malloc_impl(bytes, source); track(pointer, source); return pointer;
 }
 extern "C" void* __real_u_calloc_impl(uint32_t, uint32_t, const char*);
 extern "C" void* __wrap_u_calloc_impl(uint32_t count, uint32_t bytes, const char* source) {
-    if (failAllocation && strstr(source, "/gui_bridge_impl.cpp:") && --failAllocation == 0) {
+    if (failAllocation && bridgeAllocation(source) && --failAllocation == 0) {
         DEBUG_WARN(DEBUG_CATEGORY_RADIO, "[INJECT] radio command allocation failure at %s", source); return nullptr;
     }
     void* pointer = __real_u_calloc_impl(count, bytes, source); track(pointer, source); return pointer;
@@ -168,12 +200,6 @@ struct DesktopCore {
     void attach() { uasync_mark_running(ua); gui_bridge_set_uasync(ua); gui_bridge_set_inst(inst); }
     void poll() { executingCore = inst; uasync_poll(ua, 0); executingCore = nullptr; }
 };
-static unsigned pending(UASYNC* ua) {
-    unsigned count = 0;
-    for (auto* task = ua->posted_tasks_head; task; task = task->next) ++count;
-    return count;
-}
-
 class DesktopCommandsTest : public QObject {
     Q_OBJECT
 private slots:
@@ -320,6 +346,33 @@ private slots:
         if (imageChoice) QVERIFY(jpeg->isChecked());
         QTest::keyClicks(QApplication::focusWidget(), "x"); QCOMPARE(editor->toPlainText(), QString("fixine\nsecond line"));
     }
+    void chatActivationKeepsFirstButtonClick() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        MainWindow window(nullptr, nullptr, directory.filePath("focus.cfg"));
+        auto* history = window.findChild<MessageList*>(); QVERIFY(history); history->loadChannel("123");
+        auto* editor = history->findChild<QTextEdit*>(); QVERIFY(editor);
+        auto* channels = window.findChild<ChannelList*>(); QVERIFY(channels);
+        auto* button = channels->findChild<QPushButton*>("settingsButton"); QVERIFY(button);
+        window.show(); window.activateWindow(); QTRY_VERIFY(editor->hasFocus());
+        QVERIFY(button->isVisible()); QVERIFY(button->isEnabled());
+        QLineEdit other(&window); other.setWindowFlag(Qt::Window); other.show(); other.activateWindow();
+        QTRY_COMPARE(QApplication::activeWindow(), &other);
+
+        QSignalSpy pressed(button, &QPushButton::pressed), requested(channels, &ChannelList::settingsRequested);
+        // Активация синхронна, чтобы отложенная смена фокуса пришлась между press и release.
+        QT_IGNORE_DEPRECATIONS(QApplication::setActiveWindow(&window);)
+        QCOMPARE(QApplication::activeWindow(), &window);
+        const auto pos = button->mapTo(&window, button->rect().center());
+        QTest::mousePress(window.windowHandle(), Qt::LeftButton, Qt::NoModifier, pos);
+        const bool stillDown = button->isDown();
+        const bool stillFocused = button->hasFocus();
+        QTest::mouseRelease(window.windowHandle(), Qt::LeftButton, Qt::NoModifier, pos);
+
+        QCOMPARE(pressed.size(), 1);
+        QVERIFY2(stillDown, "The activation callback cancelled the button press before release");
+        QVERIFY(stillFocused);
+        QCOMPARE(requested.size(), 1);
+    }
     void chatActivationRespectsCurrentWindow_data() {
         QTest::addColumn<QString>("state");
         for (const char* state : {"other-window", "disabled", "hidden", "dialog", "popup"}) QTest::newRow(state) << QString(state);
@@ -344,6 +397,110 @@ private slots:
         if (state == "other-window") { QVERIFY(other.isActiveWindow()); QVERIFY(other.hasFocus()); }
         if (state == "dialog") { QCOMPARE(QApplication::activeModalWidget(), &dialog); QTRY_VERIFY(dialogInput.hasFocus()); }
         if (state == "popup") QCOMPARE(QApplication::activePopupWidget(), &popup);
+    }
+
+    void videoBookmarksByContent() {
+#ifndef HAVE_FFMPEG
+        QSKIP("Video playback is unavailable in this build");
+#else
+        const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+        if (ffmpeg.isEmpty()) QSKIP("ffmpeg executable is required for the video fixture");
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const QString clip = directory.filePath("first.mp4"), copy = directory.filePath("second.mp4");
+        QProcess encoder;
+        encoder.start(ffmpeg, {"-v", "error", "-f", "lavfi", "-i", "testsrc2=s=96x64:r=25", "-t", "8", "-c:v", "mpeg4", clip});
+        QVERIFY(encoder.waitForFinished(10000) && !encoder.exitCode());
+        QVERIFY(QFile::copy(clip, copy));
+        QFile file(copy); QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto hash = QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256);
+        file.close();
+        const QString path = directory.filePath("video.cfg"); QFile config(path); QVERIFY(config.open(QIODevice::WriteOnly));
+        const QByteArray text = "[global]\nauto_sockets=no\n"
+            "my_private_key=704f2e012c8fa8768130cb0f988a997dccb628372bc5ceccacc78dcbfec5916f\n"
+            "my_public_key=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b6274f\n"
+            "[chatserver]\ngroup_autoconnect=0\nstorage_autoload=0\nmember_files_enabled=0\n"
+            "local_invites_enabled=0\nlocal_broadcasts_enabled=0\n[ntp]\nenabled=no\n";
+        QCOMPARE(config.write(text),text.size()); config.close();
+        const auto logger = qScopeGuard([] { debug_disable_file_output(); });
+        DbManager db; db.setAsyncReader(gui_bridge_db_read);
+        MainWindow window(nullptr,&db,path,directory.path(),directory.filePath("video.log"));
+        QVERIFY(window.utunNode() && window.utunNode()->isRunning()); QTRY_VERIFY(db.isOpen());
+        QVERIFY(QMetaObject::invokeMethod(&window, "openVideo", Q_ARG(QString, clip)));
+        QPointer<VideoPlayerWindow> player;
+        for (auto* widget : QApplication::topLevelWidgets())
+            if (widget->objectName() == "chatVideoPlayer") { player = qobject_cast<VideoPlayerWindow*>(widget); break; }
+        QVERIFY(player);
+        auto* controls = player->controls();
+        auto* seek = controls->findChild<QSlider*>("videoSeek");
+        QTRY_VERIFY_WITH_TIMEOUT(seek && seek->isVisible() && seek->maximum() > 0, 1500);
+        const QPoint point(seek->width()/3, seek->height() - 3);
+        QTest::mouseDClick(seek, Qt::LeftButton, Qt::NoModifier, point);
+        QCOMPARE(controls->bookmarks().size(), 1);
+        const auto first = controls->bookmarks();
+        QTRY_COMPARE_WITH_TIMEOUT(db.videoBookmarks(hash), first, 1500);
+        QVERIFY(db.videoBookmarks(QByteArray(32, 'x')).isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(&window, "openVideo", Q_ARG(QString, copy)));
+        QTRY_COMPARE_WITH_TIMEOUT(controls->bookmarks(), first, 1500);
+        QTRY_VERIFY_WITH_TIMEOUT(seek->maximum() > 0 && seek->isVisible(), 1500);
+        const QPoint dest = point + QPoint(40, 0);
+        QTest::mousePress(seek, Qt::LeftButton, Qt::NoModifier, point);
+        QTest::mouseMove(seek, dest, 15);
+        QTest::mouseRelease(seek, Qt::LeftButton, Qt::NoModifier, dest);
+        QVERIFY(controls->bookmarks() != first);
+        QTRY_COMPARE_WITH_TIMEOUT(db.videoBookmarks(hash), controls->bookmarks(), 1500);
+        QTest::mouseClick(seek, Qt::LeftButton, Qt::NoModifier, dest);
+        QTest::keyClick(player, Qt::Key_Delete);
+        QTRY_VERIFY_WITH_TIMEOUT(db.videoBookmarks(hash).isEmpty(), 1500);
+        QSignalSpy stopped(window.utunNode(), &UtunNode::stopped);
+        window.requestShutdown(); QTRY_COMPARE_WITH_TIMEOUT(stopped.size(), 1, 5000);
+#endif
+    }
+
+    void chatClickClosesPlayingVideo() {
+#ifndef HAVE_FFMPEG
+        QSKIP("Video playback is unavailable in this build");
+#else
+        const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+        if (ffmpeg.isEmpty()) QSKIP("ffmpeg executable is required for the video fixture");
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const QString clip = directory.filePath("clip.mp4");
+        QProcess encoder;
+        encoder.start(ffmpeg, {"-v", "error", "-f", "lavfi", "-i", "color=black:s=64x64:r=25", "-t", "10", "-c:v", "mpeg4", clip});
+        QVERIFY(encoder.waitForFinished(10000));
+        QVERIFY2(encoder.exitStatus() == QProcess::NormalExit && !encoder.exitCode(), encoder.readAllStandardError().constData());
+
+        MainWindow chat(nullptr, nullptr, directory.filePath("focus.cfg"));
+        chat.show(); chat.activateWindow(); QTRY_COMPARE(QApplication::activeWindow(), &chat);
+        auto* history = chat.findChild<MessageList*>(); QVERIFY(history);
+        history->loadChannel("123");
+        QVERIFY(QMetaObject::invokeMethod(&chat, "openVideo", Q_ARG(QString, clip)));
+        QPointer<VideoPlayerWindow> player;
+        for (auto* widget : QApplication::topLevelWidgets())
+            if (widget->objectName() == "chatVideoPlayer") { player = qobject_cast<VideoPlayerWindow*>(widget); break; }
+        QVERIFY(player);
+        auto* engine = player->findChild<VideoPlayerEngine*>(); QVERIFY(engine);
+        QTRY_COMPARE(QApplication::activeWindow(), player.data());
+        QTRY_VERIFY_WITH_TIMEOUT(engine->positionMs() > 0, 1500);
+        QCOMPARE(engine->state(), VideoPlayerEngine::Playing);
+
+        QSignalSpy closed(player, &VideoPlayerWindow::closed);
+        bool stoppedBeforeClose = false;
+        connect(player, &VideoPlayerWindow::closed, &chat, [&] { stoppedBeforeClose = engine->state() == VideoPlayerEngine::Stopped; });
+        QLineEdit other; other.show(); other.activateWindow();
+        QTRY_COMPARE(QApplication::activeWindow(), &other);
+        QTest::mouseClick(&other, Qt::LeftButton);
+        QVERIFY(player && player->isVisible()); QCOMPARE(closed.size(), 0);
+
+        chat.activateWindow();
+        QTRY_COMPARE(QApplication::activeWindow(), &chat);
+        QVERIFY(player && player->isVisible()); QCOMPARE(closed.size(), 0);
+        // Клик в уже активном чате тоже закрывает плеер, не дожидаясь нового WindowActivate.
+        auto* view = history->findChild<QListView*>(); QVERIFY(view);
+        QTest::mouseClick(view->viewport(), Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 1000);
+        QVERIFY(stoppedBeforeClose);
+        QTRY_VERIFY(player.isNull());
+#endif
     }
 
     void imagePreviewPreparedOutsidePaint() {
@@ -400,9 +557,12 @@ private slots:
         if (rc) { QVERIFY(!request->inst); u_free(request); }
         if (scenario == "executed") core.poll();
         else gui_bridge_set_inst(nullptr);
+#ifdef UTUN_TEST_DESKTOP_HOOKS
+        QCOMPARE(pendingBridgePosts(core.ua), 0u);
+#endif
+        if (scenario == "cancelled") core.poll();
         QCOMPARE(executed, scenario == "executed" ? 1 : 0);
         if (executed) QVERIFY(valid);
-        QCOMPARE(pending(core.ua), 0u);
     }
     void attachmentOwnership_data() {
         QTest::addColumn<QString>("scenario"); QTest::addColumn<bool>("temporary");
@@ -463,14 +623,14 @@ private slots:
         attachment_send_discard(request); request = nullptr; QCOMPARE(u_get_allocated_count(), baseline);
     }
     void mediaWindowGeometry_data() {
-        QTest::addColumn<int>("monitor"); QTest::addColumn<bool>("fullscreen"); QTest::addColumn<bool>("maximized");
+        QTest::addColumn<int>("monitor"); QTest::addColumn<QString>("mode");
         for (int monitor = 0; monitor < QGuiApplication::screens().size(); ++monitor)
-            for (const QString& mode : {QString("normal"), QString("maximized"), QString("fullscreen")})
-                QTest::newRow(qPrintable(QString("monitor-%1-%2").arg(monitor).arg(mode)))
-                    << monitor << (mode == "fullscreen") << (mode == "maximized");
+            for (const QString& mode : {QString("normal"), QString("maximized"), QString("fullscreen"), QString("mini")})
+                QTest::newRow(qPrintable(QString("monitor-%1-%2").arg(monitor).arg(mode))) << monitor << mode;
     }
     void mediaWindowGeometry() {
-        QFETCH(int, monitor); QFETCH(bool, fullscreen); QFETCH(bool, maximized);
+        QFETCH(int, monitor); QFETCH(QString, mode);
+        const bool fullscreen = mode == "fullscreen", maximized = mode == "maximized", mini = mode == "mini";
         QTemporaryDir directory; QVERIFY(directory.isValid());
         const QString path = directory.filePath("media.cfg"), log = directory.filePath("media.log");
         QFile config(path); QVERIFY(config.open(QIODevice::WriteOnly));
@@ -495,7 +655,7 @@ private slots:
             return nullptr;
         };
         QScreen* display = QGuiApplication::screens()[monitor];
-        QRect expected;
+        QRect expected, expectedMini;
         for (int stage = 0; stage < 3; ++stage) {
             DbManager db; MainWindow window(nullptr, &db, path, directory.path(), log);
             auto* node = window.utunNode();
@@ -527,16 +687,55 @@ private slots:
             }
             QVERIFY(viewer->close());
             if (stage < 2) {
+                if (stage == 1 && (mini || fullscreen)) {
+                    // При возврате в сообщение режим и геометрия должны пережить последнюю фазу анимации.
+                    auto source = std::make_shared<VideoSource>();
+                    source->poster = image;
+                    source->bounds = [display] { return QRect(display->availableGeometry().topLeft() + QPoint(40, 120), QSize(240, 135)); };
+                    QVERIFY(QMetaObject::invokeMethod(&window, "openVideo", Q_ARG(QString, directory.filePath("first.mp4")), Q_ARG(VideoOrigin, source)));
+                    auto* first = qobject_cast<VideoPlayerWindow*>(findWindow("chatVideoPlayer")); QVERIFY(first);
+                    QTRY_COMPARE_WITH_TIMEOUT(source->progress, 1., 1500);
+                    QCOMPARE(first->isFullScreen(), fullscreen); QCOMPARE(first->mini(), mini);
+                    QCOMPARE(first->playbackGeometry(), expected);
+                    if (mini) QCOMPARE(first->geometry(), expectedMini);
+                    QTest::keyClick(first, Qt::Key_Escape);
+                    QTRY_VERIFY_WITH_TIMEOUT(!findWindow("chatVideoPlayer"), 1500);
+                    QVERIFY(!source->active);
+                }
                 QVERIFY(QMetaObject::invokeMethod(&window, "openVideo", Q_ARG(QString, directory.filePath("missing.mp4"))));
-                auto* player = findWindow("chatVideoPlayer"); QVERIFY(player);
-                QCOMPARE(player->screen(), display); QCOMPARE(player->normalGeometry(), expected);
+                auto* player = qobject_cast<VideoPlayerWindow*>(findWindow("chatVideoPlayer")); QVERIFY(player);
+                auto* engine = player->findChild<VideoPlayerEngine*>();
+                QVERIFY(engine);
+                QCOMPARE(engine->cacheLimitMb(), stage ? 500 : 0);
+                QCOMPARE(engine->motionEnabled(), !stage);
+                if (!stage) {
+                    engine->setMotionEnabled(false);
+                    QTRY_COMPARE(db.getUiStateInt("video_motion_enabled", 1), 0);
+                    engine->setCacheLimitMb(500);
+                    QTRY_COMPARE(db.getUiStateInt("video_frame_cache_mb", 0), 500);
+                }
+                QCOMPARE(player->screen(), display); QCOMPARE(player->playbackGeometry(), expected);
                 QCOMPARE(player->isFullScreen(), stage == 1 && fullscreen);
                 QCOMPARE(player->isMaximized(), stage == 1 && maximized);
+                QCOMPARE(player->mini(), stage == 1 && mini);
                 if (!stage && fullscreen) player->showFullScreen();
                 if (!stage && maximized) player->showMaximized();
+                if (!stage && mini) {
+                    QTest::keyClick(player, Qt::Key_P);
+                    QTRY_VERIFY_WITH_TIMEOUT(player->mini() && player->width() <= 440, 1500);
+                    expectedMini = QRect(display->availableGeometry().topLeft() + QPoint(100, 110), QSize(368, 207));
+                    player->setGeometry(expectedMini);
+                    QCOMPARE(player->playbackGeometry(), expected);
+                }
                 if (stage == 1) {
+                    if (mini) {
+                        QCOMPARE(player->geometry(), expectedMini);
+                        QTest::keyClick(player, Qt::Key_P);
+                        QTRY_COMPARE_WITH_TIMEOUT(player->geometry(), expected, 1500);
+                        QVERIFY(!player->mini());
+                    }
                     if (fullscreen) {
-                        QTest::keyClick(player, Qt::Key_Escape);
+                        QTest::keyClick(player, Qt::Key_F);
                         QVERIFY(!player->isFullScreen()); QCOMPARE(player->geometry(), expected);
                     }
                     QVERIFY(player->close());
@@ -552,11 +751,110 @@ private slots:
             window.requestShutdown(); QTRY_COMPARE_WITH_TIMEOUT(stopped.size(), 1, 5000);
             QVERIFY(!db.isOpen());
         }
-        DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "Media geometry verified: monitor=%s fullscreen=%d maximized=%d restart=1 missing_monitor_fallback=1",
-                   qPrintable(display->name()), fullscreen, maximized);
+        DEBUG_INFO(DEBUG_CATEGORY_GENERAL, "Media geometry verified: monitor=%s mode=%s restart=1 missing_monitor_fallback=1",
+                   qPrintable(display->name()), qPrintable(mode));
     }
 
+    void streamGridShowSelfPersists() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const auto path = directory.filePath("stream-grid.cfg"), log = directory.filePath("stream-grid.log");
+        QFile config(path); QVERIFY(config.open(QIODevice::WriteOnly));
+        const QByteArray text = "[global]\nauto_sockets=no\n"
+            "my_private_key=704f2e012c8fa8768130cb0f988a997dccb628372bc5ceccacc78dcbfec5916f\n"
+            "my_public_key=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b6274f\n"
+            "[chatserver]\ngroup_autoconnect=0\nmember_files_enabled=0\nlocal_invites_enabled=0\nlocal_broadcasts_enabled=0\n[ntp]\nenabled=no\n";
+        QCOMPARE(config.write(text), text.size()); config.close();
+        const auto logger = qScopeGuard([] { debug_disable_file_output(); });
+        for (const bool restored : {false, true}) {
+            DbManager db; MainWindow window(nullptr, &db, path, directory.path(), log);
+            auto* node = window.utunNode(); QVERIFY(node && node->isRunning()); QTRY_VERIFY(db.isOpen());
+            if (!restored) {
+                auto* create = static_cast<chat_create_auto_arg*>(u_calloc(1, sizeof(chat_create_auto_arg))); QVERIFY(create);
+                snprintf(create->name, sizeof(create->name), "Preview fixture");
+                if (gui_bridge_post_bound_fn(chat_core_create_channel_auto_trampoline, create, &create->inst) < 0) {
+                    u_free(create); QFAIL("Could not post group creation");
+                }
+            }
+            QTRY_COMPARE(db.getChannels().size(), 1);
+            const auto group = db.getChannels().front().channelId;
+            auto* messages = window.findChild<MessageList*>(); QVERIFY(messages);
+            const auto findGrid = [&]() -> StreamGridWindow* {
+                for (auto* widget : QApplication::topLevelWidgets()) {
+                    auto* grid = qobject_cast<StreamGridWindow*>(widget);
+                    if (grid && grid->group() == group) return grid;
+                }
+                return nullptr;
+            };
+            messages->allStreamsRequested(group);
+            QPointer<StreamGridWindow> grid = findGrid(); QVERIFY(grid);
+            auto* self = grid->findChild<QCheckBox*>(QStringLiteral("streamGridShowSelf")); QVERIFY(self);
+            QCOMPARE(self->isChecked(), restored);
+            self->click();
+            if (!restored) {
+                QVERIFY(grid->close()); QTRY_VERIFY(grid.isNull());
+                messages->allStreamsRequested(group);
+                grid = findGrid(); QVERIFY(grid);
+                self = grid->findChild<QCheckBox*>(QStringLiteral("streamGridShowSelf")); QVERIFY(self); QVERIFY(self->isChecked());
+            }
+            QTRY_COMPARE(db.getUiStateInt("stream_grid_show_self", -1), restored ? 0 : 1);
+            QSignalSpy stopped(node, &UtunNode::stopped);
+            window.requestShutdown(); QTRY_COMPARE_WITH_TIMEOUT(stopped.size(), 1, 5000);
+        }
+    }
+
+    void mp3PlayerOnlyInChatGroupHeader() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const auto path = directory.filePath("player.cfg");
+        QFile config(path); QVERIFY(config.open(QIODevice::WriteOnly));
+        const QByteArray text = "[global]\nauto_sockets=no\n"
+            "my_private_key=704f2e012c8fa8768130cb0f988a997dccb628372bc5ceccacc78dcbfec5916f\n"
+            "my_public_key=7c3bfd8ea1410a9b3d979f56743ca8cd7f52a6e33c7bdcd3cd56163e11b6274f\n"
+            "[chatserver]\ngroup_autoconnect=0\nmember_files_enabled=0\nlocal_invites_enabled=0\nlocal_broadcasts_enabled=0\n[ntp]\nenabled=no\n";
+        QCOMPARE(config.write(text), text.size()); config.close();
+        const auto logger = qScopeGuard([] { debug_disable_file_output(); });
+        DbManager db; MainWindow window(nullptr, &db, path, directory.path(), directory.filePath("player.log"));
+        QVERIFY(window.utunNode() && window.utunNode()->isRunning()); QTRY_VERIFY(db.isOpen());
+        for (const char* type : {"chat", "kanban"}) {
+            auto* create = static_cast<chat_create_auto_arg*>(u_calloc(1, sizeof(chat_create_auto_arg)));
+            QVERIFY(create);
+            snprintf(create->name, sizeof(create->name), "Playlist %s", type);
+            snprintf(create->group_type, sizeof(create->group_type), "%s", type);
+            if (gui_bridge_post_bound_fn(chat_core_create_channel_auto_trampoline, create, &create->inst) < 0) {
+                u_free(create); QFAIL("Could not post group creation");
+            }
+        }
+        QTRY_COMPARE(db.getChannels().size(), 2);
+        QString chat, board;
+        for (const auto& group : db.getChannels()) {
+            if (group.groupType == "chat") chat = group.channelId;
+            if (group.groupType == "kanban") board = group.channelId;
+        }
+        QVERIFY(!chat.isEmpty() && !board.isEmpty());
+        auto* navigation = window.findChild<ChannelList*>(); QVERIFY(navigation);
+        auto* button = window.findChild<QPushButton*>("mp3PlayerButton"); QVERIFY(button);
+        window.show();
+        navigation->channelSelected(chat); QVERIFY(button->isVisible());
+        button->click();
+        auto* player = window.findChild<Mp3PlayerWindow*>(); QVERIFY(player && player->isVisible());
+        QVERIFY(player->windowTitle().contains("Playlist chat"));
+        QVERIFY(player->close()); button->click();
+        QCOMPARE(window.findChildren<Mp3PlayerWindow*>().size(), 1);
+        QVERIFY(player->isVisible());
+        navigation->channelSelected(board); QVERIFY(!button->isVisible());
+        navigation->channelSelected(QStringLiteral("dm:test")); QVERIFY(!button->isVisible());
+        QSignalSpy stopped(window.utunNode(), &UtunNode::stopped);
+        window.requestShutdown(); QTRY_COMPARE_WITH_TIMEOUT(stopped.size(), 1, 5000);
+    }
+
+    void orderedWindowShutdownPersistsGeometry_data() {
+        QTest::addColumn<bool>("bySignal");
+        QTest::newRow("menu") << false;
+#ifndef _WIN32
+        QTest::newRow("SIGTERM") << true;
+#endif
+    }
     void orderedWindowShutdownPersistsGeometry() {
+        QFETCH(bool, bySignal);
         QTemporaryDir directory; QVERIFY(directory.isValid());
         const QString path = directory.filePath("shutdown.cfg"), log = directory.filePath("shutdown.log");
         QFile config(path); QVERIFY(config.open(QIODevice::WriteOnly));
@@ -574,11 +872,46 @@ private slots:
             DEBUG_ERROR(DEBUG_CATEGORY_SYS, "Shutdown fixture startup failed; diagnostics: %s", qPrintable(log));
         }
         QVERIFY(node && node->isRunning()); QTRY_VERIFY(db.isOpen());
-        window.resize(1017, 713); const QRect geometry = window.normalGeometry(); QVERIFY(!geometry.isEmpty());
+        window.show(); window.resize(1017, 713);
+        QVERIFY(!window.close()); QVERIFY(!window.isVisible()); QVERIFY(node->isRunning()); // Крестик по-прежнему сворачивает в трей.
+        window.show();
+        const QRect geometry = window.normalGeometry(); QVERIFY(!geometry.isEmpty());
         const QString expected = QStringLiteral("%1,%2,%3,%4").arg(geometry.width()).arg(geometry.height()).arg(geometry.x()).arg(geometry.y());
         QSignalSpy stopping(node, &UtunNode::stopping), stopped(node, &UtunNode::stopped);
-        window.requestShutdown(); QTRY_COMPARE_WITH_TIMEOUT(stopped.size(), 1, 5000);
-        QCOMPARE(stopping.size(), 1); QVERIFY(!db.isOpen());
+        struct CloseVetoWindow : QWidget {
+            void closeEvent(QCloseEvent* event) override { event->ignore(); }
+        } secondWindow;
+        secondWindow.show(); QVERIFY(secondWindow.isVisible());
+        QSignalSpy exiting(qApp, &QCoreApplication::aboutToQuit);
+        QTimer watchdog;
+        watchdog.setSingleShot(true);
+        connect(&watchdog, &QTimer::timeout, qApp, [] { QCoreApplication::exit(2); });
+        watchdog.start(5000);
+        // Повторный «Выход» при уже отключённом мосте не должен снова сохранять состояние.
+        connect(node, &UtunNode::stopping, &window, &MainWindow::requestShutdown);
+#ifndef _WIN32
+        auto* signalTimer = window.findChild<QTimer*>("shutdownTimer");
+        QVERIFY(signalTimer && signalTimer->isActive());
+#endif
+        if (bySignal) {
+            QCOMPARE(std::raise(SIGTERM), 0);
+        } else {
+            QTimer::singleShot(0, &window, [&window] {
+                window.requestShutdown();
+                window.resize(900, 600);
+                window.requestShutdown();
+            });
+        }
+        QCOMPARE(qApp->exec(), 0);
+        watchdog.stop();
+#ifndef _WIN32
+        QVERIFY(!signalTimer->isActive());
+#endif
+        QFile shutdownLog(log); QVERIFY(shutdownLog.open(QIODevice::ReadOnly));
+        const auto diagnostics = shutdownLog.readAll();
+        QCOMPARE(diagnostics.count("desktop shutdown queued after UI state writes"), 1);
+        QVERIFY(!diagnostics.contains("desktop shutdown queue unavailable"));
+        QCOMPARE(stopped.size(), 1); QCOMPARE(stopping.size(), 1); QCOMPARE(exiting.size(), 1); QVERIFY(!db.isOpen());
         sqlite3* saved = nullptr;
         QCOMPARE(sqlite3_open_v2(qPrintable(directory.filePath("chats.db")), &saved, SQLITE_OPEN_READONLY, nullptr), SQLITE_OK);
         auto close = qScopeGuard([&] { sqlite3_close(saved); });
@@ -668,9 +1001,95 @@ private slots:
         QCOMPARE(db.getAccounts().size(), 2); QCOMPARE(db.getUiState("draft"), QString("original"));
         QVERIFY(!sqlite3_next_stmt(handle, nullptr)); db.setDb(nullptr);
     }
+    void attachmentStates_data() {
+        QTest::addColumn<QString>("type");
+        for (const auto* name : {"image/png", "video/mp4", "audio/opus", "application/octet-stream"})
+            QTest::newRow(name) << QString(name);
+    }
+    void attachmentStates() {
+        QFETCH(QString, type);
+        QStandardItemModel model;
+        auto* item = new QStandardItem;
+        setGroupAttachmentRoles(item, "wf=A/;dur=12000;|1000|100|10|sig", type, {}, "42", {}, nullptr, {});
+        model.appendRow(item);
+        const auto index = model.index(0, 0);
+        if (type == "audio/opus") {
+            const auto levels = index.data(MsgVoiceWaveformRole).toList();
+            QCOMPARE(levels.size(), 2);
+            QCOMPARE(levels.first().toFloat(), 0.f);
+            QCOMPARE(levels.last().toFloat(), 1.f);
+        }
+        struct View : ChatView {
+            int paints = 0;
+            void paintEvent(QPaintEvent* event) override { ++paints; ChatView::paintEvent(event); }
+        };
+        MessageDelegate delegate;
+        View view;
+        view.setModel(&model); view.setItemDelegate(&delegate);
+        view.resize(540, 430); view.show();
+        QTRY_VERIFY(view.paints > 0);
+        const auto bounds = view.visualRect(index);
+        auto frame = [&] { return view.viewport()->grab(bounds).toImage(); };
+        const auto waiting = frame();
+        item->setData(1, MsgFileDownloadStateRole);
+        item->setData(0, MsgMediaBlocksDoneRole);
+        const auto start = frame();
+        QVERIFY(start != waiting);
+        item->setData(6, MsgMediaBlocksDoneRole);
+        const auto partial = frame();
+        QVERIFY(partial != start);
+        const int painted = view.paints;
+        QTRY_VERIFY_WITH_TIMEOUT(view.paints >= painted + 3, 1500);
+        QVERIFY(frame() != partial);
+        QCOMPARE(view.visualRect(index), bounds);
+        item->setData(2, MsgFileDownloadStateRole);
+        item->setData(QVariant(), MsgMediaBlocksDoneRole);
+        const auto ready = frame();
+        QCOMPARE(view.visualRect(index), bounds);
+        QVERIFY(ready != partial && ready != waiting);
+        if (type == "audio/opus") {
+            item->setData(.35f, MsgVoicePlayPosRole);
+            QVERIFY(frame() != ready);
+        }
+    }
+    void videoOriginFollowsItsMessage() {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        QFile clip(directory.filePath("clip.mp4")); QVERIFY(clip.open(QIODevice::WriteOnly)); clip.close();
+        QListView view; MessageDelegate delegate; QStandardItemModel model;
+        view.setItemDelegate(&delegate); view.setModel(&model);
+        auto append = [&](const char* key) {
+            auto* item = new QStandardItem;
+            item->setData("video/mp4", MsgContentTypeRole); item->setData("room", MsgChannelIdRole);
+            item->setData(key, MsgMessageKeyRole); item->setData(clip.fileName(), MsgVoiceFileRole);
+            item->setData(2, MsgFileDownloadStateRole); item->setData("Alex", MsgAuthorRole);
+            model.appendRow(item);
+        };
+        append("first"); append("second");
+        view.resize(600, 700); view.show(); view.doItemsLayout();
+        const auto first = model.index(0, 0);
+        const auto bounds = view.visualRect(first);
+        QStyleOptionViewItem option; option.initFrom(&view); option.widget = &view; option.rect = bounds;
+        VideoOrigin source;
+        delegate.setVideoOpenCallback([&](const QString&, const VideoOrigin& video) { source = video; });
+        const QPointF pos(190, bounds.center().y());
+        QMouseEvent press(QEvent::MouseButtonPress, pos, pos, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, pos, pos, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        delegate.editorEvent(&press, &model, option, first);
+        QVERIFY(delegate.editorEvent(&release, &model, option, first));
+        QVERIFY(source); QVERIFY(source->matches(first)); QVERIFY(!source->matches(model.index(1, 0)));
+        source->active = true; source->progress = 1;
+        const auto anchor = source->bounds();
+        QVERIFY(anchor.isValid()); QCOMPARE(view.visualRect(first), bounds);
+        model.clear(); append("second"); append("first"); view.doItemsLayout();
+        QCOMPARE(source->bounds().top(), anchor.top() + view.visualRect(model.index(1, 0)).top() - bounds.top());
+        model.item(1)->setData("other", MsgChannelIdRole);
+        QVERIFY(source->bounds().isEmpty());
+    }
+
     void mediaGesture_data() {
         QTest::addColumn<QString>("gesture");
-        for (const auto& name : {"release-only", "drag", "blank", "click"}) QTest::newRow(name) << QString(name);
+        for (const auto& name : {"release-only", "drag", "blank", "click", "first-block", "in-progress", "unknown-progress"})
+            QTest::newRow(name) << QString(name);
     }
     void mediaGesture() {
         QFETCH(QString, gesture); QListView view; MessageDelegate delegate; QStandardItemModel model;
@@ -678,13 +1097,17 @@ private slots:
         item->setData("42", MsgChannelIdRole); item->setData(1, MsgIdRole); model.appendRow(item);
         QStyleOptionViewItem option; option.widget = &view; option.rect = QRect(0, 0, 500, 200);
         int downloads = 0; delegate.setDownloadCallback([&](const QModelIndex&) { ++downloads; return true; });
-        const QPointF begin = gesture == "blank" ? QPointF(450, 40) : QPointF(100, 40);
+        if (gesture == "first-block" || gesture.endsWith("progress")) {
+            item->setData(1, MsgFileDownloadStateRole);
+            if (gesture != "unknown-progress") item->setData(gesture == "first-block" ? 0 : 1, MsgMediaBlocksDoneRole);
+        }
+        const QPointF begin = gesture == "blank" ? QPointF(view.viewport()->width() - 1, 40) : QPointF(100, 40);
         const QPointF end = gesture == "drag" ? QPointF(220, 40) : begin;
         QMouseEvent press(QEvent::MouseButtonPress, begin, begin, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
         QMouseEvent release(QEvent::MouseButtonRelease, end, end, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
         if (gesture != "release-only") delegate.editorEvent(&press, &model, option, model.index(0, 0));
         delegate.editorEvent(&release, &model, option, model.index(0, 0));
-        QCOMPARE(downloads, gesture == "click" ? 1 : 0);
+        QCOMPARE(downloads, gesture == "click" || gesture == "first-block" ? 1 : 0);
     }
     void voiceTimerSurvivesViewDestructionAndStopsWithoutPaint() {
         auto* sound = SoundManager::instance(); QVERIFY(sound->init());
@@ -721,6 +1144,7 @@ private slots:
     }
     void lifecycle() {
         QFETCH(int, action); QFETCH(QString, scenario); QFETCH(bool, window);
+        unsigned backgroundRuns = 0;
         DesktopCore core; QVERIFY(core.start());
         std::unique_ptr<MainWindow> form;
         if (window) {
@@ -738,12 +1162,20 @@ private slots:
         const uint8_t* peer = group ? key : nullptr;
         if (form) form->onRadioCallRequested(QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(key), 32).toHex()), QByteArray(reinterpret_cast<const char*>(key), sizeof(key)));
         else QCOMPARE(gui_bridge_radio_call(static_cast<gui_radio_call_action>(action), 73, group, peer), accepted ? 0 : -1);
-        QCOMPARE(pending(core.ua), accepted ? 1u : 0u);
+        // Публикуем пост вне моста, как завершение фонового запроса SQLite.
+        if (scenario == "cancelled") uasync_post(core.ua, [](void* arg) { ++*static_cast<unsigned*>(arg); }, &backgroundRuns);
+#ifdef UTUN_TEST_DESKTOP_HOOKS
+        QCOMPARE(pendingBridgePosts(core.ua), accepted ? 1u : 0u);
+#endif
         if (scenario == "destroyed") form.reset();
         const bool executes = scenario == "executed" || scenario == "destroyed";
         if (executes) core.poll();
         else gui_bridge_set_inst(nullptr);
-        QCOMPARE(pending(core.ua), 0u); QVERIFY(bindingValid);
+#ifdef UTUN_TEST_DESKTOP_HOOKS
+        QCOMPARE(pendingBridgePosts(core.ua), 0u);
+#endif
+        if (scenario == "cancelled") { core.poll(); QCOMPARE(backgroundRuns, 1u); }
+        QVERIFY(bindingValid);
         QCOMPARE(core.results, executes && action == GUI_RADIO_CALL_START ? 1u : 0u); QVERIFY(core.resultValid);
 #ifdef UTUN_TEST_DESKTOP_HOOKS
         QCOMPARE(failAllocation.load(), 0); QCOMPARE(observed.size(), executes ? 1 : 0);
@@ -756,11 +1188,14 @@ private slots:
             else QCOMPARE(request.id, uint64_t(73));
         }
 #endif
-        DEBUG_INFO(DEBUG_CATEGORY_RADIO, "Radio command verified: window=%d action=%d scenario=%s results=%u",
-                   window, action, qPrintable(scenario), core.results);
+        DEBUG_INFO(DEBUG_CATEGORY_RADIO, "Radio command verified: window=%d action=%d scenario=%s results=%u background_runs=%u",
+                   window, action, qPrintable(scenario), core.results, backgroundRuns);
     }
     void invalidArguments() {
-        DesktopCore core; QVERIFY(core.start()); const auto baseline = u_get_allocated_count();
+        DesktopCore core; QVERIFY(core.start());
+#ifdef UTUN_TEST_DESKTOP_HOOKS
+        watching = true;
+#endif
         QCOMPARE(gui_bridge_radio_call(static_cast<gui_radio_call_action>(99), 1, 0, 0), -1);
         const uint8_t key[32] = {42};
         QCOMPARE(gui_bridge_radio_call(GUI_RADIO_CALL_START, 0, key, key), -1);
@@ -769,7 +1204,10 @@ private slots:
         QCOMPARE(gui_bridge_radio_call(GUI_RADIO_CALL_CANCEL, 0, 0, 0), -1);
         QCOMPARE(gui_bridge_radio_call(GUI_RADIO_CALL_CANCEL, 1, key, 0), -1);
         QCOMPARE(gui_bridge_radio_call(GUI_RADIO_CALL_CANCEL, 1, 0, key), -1);
-        QCOMPARE(pending(core.ua), 0u); QCOMPARE(u_get_allocated_count(), baseline);
+#ifdef UTUN_TEST_DESKTOP_HOOKS
+        QCOMPARE(pendingBridgePosts(core.ua), 0u);
+#endif
+        core.poll(); QCOMPARE(core.results, 0u); QVERIFY(observed.isEmpty());
     }
     void concurrentRebind() {
         DesktopCore first, second; QVERIFY(first.start()); gui_bridge_set_inst(nullptr); QVERIFY(second.start());
@@ -795,9 +1233,10 @@ private slots:
         producer.join(); gui_bridge_set_inst(nullptr); first.attach();
         const uint8_t key[32] = {42};
         QCOMPARE(gui_bridge_radio_call(GUI_RADIO_CALL_START, 2000, key, key), 0); first.poll();
-        QVERIFY(controlsAccepted); QVERIFY(bindingValid); QCOMPARE(pending(first.ua), 0u); QCOMPARE(pending(second.ua), 0u);
+        QVERIFY(controlsAccepted); QVERIFY(bindingValid);
         QCOMPARE(first.results, 1u); QCOMPARE(second.results, 0u); QVERIFY(first.resultValid);
 #ifdef UTUN_TEST_DESKTOP_HOOKS
+        QCOMPARE(pendingBridgePosts(first.ua), 0u); QCOMPARE(pendingBridgePosts(second.ua), 0u);
         size_t firstCount = 0, secondCount = 0;
         for (const auto& request : observed) { firstCount += request.inst == first.inst; secondCount += request.inst == second.inst; }
         QVERIFY(firstCount >= 49); QVERIFY(secondCount >= 48);
@@ -812,7 +1251,8 @@ int main(int argc, char** argv) {
 #ifdef HAVE_STREAM_CAPTURE
     if (argc >= 4 && QByteArray(argv[1]) == "--video-capture-worker") {
         QGuiApplication app(argc,argv); debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN);
-        return video_capture_worker_run(QString::fromLocal8Bit(argv[2]),std::make_unique<StreamCaptureFixture>("camera"),true);
+        const auto usage = QByteArray(argv[3]) == "recording" ? VideoCapture::Usage::Recording : VideoCapture::Usage::Stream;
+        return video_capture_worker_run(QString::fromLocal8Bit(argv[2]), std::make_unique<StreamCaptureFixture>("camera"), usage);
     }
 #endif
     QApplication app(argc,argv); DesktopCommandsTest test; return QTest::qExec(&test,argc,argv);

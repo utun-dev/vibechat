@@ -195,6 +195,83 @@ static void test_window_links(struct UASYNC* ua, const char* name) {
     DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "PASS window link: replace, stale close, key limit, close and queued READ cancellation");
 }
 
+static int bt_visible, bt_sends;
+static size_t nearby(void* arg, struct local_peer* peers, size_t capacity) {
+    (void)arg;
+    assert(capacity);
+    if (!bt_visible) return 0;
+    *peers = (struct local_peer){.address.ble_x={13}, .name="BT"};
+    return 1;
+}
+
+static int deliver_bt(void* arg, const uint8_t x[32], uint64_t request, const void* data, size_t len) {
+    (void)arg;
+    struct InviteData invite;
+    assert(x[0] == 13 && request && !invite_link_decode(data, len, &invite, NULL, 0));
+    assert(invite.join_key == window_key && invite.addrCount && !memcmp(invite.pubkey, active->my_keys.public_key, 32));
+    bt_sends++; return 0;
+}
+
+static char outgoing[LOCAL_TRANSPORT_DATA_MAX + 1];
+/* Полные 32 IPv6-адреса дают ссылку длиннее кадра BT/LAN. */
+static int fill_endpoints(sqlite3* db, void* arg) {
+    (void)arg;
+    return sqlite3_exec(db, "DELETE FROM node_addresses;"
+        "WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id<32)"
+        " INSERT INTO node_addresses(node_x,family,address,port,socket_id,addr_type)"
+        " SELECT x25519_pubkey,6,x'20010db8000000000000000000000001',4000+seq.id,seq.id,1 FROM nodes,seq",
+        NULL, NULL, NULL);
+}
+
+static void local_ready(struct UTUN_INSTANCE* inst, int event, const uint8_t* data, int len) {
+    window_link_ready(inst, event, data, len);
+    if (event != CHAT_EVT_INVITE_LINK_READY || window_result != CHAT_JOIN_OK) return;
+    assert(!memcmp(data + 65 + 14, inst->my_ed25519_pubkey, 32));
+    size_t offset = 65 + CHAT_INVITE_LINK_RESULT_HEADER_SIZE, size = (size_t)len - offset;
+    assert(size < sizeof(outgoing));
+    memcpy(outgoing, data + offset, size); outgoing[size] = 0;
+}
+
+static void test_local_build(struct UASYNC* ua, const char* channel_name) {
+    int done = 0;
+    db_async_submit(active->db_worker, "invite-test-many-endpoints", DB_ASYNC_WRITE, fill_endpoints, &done, db_done);
+    wait_flag(ua, &done);
+    const struct chat_local_provider provider = {.ctx=active, .peers=nearby, .send=deliver_bt};
+    bt_visible = 1;
+    chat_local_set_bluetooth(active, &provider);
+    assert(active->bluetooth_discovery == &provider);
+    chat_event_set_handler(active, local_ready);
+    uint64_t key = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        unsigned expected = window_links + 1;
+        struct chat_invite_build_req* build = u_calloc(1, sizeof(*build)); assert(build);
+        build->inst = active; build->request_id = 100 + i; strcpy(build->ch_id, channel_name);
+        if (i) build->recipient.ble_x[0] = 13;
+        chat_invite_build_link_trampoline(build);
+        if (i == 2) { bt_visible = 0; chat_local_peers_trampoline(active); }
+        uint64_t deadline = get_time_us() + 5000000;
+        while (window_links < expected && get_time_us() < deadline) uasync_poll(ua, 1);
+        assert(window_links == expected && window_request == 100 + i);
+        if (!i) { assert(window_key); key = window_key; continue; }
+        if (i == 2) { assert(window_result == CHAT_JOIN_CANCELLED); break; }
+        assert(window_result == CHAT_JOIN_OK && window_key == key);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            struct chat_local_send_request* send = u_calloc(1, sizeof(*send)); assert(send);
+            send->inst = active; send->request_id = 40 + attempt; send->address.ble_x[0] = 13;
+            send->window_request = attempt ? window_request : window_request - 1;
+            bt_visible = attempt != 2;
+            strcpy(send->link, outgoing);
+            chat_local_send_trampoline(send);
+            assert(bt_sends == (attempt ? 1 : 0));
+        }
+        bt_visible = 1;
+    }
+    chat_invite_cancel_window(active, 102);
+    chat_event_set_handler(active, NULL);
+    chat_local_set_bluetooth(active, NULL);
+    DEBUG_INFO(DEBUG_CATEGORY_CHAT_SYNC, "PASS Bluetooth: self, same key, stale request, disappearance and cancellation");
+}
+
 static int clear_endpoints(sqlite3* db, void* arg) {
     (void)arg;
     return sqlite3_exec(db, "DELETE FROM node_addresses", NULL, NULL, NULL);
@@ -243,7 +320,7 @@ int main(void) {
     unsigned next = callbacks + 1; assert(chat_invite_build_link(active, channel, 0, ready, NULL));
     assert(callbacks < next); wait_callbacks(ua, next); assert(last_result == CHAT_JOIN_OK);
     next++; assert(chat_invite_candidates_start(active, channel, 8, candidates, NULL)); wait_callbacks(ua, next); assert(last_result == CHAT_JOIN_OK);
-    const char* queries[] = {"SELECT ed25519_pubkey,node_type", "SELECT family FROM node_addresses", "SELECT family,socket_id"};
+    const char* queries[] = {"SELECT p.ed25519_pubkey, (SELECT max", "SELECT family FROM node_addresses", "SELECT family,socket_id"};
     for (unsigned q = 0; q < 3; q++) for (int point = 1; point <= 4; point++) {
         if (!q && point == 2) continue;
         fault_prefix = queries[q]; fault = point; next++;
@@ -274,6 +351,7 @@ int main(void) {
     db_async_submit(active->db_worker, "invite-full", DB_ASYNC_READ, blocked, &gate, gate_done); wait_flag(ua, &gate.entered);
     next++; assert(chat_server_link_start(active, ready, NULL)); wait_callbacks(ua, next); assert(last_result == CHAT_JOIN_ERROR);
     gate_open(&gate); wait_flag(ua, &gate.done); pthread_cond_destroy(&gate.cv); pthread_mutex_destroy(&gate.lock);
+    test_local_build(ua, channel_text);
     test_window_errors(ua, channel_text);
     assert(!db_async_destroy(active->db_worker)); active->db_worker = NULL;
     forbid_sql = 0; CC(active)->db = legacy; active->topo_sqlite_db = legacy;

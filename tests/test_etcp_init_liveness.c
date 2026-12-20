@@ -20,9 +20,10 @@ struct endpoint {
     struct UTUN_INSTANCE* inst;
     struct ETCP_SOCKET* socket;
     struct ETCP_CONN* conn;
-    unsigned block_id, init_zero, response_one, up, down, reinit, received;
+    unsigned block_id, requests, init_zero, response_one, up, down, reinit, received;
 };
 static struct endpoint ep[2];
+static int lose_first_response;
 static struct UASYNC* ua;
 static unsigned close_action, close_fired, late_handshakes;
 static int reuse_connection;
@@ -51,8 +52,14 @@ static ssize_t send_observer(socket_t fd, const void* bytes, size_t len, const s
         late_handshakes++;
         DEBUG_ERROR(DEBUG_CATEGORY_DEBUG, "Handshake after close request: code=%u path=%u", plain[3], link->local_link_id);
     }
-    if ((plain[3] == ETCP_INIT_REQUEST || plain[3] == ETCP_INIT_REQUEST_NOINIT) && !(plain[2] & 1)) e->init_zero++;
-    if ((plain[3] == ETCP_INIT_RESPONSE || plain[3] == ETCP_INIT_RESPONSE_NOINIT) && (plain[2] & 1)) e->response_one++;
+    if (plain[3] == ETCP_INIT_REQUEST || plain[3] == ETCP_INIT_REQUEST_NOINIT) {
+        e->requests++;
+        if (!(plain[2] & 1)) e->init_zero++;
+    }
+    if ((plain[3] == ETCP_INIT_RESPONSE || plain[3] == ETCP_INIT_RESPONSE_NOINIT) && (plain[2] & 1)) {
+        e->response_one++;
+        if (lose_first_response && e == &ep[1] && e->response_one == 1) return len;
+    }
     if (e->block_id && (e->block_id == 256 || e->block_id == link->local_link_id)) return len;
     return socket_sendto(fd, bytes, len, addr, addr_len);
 }
@@ -123,8 +130,8 @@ static void setup(unsigned swapped, unsigned count) {
         char config[1536];
         snprintf(config, sizeof(config), "[global]\nmy_public_key=%s\nmy_private_key=%s\n"
             "keepalive_interval=100\nkeepalive_timeout=1000\nkeepalive_adaptive=0\nauto_sockets=no\n"
-            "[server:srv]\naddr=127.0.0.1:0\ntype=public\n[server:extra]\naddr=127.0.0.1:0\ntype=public\n"
-            "[allowed_keys]\nallow_all=1\n", pubkeys[key], privkeys[key]);
+            "[server:srv]\naddr=127.0.0.1:0\ntype=%s\n[server:extra]\naddr=127.0.0.1:0\ntype=public\n"
+            "[allowed_keys]\nallow_all=1\n", pubkeys[key], privkeys[key], reuse_connection && !side ? "private" : "public");
         ep[side].inst = utun_instance_create_from_str(ua, config); CHECK(ep[side].inst);
         CHECK(utun_core_start(ep[side].inst) == 0);
         ep[side].socket = test_etcp_bound_socket(ep[side].inst, "srv");
@@ -287,7 +294,7 @@ static void cancelled_accept(unsigned swapped, unsigned with_owner, unsigned wit
     DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "INIT cancelled accept: RX owned by manual socket reader");
     struct accept_case test = {.with_owner = with_owner, .with_link = with_link};
     etcp_add_link_status_cbk(ep[1].inst, cancel_accept, &test);
-    struct ETCP_INIT_REQUEST_PKT request = {.code = ETCP_INIT_REQUEST, .link_id = 1};
+    struct ETCP_INIT_REQUEST_PKT request = {.code = ETCP_INIT_REQUEST, .link_id = 1, .init_seq = {[7] = 1}};
     memcpy(request.ed25519_pubkey, ep[0].inst->my_ed25519_pubkey, SC_PUBKEY_SIZE);
     request.mtu[0] = ep[0].socket->mtu >> 8; request.mtu[1] = ep[0].socket->mtu;
     send_init_request_body(&request, sizeof(request), 0);
@@ -316,6 +323,22 @@ static void cancelled_accept(unsigned swapped, unsigned with_owner, unsigned wit
     teardown();
 }
 
+static void lost_response(void) {
+    lose_first_response = 1;
+    setup(0, 1);
+    lose_first_response = 0;
+    // До повтора мог прийти keepalive, поэтому flag_up у второго запроса может быть единицей.
+    CHECK(ep[0].requests >= 2 && ep[1].response_one >= 2);
+    CHECK(ep[0].conn->next_init_seq == 1 && first_link(1)->peer_init_seq == 1 && !first_link(0)->pending_init);
+    CHECK(ep[0].up == 1 && !ep[0].down && !ep[1].down);
+    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "PASS lost INIT_RESPONSE: requests=%u responses=%u single handshake", ep[0].requests, ep[1].response_one);
+    teardown();
+}
+
+static void init_number(uint8_t dst[8], uint64_t value) {
+    for (unsigned i = 0; i < 8; i++) dst[i] = value >> (56 - 8 * i);
+}
+
 static void request_boundaries(unsigned established) {
     setup(0, established);
     packet_transport_receive(ep[1].socket->transport, 0);
@@ -326,7 +349,7 @@ static void request_boundaries(unsigned established) {
     }
     CHECK(socket_get_error() == ERR_WOULDBLOCK || socket_get_error() == ERR_AGAIN);
     DEBUG_DEBUG(DEBUG_CATEGORY_DEBUG, "INIT boundary fixture: established=%u drained_previous_packets=%u", established, drained);
-    struct ETCP_INIT_REQUEST_PKT request = {0};
+    struct ETCP_INIT_REQUEST_PKT request = {.init_seq = {[7] = 1}};
     for (unsigned i = 0; i < 8; i++) {
         request.reset_id[i] = (ep[0].conn ? ep[0].conn->reset_id : UINT64_C(0x1020304050607080)) >> (56 - i * 8);
     }
@@ -334,11 +357,27 @@ static void request_boundaries(unsigned established) {
     request.keepalive[0] = ep[0].inst->keepalive_interval >> 8;
     request.keepalive[1] = ep[0].inst->keepalive_interval;
     request.link_id = established ? first_link(0)->local_link_id : 1;
+    init_number(request.path_tag, established ? first_link(0)->path_tag : 257);
     request.socket_id = ep[0].socket->sock_id; request.type = ep[0].socket->type;
     request.device_type = ep[0].inst->client_type;
     memcpy(request.ed25519_pubkey, ep[0].inst->my_ed25519_pubkey, SC_PUBKEY_SIZE);
     /* Прогреть пул, чтобы отказ первого пакета не менял размер пула. */
     void *warm = memory_pool_alloc(ep[1].inst->pkt_pool); CHECK(warm); memory_pool_free(ep[1].inst->pkt_pool, warm);
+    if (established) {
+        struct ETCP_LINK* peer = first_link(1);
+        init_number(request.init_seq, peer->peer_init_seq);
+        request.code = ETCP_INIT_REQUEST;
+        uint16_t stamp = peer->last_recv_timestamp;
+        uint64_t deadline = peer->rx_deadline_tb;
+        unsigned replies = ep[1].response_one;
+        for (unsigned i = 0; i < 2; i++) {
+            send_init_request_body(&request, sizeof(request), 0);
+            replies++;
+            CHECK(ep[1].response_one == replies);
+            CHECK(peer->link_status && peer->remote_keepalive && !ep[1].down && !ep[1].reinit);
+            CHECK(peer->rx_deadline_tb == deadline && peer->last_recv_timestamp == stamp);
+        }
+    }
     unsigned rejected = 0, accepted = 0;
     for (unsigned variant = 0; variant < 2; variant++) {
         request.code = variant ? ETCP_INIT_REQUEST_NOINIT : ETCP_INIT_REQUEST;
@@ -379,6 +418,10 @@ static void request_boundaries(unsigned established) {
         const unsigned lengths[] = {sizeof(request), sizeof(request) + 1, sizeof(request) + 32};
         for (unsigned i = 0; i < 3; i++) for (unsigned flag = 0; flag < 2; flag++) {
             size_t errors = ep[1].socket->pkt_format_errors;
+            /* Один и тот же линк: совпадение, другой IP, затем отсутствие адреса. Порт не участвует. */
+            const uint8_t claims[][4] = {{127, 0, 0, 1}, {192, 168, 1, 7}, {0}};
+            memcpy(request.src_ipv4, claims[i], 4);
+            init_number(request.init_seq, 100 + accepted);
             send_init_request_body(&request, lengths[i], flag);
             CHECK(ep[1].socket->pkt_format_errors == errors);
             if (!ep[1].conn) {
@@ -387,12 +430,14 @@ static void request_boundaries(unsigned established) {
             }
             struct ETCP_LINK *link = first_link(1); CHECK(link);
             CHECK(link->initialized && link->remote_keepalive == flag && link->recv_keepalive);
+            CHECK(link->init_peer_ip_match == (i == 0 ? 1 : i == 1 ? -1 : 0));
             accepted++;
         }
         const uint16_t mtus[] = {ETCP_MIN_UDP_MTU(AF_INET), PACKET_DATA_MAX_MTU, UINT16_MAX};
         for (unsigned i = 0; i < 3; i++) {
             request.mtu[0] = mtus[i] >> 8; request.mtu[1] = mtus[i];
             size_t errors = ep[1].socket->pkt_format_errors;
+            init_number(request.init_seq, 100 + accepted);
             send_init_request_body(&request, sizeof(request), 1);
             CHECK(ep[1].socket->pkt_format_errors == errors);
             CHECK(first_link(1)->mtu_remote == (mtus[i] > PACKET_DATA_MAX_MTU ? PACKET_DATA_MAX_MTU : mtus[i]));
@@ -400,6 +445,10 @@ static void request_boundaries(unsigned established) {
             accepted++;
         }
     }
+    unsigned replies = ep[1].response_one;
+    init_number(request.init_seq, 100);
+    send_init_request_body(&request, sizeof(request), 0);
+    CHECK(ep[1].response_one == replies && first_link(1)->link_status);
     DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "INIT_REQUEST boundaries established=%u: rejected=%u accepted=%u", established, rejected, accepted);
     teardown();
 }
@@ -410,6 +459,8 @@ static void response_boundaries(void) {
     struct ETCP_LINK* link = first_link(0);
     struct ETCP_LINK* peer = first_link(1);
     struct ETCP_INIT_RESPONSE_PKT response = {0};
+    init_number(response.request_epoch, ep[0].conn->reset_id);
+    init_number(response.path_tag, peer->path_tag);
     for (unsigned i = 0; i < 8; i++) {
         response.reset_id[i] = ep[1].conn->reset_id >> (56 - 8 * i);
     }
@@ -452,6 +503,8 @@ static void response_boundaries(void) {
         const unsigned lengths[] = {sizeof(response), sizeof(response) + 1, sizeof(response) + 32};
         for (unsigned i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) for (unsigned flag = 0; flag < 2; flag++) {
             struct ETCP_DGRAM* pkt = memory_pool_alloc(ep[0].inst->pkt_pool); CHECK(pkt);
+            link->pending_init = 100 + accepted;
+            init_number(response.init_seq, link->pending_init);
             memset(pkt->data, 0, lengths[i]); memcpy(pkt->data, &response, sizeof(response));
             pkt->timestamp = 456; pkt->flag_up = flag;
             uint64_t epoch = ep[0].conn->reset_id;
@@ -463,6 +516,8 @@ static void response_boundaries(void) {
         const uint16_t mtus[] = {ETCP_MIN_UDP_MTU(AF_INET), PACKET_DATA_MAX_MTU, UINT16_MAX};
         for (unsigned i = 0; i < 3; i++) {
             struct ETCP_DGRAM *pkt = memory_pool_alloc(ep[0].inst->pkt_pool); CHECK(pkt);
+            link->pending_init = 100 + accepted;
+            init_number(response.init_seq, link->pending_init);
             memcpy(pkt->data, &response, sizeof(response)); pkt->timestamp = 456; pkt->flag_up = 1;
             struct ETCP_INIT_RESPONSE_PKT *valid = (struct ETCP_INIT_RESPONSE_PKT*)pkt->data;
             valid->mtu[0] = mtus[i] >> 8; valid->mtu[1] = mtus[i];
@@ -471,6 +526,18 @@ static void response_boundaries(void) {
             CHECK(ep[0].conn->normalizer->frag_size >= 3 && ep[0].conn->normalizer->frag_size < PACKET_DATA_SIZE);
             accepted++;
         }
+    }
+    CHECK(!link->pending_init);
+    for (unsigned i = 0; i < 3; i++) {
+        struct ETCP_DGRAM* pkt = memory_pool_alloc(ep[0].inst->pkt_pool); CHECK(pkt);
+        if (i) link->pending_init = 100 + accepted;
+        if (i == 2) {
+            init_number(response.init_seq, link->pending_init);
+            init_number(response.request_epoch, ep[0].conn->reset_id ^ 1);
+        }
+        memcpy(pkt->data, &response, sizeof(response)); pkt->timestamp = 42; pkt->flag_up = 0;
+        CHECK(etcp_packet_decrypted(ep[0].socket, pkt, link, sizeof(response) + ETCP_ENCRYPTED_HDR_SIZE) == 0);
+        CHECK(link->link_status && link->last_recv_timestamp == 456 && link->pending_init == (i ? 100 + accepted : 0));
     }
     CHECK(ep[0].down == 6 && ep[0].up == 7);
     DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "INIT_RESPONSE boundaries: rejected=%u accepted=%u (both codes, padding, flag_up=0/1)",
@@ -560,6 +627,11 @@ static void transition_callbacks(unsigned swapped, unsigned stage, unsigned acti
 /* Общий ETCP_CONN не несёт политики BLE; настоящие UDP/AES-CCM работают без CHAT-мемберства. */
 static void native_socket_admission(void) {
     reuse_connection = 1; setup(0, 1);
+    /* Скрытый клиент не публикует сокет в NODEINFO, но подтверждает свой IPv4 в UDP INIT. */
+    CHECK(first_link(1)->remote_type == CFG_SERVER_TYPE_PRIVATE);
+    CHECK(first_link(1)->init_peer_ip_match == 1);
+    CHECK(!first_link(0)->init_peer_ip_match);
+    DEBUG_INFO(DEBUG_CATEGORY_DEBUG, "PASS private UDP client: INIT interface matches source without NODEINFO");
     for (unsigned side = 0; side < 2; ++side) {
         CHECK(ep[side].conn->initialized && ep[side].conn->links_up);
         CHECK(!first_link(side)->require_known_node);
@@ -593,6 +665,7 @@ int main(void) {
     }
     size_t baseline = u_get_allocated_count();
     native_socket_admission(); check_memory(baseline);
+    lost_response(); check_memory(baseline);
     for (unsigned swapped = 0; swapped < 2; swapped++) for (unsigned owner = 0; owner < 2; owner++)
         for (unsigned link = 0; link < 2; link++) { cancelled_accept(swapped, owner, link); check_memory(baseline); }
     for (unsigned swapped = 0; swapped < 2; swapped++) for (unsigned stage = 0; stage < 3; stage++)

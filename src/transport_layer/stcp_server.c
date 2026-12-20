@@ -109,6 +109,10 @@ static void server_hs_phase1_cb(struct stcp_conn *c, uint8_t *data, size_t len) 
     c->peer_device_type = enc_hs[43];
     c->peer_keepalive_interval = ((uint16_t)enc_hs[44] << 8) | enc_hs[45];
     c->peer_flags = enc_hs[46];
+    uint64_t tag; memcpy(&tag, enc_hs + STCP_HS_PATH_OFFSET, sizeof(tag)); c->path_tag = be64toh(tag);
+    if (c->path_tag && (!(uint8_t)c->path_tag || !(c->path_tag >> 8))) {
+        DEBUG_WARN(DEBUG_CATEGORY_ETCP, "STCP invalid client path tag"); stcp_conn_do_close(c, 3); return;
+    }
     DEBUG_TRACE(DEBUG_CATEGORY_ETCP, "stcp_server: client handshake OK gop=%d rid=%016llx padding=%u dev=%d ka=%u flags=%02x",
                c->peer_got_initial_pkt, (unsigned long long)c->peer_reset_id, padding_size, c->peer_device_type, c->peer_keepalive_interval, c->peer_flags);
     if (padding_size) stcp_recv_set(c, padding_size, 0, server_hs_phase2_cb);
@@ -157,10 +161,11 @@ static void server_hs_phase2_cb(struct stcp_conn *c, uint8_t *data, size_t len) 
     plain_hs[43] = c->device_type;
     *(uint16_t*)(plain_hs + 44) = htobe16(c->keepalive_interval);
     plain_hs[46] = (c->peer_flags & STCP_HANDSHAKE_FLAG_PING);
+    { uint64_t tag = htobe64(c->path_tag); memcpy(plain_hs + STCP_HS_PATH_OFFSET, &tag, sizeof(tag)); }
     uint32_t crc = crc32_calc(plain_hs, STCP_HS_PLAIN_SIZE);
     uint8_t *enc_dst = resp + SC_PUBKEY_ENC_SIZE;
     memcpy(enc_dst, plain_hs, STCP_HS_PLAIN_SIZE);
-    enc_dst[47] = (uint8_t)(crc >> 0); enc_dst[48] = (uint8_t)(crc >> 8); enc_dst[49] = (uint8_t)(crc >> 16); enc_dst[50] = (uint8_t)(crc >> 24);
+    for (unsigned i = 0; i < 4; i++) enc_dst[STCP_HS_PLAIN_SIZE + i] = (uint8_t)(crc >> (8 * i));
     log_dump(DEBUG_LEVEL_DEBUG, DEBUG_CATEGORY_CRYPTO, "stcp_server hs_resp BEFORE xor", enc_dst, STCP_HS_ENC_SERVER);
     if (sc_stream_xor(&c->stream_send, enc_dst, STCP_HS_ENC_SERVER) != SC_OK) {
         DEBUG_ERROR(DEBUG_CATEGORY_ETCP, "encrypt failed");

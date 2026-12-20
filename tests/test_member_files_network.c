@@ -389,6 +389,21 @@ static void tick(void* arg) {
         t->phase = 2; request(t, MF_STAT, t->ed[AUTHOR]);
     } else if (t->phase == 2 && t->answered) {
         if (t->response.status || t->response.size != BYTES) { fail(t, "STAT after upload"); return; }
+        struct mf_message q = {.command=MF_READ,.size=4};
+        strcpy(q.path,"file.bin"); memcpy(q.owner,t->ed[AUTHOR],32); memcpy(q.version,t->response.version,16);
+        t->phase = 110; t->answered = 0;
+        if (!member_files_request(t->nodes[READER],group_slot,t->ed[SERVER],&q,response,t)) fail(t,"block READ start");
+    } else if (t->phase >= 110 && t->phase <= 112 && t->answered) {
+        if (t->response.status || (t->phase == 110 && (t->response.data_len != 4 ||
+            memcmp(t->response.data,(uint8_t[]){19,92,165,238},4)))) { fail(t,"block READ/WRITE"); return; }
+        struct mf_message q = {.command=t->phase == 110 ? MF_BEGIN_WRITE : t->phase == 111 ? MF_WRITE : MF_ABORT,.size=4};
+        strcpy(q.path,"block.bin"); memcpy(q.owner,t->ed[AUTHOR],32); memset(q.upload,47,16);
+        if (q.command == MF_WRITE) { q.data_len = 4; memcpy(q.data,"test",4); }
+        t->phase++; t->answered = 0;
+        if (!member_files_request(t->nodes[AUTHOR],group_slot,t->ed[SERVER],&q,response,t)) fail(t,"block WRITE start");
+    } else if (t->phase == 113 && t->answered) {
+        if (t->response.status) { fail(t,"block abort"); return; }
+        DEBUG_INFO(DEBUG_CATEGORY_MEDIA,"member_files test: remote READ and two-stage WRITE passed");
         t->phase = 20; request(t, MF_QUOTA, t->ed[AUTHOR]);
     } else if (t->phase == 20 && t->answered) {
         if (t->response.status || t->response.data_len != MF_QUOTA_BYTES || mf_get64(t->response.data) != BYTES ||

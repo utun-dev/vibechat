@@ -2,6 +2,7 @@ package com.utun.chat.data
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.nio.ByteBuffer
 
 class StreamVideoCodecTest {
     private fun nal(vararg bytes: Int) = byteArrayOf(0, 0, 0, 1) + bytes.map { it.toByte() }.toByteArray()
@@ -15,6 +16,24 @@ class StreamVideoCodecTest {
             assertEquals(codec, StreamVideoCodec.fromId(i + 1))
         }
     }
+    @Test fun keyScanRespectsBatchOffsetAndDoesNotUseNextRecordsNals() {
+        val codec = StreamVideoCodec.H264
+        val config = nal(0x67, 1) + nal(0x68, 2)
+        val au = nal(0x65, 3)
+        val key = codec.keyFrame(au, config)
+        val batch = nal(0x41) + key + nal(0x80)
+        val record = ByteBuffer.wrap(batch, 5, key.size).slice()
+        assertArrayEquals(config, codec.readKeyConfig(record))
+        assertEquals(au.size, record.remaining())
+        assertSame(batch, record.array())
+        val missing = codec.keyFrame(au, byteArrayOf())
+        assertThrows(IllegalArgumentException::class.java) {
+            codec.readKeyConfig(ByteBuffer.wrap(missing + config, 0, missing.size).slice())
+        }
+        assertSame(au, codec.normalizeOwned(au))
+        assertNotSame(au, codec.normalize(au))
+    }
+
     @Test fun malformedConfigurationIsRejected() {
         for (size in 0..4) assertThrows(IllegalArgumentException::class.java) { StreamVideoCodec.VP9.unpackKey(ByteArray(size)) }
         assertThrows(IllegalArgumentException::class.java) { StreamVideoCodec.AV1.unpackKey(byteArrayOf(0, 1, 0, 1, 1)) }
@@ -39,6 +58,8 @@ class StreamVideoCodecTest {
     @Test fun availableProfileIsUsedWhenPreferredProfileIsMissing() {
         val preferred = StreamVideoCodec.H264.profile!!
         assertEquals(preferred, StreamVideoCodec.H264.encoderProfile(intArrayOf(999, preferred)))
+        val constrained = android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline
+        assertEquals(constrained, StreamVideoCodec.H264.encoderProfile(intArrayOf(preferred, constrained)))
         assertEquals(999, StreamVideoCodec.H264.encoderProfile(intArrayOf(999)))
         assertNull(StreamVideoCodec.H266.encoderProfile(intArrayOf()))
     }

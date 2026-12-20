@@ -33,11 +33,19 @@ static inline struct ll_entry* test_router_observe(const struct ll_entry* wire, 
     assert(sc_identity_public_x("observed destination", h.dst_ed, x) == SC_OK);
     h.dst_node_id = sc_derive_node_id_from_pubkey(x);
     assert(pos < wire->len);
-    unsigned hops = wire->dgram[pos++]; assert(hops && hops <= ROUTER_MAX_VISITED);
+    unsigned descriptor = wire->dgram[pos++], hops = descriptor & 0x7f; assert(hops && hops <= ROUTER_MAX_VISITED);
     if (count) *count = hops;
     for (unsigned i = 0; i < hops; i++) {
         const uint8_t* hop = test_observe_address(wire, &pos, group);
         if (last && i + 1 == hops) memcpy(last, hop, 32);
+    }
+    if ((h.flags & (ROUTER_FLAG_START | ROUTER_FLAG_RST)) == ROUTER_FLAG_RST) {
+        assert(pos + sizeof(h.echo) <= wire->len);
+        memcpy(&h.echo, wire->dgram + pos, sizeof(h.echo)); pos += sizeof(h.echo);
+    }
+    if (descriptor & 0x80) {
+        assert(pos + sizeof(h.path_metric) <= wire->len);
+        memcpy(&h.path_metric, wire->dgram + pos, sizeof(h.path_metric)); pos += sizeof(h.path_metric);
     }
     size_t body = wire->len - pos;
     struct ll_entry* result = ll_alloc_lldgram(sizeof(h) + body); assert(result);

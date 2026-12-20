@@ -29,9 +29,11 @@ static void RecalculateMinMax(struct metrics_history* hist, int vis, int oldest)
         float mx = -1e9f;
         for (int i = 0; i < vis; i++) {
             float v = hist->values[m][(oldest + i) % GRAPH_HISTORY_SIZE];
+            if (m == GRAPH_METRIC_MIN_RTT && !v) continue;
             if (v < mn) mn = v;
             if (v > mx) mx = v;
         }
+        if (mx < mn) { mn = 0; mx = 1; }
         if (mx - mn < 0.001f) {
             if (mn > 0.0f) { mn *= 0.9f; mx *= 1.1f; }
             else { mx = 1.0f; }
@@ -115,8 +117,14 @@ void DrawGraph(HDC hdc, RECT* rc, struct etcpmon_app* app)
         float mn = hist->min_val[m];
         float mx = hist->max_val[m];
         SelectObject(memDC, app->hGraphPens[m]);
+        int start = 0;
         for (int i = 0; i < vis; i++) {
             float v = hist->values[m][(oldest + i) % GRAPH_HISTORY_SIZE];
+            if (m == GRAPH_METRIC_MIN_RTT && !v) {
+                if (i - start > 1) Polyline(memDC, points + start, i - start);
+                start = i + 1;
+                continue;
+            }
             int x = startx + i;
             int y = gb - (int)((v - mn) / (mx - mn + 1e-9f) * (float)gh);
             if (y < gt) y = gt;
@@ -124,7 +132,7 @@ void DrawGraph(HDC hdc, RECT* rc, struct etcpmon_app* app)
             points[i].x = x;
             points[i].y = y;
         }
-        Polyline(memDC, points, vis);
+        if (vis - start > 1) Polyline(memDC, points + start, vis - start);
     }
     free(points);
     /* === ВЕРТИКАЛЬНАЯ ЛИНИЯ КУРСОРА (только линия, без текста) === */
@@ -163,6 +171,10 @@ void UpdateChannelValues(struct etcpmon_app* app, int history_idx)
     for (int i = 0; i < GRAPH_METRICS_COUNT; i++) {
         if (!app->hChannelValue[i]) continue;
         float val = h->values[i][history_idx];
+        if (i == GRAPH_METRIC_MIN_RTT && !val) {
+            SetWindowTextW(app->hChannelValue[i], L"\u2014");
+            continue;
+        }
         char buf[32] = {0};
         if (i == GRAPH_METRIC_BW_HI || i == GRAPH_METRIC_BW_LO || i == GRAPH_METRIC_PACING_RATE) {
             if (val >= 1024*1024) snprintf(buf, sizeof(buf), "%.1f MiB/s", val/(1024.*1024.));

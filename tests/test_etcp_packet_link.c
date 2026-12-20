@@ -13,6 +13,34 @@
 #include <stdio.h>
 #include <string.h>
 
+static void check_packet_size_windows(void) {
+    struct etcp_packet_size_history h = {0};
+    const struct etcp_packet_sizes empty = {0};
+    struct etcp_packet_sizes out;
+    const size_t boundary[] = {0, 24, 25, 1474, 1475, 1500, 1501};
+    for (size_t i = 0; i < sizeof(boundary) / sizeof(*boundary); ++i)
+        etcp_packet_sizes_add(&h, 1999999, ETCP_PACKET_TX, boundary[i]);
+    etcp_packet_sizes_add(&h, 1999999, ETCP_PACKET_RX, 25);
+    etcp_packet_sizes_snapshot(&h, 1999999, &out); assert(!memcmp(&out, &empty, sizeof(out)));
+    etcp_packet_sizes_add(&h, 2000000, ETCP_PACKET_RX, 1500);
+    etcp_packet_sizes_snapshot(&h, 2000000, &out);
+    struct etcp_packet_sizes expected = {0};
+    expected.bins[ETCP_PACKET_TX][0] = 2; expected.bins[ETCP_PACKET_TX][1] = 1;
+    expected.bins[ETCP_PACKET_TX][58] = 1; expected.bins[ETCP_PACKET_TX][59] = 2;
+    expected.bins[ETCP_PACKET_RX][1] = 1; expected.overflow[ETCP_PACKET_TX] = 1;
+    assert(!memcmp(&out, &expected, sizeof(out)));
+    etcp_packet_sizes_snapshot(&h, 2999999, &out); assert(!memcmp(&out, &expected, sizeof(out)));
+    etcp_packet_sizes_add(&h, 3000000, ETCP_PACKET_TX, 1475); // Переиспользуется слот первой секунды.
+    etcp_packet_sizes_snapshot(&h, 3999999, &out); assert(out.bins[ETCP_PACKET_RX][59] == 1 && !out.bins[ETCP_PACKET_TX][59]);
+    etcp_packet_sizes_snapshot(&h, 4000000, &out); assert(out.bins[ETCP_PACKET_TX][59] == 1 && !out.overflow[ETCP_PACKET_TX]);
+    etcp_packet_sizes_snapshot(&h, 5000000, &out); assert(!memcmp(&out, &empty, sizeof(out)));
+}
+
+/* Сумма двух слотов не зависит от того, пересекла ли проверка реальную границу секунды. */
+static uint64_t small_packets(const struct UTUN_INSTANCE* inst, enum etcp_packet_direction dir) {
+    return inst->packet_size_history.windows[0].sizes.bins[dir][0] + inst->packet_size_history.windows[1].sizes.bins[dir][0];
+}
+
 struct output { int blocked, failed, sent; unsigned char value; };
 static ssize_t wire(socket_t fd, const void* bytes, size_t size, const struct sockaddr* addr,
     socklen_t length, struct ETCP_LINK* link, void* arg) {
@@ -39,11 +67,12 @@ static void received_probe(struct ETCP_LINK* link, struct ll_entry* p) {
 }
 int main(void) {
     debug_config_init(); debug_set_level(DEBUG_LEVEL_WARN);
+    check_packet_size_windows();
     size_t baseline = u_get_allocated_count();
     struct UASYNC* ua = uasync_create(); assert(ua);
     struct utun_config cfg = {0};
     struct UTUN_INSTANCE inst = {0};
-    inst.ua = ua; inst.config = &cfg; inst.node_id = 1; cfg.global.bbr_max_cwnd = INFLIGHT_LIM_MAX;
+    inst.ua = ua; inst.config = &cfg; inst.node_id = 1; cfg.global.bbr_max_cwnd = INFLIGHT_LIM_DEFAULT;
     inst.connections = queue_new(ua, 16, offsetof(struct conn_queue_entry, x25519), SC_PUBKEY_SIZE, "packet_test");
     inst.pkt_pool = memory_pool_init(sizeof(struct ETCP_DGRAM) + PACKET_DATA_SIZE, "packet_test");
     inst.data_pool = memory_pool_init(PACKET_DATA_SIZE, "packet_data");
@@ -82,11 +111,18 @@ int main(void) {
     const uint8_t value[8] = {42}; first.blocked = 1;
     assert(etcp_link_io_send(a, value, sizeof(value)) == 8 && conn->diagnostic_wire_tx_bytes == sent_before + sizeof(value));
     assert(a->diagnostic_wire_tx_bytes == link_sent_before + sizeof(value));
+    assert(small_packets(&inst, ETCP_PACKET_TX) == 1);
     assert(etcp_link_io_send(a, value, sizeof(value)) == -2 && conn->diagnostic_wire_tx_bytes == sent_before + sizeof(value));
     assert(a->diagnostic_wire_tx_bytes == link_sent_before + sizeof(value));
+    assert(small_packets(&inst, ETCP_PACKET_TX) == 1);
     first.blocked = 0; etcp_link_io_socket_writable(sock.fd, &sock);
     assert(conn->diagnostic_wire_tx_bytes == sent_before + sizeof(value) && etcp_link_io_ready(a));
     assert(a->diagnostic_wire_tx_bytes == link_sent_before + sizeof(value));
+    assert(small_packets(&inst, ETCP_PACKET_TX) == 1);
+    const uint8_t second_value[8] = {17}; second.failed = 1;
+    assert(etcp_link_io_send(b, second_value, sizeof(second_value)) == -1 && small_packets(&inst, ETCP_PACKET_TX) == 1);
+    second.failed = 0;
+    assert(etcp_link_io_send(b, second_value, sizeof(second_value)) == 8 && small_packets(&inst, ETCP_PACKET_TX) == 2);
 
     const struct etcp_link_codec probe = {0, NULL, received_probe};
     const struct etcp_link_codec* saved_codec = a->codec; a->codec = &probe;
@@ -94,6 +130,7 @@ int main(void) {
     etcp_link_io_receive(a, packet(42)); uasync_drain_immediate(ua);
     assert(a->diagnostic_wire_rx_bytes == link_received_before + 8);
     assert(conn->diagnostic_wire_rx_bytes == received_before + 8); a->codec = saved_codec;
+    assert(small_packets(&inst, ETCP_PACKET_RX) == 1);
 
     /* Подготовка не снимает ACK; отказ не меняет очередь/служебные признаки. */
     b->initialized = b->link_status = 0;
@@ -119,11 +156,19 @@ int main(void) {
     ip->sin_port = htons(1111);
     struct ETCP_LINK* replacement = etcp_link_new(conn, &sock, &addr, 1); assert(replacement);
     assert(replacement->local_link_id == old_number && replacement->diagnostic_id > old_generation);
+
+    struct ETCP_CONN* other = etcp_connection_create(&inst, "packet_test_other"); assert(other);
+    ip->sin_port = htons(3333);
+    struct ETCP_LINK* third = etcp_link_new(other, &sock, &addr, 1); assert(third);
+    third->send_hook = wire; third->send_hook_ctx = &second;
+    assert(etcp_link_io_send(third, second_value, sizeof(second_value)) == 8 && other->diagnostic_wire_tx_bytes == 8);
+    etcp_connection_close(other); uasync_drain_immediate(ua);
     etcp_connection_close(conn); uasync_drain_immediate(ua);
+    assert(small_packets(&inst, ETCP_PACKET_TX) == 3 && small_packets(&inst, ETCP_PACKET_RX) == 1);
     uasync_remove_socket(ua, sock.socket_id); socket_close_wrapper(sock.fd); queue_free(sock.links_queue);
     queue_free(inst.connections);
     memory_pool_destroy(inst.pkt_pool); memory_pool_destroy(inst.data_pool); memory_pool_destroy(inst.ack_pool);
     uasync_destroy(ua, 0); assert(u_get_allocated_count() == baseline);
-    puts("PASS ETCP packet adapter: UDP EAGAIN, shared socket paths, ACK commit/rollback, close, no leaks");
+    puts("PASS ETCP packet adapter: size windows, UDP EAGAIN, shared socket paths, ACK commit/rollback, close, no leaks");
     return 0;
 }

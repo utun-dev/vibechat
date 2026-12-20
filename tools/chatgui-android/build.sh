@@ -5,16 +5,19 @@ if [ -f ../../proxy.sh ]; then
     . ../../proxy.sh || { echo 'ERROR: cannot load proxy.sh' >&2; exit 1; }
 fi
 BUILD_TYPE=Debug
+BUILD_MODE=incremental
 NOINSTALL=0
 DEVICE=""
 for arg in "$@"; do
     case "$arg" in
+        --full) BUILD_MODE=full ;;
         --release) BUILD_TYPE=Release ;;
         install|--install) NOINSTALL=0 ;;
         noinstall|--no-install) NOINSTALL=1 ;;
         --help|-h)
-            echo "Usage: $0 [--release] [install | noinstall | DEVICE_SERIAL]"
-            echo "Default: clean debug build and install on all connected devices."
+            echo "Usage: $0 [--full] [--release] [install | noinstall | DEVICE_SERIAL]"
+            echo "Default: incremental debug build and install on all connected devices."
+            echo "--full: clean the app module (both variants) before building the selected APK."
             echo "Release: create the key once with ./create_signing_key.sh; then use --release noinstall."
             exit 0
             ;;
@@ -61,8 +64,14 @@ APK="app/build/outputs/apk/$VARIANT/app-$VARIANT.apk"
 BUILD_LOG="$PWD/build_android_$VARIANT.log"
 trap 'echo "ERROR: Android build/install failed at line $LINENO." >&2' ERR
 
-echo "Building $BUILD_TYPE APK (log: $BUILD_LOG)..."
-./gradlew --console=plain clean ":app:assemble$BUILD_TYPE" > "$BUILD_LOG" 2>&1 || {
+tasks=()
+if [[ "$BUILD_MODE" == full ]]; then
+    tasks+=(:app:clean)
+fi
+tasks+=(":app:assemble$BUILD_TYPE")
+echo "Building $BUILD_TYPE APK ($BUILD_MODE, log: $BUILD_LOG)..."
+started=$SECONDS
+./gradlew --console=plain "${tasks[@]}" > "$BUILD_LOG" 2>&1 || {
     status=$?
     if [[ "$status" == 130 ]]; then
         echo "Android $BUILD_TYPE build interrupted. Full log: $BUILD_LOG" >&2
@@ -72,6 +81,8 @@ echo "Building $BUILD_TYPE APK (log: $BUILD_LOG)..."
     fi
     exit "$status"
 }
+echo "Gradle completed in $((SECONDS - started))s"
+awk '/^[0-9]+ actionable tasks?:/ {print}' "$BUILD_LOG"
 if [[ ! -f "$APK" ]]; then
     echo "ERROR: Gradle succeeded but APK not found: $APK" >&2
     exit 1

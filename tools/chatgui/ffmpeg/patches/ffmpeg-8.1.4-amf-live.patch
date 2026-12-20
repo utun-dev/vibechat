@@ -1,0 +1,101 @@
+--- a/libavcodec/amfenc.h
++++ b/libavcodec/amfenc.h
+@@ -97,6 +97,9 @@
+     int                 aud;
+     int                 max_consecutive_b_frames;
+     int                 max_b_frames;
++    int                 utun_qp_max;
++    int                 utun_qp_applied;
++    int                 utun_async_output;
+     int                 qvbr_quality_level;
+     int                 hw_high_motion_quality_boost;
+     int                 forced_idr;
+--- a/libavcodec/amfenc_h264.c
++++ b/libavcodec/amfenc_h264.c
+@@ -28,6 +28,8 @@
+ #define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
+
+ static const AVOption options[] = {
++    { "utun_qp_max", "Live QP ceiling", OFFSET(utun_qp_max), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 51, VE | AV_OPT_FLAG_RUNTIME_PARAM },
++    { "utun_async_output", "Do not wait for encoder output", OFFSET(utun_async_output), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
+     // Static
+     /// Usage
+     { "usage",          "Encoder Usage",        OFFSET(usage),  AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY_HIGH_QUALITY, VE, .unit = "usage" },
+@@ -541,7 +543,9 @@
+     }
+
+     // Wait inside QueryOutput() if supported by the driver
+-    AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_QUERY_TIMEOUT, 1);
++    AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_QUERY_TIMEOUT, ctx->utun_async_output ? 0 : 1);
++    if (ctx->utun_async_output)
++        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR_EXTERNAL, "Could not disable AMF output wait: %d\n", res);
+     res = ctx->encoder->pVtbl->GetProperty(ctx->encoder, AMF_VIDEO_ENCODER_QUERY_TIMEOUT, &var);
+     ctx->query_timeout_supported = res == AMF_OK && var.int64Value;
+
+--- a/libavcodec/amfenc_hevc.c
++++ b/libavcodec/amfenc_hevc.c
+@@ -27,6 +27,7 @@
+ #define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
+
+ static const AVOption options[] = {
++    { "utun_qp_max", "Live QP ceiling", OFFSET(utun_qp_max), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 51, VE | AV_OPT_FLAG_RUNTIME_PARAM },
+     { "usage",                   "Set the encoding usage",       OFFSET(usage), AV_OPT_TYPE_INT,   {.i64 = -1 }, -1, AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY_HIGH_QUALITY, VE, .unit = "usage" },
+     { "transcoding",             "Generic Transcoding",                      0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_HEVC_USAGE_TRANSCODING               }, 0, 0, VE, .unit = "usage" },
+     { "ultralowlatency",         "Ultra low latency usecase",                0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY         }, 0, 0, VE, .unit = "usage" },
+--- a/libavcodec/amfenc.c
++++ b/libavcodec/amfenc.c
+@@ -323,6 +323,9 @@
+     ctx->dts_delay = 0;
+
+     ctx->hwsurfaces_in_queue = 0;
++    ctx->utun_qp_applied = -1;
++    if (avctx->codec_id != AV_CODEC_ID_H264 && avctx->codec_id != AV_CODEC_ID_HEVC)
++        ctx->utun_qp_max = -1;
+
+     if (avctx->hw_device_ctx) {
+         hwdev_ctx = (AVHWDeviceContext*)avctx->hw_device_ctx->data;
+@@ -425,7 +428,19 @@
+     int                     hw_surface = 0;
+     int                     output_delay = FFMAX(ctx->max_b_frames, 0) + ((avctx->flags & AV_CODEC_FLAG_LOW_DELAY) ? 0 : 1);
+
+-// prepare surface from frame
++    if (ctx->utun_qp_max >= 0 && ctx->utun_qp_max != ctx->utun_qp_applied) {
++        const wchar_t *max_i = avctx->codec_id == AV_CODEC_ID_H264 ? AMF_VIDEO_ENCODER_MAX_QP : AMF_VIDEO_ENCODER_HEVC_MAX_QP_I;
++        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, max_i, ctx->utun_qp_max);
++        AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR_EXTERNAL, "Live I QP ceiling failed: %d\n", res);
++        if (avctx->codec_id == AV_CODEC_ID_HEVC) {
++            AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_MAX_QP_P, ctx->utun_qp_max);
++            AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR_EXTERNAL, "Live P QP ceiling failed: %d\n", res);
++        }
++        ctx->utun_qp_applied = ctx->utun_qp_max;
++        av_log(avctx, AV_LOG_INFO, "Live QP ceiling applied qp=%d\n", ctx->utun_qp_max);
++    }
++
++    // prepare surface from frame
+     switch (frame->format) {
+ #if CONFIG_D3D11VA
+     case AV_PIX_FMT_D3D11:
+@@ -659,6 +674,13 @@
+     }
+     av_frame_free(&frame);
+
++    // The live caller bounds its software-frame FIFO and treats input exhaustion as a driver error.
++    if (ctx->utun_async_output && surface) {
++        surface->pVtbl->Release(surface);
++        av_log(avctx, AV_LOG_ERROR, "AMF input queue is full in nonblocking mode\n");
++        return AVERROR(ENOBUFS);
++    }
++
+     do {
+         block_and_wait = 0;
+         // poll data
+@@ -679,7 +701,8 @@
+                     av_log(avctx, AV_LOG_WARNING, "Data acquired but delayed drain submission got AMF_INPUT_FULL- should not happen\n");
+                 }
+             }
+-        } else if (ctx->delayed_drain || (ctx->eof && res_query != AMF_EOF) || (ctx->hwsurfaces_in_queue >= ctx->hwsurfaces_in_queue_max) || surface) {
++        } else if (!ctx->utun_async_output && (ctx->delayed_drain || (ctx->eof && res_query != AMF_EOF)
++                   || ctx->hwsurfaces_in_queue >= ctx->hwsurfaces_in_queue_max || surface)) {
+             block_and_wait = 1;
+             // Only sleep if the driver doesn't support waiting in QueryOutput()
+             // or if we already have output data so we will skip calling it.

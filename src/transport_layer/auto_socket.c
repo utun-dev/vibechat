@@ -135,6 +135,13 @@ struct auto_sock_iface {
     uint8_t v6_type;                // CFG_SERVER_TYPE_PUBLIC или CFG_SERVER_TYPE_NAT
 };
 
+/* Интерфейс из одного снимка ОС. Нулевой тип означает отсутствие пригодного адреса. */
+struct auto_iface_scan {
+    uint32_t index;
+    char name[IF_NAMESIZE];
+    uint8_t v4_type, v6_type;
+};
+
 struct auto_saved_port {
     char ifname[IF_NAMESIZE];
     int family, protocol;
@@ -184,8 +191,7 @@ static struct ETCP_SOCKET* create_iface_udp_socket(struct AUTO_SOCKET* as, uint3
 static struct stcp_server* create_iface_tcp_socket(struct AUTO_SOCKET* as, uint32_t ifindex, const char* ifname,
                                                   int family, uint8_t type, struct ETCP_SOCKET** out_sock);
 static void remove_iface_sockets(struct AUTO_SOCKET* as, uint32_t ifindex);
-static int  scan_and_classify_iface(uint32_t ifindex, const char* ifname, int* out_has_v4, int* out_has_v6, uint8_t* out_v4_type, uint8_t* out_v6_type);
-static int reconcile_iface(struct AUTO_SOCKET* as, uint32_t ifindex, const char* ifname);
+static int reconcile_iface(struct AUTO_SOCKET* as, const struct auto_iface_scan* iface);
 static int auto_socket_scan_all(struct AUTO_SOCKET* as);
 static int auto_socket_reconcile_config(struct AUTO_SOCKET* as);
 static void auto_socket_scan_all_trampoline(void* arg);
@@ -450,7 +456,7 @@ static uint16_t random_port(void) {
  *   1. Пытается переиспользовать сохранённый порт из БД (на случай перезапуска)
  *   2. Если занят — генерирует случайный (до 10 попыток)
  *   3. Вызывает etcp_socket_add — создаёт ETCP_SOCKET с bind на интерфейс
- *   4. Обновляет interface_addr через socket_monitor_update_if_addr
+ *   4. Для IPv6 сверяет адрес с интерфейсом: общий UDP bind допускает запасной маршрут
  *   5. Отбрасывает сокет если адрес нулевой (INADDR_ANY / ::) — интерфейс без реального IP
  *   6. Сохраняет порт в БД для будущих перезапусков
  *   7. Вызывает ncd_add_socket_links — добавляет разрешённые UDP-пары этого family
@@ -498,7 +504,8 @@ static struct ETCP_SOCKET* create_iface_udp_socket(struct AUTO_SOCKET* as, uint3
             continue;
         }
 
-        socket_monitor_update_if_addr(es);
+        /* IPv4 уже привязан к адресу интерфейса. Для IPv6 bind мог выбрать адрес по запасному маршруту. */
+        if (family == AF_INET6) socket_monitor_update_if_addr(es);
 
         {   const struct sockaddr_storage* ia = es->interface_addr.ss_family ? &es->interface_addr : &es->local_addr;
             if (ia->ss_family == AF_INET && ((struct sockaddr_in*)ia)->sin_addr.s_addr == INADDR_ANY) {
@@ -732,15 +739,22 @@ static void remove_iface_sockets(struct AUTO_SOCKET* as, uint32_t ifindex) {
     }
 }
 
-/* ─── Сканирование адресов интерфейса и определение типа ───
- *
- * Эти функции анализируют реальное состояние интерфейса: есть ли v4/v6 адреса,
- * являются ли они публичными или приватными. Результат используется reconcile_iface
- * для принятия решений о создании/удалении/пересоздании сокетов. */
+/* ─── Снимок активных интерфейсов и классификация адресов ─── */
 
-#if !defined(_WIN32)
+static void classify_iface_address(struct auto_iface_scan* iface, const struct sockaddr* addr) {
+    if (addr->sa_family == AF_INET) {
+        uint32_t ip = ((const struct sockaddr_in*)addr)->sin_addr.s_addr;
+        if (ip == INADDR_ANY) return;
+        if (ip_is_public(ip)) iface->v4_type = CFG_SERVER_TYPE_PUBLIC;
+        else if (!iface->v4_type) iface->v4_type = CFG_SERVER_TYPE_NAT;
+    } else if (addr->sa_family == AF_INET6) {
+        int cls = v6_classify(((const struct sockaddr_in6*)addr)->sin6_addr.s6_addr);
+        if (cls == AS_V6_DIR) iface->v6_type = CFG_SERVER_TYPE_PUBLIC;
+        else if (cls == AS_V6_LOC && !iface->v6_type) iface->v6_type = CFG_SERVER_TYPE_NAT;
+    }
+}
 
-#include <stdio.h>
+#ifndef _WIN32
 
 /* Проверяет через /proc/net/if_inet6: есть ли на интерфейсе постоянные (не temporary)
  * IPv6-адреса. Временные адреса (privacy extensions) пропускаются — они нестабильны
@@ -786,200 +800,98 @@ static int is_v6_addr_temporary(const uint8_t addr[16], const char* ifname) {
     return tmp;
 }
 
-/*
- * Сканирует все IP-адреса на интерфейсе и определяет:
- *   - есть ли IPv4/IPv6 адреса (out_has_v4, out_has_v6)
- *   - тип адресов: PUBLIC (глобальный) или NAT (приватный/link-local)
- * Для IPv6 временные адреса (privacy extensions) пропускаются.
- * Если интерфейс не UP — все out-параметры сбрасываются в 0/NAT.
- * Используется reconcile_iface для сравнения ожидаемого и фактического состояния. */
-static int scan_and_classify_iface(uint32_t ifindex, const char* ifname,
-                                    int* out_has_v4, int* out_has_v6,
-                                    uint8_t* out_v4_type, uint8_t* out_v6_type) {
-    (void)ifindex;
-    *out_has_v4 = 0; *out_has_v6 = 0;
-    *out_v4_type = CFG_SERVER_TYPE_NAT;
-    *out_v6_type = CFG_SERVER_TYPE_NAT;
-
-    int has_perm_v6 = iface_has_permanent_v6(ifname);
-
-    struct ifaddrs* ifa_list = NULL;
-    if (getifaddrs(&ifa_list) < 0) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] getifaddrs: %s", strerror(errno)); return -1; }
-
-    int is_up = 0;
-    for (struct ifaddrs* ifa = ifa_list; ifa; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr) continue;
-        if (strcmp(ifa->ifa_name, ifname) != 0) continue;
-        if (ifa->ifa_flags & IFF_UP) is_up = 1;
-        if (!(ifa->ifa_flags & IFF_UP)) continue;
-
-        if (ifa->ifa_addr->sa_family == AF_INET) {
-            struct sockaddr_in* sin = (struct sockaddr_in*)ifa->ifa_addr;
-            if (sin->sin_addr.s_addr == INADDR_ANY) continue;
-            *out_has_v4 = 1;
-            if (ip_is_public(sin->sin_addr.s_addr))
-                *out_v4_type = CFG_SERVER_TYPE_PUBLIC;
-        } else if (ifa->ifa_addr->sa_family == AF_INET6) {
-            struct sockaddr_in6* sin6 = (struct sockaddr_in6*)ifa->ifa_addr;
-            int cls = v6_classify(sin6->sin6_addr.s6_addr);
-            if (cls == AS_V6_OTH || cls == AS_V6_LL) continue;
-            if (has_perm_v6 && is_v6_addr_temporary(sin6->sin6_addr.s6_addr, ifname)) continue;
-            *out_has_v6 = 1;
-            if (cls == AS_V6_DIR)
-                *out_v6_type = CFG_SERVER_TYPE_PUBLIC;
+static void classify_iface(struct auto_iface_scan* iface, const struct ifaddrs* list) {
+    int has_perm_v6 = -1;
+    for (const struct ifaddrs* a = list; a; a = a->ifa_next) {
+        if (!a->ifa_addr || !(a->ifa_flags & IFF_UP) || strcmp(a->ifa_name, iface->name)) continue;
+        if (a->ifa_addr->sa_family == AF_INET6) {
+            const uint8_t* ip = ((const struct sockaddr_in6*)a->ifa_addr)->sin6_addr.s6_addr;
+            int cls = v6_classify(ip);
+            if (cls == AS_V6_LL || cls == AS_V6_OTH) continue;
+            if (has_perm_v6 < 0) has_perm_v6 = iface_has_permanent_v6(iface->name);
+            if (has_perm_v6 && is_v6_addr_temporary(ip, iface->name)) continue;
         }
+        classify_iface_address(iface, a->ifa_addr);
     }
-    freeifaddrs(ifa_list);
-
-    /* интерфейс не UP — адреса не релевантны */
-    if (!is_up) { *out_has_v4 = 0; *out_has_v6 = 0; }
-
-    return 0;
 }
 
-/*
- * Полное сканирование: обходит все UP-интерфейсы (не loopback) и для каждого
- * вызывает reconcile_iface. Используется при старте и при ручном запросе
- * пересканирования (auto_socket_on_network_change). */
-static int auto_socket_scan_all(struct AUTO_SOCKET* as) {
-    if (!as->ports_ready) return 0;
-    struct ifaddrs* ifa_list = NULL;
-    if (getifaddrs(&ifa_list) < 0) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] getifaddrs: %s", strerror(errno)); return -1; }
+static int scan_up_ifaces(struct auto_iface_scan* up, int capacity) {
+    struct ifaddrs* list = NULL;
+    if (getifaddrs(&list) < 0) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] getifaddrs: %s", strerror(errno)); return -1; }
 
-    int up_count = 0;
-    char up_names[64][IFNAMSIZ];
-
-    for (struct ifaddrs* ifa = ifa_list; ifa; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr) continue;
-        if (!(ifa->ifa_flags & IFF_UP)) continue;
-        if (ifa->ifa_flags & IFF_LOOPBACK) continue;
-
-        int found = 0;
-        for (int i = 0; i < up_count; i++) { if (strcmp(up_names[i], ifa->ifa_name) == 0) { found = 1; break; } }
-        if (found) continue;
-
-        if (up_count >= 64) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] too many interfaces, cap at 64"); freeifaddrs(ifa_list); return -1; }
-        strncpy(up_names[up_count], ifa->ifa_name, IFNAMSIZ - 1);
-        up_names[up_count][IFNAMSIZ - 1] = 0;
-        up_count++;
-    }
-    freeifaddrs(ifa_list);
-
-    int result = 0;
-    for (int i = 0; i < up_count; i++)
-        if (reconcile_iface(as, if_nametoindex(up_names[i]), up_names[i]) < 0) result = -1;
-    struct auto_sock_iface** pp = &as->ifaces;
-    while (*pp) {
-        struct auto_sock_iface* ifa = *pp;
-        int found = 0;
-        for (int i = 0; i < up_count; i++) {
-            if (!strcmp(up_names[i], ifa->ifname) && if_nametoindex(up_names[i]) == ifa->netif_index) { found = 1; break; }
+    int count = 0;
+    for (const struct ifaddrs* a = list; a; a = a->ifa_next) {
+        if (!a->ifa_addr || !(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK)) continue;
+        int i = 0;
+        while (i < count && strcmp(up[i].name, a->ifa_name)) i++;
+        if (i < count) continue;
+        if (count == capacity) {
+            DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] too many UP interfaces: capacity=%d", capacity);
+            freeifaddrs(list); return -1;
         }
-        if (!found) { remove_iface_sockets(as, ifa->netif_index); continue; }
-        pp = &ifa->next;
+        struct auto_iface_scan* iface = &up[count++];
+        iface->index = if_nametoindex(a->ifa_name);
+        snprintf(iface->name, sizeof(iface->name), "%s", a->ifa_name);
+        classify_iface(iface, list);
     }
-    return result;
+    freeifaddrs(list);
+    return count;
 }
 
-#else /* _WIN32 */
+#else
 
-/* Собирает IfIndex всех UP не-loopback адаптеров. Возвращает число найденных (до max_count). */
-static int win_collect_up_ifaces(uint32_t* out_ifindex, int max_count) {
-    PIP_ADAPTER_ADDRESSES adapters = NULL;
+static int scan_up_ifaces(struct auto_iface_scan* up, int capacity) {
     ULONG size = 0;
     ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     DWORD rv = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, NULL, &size);
     if (rv == ERROR_NO_DATA) return 0;
     if (rv != ERROR_BUFFER_OVERFLOW) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] GetAdaptersAddresses size failed: %lu", rv); return -1; }
-    adapters = (PIP_ADAPTER_ADDRESSES)u_malloc(size);
-    if (!adapters) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] adapter list allocation failed"); return -1; }
+    PIP_ADAPTER_ADDRESSES adapters = u_malloc(size);
+    if (!adapters) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] adapter list allocation failed size=%lu", size); return -1; }
     rv = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, adapters, &size);
     if (rv != NO_ERROR) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] GetAdaptersAddresses failed: %lu", rv); u_free(adapters); return -1; }
 
     int count = 0;
     for (PIP_ADAPTER_ADDRESSES a = adapters; a; a = a->Next) {
-        if (a->OperStatus != IfOperStatusUp) continue;
-        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-        if (count == max_count) {
-            DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] too many UP adapters: capacity=%d", max_count); u_free(adapters); return -1;
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        if (count == capacity) {
+            DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] too many UP adapters: capacity=%d", capacity);
+            u_free(adapters); return -1;
         }
-        out_ifindex[count++] = a->IfIndex ? a->IfIndex : a->Ipv6IfIndex;
+        struct auto_iface_scan* iface = &up[count++];
+        iface->index = a->IfIndex ? a->IfIndex : a->Ipv6IfIndex;
+        if (!if_indextoname(iface->index, iface->name)) snprintf(iface->name, sizeof(iface->name), "if%u", iface->index);
+        for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u; u = u->Next)
+            if (u->Address.lpSockaddr) classify_iface_address(iface, u->Address.lpSockaddr);
     }
     u_free(adapters);
     return count;
 }
 
-static int scan_and_classify_iface(uint32_t ifindex, const char* ifname,
-                                    int* out_has_v4, int* out_has_v6,
-                                    uint8_t* out_v4_type, uint8_t* out_v6_type) {
-    (void)ifname;
-    *out_has_v4 = 0; *out_has_v6 = 0;
-    *out_v4_type = CFG_SERVER_TYPE_NAT;
-    *out_v6_type = CFG_SERVER_TYPE_NAT;
+#endif
 
-    PIP_ADAPTER_ADDRESSES adapters = NULL;
-    ULONG size = 0;
-    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    DWORD rv = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, NULL, &size);
-    if (rv == ERROR_NO_DATA) return 0;
-    if (rv != ERROR_BUFFER_OVERFLOW) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] adapter sizing failed: %lu", rv); return -1; }
-    adapters = (PIP_ADAPTER_ADDRESSES)u_malloc(size);
-    if (!adapters) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] adapter allocation failed size=%lu", size); return -1; }
-    rv = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, adapters, &size);
-    if (rv != NO_ERROR) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] adapter lookup failed: %lu", rv); u_free(adapters); return -1; }
-
-    PIP_ADAPTER_ADDRESSES a = adapters;
-    while (a && a->IfIndex != ifindex && a->Ipv6IfIndex != ifindex) a = a->Next;
-    if (!a || a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
-        u_free(adapters);
-        return 0;
-    }
-
-    for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u; u = u->Next) {
-        if (!u->Address.lpSockaddr) continue;
-        if (u->Address.lpSockaddr->sa_family == AF_INET) {
-            const struct sockaddr_in* sin = (const struct sockaddr_in*)u->Address.lpSockaddr;
-            if (sin->sin_addr.s_addr == INADDR_ANY) continue;
-            *out_has_v4 = 1;
-            if (ip_is_public(sin->sin_addr.s_addr)) *out_v4_type = CFG_SERVER_TYPE_PUBLIC;
-        } else if (u->Address.lpSockaddr->sa_family == AF_INET6) {
-            const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)u->Address.lpSockaddr;
-            int cls = v6_classify(sin6->sin6_addr.s6_addr);
-            if (cls == AS_V6_OTH || cls == AS_V6_LL) continue;
-            *out_has_v6 = 1;
-            if (cls == AS_V6_DIR) *out_v6_type = CFG_SERVER_TYPE_PUBLIC;
-        }
-    }
-    u_free(adapters);
-    return 0;
-}
-
+/* Сверяет все UP-интерфейсы по одному снимку при старте и изменениях сети. */
 static int auto_socket_scan_all(struct AUTO_SOCKET* as) {
     if (!as->ports_ready) return 0;
-    uint32_t up[64];
-    int up_count = win_collect_up_ifaces(up, 64);
+    struct auto_iface_scan up[64] = {0};
+    int count = scan_up_ifaces(up, sizeof(up) / sizeof(*up));
+    if (count < 0) return -1;
 
-    if (up_count < 0) return -1;
+    DEBUG_DEBUG(DEBUG_CATEGORY_AS, "[as] network scan: UP interfaces=%d", count);
     int result = 0;
-    for (int i = 0; i < up_count; i++) {
-        char ifname[IF_NAMESIZE];
-        if (!if_indextoname(up[i], ifname)) snprintf(ifname, sizeof(ifname), "if%u", up[i]);
-        if (reconcile_iface(as, up[i], ifname) < 0) result = -1;
-    }
+    for (int i = 0; i < count; i++)
+        if (reconcile_iface(as, &up[i]) < 0) result = -1;
 
-    /* prune: удаляем сокеты адаптеров, которых больше нет в UP-списке (или они DOWN) */
     struct auto_sock_iface** pp = &as->ifaces;
     while (*pp) {
         struct auto_sock_iface* ifa = *pp;
-        int found = 0;
-        for (int i = 0; i < up_count; i++) if (up[i] == ifa->netif_index) { found = 1; break; }
-        if (!found) { remove_iface_sockets(as, ifa->netif_index); continue; }
+        int i = 0;
+        while (i < count && (up[i].index != ifa->netif_index || strcmp(up[i].name, ifa->ifname))) i++;
+        if (i == count) { remove_iface_sockets(as, ifa->netif_index); continue; }
         pp = &ifa->next;
     }
     return result;
 }
-
-#endif /* _WIN32 */
 
 /* ═══════════ default-маршрут: проверка возможности выхода в интернет ═══════════
  *
@@ -1180,11 +1092,13 @@ static void reconcile_prune_ifa(struct AUTO_SOCKET* as, struct auto_sock_iface* 
  *
  * В конце удаляет запись auto_sock_iface если все сокеты отсутствуют,
  * и оповещает GUI если были изменения. */
-static int reconcile_iface(struct AUTO_SOCKET* as, uint32_t ifindex, const char* ifname) {
+static int reconcile_iface(struct AUTO_SOCKET* as, const struct auto_iface_scan* iface) {
+    uint32_t ifindex = iface->index;
+    const char* ifname = iface->name;
     if (!ifindex) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] invalid interface index: %s", ifname); return -1; }
-    int has_v4 = 0, has_v6 = 0, changed = 0;
-    uint8_t v4_type = CFG_SERVER_TYPE_NAT, v6_type = CFG_SERVER_TYPE_NAT;
-    if (scan_and_classify_iface(ifindex, ifname, &has_v4, &has_v6, &v4_type, &v6_type) < 0) return -1;
+    int has_v4 = iface->v4_type != 0, has_v6 = iface->v6_type != 0, changed = 0;
+    uint8_t v4_type = has_v4 ? iface->v4_type : CFG_SERVER_TYPE_NAT;
+    uint8_t v6_type = has_v6 ? iface->v6_type : CFG_SERVER_TYPE_NAT;
     if (as->instance->config->global.hide_my_sockets) v4_type = v6_type = CFG_SERVER_TYPE_PRIVATE;
     if (as->instance->config->global.auto_socket_skip_no_default_route) {
         if (has_v4 && !iface_has_default_v4(ifindex, ifname)) has_v4 = 0;
@@ -1256,12 +1170,22 @@ static int reconcile_iface(struct AUTO_SOCKET* as, uint32_t ifindex, const char*
 /* ─── Linux: netlink ─── */
 #ifdef __linux__
 
+static void scan_one_iface(struct AUTO_SOCKET* as, uint32_t ifindex, const char* ifname) {
+    struct ifaddrs* list = NULL;
+    if (getifaddrs(&list) < 0) { DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] getifaddrs for %s: %s", ifname, strerror(errno)); return; }
+    struct auto_iface_scan iface = {.index = ifindex};
+    snprintf(iface.name, sizeof(iface.name), "%s", ifname);
+    classify_iface(&iface, list);
+    freeifaddrs(list);
+    if (reconcile_iface(as, &iface) < 0) DEBUG_ERROR(DEBUG_CATEGORY_AS, "[as] interface scan incomplete: %s", ifname);
+}
+
 /* При изменении IP-адреса (RTM_NEWADDR / RTM_DELADDR) — запускаем reconcile для интерфейса. */
 static void handle_nl_addr(struct AUTO_SOCKET* as, struct ifaddrmsg* ifa, int msg_type) {
     (void)msg_type;
     char ifname[IFNAMSIZ];
     if (!if_indextoname(ifa->ifa_index, ifname)) return;
-    reconcile_iface(as, ifa->ifa_index, ifname);
+    scan_one_iface(as, ifa->ifa_index, ifname);
 }
 
 /* При изменении состояния линка (RTM_NEWLINK / RTM_DELLINK):
@@ -1283,7 +1207,7 @@ static void handle_nl_link(struct AUTO_SOCKET* as, struct ifinfomsg* ifi, int ms
         remove_iface_sockets(as, ifi->ifi_index);
     } else if (msg_type == RTM_NEWLINK && is_up) {
         /* интерфейс появился или стал UP — сверяем (адреса могут уже быть) */
-        reconcile_iface(as, ifi->ifi_index, ifname);
+        scan_one_iface(as, ifi->ifi_index, ifname);
     }
 }
 
@@ -1560,6 +1484,9 @@ static int server_matches_socket(const struct CFG_SERVER* server, const struct E
     if (server->transport != (uint8_t)sock->is_tcp) return 0;
     if (server->type != sock->type) return 0;
     if (server->netif_index && server->netif_index != sock->netif_index) return 0;
+#ifdef __ANDROID__
+    if (server->android_network != sock->android_network) return 0;
+#endif
     if (server->reality_enabled != sock->reality_enabled || server->only_local != sock->only_local) return 0;
     const struct sockaddr_storage* a = &server->ip;
     const struct sockaddr_storage* b = sock->local_addr.ss_family ? &sock->local_addr : &sock->interface_addr;

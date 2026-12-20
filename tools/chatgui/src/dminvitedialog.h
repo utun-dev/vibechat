@@ -23,6 +23,7 @@ public:
     // source — контекстный ID группы/маршрута для DM. Аргументы строк копируются, DB не переходит во владение диалога.
     DmInviteDialog(DbManager* db, const QByteArray& peer, const QString& name, const QString& source, QWidget* parent = nullptr);
     ~DmInviteDialog() override;
+
     // Читать после Accepted: conv_id без префикса dm:, непустой только после успешного результата отправки.
     QString conversationId() const { return m_convId; }
 

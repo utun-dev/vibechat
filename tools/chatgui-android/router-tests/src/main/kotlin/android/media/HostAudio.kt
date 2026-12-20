@@ -24,7 +24,7 @@ class AudioManager {
         const val AUDIO_SESSION_ID_GENERATE = 0
         const val RINGER_MODE_SILENT = 0; const val RINGER_MODE_VIBRATE = 1; const val RINGER_MODE_NORMAL = 2
         const val STREAM_RING = 2
-        const val MODE_NORMAL = 0; const val MODE_IN_COMMUNICATION = 3
+        const val MODE_NORMAL = 0; const val MODE_RINGTONE = 1; const val MODE_IN_CALL = 2; const val MODE_IN_COMMUNICATION = 3
         const val AUDIOFOCUS_GAIN_TRANSIENT = 2; const val AUDIOFOCUS_GAIN = 1
         const val AUDIOFOCUS_LOSS = -1; const val AUDIOFOCUS_LOSS_TRANSIENT = -2; const val AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK = -3
         const val AUDIOFOCUS_REQUEST_GRANTED = 1; const val AUDIOFOCUS_REQUEST_FAILED = 0
@@ -69,6 +69,10 @@ class AudioManager {
     var mode = 0
         set(value) { operation("mode=$value"); field = value; operation("mode after=$value") }
     val callbacks = mutableSetOf<AudioDeviceCallback>()
+    fun interface OnModeChangedListener { fun onModeChanged(mode: Int) }
+    val modeListeners = mutableSetOf<OnModeChangedListener>()
+    fun addOnModeChangedListener(executor: java.util.concurrent.Executor, listener: OnModeChangedListener) { modeListeners.add(listener) }
+    fun removeOnModeChangedListener(listener: OnModeChangedListener) { modeListeners.remove(listener) }
     fun interface OnCommunicationDeviceChangedListener { fun onCommunicationDeviceChanged(device: AudioDeviceInfo?) }
     val communicationListeners = mutableSetOf<OnCommunicationDeviceChangedListener>()
     fun addOnCommunicationDeviceChangedListener(executor: java.util.concurrent.Executor, listener: OnCommunicationDeviceChangedListener) {

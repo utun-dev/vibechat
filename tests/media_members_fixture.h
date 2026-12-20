@@ -17,6 +17,7 @@
 
 static void media_test_private(uint64_t node, uint8_t private[32]);
 static uint8_t* media_test_group_key(uint64_t id, uint8_t key[32]);
+
 static inline const char* media_test_channel(uint64_t group, char out[65]) {
     uint8_t key[32]; return sc_public_key_hex(media_test_group_key(group, key), out);
 }

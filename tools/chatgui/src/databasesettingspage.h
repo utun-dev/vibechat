@@ -18,6 +18,7 @@ class DatabaseSettingsPage : public QWidget {
 public:
     /* Создать форму и прочитать информацию о файлах; nullptr/неоткрытая БД отключают кнопки операций. */
     explicit DatabaseSettingsPage(DbManager* db, QWidget* parent = nullptr);
+
     /* Обновить доступность кнопок и доступную информацию о файлах; PRAGMA не запускает.
      * Подробности последней проверки сохраняются; при отсутствии БД подпись статуса сообщает о неподключённой БД. */
     void refreshStatus();

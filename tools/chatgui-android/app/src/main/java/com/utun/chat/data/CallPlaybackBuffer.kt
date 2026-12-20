@@ -8,13 +8,13 @@ package com.utun.chat.data
  * После 2 с стабилизации underrun увеличивает размер на blockFrames до capacity; устойчивый
  * ход head позволяет пробовать уменьшение через 30 с. Каждый underrun удваивает интервал до 5 мин.
  */
-internal class CallPlaybackBuffer(val blockFrames: Int = 960) {
+internal class CallPlaybackBuffer(val blockFrames: Int = 960, private val minPeriods: Int = 1) {
     /** Запрошенный размер, причина для лога и прирост underruns на текущем наблюдении. */
     data class Change(val frames: Int, val reason: String, val underruns: Int = 0)
 
     private var actual = 0
     private var capacity = 0
-    private var floor = blockFrames
+    private var floor = blockFrames * minPeriods
     private var previousUnderruns = 0
     private var previousPlayed = -1L
     private var previousMs = 0L
@@ -27,7 +27,7 @@ internal class CallPlaybackBuffer(val blockFrames: Int = 960) {
         require(frames > 0 && capacityFrames >= frames && underruns >= 0)
         actual = frames
         capacity = capacityFrames
-        floor = blockFrames
+        floor = blockFrames * minPeriods
         previousUnderruns = underruns
         previousPlayed = -1
         previousMs = nowMs

@@ -64,13 +64,14 @@ void etcp_dump_conn_state(struct ETCP_CONN* conn) {
          conn->next_tx_id, conn->last_rx_id, conn->last_delivered_id, conn->rx_ack_till,
          conn->got_initial_pkt, conn->reset_done);
 
-    DLOG("RTT: last=%u avg10=%u jitter=%u",
-         conn->rtt_last, conn->rtt_avg_10, conn->jitter);
+    DLOG("KA RTT: best_live_tb=%u max_link_rtt_tb=%u jitter_tb=%u",
+         conn->rtt_last, conn->max_link_rtt_tb, conn->jitter);
 
     DLOG("STATS: bytes_sent=%u retrans=%u reinit=%u reset=%u acks=%u dup_rx=%u dup_tx=%u",
          conn->bytes_sent_total, conn->retransmissions_count,
          conn->reinit_count, conn->reset_count, conn->ack_packets_count,
          conn->rx_dup_count, conn->tx_dup_count);
+    DLOG("LOSSES: GAP=%llu RTO=%llu", (unsigned long long)conn->diagnostic_fast_losses, (unsigned long long)conn->diagnostic_rtos);
 
     DLOG("INFLIGHT: unacked=%u optimal=%u max=%u",
          conn->unacked_bytes, conn->optimal_inflight, conn->max_inflight);
@@ -144,14 +145,19 @@ void etcp_dump_conn_state(struct ETCP_CONN* conn) {
         dump_queue("attempts", link->attempts); dump_queue("path_ACK", link->ack_q);
         DLOG("RTO: timer=%s timeout_us=%u DATA_RTT_us=%u jitter_us=%u",
             link->retrans_timer ? "ACTIVE" : "free", etcp_tx_rto_us(link), link->data_rtt_us, link->data_jitter_us);
-        DLOG("RTT: last=%u jitter=%u min_rtt_us=%u",
-             link->rtt_last, link->jitter,
-             link->bbr ? link->bbr->min_rtt_us : 0);
-        DLOG("TT/RT: tt=%u rt=%u dt_tx=%u dt_rx=%u bw=%u",
-             link->tt_last, link->rt_last,
+        DLOG("DATA_ORDER: rx_stream=%u rx_highest=%u reordered=%u/%u pending_gap=%u tx_serial=%llu",
+            link->rx_order.stream, link->rx_order.highest, link->rx_order.reordered, link->rx_order.samples,
+            link->rx_order.pending, (unsigned long long)link->tx_link_serial);
+        char min_rtt[16] = "n/a";
+        if (link->bbr && link->bbr->min_rtt_us && link->bbr->min_rtt_us != UINT32_MAX)
+            snprintf(min_rtt, sizeof(min_rtt), "%u", link->bbr->min_rtt_us);
+        DLOG("RTT: ka_rtt_tb=%u ka_jitter_q16=%u min_rtt_us=%s", link->rtt_last, link->jitter, min_rtt);
+        DLOG("TIMESTAMP: rel_tt_tb=%u rt_tb=%u dt_tx_q16=%u dt_rx_q16=%u pacing_kbps=%u",
+             link->rel_tt_last, link->rt_last,
              link->recv_dt_avg_tx, link->recv_dt_avg_rx, link->bandwidth);
         const struct ETCP_ACK_TIMING* timing = &link->ack_timing;
-        DLOG("ACK_TIMING: attempt=%llu local_send=%llu peer_receive=%llu peer_ACK=%llu local_ACK=%llu clock_fwd=%lld clock_back=%lld",
+        DLOG("ACK_TIMING: attempt=%llu local_send_us=%llu peer_receive_us=%llu peer_ack_us=%llu "
+             "local_ack_us=%llu rel_tt_us=%lld backward_clock_us=%lld",
              (unsigned long long)timing->attempt_id, (unsigned long long)timing->local_send_us,
              (unsigned long long)timing->peer_receive_us, (unsigned long long)timing->peer_ack_us,
              (unsigned long long)timing->local_ack_us, (long long)timing->forward_clock_us, (long long)timing->backward_clock_us);

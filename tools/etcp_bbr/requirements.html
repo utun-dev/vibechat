@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ETCP · __CONTROLLER__</title>
+<style>
+*{box-sizing:border-box}html{scroll-padding-top:12px}body{margin:0;background:#f2f5f7;color:#1a3039;font:14px/1.48 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1470px,96%);margin:0 auto 72px}header{background:#102e3a;color:#ecfeff;padding:26px 0 32px}
+header>div{width:min(1470px,96%);margin:auto}h1{font-size:clamp(23px,3vw,34px);line-height:1.15;letter-spacing:-.7px;margin:12px 0}
+h2{font-size:21px;margin:0 0 7px;letter-spacing:-.3px}h3{margin:0 0 4px;font-size:15px}p{margin:4px 0 10px}
+.kicker{letter-spacing:1.7px;font-size:12px;font-weight:650;color:#85e4d7}
+header p{color:#c6dee5;margin:6px 0}a{color:#087672;text-decoration:none}header a{color:#a6eee3}
+.panel,.box{background:white;border:1px solid #dce5e9;border-radius:12px;padding:18px;margin:15px 0}
+.top,.tools,.legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.top{justify-content:space-between}
+input,select,button{background:white;font:inherit;color:#223a44;border-radius:7px;border:1px solid #c8d6dd;padding:7px 10px;max-width:100%}
+button,select{cursor:pointer}button:hover,select:hover{border-color:#08897e}button.active,.primary{background:#066b65;color:white;border-color:#066b65}
+.muted,small,label{color:#536b77}small{font-size:12px}button:focus,a:focus,select:focus{outline:2px solid #e28420}
+.scroll{overflow:auto}#overview{max-height:48vh;min-height:165px;margin:12px -8px 0}
+table{width:100%;border-spacing:0;font-size:13px;text-align:right;white-space:nowrap}th{position:sticky;top:0;background:#eff4f6;z-index:1;font-size:12px;font-weight:640;color:#405866}
+th,td{padding:9px 10px;border-bottom:1px solid #e4ecf0}td:first-child,th:first-child{text-align:left}
+tbody tr[data-i]{cursor:pointer}tr[data-i]:hover td{background:#eef9f8}tr.sel td{background:#def4ef}tr.sel td:first-child{box-shadow:inset 3px 0 #087672}
+td:first-child b{color:#097369;display:inline-block;min-width:40px}td.bad,.bad{color:#ac381f;font-weight:650}
+.pill{display:inline-block;border-radius:5px;padding:2px 6px;background:#e8f4f3;color:#08746c;font-size:12px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:15px 0}
+.metric{background:#f2f7f8;border-radius:9px;padding:10px 13px}.metric b{display:block;font-size:20px;margin-top:3px;letter-spacing:-.3px}.metric small{display:block}
+.plots{display:grid;grid-template-columns:1fr 1fr;gap:12px}.box{margin:0;min-width:0;padding:14px}
+.legend{font-size:12px;gap:5px 13px;min-height:36px}.legend i{display:inline-block;width:10px;height:3px;vertical-align:middle;border-radius:2px;margin-right:4px}
+canvas{width:100%;height:207px;display:block;touch-action:pan-y;cursor:crosshair}
+#cpu .plots>div{min-width:0;overflow:auto}#symbols{overflow-wrap:anywhere}
+#toolbar{position:sticky;top:0;background:#f2f5f7ed;padding:9px 0;z-index:2;margin:6px 0}
+#pointer{font-size:13px;color:#0b595a;font-weight:600;min-width:120px}
+.note{padding:10px 13px;background:#fff2d6;color:#80520d;border-radius:7px;margin:8px 0}
+summary{cursor:pointer;font-weight:600}li{margin:7px 0}.right{margin-left:auto}
+@media(max-width:940px){.plots{grid-template-columns:1fr}.panel{padding:12px}.tools{gap:6px}#toolbar{position:static}canvas{height:185px}th,td{padding:7px}}
+@media print{.tools,.noprint{display:none!important}.box,.panel{break-inside:avoid}#overview{max-height:none}.plots{grid-template-columns:1fr}body{background:white}}
+</style></head>
+<body><header><div>
+<div class="kicker">UTUN &nbsp; / &nbsp; ETCP &nbsp; / &nbsp; UDP</div>
+<h1>__HEADING__</h1>
+<p id="tests">Чтение результатов…</p>
+<p>__CONTROLLER__ · два локальных узла и эмулятор сети · срезы каждые 25 мс &nbsp; <a href="#method">Методика ↗</a> &nbsp; <a href="#cpu" id="cpulink">Профиль CPU ↗</a></p>
+</div></header>
+<main>
+<section class="panel" id="insights"></section>
+<section class="panel"><div class="top"><div><h2>Сводка по сценариям</h2><p class="muted">Медианы по повторам. Выберите строку для разбора одного прогона.</p></div>
+<div class="tools"><button id="export">Скачать сводку CSV</button></div></div>
+<div class="tools">
+<select id="mode" aria-label="Режим"><option value="">Все режимы</option><option value="speed">High Speed</option><option value="latency">Low Latency</option><option value="plain">Контроль без RS</option></select>
+<select id="family" aria-label="Группа"><option value="">Все условия</option><option value="1">Город</option><option value="2">Между странами</option><option value="3">Два маршрута</option><option value="4">Wi-Fi</option><option value="5">Нестабильная сеть</option><option value="6">Асимметрия</option><option value="7">Контроль</option><option value="8">Смена полосы и фриз</option><option value="9">Старт</option><option value="10">Сбои трансляции</option><option value="11">Глюкодром</option></select>
+<input type="search" id="search" placeholder="Поиск сценария" aria-label="Поиск сценария">
+<select id="sort" aria-label="Сортировка"><option value="case">По номеру</option><option value="p95">Самый высокий p95</option><option value="worst_gap">Самая долгая пауза</option><option value="app_pct">Низкая скорость, %</option><option value="retry_pct">Много повторов</option><option value="missing">Недоставленные кадры</option></select><small id="count" class="right"></small>
+</div>
+<div class="scroll" id="overview"><table><thead><tr><th>Канал</th><th>Режим</th><th>Прогоны</th><th>Доставка, Мбит/с</th><th>Линия, Мбит/с</th><th title="Полезная скорость к полосе или к заданной подаче">Доля, %</th><th>p95, мс</th><th>p99, мс</th><th>Макс. пауза¹</th><th>Повторы, %</th><th>RS, кбит/с</th><th>Не собрано²</th></tr></thead><tbody id="matrix"></tbody></table></div>
+<small>¹ Худшая пауза среди повторов в мс. ² Медиана числа несобранных кадров. При полной подаче показаны доля полосы и задержка сообщений. Для видео показаны доля подачи и задержка целых кадров.</small>
+</section>
+<section class="panel" id="detail">
+<div class="top"><div><h2 id="title"></h2><div class="muted" id="subtitle"></div></div>
+<div class="tools"><label>Режим <select id="variant"></select></label><label>Повтор <select id="repeat"></select></label><button id="trace">CSV срезов</button></div></div>
+<div id="metrics" class="cards"></div><div id="issues"></div><div id="phases" class="scroll"></div>
+<details style="margin-top:12px"><summary>Условия и диагностика прогона</summary><div id="plan" class="scroll"></div></details>
+</section>
+<div><div class="tools" id="toolbar"><b>Графики</b><button data-window="0" class="active">25 мс</button><button data-window="250">250 мс</button><button data-window="1000">1 с</button>
+<span id="pointer"></span><small class="right">Выделите участок мышью для увеличения</small><button id="zoom">Весь прогон</button></div>
+<div id="plots" class="plots"></div></div>
+<section class="panel" id="cpu"></section>
+<section class="panel" id="method"><h2>Как читать отчёт</h2>
+<ul>
+<li>Испытания проходят через UDP loopback с шифрованием ETCP. Стенд выполняет оба узла и эмуляцию в одном цикле обработки. Часы ускоряются только при простое. Гигабитный канал измеряется с обычным ходом часов. CPU относится ко всему процессу и времени на машине.</li>
+<li>В группе 9 замер начинается с первого сообщения после соединения. Остальные замеры идут после 3 с прогрева. RT означает обычный ход часов. В динамических сценариях светлая полоса на графике показывает изменённые условия. Для двух путей полезные данные приложения учитываются один раз, пропускная способность складывается.</li>
+<li>В 2.7–2.9 и 11.1 оба режима по умолчанию работают при полной подаче. В остальных сценариях High Speed постоянно заполняет очередь, Low Latency получает 30 условных кадров в секунду. Для кадров время считают от запланированной подачи до получения последней части. Это модель доставки без кодека и плеера.</li>
+<li>В 11.1 считаем время от возврата канала до устойчивой работы на протяжении хотя бы 2 с до следующей помехи.
+В каждом окне за секунду нужно не менее 90% исходной доставки и подтверждений, загрузка линии от 90% и опора BBR в пределах 90–110% полосы.
+Не допускаются остановки TX, режим восстановления и сглаженный RTT выше 80 мс. Превышать 60 мс можно суммарно до 40 мс за секунду.</li>
+<li>В 2.7 и 2.8 оранжевым выделены спады полосы, голубым — рост. Опора — подтверждённая рабочая скорость BBR. Лимит отправки учитывает пробы и разгрузку. Ошибка опоры — среднее абсолютное отклонение от текущей полосы в процентах с весом по времени. При ограниченной подаче опора может отражать спрос. Превышение на 5% — диагностическая отметка, требования по времени разгона нет.</li>
+<li>Кадры относятся к запланированной фазе формирования, включая её начало и исключая конец. Учитываются и завершившиеся при разгрузке очередей. Для p95 и p99 использованы только доставленные кадры. Число несобранных кадров показано отдельно. В High Speed гистограмма задержки сообщений имеет шаг 1 мс и верхнюю границу 10 с.</li>
+<li>Максимальная пауза включает начало и конец измерения. Полезная скорость учитывает данные, полученные в интервале. Значение выше подачи возможно при разборе накопившейся очереди. Полоса линии учитывает весь трафик в данном направлении. Для Ethernet без VLAN кадр включает заголовок 14 Б, IP, UDP, шифрование, ETCP и FCS 4 Б, всего минимум 64 Б. Случайные потери происходят после передачи кадра. Обрыв и сброс из переполненной очереди не занимают полосу. На линии к каждому кадру добавлены 8 Б преамбулы с SFD и 12 байт времени межкадрового интервала.</li>
+<li>При заполненной очереди полезная доставка за последние 5 с показывает достигнутую скорость приложения. При ограниченной подаче это нижняя граница. Поток задаёт источник. BBR измеряет путь и управляет передачей. Изменять видеопоток может только распределитель.</li>
+<li>Размеры DATA — минимум и максимум за интервал для полных кадров на линии. Между сообщением приложения и размером DATA нет однозначного соответствия. Джиттер RTT — сглаженное отклонение времени оборота DATA на конец среза. Включает влияние разного размера кадров и очереди.</li>
+<li>TX и RX — замеры регулятора на парных границах отправки и приёма DATA с проверочными символами. Порог — минимально различимая прибавка приёма. Доли ожидания усреднены по путям. При закрытом окне до разрешения шейпера время относится к шейперу.</li>
+<li>RS — избыточные символы для восстановления. По известным ответам RS_REPORT считаются все отсутствующие DATA в недекодируемой группе в момент завершения её отправки. Отсутствие отчёта не означает успешный ремонт. Позднее восстановление и ошибка декодера по этой маске не видны.</li>
+<li>Интервалы и скорость вычисляются по фактическим меткам времени. Короткий срез в конце фазы сохранён. Линии на разрывах длиннее 37,5 мс прерываются. При укрупнении срезов скорость считается по сумме байтов и времени, счётчики суммируются, для возраста кадров берётся максимум, для остальных состояний — последний замер.</li>
+<li>Устойчивые 98% линии считаем по двум соседним окнам длительностью от секунды каждое. В обоих нужна загрузка от 98%. Указываем начало первого окна и отдельно проверяем последние 5 секунд. На 100 кбит/с один целый пакет меняет результат секундного окна примерно на 10 п.п.</li>
+<li>Время разгона T85 — конец первого скользящего окна длительностью от 250 мс, в котором полезная скорость достигла 85% номинала. Замер идёт от начала передачи или повышения полосы. Минимум 250 мс. Отдельно показан T85 по всем кадрам на линии. Разовый всплеск проверяйте по последним 5 с. Время с отказами по окну — суммарная длина срезов хотя бы с одним таким отказом до T85. В отсутствие T85 берём всю фазу. Это верхняя оценка времени блокировки.</li>
+<li>В 8.5 шейпер удерживает пакеты в обе стороны. Вместимость включает пакеты с задержкой распространения. В 8.5B и 8.5S очередь увеличена до 2048 пакетов. В 8.5S после паузы прямая полоса на 5 с падает до 200 кбит/с (голубой участок).</li>
+<li>Старая серия включает отправленные DATA за границей ACK_TILL на момент снятия паузы. Первое продвижение может быть отложенным подтверждением. Интервалы измерены по входящим датаграммам отправителя до подтверждения всей серии. Первую доставку оригиналом проверяем у получателя.</li>
+<li>Переупорядочивание — доля первых полученных оригиналов с номером меньше уже виденного максимума. Подача ACK и обычные повторы выбирают путь штатно. В 3.2 поровну распределяются только новые DATA. Длительности пауз и параметры профилей заданы для моделирования.</li>
+</ul></section>
+</main><script>
+"use strict";
+const {runs,table,cpu,limits}=__RESULTS__;
+const packed=__SERIES__;
+const $=id=>document.getElementById(id);
+const fmt=(x,n=1)=>x==null||!Number.isFinite(x)?'—':x.toLocaleString('ru-RU',{maximumFractionDigits:n});
+const mb=x=>fmt(x/1000,3);
+const modes={speed:'High Speed',latency:'Low Latency',plain:'Без RS'};
+const phases={steady:'Постоянный',base:'Исходный',changed:'Изменение',restored:'Возврат',slow:'Медленный выход',
+ rise:'Рост 10 → 14',high:'Пауза 14',fall:'Спад 14 → 10',middle:'Пауза 10',lower:'Спад 10 → 6',low:'Пауза 6',recover:'Рост 6 → 10'};
+const planPhase=Object.values(phases);
+const mixed=table.some(r=>r.full)&&table.some(r=>!r.full);
+const nameOf=r=>modes[r.mode]+(mixed?(r.full?' · полный':' · основной'):'')+(r.load?' · '+r.load+'%':'')+(r.real?' · RT':'');
+const same=(a,b)=>['case','mode','source','real','load','full'].every(k=>a[k]===b[k]);
+const opt=(n,t)=>'<option value="'+n+'">'+t+'</option>';
+const cell=(v,warn=false)=>'<td'+(warn?' class="bad"':'')+'>'+v+'</td>';
+const row=s=>'<tr>'+s+'</tr>';
+const stat=(k,v,n='')=>'<div class="metric"><small>'+k+'</small><b>'+v+'</b><small>'+n+'</small></div>';
+let selected=0,raw,view,active=-1,ticket=0,range=[0,Infinity],win=0,plots=[],drag=null;
+const keys=table.map((r,i)=>i);
+$('tests').textContent= new Set(runs.map(r=>r.case)).size+' вариантов канала · '+runs.length+' прогонов · '+runs.filter(r=>r.error).length+' ошибок стенда · '+fmt(runs.reduce((a,r)=>a+(r.samples||0),0),0)+' срезов · '+(mixed?'оба расписания':table[0]?.full?'полные интервалы':'основные интервалы');
+function render(){
+ let list=keys.filter(i=>{
+   let r=table[i];
+   return (!$('mode').value||$('mode').value===r.mode)&&(!$('family').value||r.case.split('.')[0]===$('family').value)
+    &&(r.case+' '+r.title).toLowerCase().includes($('search').value.toLowerCase());
+ });
+ let k=$('sort').value;
+ if(k!=='case')list.sort((a,b)=>(table[a][k]-table[b][k])*(k==='app_pct'?1:-1));
+ $('count').textContent=list.length+' строк';
+ $('matrix').innerHTML=list.map(i=>{
+   let r=table[i], speed=!r.source;
+   return '<tr data-i="'+i+'" tabindex="0" class="'+(selected===i?'sel':'')+'">'+cell('<b>'+r.case+'</b> '+r.title)+cell(nameOf(r))+
+    cell((r.runs-r.errors)+'/'+r.runs,!!r.errors)+cell(mb(r.app))+cell(mb(r.wire))+cell(fmt(r.app_pct),!speed&&r.app_pct<98)+cell(fmt(r.p95))+cell(fmt(r.p99))+
+    cell(fmt(r.worst_gap))+cell(fmt(r.retry_pct,2))+cell(fmt(r.parity))+cell(speed?'—':fmt(r.missing),r.missing>0)+'</tr>';
+ }).join('')||row('<td colspan="12">Нет подходящих строк</td>');
+}
+function choose(i,scroll){
+ selected=i; render();
+ const choice=table[i];
+ $('variant').innerHTML=keys.filter(j=>table[j].case===choice.case).map(j=>opt(j,nameOf(table[j])+(table[j].real?' · обычные часы':''))).join('');
+ $('variant').value=i;
+ let ids=runs.map((r,j)=>j).filter(j=>same(runs[j],choice)).sort((a,b)=>runs[a].seed-runs[b].seed);
+ $('repeat').innerHTML=ids.map(j=>opt(j,'№ '+runs[j].seed+' · '+(runs[j].error?'ошибка':'p95 '+fmt(runs[j].p95)+' мс'))).join('');
+ let j=ids.reduce((a,b)=>Math.abs((runs[b].p95??1e9)-choice.p95)<Math.abs((runs[a].p95??1e9)-choice.p95)?b:a);
+ $('repeat').value=j;
+ load(j);
+ if(scroll)$('detail').scrollIntoView({behavior:'smooth'});
+}
+function download(name,rows){
+ const text=rows.map(r=>r.map(v=>'"'+String(v??'').replaceAll('"','""')+'"').join(';')).join('\n');
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff',text],{type:'text/csv;charset=utf-8'}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+}
+$('export').onclick=()=>{const cols=[...new Set(table.flatMap(Object.keys))];download('bbr.csv',[cols,...table.map(r=>cols.map(k=>r[k]))])};
+$('trace').onclick=()=>{if(!raw)return;const cols=Object.keys(raw);download(runs[active].id.split('/').pop()+'.csv',[cols,...raw.us.map((_,i)=>cols.map(k=>raw[k][i]))])};
+for(let id of ['mode','family','sort','search'])$(id).oninput=render;
+$('matrix').onclick=e=>{let tr=e.target.closest('tr[data-i]');if(tr)choose(+tr.dataset.i,true)};
+$('matrix').onkeydown=e=>{if(e.key==='Enter')e.target.click()};
+$('variant').onchange=e=>choose(+e.target.value,false);
+$('repeat').onchange=e=>load(+e.target.value);
+async function load(id){
+ const token=++ticket;
+ active=id; range=[0,Infinity];raw=null;plots=[];view=null;
+ let r=runs[id], speed=!r.source;
+ $('title').textContent=r.case+'   '+r.title;
+ $('subtitle').textContent=nameOf(r)+' · seed '+r.seed+' · '+(r.real?'обычные часы':'ускоренные часы')+' · '+(speed?'полная подача':'подача '+mb(r.source)+' Мбит/с');
+ for(let s of ['metrics','issues','phases','plan','plots','pointer'])$(s).textContent='';
+ if(r.error){$('issues').textContent=r.error;return;}
+ $('metrics').innerHTML=stat('Доставлено, Мбит/с',mb(r.app),fmt(r.app_pct)+'% '+(speed?'полосы':'подачи'))+
+ stat('p95 / p99, мс',fmt(r.p95)+' / '+fmt(r.p99),speed?'по сообщениям':'по собранным кадрам')+
+ stat('Макс. пауза, мс',fmt(speed?r.msg_gap:r.frame_gap),speed?'между сообщениями':'между кадрами')+
+ (speed?stat('Линия, Мбит/с',mb(r.wire),fmt(r.wire_pct)+'% полосы'):stat('Собрано кадров',r.finished+' / '+r.frames,'пик долга '+r.backlog+' кадров'))+
+ stat('Повторы',fmt(r.retry_pct,2)+'%',fmt(r.retries,0)+' DATA')+
+ stat('RS, кбит/с',fmt(r.parity),'ремонтов '+fmt(r.repairs,0)+' · пауз '+r.rs_pauses+' · возвратов '+r.rs_resumes)+
+ stat('Кадры Ethernet, Мбит/с',mb(r.ethernet),'на линии '+mb(r.wire)+' Мбит/с')+
+ stat('Доставка за 5 с, Мбит/с',mb(r.tail_app),speed?'линия '+mb(r.tail_line)+' Мбит/с':'изменение долга '+r.tail_backlog_delta+' кадров')+
+ stat('Шейпер → / ←, мс',fmt(r.queue,2)+' / '+fmt(r.reverse_queue,2),'среднее в шейперах');
+ let notes=[];
+ if(r.episodes && !r.glitch_ready)notes.push('До первого сбоя BBR не подтвердил устойчивую скорость на свободном канале.');
+ if(r.episodes && r.glitch_ready){
+   const times=r.phases.filter(p=>p.phase==='restored').map(p=>p.recovery_ms==null?'нет возврата ('+p.last_limit+')':fmt(p.recovery_ms)+' мс');
+   notes.push('BBR восстановился после '+r.recovered+' из '+r.episodes+' серий помех. Время от возврата канала по порядку — '+times.join(', ')+'.');
+ }
+ if(r.video_events){
+   const times=r.phases.filter(p=>p.phase==='restored').map(p=>p.catchup_ms==null?'нет подтверждения':fmt(p.catchup_ms)+' мс');
+   notes.push('До сбоя p95 возраста кадра '+fmt(r.video_base_ms)+' мс, расход на линии '+mb(r.video_line_kbps)+' Мбит/с. '+
+    (r.video_ready?'Возврат к обычной задержке после каждого события по порядку — '+times.join(', ')+'.':'Исходная подача не стабилизировалась.')+
+    ' Максимальный возраст при доставке '+fmt(r.peak_age_ms)+' мс. Минимальное окно '+fmt(r.min_window_bytes/1024,2)+' КиБ.');
+ }
+ if(r.data_min_line)notes.push('Размер DATA на линии от '+r.data_min_line+' до '+r.data_max_line+' Б. Короче 800 Б — '+fmt(r.short_pct,1)+'%.');
+ if(r.controller==='adaptive' && r.mode==='speed' && r.model)notes.push('Модель '+r.model+'. Максимальное снижение ускорения '+fmt(r.brake_max,1)+'%.');
+ if(r.safe_error_pct!=null)notes.push('Базовый темп BBR превышал полосу более чем на 5% в течение '+fmt(r.safe_over5_pct)+
+   '% времени. Дольше всего подряд — '+fmt(r.safe_longest_ms)+' мс. С учётом проб и разгрузки лимит превышал этот порог '+
+   fmt(r.pace_over5_pct)+'% времени. Пик очереди за весь прогон '+fmt(r.line_peak_ms,2)+' мс.');
+ if(r.predictions)notes.push('Проверок прогноза '+r.predictions+', совпадений роста задержки с прогнозом '+r.matches+'.');
+ if(r.bulk_kbps!=null)notes.push('Полезная скорость в интервале 0,5–1 с разгона '+fmt(r.bulk_kbps,0)+' кбит/с.');
+ if(r.early_peak_ms!=null)notes.push('Пик очереди за первые 1,5 с разгона '+fmt(r.early_peak_ms,2)+' мс, за весь опыт '+fmt(r.line_peak_ms,2)+' мс.');
+ if(r.probe_rounds)notes.push('В пробах отправителя объёмы TX и RX совпали в '+r.paired_rounds+' из '+r.probe_rounds+
+   ' замеров. Предел отмечен заново '+r.new_limits+' раз. Из них при значимой прибавке приёма с решением flat-bw — '+r.limits_after_gain+'.');
+ if(r.window_drops)notes.push('Сильных снижений опоры при ожидании окна без роста прямой задержки — '+r.window_drops+
+   '. Первое на '+fmt(r.window_drop_ms/1000,3)+' с, путь '+r.window_drop_path+'. Опора '+mb(r.window_drop_from_kbps)+' → '+
+   mb(r.window_drop_to_kbps)+' Мбит/с. Ожидание окна '+fmt(r.window_drop_wait_ms)+' из '+fmt(r.window_drop_span_ms)+
+   ' мс. TX '+r.window_drop_tx+' Б, RX '+r.window_drop_rx+' Б. Проверьте пропуски DATA и границы измерения в журнале.');
+ if(r.late_windows)notes.push('После торможения ACK от ранее отправленных DATA подтвердили рост очереди в '+
+   r.late_confirmed+' из '+r.late_windows+' завершённых замеров. Повторного торможения по этим ACK нет.');
+ if(r.settled_peak_ms!=null)notes.push('После подтверждения 98% пик ожидания '+fmt(r.settled_peak_ms,2)+' мс, сбросов '+r.settled_drops+
+   (r.settled_rtt_max!=null?', максимум RTT отдельных DATA '+fmt(r.settled_rtt_max,2)+' мс.':'.'));
+ if(r.frames)notes.push('К концу подачи собрано '+r.finished_at_stop+' из '+r.frames+' кадров. При досылке пришло ещё '+r.finished_after+'.');
+ if(r.target)notes.push((r.stable?'Устойчивые 98% линии с '+fmt(r.stable_ms)+' мс, подтверждено к '+fmt(r.confirmed_ms)+' мс. ':'Двух соседних секунд с загрузкой линии от 98% нет. ')+
+  'За последние 5 с фазы занято '+fmt(r.tail_util,2)+'% линии. p95 сглаженного RTT '+fmt(r.tail_rtt_p95,2)+' мс.'+
+  (r.tail_wait_ms!=null?' Ожидание до начала передачи в среднем '+fmt(r.tail_wait_ms,2)+' мс, пик '+fmt(r.tail_peak_ms,2)+' мс.':''));
+ if(r.ack_total!=null)notes.push('На обратном пути подтверждения занимают '+fmt(r.ack_total,1)+' кбит/с. Отдельные кадры с Ethernet — '+
+  fmt(r.ack,1)+', добавка к DATA — '+fmt(r.ack_piggy,1)+', к служебным пакетам — '+fmt(r.ack_other,1)+' кбит/с. '+
+  'Сюда уже входит ACK_REPEAT — '+fmt(r.ack_repeat,1)+' кбит/с, в том числе в DATA — '+fmt(r.ack_repeat_piggy,1)+
+  '. Повторный список закрыл '+r.ack_retired+' активных отправок. Часть могла быть уже подтверждена через ACK_TILL.');
+ if(r.ack_group)notes.push('Отдельные ACK в среднем содержат '+fmt(r.ack_group,2)+' записи. На одну запись приходится '+
+  fmt(r.ack_bytes,1)+' байт с заголовками и '+fmt(r.ack_hold_ms,2)+' мс ожидания отправки. Встречные DATA и восстановление RS в число записей не входят.');
+ if(r.hold_in!=null)notes.push('За '+r.hold_ms+' мс паузы шейпер принял '+fmt(r.hold_bytes,0)+' байт в '+r.hold_in+' пакетах, включая служебные. '+
+  'В очереди было '+r.hold_before+', стало '+r.hold_after+' из '+(r.plan[0][9]||512)+'. Отброшено за паузу '+r.hold_drops+
+  '. Повторов DATA за это время '+r.hold_retries+', закрыто попыток по тайм-ауту '+r.hold_timeouts+'.');
+ if(r.thaw_pending>0)notes.push('Из '+r.thaw_pending+' старых DATA первыми пришли '+r.thaw_originals+' оригиналов. '+
+  'ACK_TILL продвинулся '+r.thaw_advances+' раз. Первое продвижение через '+fmt(r.thaw_first_ms,3)+' мс, вся серия подтверждена за '+fmt(r.thaw_clear_ms,2)+' мс. '+
+  (r.thaw_advances>1?'Максимальный интервал между продвижениями '+fmt(r.thaw_gap_ms,2)+' мс. ':'')+
+  'Повторов DATA от первого продвижения до конца серии '+r.thaw_retries+'.');
+ if(r.target)notes.push('Разгон на полосе '+mb(r.target)+' Мбит/с. '+(r.reached?'T85 = '+fmt(r.t85_ms)+' мс.':'Порог 85% не достигнут.')+
+  ' T85 линии — '+(r.line_t85_ms==null?'не достигнут':fmt(r.line_t85_ms)+' мс')+'. Последние 5 с — '+mb(r.tail_kbps)+' Мбит/с. Срезы с отказами по окну до T85 — '+fmt(r.window_slices_ms)+' мс. Записей об ожидании оценки скорости приёма '+r.no_rate+', из них без начальной метки RX '+r.no_baseline+'.');
+ if(r.frames&&!r.finished)notes.push('За время наблюдения не собран ни один из '+r.frames+' кадров измеряемого интервала. Для p95 нет данных.');
+ else if(r.missing)notes.push('Не собрано '+r.missing+' кадров. Учитывайте это при оценке p95.');
+ if(r.source&&r.pending)notes.push('В момент остановки у источника оставалось '+fmt(r.pending,0)+
+   ' сообщений по 1024 Б, ещё не переданных в ETCP. Все принятые ETCP сообщения доставлены с учётом досылки.');
+ if(r.late)notes.push('Срезов длиннее 37,5 мс — '+r.late+'. Максимальная длительность '+fmt(r.max_dt,2)+' мс.');
+ if(r.exceed||r.rs_pauses)notes.push('За одну секунду на пути не удалось восстановить минимум две DATA. Пауз RS за время измерения '+r.rs_pauses+', возвратов '+r.rs_resumes+'.');
+ if(r.controller==='adaptive')notes.push('Доля времени ожидания по путям в среднем. Только окно '+fmt(r.wait_window_pct)+'%, шейпер '+fmt(r.wait_pacer_pct)+'%, ввод-вывод '+fmt(r.wait_io_pct)+'%, внешний лимит '+fmt(r.wait_limit_pct)+'%.');
+ if(r.dropped+r.back_dropped)notes.push('Эмулятор отбросил '+(r.dropped+r.back_dropped)+' пакетов сверх заданных потерь.');
+ $('issues').innerHTML=notes.map(s=>'<div class="note">'+s+'</div>').join('');
+ $('phases').innerHTML='<table><thead><tr><th>Фаза</th><th>Время, с</th><th>Канал, Мбит/с</th><th>Линия, Мбит/с</th><th>Доставка, Мбит/с</th><th>RTT p50, мс</th><th>Очередь → / ←, мс</th><th>RS, кбит/с</th><th>Не восстановлено DATA</th><th>Собрано кадров</th></tr></thead><tbody>'+
+ r.phases.map(p=>row(cell(phases[p.phase])+cell(fmt(p.duration_s))+cell(mb(p.capacity))+cell(mb(p.wire))+cell(mb(p.app))+cell(fmt(p.rtt_p50)+(p.rtt2_p50!=null?' / '+fmt(p.rtt2_p50):''))+cell(fmt(p.queue,2)+' / '+fmt(p.reverse_queue,2))+cell(fmt(p.parity))+cell(p.failed_data)+cell(speed?'—':p.finished+' / '+p.frames))).join('')+'</tbody></table>';
+ if(r.safe_error_pct!=null){
+   $('phases').innerHTML='<table><thead><tr><th>Фаза, Мбит/с</th><th>Время, с</th><th>Полоса</th><th>Опора BBR</th><th>Лимит отправки</th>'+
+    '<th>Линия, %</th><th>Ошибка, %</th><th>Опора &gt;105%, мс подряд</th><th>Лимит &gt;105%, время</th><th>Пик очереди, мс</th><th>RTT p95, мс</th></tr></thead><tbody>'+
+    r.phases.map(p=>row(cell(phases[p.phase])+cell(fmt(p.begin/1e6)+'–'+fmt(p.end/1e6))+cell(mb(p.capacity))+cell(mb(p.safe_kbps))+
+      cell(mb(p.pace_kbps))+cell(fmt(p.wire_pct))+cell(fmt(p.safe_error_pct))+cell(fmt(p.safe_longest_ms,0))+cell(fmt(p.pace_over5_pct)+'%')+
+      cell(fmt(p.line_peak_ms,2))+cell(fmt(p.rtt_p95,2)))).join('')+'</tbody></table>';
+ }
+ const plan=r.plan[0];
+ $('plan').innerHTML='<p>Срезов '+r.samples+' · фактический максимум '+fmt(r.max_dt,2)+' мс · CPU '+fmt(r.cpu_pct)+'%'+(r.affinity?' · CPU '+r.affinity.join(', '):'')+' · очередь источника до '+plan[7]+' сообщений · новых DATA по путям '+r.first+' / '+r.second+' · переупорядочено '+fmt(r.reorder,2)+'%.</p>'+
+ '<p>Известных исходов RS '+r.rs_reports+' · невосстановимых DATA '+r.failed_data+' · пауз эфира '+r.pauses+' суммарно '+fmt(r.pause_ms)+' мс · пакетных потерь сериями '+r.burst_drops+' · скрытые маршруты '+r.route0+' / '+r.route1+' · встречный источник '+plan[6]+' кбит/с.</p>'+
+ '<table><thead><tr><th>Фаза</th><th>мс</th><th>RTT, мс</th><th>Кбит/с → / ←</th><th>Джиттер, мс</th><th>Потери → / ←, %</th><th>Второй путь · 80 мс</th><th>Состояние</th></tr></thead><tbody>'+
+ r.plan.slice(1).map(a=>row(cell(planPhase[a[0]])+cell(a[1])+cell(plan[3]===2?'50 / 80':a[2])+cell(a[3]+' / '+a[4])+cell(a[5])+
+  cell(fmt(a[6]/10)+' / '+fmt(a[7]/10))+cell(a[8]?a[8]+' кбит/с · '+a[9]+' мс · '+fmt(a[10]/10)+'%':'—')+
+  cell(({0:'Обычное',1:'Пауза',2:'Обрыв',8:'Пауза DATA',9:'Пауза ACK'})[a[11]]))).join('')+'</tbody></table>';
+ $('plots').textContent='Чтение срезов…';
+ try{
+ let bytes=Uint8Array.from(atob(packed[id]),c=>c.charCodeAt(0));
+ let obj=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'))).json();
+ if(token!==ticket)return;
+ raw=obj;redraw();
+ }catch(e){if(token===ticket)$('plots').textContent='Не удалось открыть срезы. '+e.message;}
+}
+const colors=['#077b71','#2857ca','#d66e10','#bd3d54','#8253a6'];
+function aggregate(){
+ const sums=['checks','matches','starts','wait_us','dt','ethernet','retry_line','wait_window','wait_pacer','wait_limit','wait_io','ingress','app','wire','back','ack','ack_packets','ack_entries','ack_delay_us','retries','lost','dropped','backdrop',
+   'parity','repairs','failed','rx1','rx2','backloss','gaploss','timeout','window_blocks','pacing_blocks'];
+ if(raw.ack_piggy[0]!=null)sums.push('ack_piggy','ack_other','ack_repeat','ack_repeat_piggy','ack_retired');
+ let rows=[];
+ for(let i=0;i<raw.us.length;i++){
+   let x=Object.fromEntries(Object.keys(raw).map(k=>[k,raw[k][i]])), last=rows.at(-1);
+   if(x.us<range[0]||x.us>range[1])continue;
+   if(win&&last&&x.phase===last.phase&&Math.floor((x.us-1)/(win*1000))===Math.floor((last.us-1)/(win*1000))){
+     for(const k of sums)x[k]+=last[k];
+     if(last.data_min_line)x.data_min_line=Math.min(last.data_min_line,x.data_min_line||last.data_min_line);
+     for(const k of ['brake','peak_ms','peak_rtt','data_max_line'])if(last[k]!=null)x[k]=Math.max(last[k],x[k]||0);
+     if(last.age!=null)x.age=Math.max(x.age||0,last.age);
+     rows.pop();
+   }
+   rows.push(x);
+ }
+ for(let r of rows){
+   if(!r.data_min_line)r.data_min_line=r.data_max_line=null;
+   r.wait_ms=r.starts?r.wait_us/(1000*r.starts):null;
+   r.ack_group=r.ack_packets?r.ack_entries/r.ack_packets:null;
+   r.ack_hold=r.ack_entries?r.ack_delay_us/(1000*r.ack_entries):null;
+   r.ack_bytes=r.ack_entries?r.ack/r.ack_entries:null;
+   if(r.ack_piggy!=null){
+     r.ack_total=r.ack+r.ack_piggy+r.ack_other;
+     for(let k of ['ack_total','ack_piggy','ack_other','ack_repeat','ack_repeat_piggy'])r[k]=8000*r[k]/r.dt;
+   }
+   for(let k of ['app','ingress','wire','ethernet','retry_line','back','ack','parity','rx1','rx2'])r[k]=8000*r[k]/r.dt;
+   for(let k of ['wait_window','wait_pacer','wait_io','wait_limit'])r[k]*=100/r.dt;
+   r.target=runs[active].source;
+   for(let k of ['app','ingress','wire','ethernet','mtx','mrx','error','safe','pace','capacity','target','rx1','rx2'])r[k]/=1000;
+   for(let k of ['flight','window','receiver'])r[k]/=1024;
+ }
+ return rows;
+}
+function redraw(){
+ if(!raw)return;
+ const r=runs[active], frames=!!r.source;
+ view=aggregate();
+ if(view.length<2){range=[0,Infinity];view=aggregate()}
+ $('plots').textContent='';$('pointer').textContent=fmt((view.at(-1).us-view[0].us+view[0].dt)/1e6,2)+' с';
+ plots=[];
+ function plot(title, unit, list, bars=false){
+  const box=document.createElement('section');
+  box.className='box';
+  box.innerHTML='<h3>'+title+' <small> · '+unit+'</small></h3><div class="legend"></div><canvas></canvas>';
+  $('plots').appendChild(box);
+  const c=box.querySelector('canvas'),l=box.querySelector('.legend');
+  const obj={title,unit,box,c,l,list,bars,ctx:c.getContext('2d')};
+  plots.push(obj);
+  c.onpointermove=e=>hover(obj,e);
+  c.onpointerleave=()=>{if(!drag)mark(-1)};
+  c.onpointerdown=e=>{drag=point(obj,e);c.setPointerCapture(e.pointerId)};
+  c.onpointercancel=()=>{drag=null};
+  c.onpointerup=e=>{
+   let b=point(obj,e),a=drag;drag=null;
+   if(a!=null&&Math.abs(a-b)>5){range=[view[Math.min(a,b)].us,view[Math.max(a,b)].us];redraw()}
+   else mark(b);
+  };
+  draw(obj);
+ }
+ if(r.safe_error_pct!=null){
+  plot('Реакция на полосу','Мбит/с',[['pace','Лимит отправки'],['safe','Опора BBR'],['capacity','Полоса']]);
+  plot('Очередь до начала передачи →','мс',[['wait_ms','Среднее по пакетам'],['peak_ms','Пиковое ожидание']]);
+ }
+ plot('Полезная скорость','Мбит/с',frames?[['app','Доставка'],['target','Подача']]:[['app','Доставка'],['wire','Линия'],['capacity','Полоса']]);
+ if(r.safe_error_pct==null)plot('Темп и выход эмулятора','Мбит/с',[['pace','Темп регулятора'],['wire','Линия'],['capacity','Полоса']]);
+ if(frames){
+  plot('Возраст собранных кадров','мс',[['age','Максимум за срез']],true);
+  plot('Кадры в ожидании','кадры',[['backlog','По расписанию минус собрано']]);
+ }
+ plot('Загрузка прямого пути','Мбит/с',[['ingress','Вход в эмулятор'],['wire','Выход на линии'],['ethernet','Кадры Ethernet']]);
+ if(r.controller==='adaptive'){
+  plot('Замеры регулятора','Мбит/с',[['mtx','TX'],['mrx','RX'],['safe','Базовый темп'],['error','Порог']]);
+  if(r.brake_max)plot('Снижение ускорения по росту задержки','%',[['brake','Максимум за интервал']]);
+  if(r.predictions)plot('Проверка прогноза шейпера','шт.',[['checks','Парные замеры'],['matches','Совпадения роста']],true);
+  plot('Доля времени ожидания','%',[['wait_window','Только окно'],['wait_pacer','Шейпер'],['wait_io','Ввод-вывод'],['wait_limit','Лимит']]);
+ }
+ plot('Повторы и защита на линии','кбит/с',[['retry_line','Повторы DATA'],['parity','RS']]);
+ plot('Пакеты в эмуляторе','шт.',[['queued','В очереди и в пути →']]);
+ plot('Сглаженный RTT','мс',r.rtt2_p50!=null?[['rtt','Путь 1'],['rtt2','Путь 2']]:[['rtt','DATA']]);
+ plot('Джиттер RTT по DATA','мс',r.rtt2_p50!=null?[['jitter','Путь 1'],['jitter2','Путь 2']]:[['jitter','Сглаженное отклонение']]);
+ if(r.data_min_line)plot('Размер DATA на линии','байты',[['data_min_line','Минимум'],['data_max_line','Максимум']]);
+ if(r.safe_error_pct==null && r.line_wait_ms!=null)plot('Очередь до начала передачи →','мс',[['wait_ms','Среднее по пакетам'],['peak_ms','Пиковое ожидание']]);
+ plot('Время в шейпере с передачей кадра','мс',[['forward','Вперёд'],['reverse','Назад']]);
+ plot('Окно и данные в пути','КиБ',[['window','Окно'],['flight','В пути'],['receiver','Очередь у получателя']]);
+ plot('Обратный канал','кбит/с',[['back','Вся линия'],['ack','Отдельные ACK']]);
+ if(raw.ack_piggy[0]!=null){
+   plot('Расход на подтверждения','кбит/с',[['ack_total','Всего'],['ack','Отдельно'],['ack_piggy','В DATA'],['ack_other','В служебных']]);
+   plot('Повторные списки в составе ACK','кбит/с',[['ack_repeat','Все списки'],['ack_repeat_piggy','В DATA']]);
+   plot('Попытки, закрытые повторным списком','шт.',[['ack_retired','За интервал']]);
+ }
+ plot('Размер группы ACK','записей',[['ack_group','На отдельный ACK']]);
+ plot('Удержание ACK','мс',[['ack_hold','Среднее на запись']]);
+ plot('Расход обратной полосы на подтверждение','байт',[['ack_bytes','На запись с заголовками']]);
+ plot('Потери и повторные передачи','шт. за срез',[['retries','Повторы'],['lost','Потери эмулятора'],['backloss','Назад'],['dropped','Сбросы →'],['backdrop','Сбросы ←']],true);
+ plot('Причины закрытия попыток','шт. за срез',[['gaploss','GAP'],['timeout','Тайм-аут']],true);
+ if(frames){
+  plot('Результат RS','DATA за срез',[['repairs','Восстановлено'],['failed','Не хватило символов']],true);
+ }
+ if(r.rtt2_p50!=null)plot('Трафик по путям','Мбит/с',[['rx1','Путь 1'],['rx2','Путь 2']]);
+ plot('Отказы при выборе пути','за срез',[['window_blocks','Окно'],['pacing_blocks','Темп']],true);
+}
+function tick(x){
+ if(x<=0)return .25;
+ const z=10**Math.floor(Math.log10(x));
+ return z*[1,1.5,2,2.5,3,4,5,6,8,10].find(y=>y>=x/z);
+}
+function draw(p){
+ let c=p.c,g=p.ctx,w=c.clientWidth,h=c.clientHeight,d=window.devicePixelRatio||1;
+ c.width=w*d;c.height=h*d;g.scale(d,d);
+ let L=54,R=w-13,T=10,B=h-26;
+ let first=Math.max(0,view[0].us-view[0].dt), end=view.at(-1).us;
+ const X=t=>L+(t-first)*(R-L)/(end-first);
+ p.toX=X;p.fromX=x=>first+(x-L)*(end-first)/(R-L);
+ let peak=0;
+ for(let r of view)for(let [k] of p.list)if(r[k]>peak)peak=r[k];
+ const dy=tick(peak/4), Y=v=>B-v/(4*dy)*(B-T);
+ for(let q of runs[active].phases)if(['changed','slow','rise','recover','fall','lower'].includes(q.phase)){
+   g.fillStyle=['slow','rise','recover'].includes(q.phase)?'#e4f2ff':'#fff4dc';
+   let u=Math.max(L,X(q.begin)),v=Math.min(R,X(q.end));if(v>u)g.fillRect(u,T,v-u,B-T);
+ }
+ g.font='11px system-ui';g.fillStyle='#5e737e';g.strokeStyle='#dbe4e9';g.textAlign='right';
+ for(let i=0;i<=4;i++){
+   let y=Y(dy*i);g.fillText(fmt(i*dy,3),L-7,y+3);
+   g.beginPath();g.moveTo(L,y);g.lineTo(R,y);g.stroke();
+ }
+ let ticks=w<450?4:6;
+ for(let i=0;i<=ticks;i++){
+   let t=first+(end-first)*i/ticks;
+   g.textAlign=i===ticks?'right':i===0?'left':'center';g.fillText(fmt(t/1e6,2)+(i===ticks?' с':''),X(t),B+17);
+ }
+ g.save();g.beginPath();g.rect(L,T-2,R-L,B-T+4);g.clip();
+ p.list.forEach(([key],j)=>{
+   g.beginPath();g.lineWidth=1.45;g.strokeStyle=colors[j];let prev=false;
+   for(let r of view){
+     if(r[key]==null){prev=false;continue}
+     let x=X(r.us),y=Y(r[key]);
+     if(p.bars){if(r[key]){g.moveTo(x,B);g.lineTo(x,y)}}
+     else if(!prev||r.dt>Math.max(37500,win*1500))g.moveTo(x,y);else g.lineTo(x,y);
+     prev=true;
+   }
+   g.stroke();
+ });
+ g.restore();
+ p.buffer=document.createElement('canvas');p.buffer.width=c.width;p.buffer.height=c.height;
+ p.buffer.getContext('2d').drawImage(c,0,0);
+ legend(p,-1);
+}
+function legend(p,i){
+ p.l.innerHTML=p.list.map(([key,label],j)=>'<span><i style="background:'+colors[j]+'"></i>'+label+(i<0?'':' <b>'+fmt(view[i][key],2)+'</b>')+'</span>').join('');
+}
+function point(p,e){
+ let val=p.fromX(e.clientX-p.c.getBoundingClientRect().left),a=0,b=view.length-1;
+ while(a<b){let m=Math.floor((a+b)/2);if(view[m].us<val)a=m+1;else b=m}
+ return a;
+}
+function hover(p,e){mark(point(p,e))}
+function mark(i){
+ $('pointer').textContent=i<0?'':fmt(view[i].us/1e6,3)+' с · Δ '+fmt(view[i].dt/1000,2)+' мс';
+ for(let p of plots){
+   const g=p.ctx;
+   g.clearRect(0,0,p.c.clientWidth,p.c.clientHeight);g.drawImage(p.buffer,0,0,p.c.clientWidth,p.c.clientHeight);
+   if(i>=0){
+    let x=p.toX(view[i].us);g.fillStyle='#193b50';g.fillRect(x,10,1,p.c.clientHeight-36);
+    if(drag!=null){let a=p.toX(view[drag].us);g.fillStyle='#00747420';g.fillRect(a,10,x-a,p.c.clientHeight-36)}
+   }
+   legend(p,i);
+ }
+}
+for(let b of document.querySelectorAll('[data-window]'))b.onclick=()=>{
+ win=+b.dataset.window;
+ for(let q of document.querySelectorAll('[data-window]'))q.classList.toggle('active',q===b);
+ redraw();
+};
+$('zoom').onclick=()=>{range=[0,Infinity];redraw()};
+let resizeTimer;
+window.onresize=()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(redraw,150)};
+const median=a=>{a=[...a].sort((a,b)=>a-b);return a.length?(a[Math.floor((a.length-1)/2)]+a[Math.floor(a.length/2)])/2:null};
+const findCase=(key,mode='speed')=>table.find(x=>x.case===key&&x.mode===mode&&!x.load&&x.runs>x.errors);
+function diagnostics(){
+ const notes=[];
+ const link=(r,description)=>'<li><a href="#detail" data-go="'+table.indexOf(r)+'">'+r.case+' · '+r.title+'</a> — '+description+'</li>';
+ for(const r of table.filter(r=>r.episodes_total)){
+   const worst=r.worst_recovery_ms==null?'':' Самый долгий подтверждённый возврат занял '+fmt(r.worst_recovery_ms)+' мс.';
+   notes.push(link(r,nameOf(r)+'. Подтверждено восстановлений '+r.recovered_total+' из '+r.episodes_total+'.'+worst+
+     (r.unready?' Без устойчивого старта осталось прогонов '+r.unready+'.':'')));
+ }
+ const city=findCase('1.1'), deep=findCase('7.2'), high=findCase('5.2'), jitter=findCase('7.4'), loss=findCase('7.5');
+ const narrow=findCase('6.3'), wide=findCase('7.6'), bad=findCase('5.3','latency'), auto=findCase('3.3'), halves=findCase('3.2');
+ if(city)notes.push(link(city,mb(city.app)+' Мбит/с полезных данных, '+mb(city.ethernet)+' Мбит/с в кадрах Ethernet и '+mb(city.wire)+' Мбит/с на линии. CPU процесса '+fmt(city.cpu_pct)+'% одного ядра.'+(deep?' При очереди 256 сообщений '+mb(deep.app)+' Мбит/с.':'')));
+ if(high&&jitter&&loss)notes.push(link(high,'при RTT 200 мс, 5% потерь и джиттере до 50 мс скорость '+mb(high.app)+' Мбит/с. Только потери — '+mb(loss.app)+', только джиттер — '+mb(jitter.app)+' Мбит/с.'));
+ if(narrow)notes.push(link(narrow,mb(narrow.app)+' Мбит/с полезных данных, отдельные ACK занимают '+fmt(narrow.ack)+' кбит/с. Среднее ожидание в обратном шейпере '+fmt(narrow.reverse_queue)+' мс.'+(wide?' Симметричный канал с тем же RTT даёт '+mb(wide.app)+' Мбит/с.':'')));
+ const reverse=findCase('6.6','latency');
+ if(reverse){
+  const group=runs.filter(r=>same(r,reverse)&&!r.error);
+  const traffic=['base','changed','restored'].map(phase=>median(group.map(r=>r.phases.find(p=>p.phase===phase)?.ack).filter(Number.isFinite)));
+  notes.push(link(reverse,'при передаче видео расход на отдельные ACK до сужения, во время него и после возврата полосы составил '+
+   traffic.map(x=>fmt(x)).join(' → ')+' кбит/с. Все кадры дошли в '+group.filter(r=>!r.missing).length+' из '+group.length+' прогонов.'));
+ }
+ if(halves&&auto)notes.push(link(halves,'в High Speed при равном делении получено '+mb(halves.app)+' Мбит/с, при штатной балансировке '+mb(auto.app)+' Мбит/с.'));
+ if(bad)notes.push(link(bad,'при подаче '+mb(bad.source)+' Мбит/с медиана доставки '+mb(bad.app)+' Мбит/с. Полностью собрали запланированные кадры в '+runs.filter(x=>same(x,bad)&&!x.error&&!x.missing).length+' из '+(bad.runs-bad.errors)+' повторов.'));
+ for(const mode of ['speed','plain','latency']){
+  const r=findCase('5.3L',mode);
+  if(!r)continue;
+  const group=runs.filter(x=>same(x,r)&&!x.error);
+  let text=nameOf(r)+' · за 60 с доставка '+mb(r.app)+' Мбит/с, на линии '+mb(r.wire)+' Мбит/с, из них повторы DATA '+mb(r.retry_line)+' Мбит/с. '+
+    'За последние 5 с доставка '+mb(r.tail_app)+' Мбит/с, на линии '+mb(r.tail_line)+' Мбит/с.';
+  if(r.source)text+=' За эти 5 с очередь не выросла в '+group.filter(x=>x.tail_backlog_delta<=0).length+' из '+group.length+
+    ' прогонов. Медиана изменения очереди в кадрах '+fmt(r.tail_backlog_delta,1)+'.';
+  if(mode==='plain'&&r.source_line)text+=' При том же отношении затрат к доставке для подачи '+mb(r.source)+
+    ' Мбит/с понадобилось бы около '+mb(r.source_line)+' Мбит/с на линии. Доступную скорость под нагрузкой показывает High Speed.';
+  notes.push(link(r,text));
+ }
+ const mobile=findCase('8.6'), hold=findCase('8.5B')||findCase('8.5');
+ for(const r of [findCase('8.5B'),findCase('8.5S')])if(r&&r.thaw_pending>0){
+   const group=runs.filter(x=>same(x,r)&&!x.error&&x.thaw_pending>0);
+   const worst=Math.max(...group.map(x=>x.thaw_gap_ms));
+   notes.push(link(r,'за 500 мс паузы в шейпер поступило '+fmt(r.hold_bytes,0)+' байт. Медиана времени до первого продвижения ACK_TILL '+fmt(r.thaw_first_ms,3)+' мс, до закрытия старой серии '+
+     fmt(r.thaw_clear_ms,1)+' мс. Самая длинная пауза между продвижениями за все прогоны '+fmt(worst,2)+' мс. '+
+     'Все оригиналы пришли первыми в '+group.filter(x=>x.thaw_originals===x.thaw_pending).length+' из '+group.length+' прогонов.'));
+ }
+ if(mobile)notes.push(link(mobile,'в последние 5 с на полосе 10 Мбит/с доставлено '+mb(mobile.tail_kbps)+' Мбит/с. Порог 85% достигнут в '+mobile.hits+' прогонах из '+(mobile.runs-mobile.errors)+'.'));
+ if(hold)notes.push(link(hold,'за полсекунды поступило '+fmt(hold.hold_in,0)+' пакетов общим объёмом '+fmt(hold.hold_bytes,0)+' байт. Повторов DATA за это время '+fmt(hold.hold_retries,0)+', в конце паузы в очереди '+fmt(hold.hold_after,0)+', отброшено '+fmt(hold.hold_drops,0)+' за паузу.'));
+ const test=runs.filter(r=>!r.error&&r.mode==='latency'&&r.exceed);
+ if(test.length)notes.push('<li><b>RS.</b> В '+test.length+' прогонах за одну секунду на одном пути встретилось больше одного невосстановимого DATA. За время измерения в этих прогонах защита приостанавливалась '+test.reduce((n,r)=>n+r.rs_pauses,0)+' раз, возобновлялась '+test.reduce((n,r)=>n+r.rs_resumes,0)+' раз. Повторный выбор возможен после 5 с с новой статистикой потерь.</li>');
+ if(limits.length)notes.push('<li><b>Граница RTT.</b> Для K = 64 получены следующие верхние пределы числа проверочных символов. '+limits.map(a=>fmt(+a[0]/1000,3)+' мс → '+a[2]).join(' · ')+'.</li>');
+ if(notes.length)$('insights').innerHTML='<details open><summary>Наблюдения по измерениям</summary><ul>'+notes.join('')+'</ul></details>';
+ else $('insights').hidden=true;
+ const video=table.filter(r=>r.video_events).sort((a,b)=>a.case.localeCompare(b.case,'ru',{numeric:true}));
+ if(video.length){
+   $('insights').hidden=false;
+   $('insights').innerHTML+='<details open><summary>Трансляция 5 Мбит/с · восстановление после сбоя</summary>'+
+    '<p class="muted">От конца сбоя до доставки последнего просроченного кадра. Допуск — исходный p95 за 2 с плюс один кадр (33 мс). '+
+    'Нужно ещё 0,5 с без просрочек до следующего события или конца измерения. Для серии берём самый долгий возврат. '+
+    'Время показано только для подтверждённых возвратов. Остальные показатели — медианы по прогонам.</p>'+
+    '<div class="scroll"><table><thead><tr><th>Тест</th><th>Режим</th><th>Вернулись</th><th>Возврат, мс</th><th>Худший, мс</th>'+
+    '<th>Пик возраста, мс</th><th>Мин. лимит, Мбит/с</th><th>Ниже подачи, мс</th><th>Мин. окно, КиБ</th></tr></thead><tbody>'+
+    video.map(r=>row(cell('<a href="#detail" data-go="'+table.indexOf(r)+'">'+r.case+' · '+r.title+'</a>')+cell(nameOf(r))+
+      cell(r.video_hits+' / '+r.runs,r.video_hits<r.runs)+cell(fmt(r.catchup_ms))+cell(fmt(r.video_worst_ms))+
+      cell(fmt(r.peak_age_ms))+cell(mb(r.min_pace_kbps))+cell(fmt(r.below_feed_ms),r.below_feed_ms>0)+
+      cell(fmt(r.min_window_bytes/1024,2)))).join('')+'</tbody></table></div>'+
+    '<p class="muted">Учитываем лимит ниже 95% исходного расхода на линии с заголовками и защитой. '+
+    'Минимумы и время ниже подачи измерены по срезам от первого сбоя до конца подачи. Дренирование исключено.</p></details>';
+ }
+ const narrowed=video.filter(r=>r.shaper_hits!=null);
+ if(narrowed.length){
+   $('insights').innerHTML+='<details open><summary>Контроль сужения с 20 до 8 Мбит/с</summary>'+
+    '<p class="muted">От сужения до первого среза с опорой BBR не выше 8,4 Мбит/с на узком участке. '+
+    'Время приведено для сработавших случаев до повторной паузы. В конце сравниваем медиану опоры за последнюю секунду '+
+    'с фактической полосой. Время возврата видео считаем от снятия каждой паузы.</p>'+
+    '<div class="scroll"><table><thead><tr><th>Тест</th><th>Режим</th><th>Среагировали</th><th>Реакция, мс</th>'+
+    '<th>Полоса в конце, Мбит/с</th><th>Опора в конце, Мбит/с</th><th>В пределах ±5%</th>'+
+    '<th>Возврат 1, мс</th><th>Возврат 2, мс</th></tr></thead><tbody>'+
+    narrowed.map(r=>row(cell('<a href="#detail" data-go="'+table.indexOf(r)+'">'+r.case+' · '+r.title+'</a>')+cell(nameOf(r))+
+      cell(r.shaper_reactions+' / '+r.runs,r.shaper_reactions<r.runs)+cell(fmt(r.shaper_ms))+cell(mb(r.shaper_target_kbps))+
+      cell(mb(r.shaper_tail_kbps))+cell(r.shaper_hits+' / '+r.runs,r.shaper_hits<r.runs)+
+      cell(fmt(r.video_events===1?r.catchup_ms:r.first_catchup_ms))+cell(fmt(r.second_catchup_ms)))).join('')+'</tbody></table></div></details>';
+ }
+ const tracking=table.filter(r=>r.safe_error_pct!=null);
+ if(tracking.length){
+   $('insights').hidden=false;
+   $('insights').innerHTML+='<details open><summary>Как BBR следует за полосой · RTT 50 мс</summary>'+
+    '<p class="muted">Медианы по прогонам. В скобках разница с постоянными 10 Мбит/с (2.9) при той же подаче и режиме. '+
+    'Красным выделены ухудшения. Для Low Latency приоритет у очереди и RTT на спаде. Скорость восстановления не оценивается.</p>'+
+    '<div class="scroll"><table><thead><tr><th>Тест</th><th>Режим</th><th>Линия, %</th><th>Ошибка опоры, %</th>'+
+    '<th>Опора &gt;105%, % времени</th><th>Лимит &gt;105%, % времени</th><th>Пик очереди, мс</th><th>RTT p95, мс</th></tr></thead><tbody>'+
+    tracking.map(r=>{
+      const ref=tracking.find(x=>same(x,{...r,case:'2.9'}));
+      const change=(key,sign=1)=>{
+        const value=fmt(r[key],2);
+        if(!ref||r===ref)return cell(value);
+        const delta=+(r[key]-ref[key]).toFixed(2);
+        return cell(value+' ('+(delta>0?'+':'')+fmt(delta,2)+')',delta*sign>0);
+      };
+      return row(cell('<a href="#detail" data-go="'+table.indexOf(r)+'">'+r.case+' · '+r.title.split(' · ')[0]+'</a>')+
+        cell(nameOf(r))+change('wire_pct',r.source?0:-1)+change('safe_error_pct',r.source?0:1)+
+        change('fall_over5_pct')+change('fall_pace_over5_pct')+change('fall_peak_ms')+change('fall_rtt_p95'));
+    }).join('')+'</tbody></table></div><p class="muted">Загрузка линии и ошибка базового темпа (опоры) за весь прогон. При ограниченной подаче обе зависят от спроса. '+
+    'Последние четыре столбца учитывают только спады 14 → 10 и 10 → 6 Мбит/с, в контроле весь прогон. '+
+    'Показано, сколько процентов времени опора и фактический лимит отправки превышали 105% полосы. Разница долей дана в процентных пунктах. RTT сглажен.</p></details>';
+ }
+ const ramp=table.filter(r=>r.target);
+ if(ramp.length){
+   $('insights').hidden=false;
+   $('insights').innerHTML+='<details open><summary>Разгон и удержание полосы</summary>'+
+    '<p class="muted">Время от начала фазы до первых двух подряд секунд с загрузкой от 98% каждая. Для последних 5 с показаны загрузка линии, ожидание до начала передачи и p95 сглаженного RTT. Медианы по прогонам. Сбросы суммируются за всю фазу во всех повторах.</p>'+
+    '<div class="scroll"><table><thead><tr><th>Тест</th><th>Достигли 98%</th><th>Начало, мс</th><th>Пик за первые 1,5 с, мс</th>'+
+    '<th>Линия, %</th><th>Ожидание, мс</th><th>Пик в конце, мс</th><th>RTT p95, мс</th><th>Сбросы</th></tr></thead><tbody>'+
+    ramp.map(r=>row(cell('<a href="#detail" data-go="'+table.indexOf(r)+'">'+r.case+' · '+r.title+(r.real?' · RT':'')+'</a>')+
+    cell(r.stable_hits+' / '+(r.runs-r.errors),r.stable_hits<r.runs-r.errors)+cell(fmt(r.stable_ms))+cell(fmt(r.early_peak_ms,2))+
+    cell(fmt(r.tail_util,2),r.tail_util<98)+
+    cell(fmt(r.tail_wait_ms,2))+cell(fmt(r.tail_peak_ms,2))+cell(fmt(r.tail_rtt_p95,2))+cell(r.total_drops,r.total_drops>0))).join('')+
+    '</tbody></table></div></details>';
+   $('insights').innerHTML+='<details><summary>Разгон с нуля и после роста полосы · T85</summary>'+
+    '<p class="muted">T85 для успешных повторов. В последнем столбце число событий no-forward-rate с причиной no-rx-baseline. Выберите строку для графика.</p>'+
+    '<div class="scroll"><table><thead><tr><th>Тест</th><th>Достигли 85%</th><th>T85 доставки, мс</th><th>T85 линии, мс</th><th>Последние 5 с, Мбит/с</th><th>Срезы с отказами по окну, мс</th><th>Без метки RX</th></tr></thead><tbody>'+
+    ramp.map(r=>row(cell('<a href="#detail" data-go="'+table.indexOf(r)+'">'+r.case+' · '+r.title+(r.real?' · RT':'')+'</a>')+
+    cell(r.hits+' / '+(r.runs-r.errors),r.hits<r.runs-r.errors)+cell(fmt(r.t85_ms))+cell(fmt(r.line_t85_ms))+cell(mb(r.tail_kbps),r.tail_kbps<.85*r.target)+cell(fmt(r.window_slices_ms))+cell(fmt(r.no_baseline)))).join('')+
+    '</tbody></table></div></details>';
+ }
+ $('insights').onclick=e=>{if(e.target.dataset.go){e.preventDefault();choose(+e.target.dataset.go,true)}};
+ if(!cpu){$('cpu').hidden=true;$('cpulink').hidden=true;return}
+ const costs={driver_event_loop:'Цикл стенда',tx_stack:'Подготовка TX',encrypt:'Шифрование',tx_after_encrypt:'После шифрования',socket_sendto:'Отправка в сокет',tx_completion:'Завершение TX',rx_before_decrypt:'Приём до расшифровки',decrypt_normal:'Расшифровка',rx_stack:'Разбор RX',app_verify_free:'Проверка и освобождение'};
+ const m=k=>median(cpu.runs.map(r=>r[k])), clock=m('mbps'), n=cpu.runs.reduce((a,r)=>a+r.samples,0);
+ const bars=(arr,stage=false)=>'<table><tbody>'+arr.map(([k,v])=>row(cell(costs[k]||k)+'<td style="width:32%"><div style="background:#ddf0ec"><div style="height:10px;background:#158476;width:'+Math.min(100,v*2.5)+'%"></div></div></td>'+cell(fmt(v,2)+'%')+(stage?cell(fmt(cpu.costs[k],3)+' мкс'):''))).join('')+'</tbody></table>';
+ const warnings=cpu.direct.reduce((acc,r)=>acc+r.report_warnings,0);
+ const direct=[0,4].map(t=>median(cpu.direct.filter(x=>x.workers===t).map(x=>x.mbps)));
+ $('cpu').innerHTML='<h2>Профиль CPU · 1 Гбит/с</h2><p class="muted">Отдельные запуски на обычных часах. Они не входят в статистику основного теста.</p>'+
+ '<div class="cards">'+stat('Стенд, Мбит/с',city?mb(city.app):'—','без профиля')+stat('С профилем, Мбит/с',fmt(clock,2),'gprofng · '+cpu.runs.length+' повторов')+
+ stat('CPU процесса, с',fmt(median(cpu.runs.map(r=>r.user+r.system)),2),fmt(m('user'),2)+' пользователь · '+fmt(m('system'),2)+' система')+
+ stat('Два процесса, Мбит/с',fmt(direct[0],2),'без эмуляции, 0 криптоворкеров')+stat('Два процесса, Мбит/с',fmt(direct[1],2),'без эмуляции, по 4 криптоворкера')+'</div>'+
+ (warnings?'<p class="note">В контроле без эмулятора получено '+warnings+' предупреждений «loss report queue full» за '+cpu.direct.length+' запусков. Проверка содержимого всех сообщений прошла.</p>':'')+
+ '<div class="plots"><div><h3>Весь стенд · выборки gprofng</h3><p class="muted">Доля собственного времени по именам функций. Около '+n+' выборок за все прогоны, шаг '+cpu.period_ms+' мс. Имена группируются приблизительно. Неизвестные символы libc остаются в группе libc. Один отсчёт весит около '+fmt(100/n,2)+'%.</p>'+bars(cpu.groups)+'</div>'+
+ '<div><h3>Обработка одного сообщения · встроенный замер</h3><p class="muted">Отдельный тест без эмулятора. По 50 000 сообщений размером 1 024 байта. Медиана '+fmt(m('control'),2)+' мкс без измерения фаз и '+fmt(m('measured'),2)+' мкс с измерением.</p>'+bars(cpu.stages,true)+'</div></div>'+
+ '<p class="muted">Доли в двух таблицах нельзя складывать. Встроенный замер включает CRC в соответствующие этапы. Малая доля отсчётов у BBR позволяет оценить только порядок затрат. Внешний профиль учитывает прогрев, эмуляцию и диагностику. Два процесса без эмуляции — другой путь данных, разница скоростей не даёт отдельной оценки цены эмулятора.</p>'+
+ '<details><summary>Первые 15 функций по собственному времени</summary><div id="symbols"></div></details>';
+ for(const [key,pct] of cpu.top){let x=document.createElement('div');x.textContent=fmt(pct,2)+'%   '+key;$('symbols').appendChild(x)}
+}
+diagnostics();
+
+const initial=findCase('9.65M')||findCase('10.8','latency')||findCase('6.6','latency')||findCase('2.5','latency');
+choose(Math.max(0,table.indexOf(initial)),false);
+</script></body></html>

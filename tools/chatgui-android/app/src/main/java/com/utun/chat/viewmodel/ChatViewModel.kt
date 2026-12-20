@@ -1,5 +1,7 @@
 package com.utun.chat.viewmodel
 
+import com.utun.chat.data.chatTimeUs
+import com.utun.chat.data.chatTiming
 import com.utun.chat.R
 import com.utun.chat.data.AppLanguage
 import android.content.Context
@@ -276,18 +278,18 @@ class ChatViewModel : ViewModel() {
     private val _joinedChannel = MutableStateFlow<Channel?>(null)
     val joinedChannel: StateFlow<Channel?> = _joinedChannel
 
-    data class AttachmentPreparation(val jobs: Set<String> = emptySet(), val failed: Boolean = false)
     private val _attachmentPreparations = MutableStateFlow<Map<String, AttachmentPreparation>>(emptyMap())
     val attachmentPreparations: StateFlow<Map<String, AttachmentPreparation>> = _attachmentPreparations
-    private val discardedPreparationJobs = mutableSetOf<String>()
+    private val discardedPreparationJobs = mutableSetOf<java.util.UUID>()
 
-    private fun preparationState(target: String, job: String, state: Int) {
-        if (job in discardedPreparationJobs) { if (state != 0) discardedPreparationJobs.remove(job); return }
+    private fun preparationState(event: PreparationEvent) {
+        if (event.job in discardedPreparationJobs) {
+            if (event.finished) discardedPreparationJobs.remove(event.job)
+            return
+        }
         _attachmentPreparations.update { map ->
-            val previous = map[target] ?: AttachmentPreparation()
-            val value = if (state == 0) AttachmentPreparation(previous.jobs + job)
-                else previous.copy(jobs = previous.jobs - job, failed = previous.failed || state == 2)
-            if (value.jobs.isEmpty() && !value.failed) map - target else map + (target to value)
+            val value = (map[event.target] ?: AttachmentPreparation()).apply(event)
+            if (value.jobs.isEmpty() && !value.failed) map - event.target else map + (event.target to value)
         }
     }
 
@@ -421,11 +423,17 @@ class ChatViewModel : ViewModel() {
     private val _inviteCandidates = MutableStateFlow<List<InviteCandidate>>(emptyList())
     val inviteCandidates: StateFlow<List<InviteCandidate>> = _inviteCandidates
 
-    data class InviteLinkState(val link: String? = null, val pending: Boolean = false, val errorRes: Int = R.string.invite_build_failed)
+    data class InviteLinkState(
+        val link: String? = null, val pending: Boolean = false, val errorRes: Int = R.string.invite_build_failed,
+        val manualNode: String? = null, val hiddenNode: String? = null, val restarting: Boolean = false,
+        val rediscovering: Boolean = false
+    )
     private val _inviteLink = MutableStateFlow(InviteLinkState())
     val inviteLink: StateFlow<InviteLinkState> = _inviteLink
 
     private var inviteRequestId = 0L
+    private var inviteRecipient: LocalDevice? = null
+    private var inviteRediscovery: Job? = null
     private var inviteChannelId: String? = null
 
     private val _dmConversations = MutableStateFlow<List<DmConversation>>(emptyList())
@@ -956,7 +964,7 @@ class ChatViewModel : ViewModel() {
             30 -> { /* INVITE_CANDIDATES: [ch_id_len:1][ch_id][auto_ed25519:32][count:2][ed25519:32]* */
                 val snapshot = ChannelEventFrames.candidates(data)
                 val chId = snapshot.channel
-                if (inviteChannelId != chId) return
+                if (inviteChannelId != chId || _inviteCandidates.value.isNotEmpty()) return
                 val request = inviteRequestId
                 val autoId = snapshot.automatic
                 val ids = snapshot.addresses
@@ -971,13 +979,12 @@ class ChatViewModel : ViewModel() {
                         fun label(id: String): String = nameOf[id]?.takeIf { it.isNotEmpty() } ?: id
                         val list = mutableListOf<InviteCandidate>()
                         list.add(InviteCandidate(autoId, label(autoId), isAuto = true, isSelf = autoId == myId))
-                        for (id in ids) {
-                            if (id == autoId) continue
+                        for (id in (ids + autoId).distinct()) {
                             list.add(InviteCandidate(id, label(id), isSelf = id == myId))
                         }
                         if (inviteChannelId != chId || inviteRequestId != request) return@launch
                         _inviteCandidates.value = list
-                        requestInviteLink(chId, autoId)
+                        requestInviteLink(chId, null)
                     } catch (e: kotlinx.coroutines.CancellationException) { throw e
                     } catch (e: Exception) {
                         LogManager.addLog("ERROR", "Invite", "Candidate names unavailable channel=$chId: $e")
@@ -991,7 +998,20 @@ class ChatViewModel : ViewModel() {
                     "INVITE_LINK_READY ch=${result.channel} result=${result.result} bytes=${data?.size}")
                 val errorRes = if (result.result == ChannelEventFrames.INVITE_LOCAL_SOCKETS_HIDDEN)
                     R.string.invite_local_sockets_hidden else R.string.invite_build_failed
-                _inviteLink.value = InviteLinkState(link = result.link, errorRes = errorRes)
+                val state = _inviteLink.value
+                if (!state.pending || state.restarting) return
+                if (result.link != null && state.manualNode == null) {
+                    val manual = _inviteCandidates.value.filterNot { it.isAuto }.toMutableList()
+                    val chosen = manual.firstOrNull { it.address == result.selected }
+                        ?: InviteCandidate(result.selected, result.selected).also { manual.add(it) }
+                    _inviteCandidates.value = listOf(chosen.copy(isAuto = true)) + manual
+                }
+                val hidden = result.selected.takeIf { result.result == ChannelEventFrames.INVITE_LOCAL_SOCKETS_HIDDEN && it.isNotEmpty() }
+                _inviteLink.value = InviteLinkState(result.link, errorRes = errorRes, manualNode = state.manualNode, hiddenNode = hidden,
+                    rediscovering = state.rediscovering && result.link != null)
+                val peer = inviteRecipient
+                if (hidden == null) inviteRecipient = null
+                if (result.link != null && peer != null) LocalDiscovery.send(peer, result.link, inviteRequestId)
             }
             31 -> { /* CHANNEL_DELETED: [ch_id_len:1][ch_id:var] */
                 if (repo == null || data == null || data.size < 2) return
@@ -1084,20 +1104,16 @@ class ChatViewModel : ViewModel() {
                 _dmConversations.value = _dmConversations.value.filterNot { it.convId == conv && it.generation == generation }
                 _currentDm.value?.let { if (it.convId == conv && it.generation == generation) closeDm() }
                 val target = ConversationTarget.Pm(conv, generation)
-                _attachmentPreparations.value[target.nativeId]?.let { discardedPreparationJobs.addAll(it.jobs) }
+                _attachmentPreparations.value[target.nativeId]?.let { discardedPreparationJobs.addAll(it.jobs.keys) }
                 _attachmentPreparations.value = _attachmentPreparations.value - target.nativeId
                 cancelVoiceRecording(target)
                 if (deleted != null && _pmInvite.value?.peer == deleted.peerEd25519) dismissPmInvite()
                 refreshDmConversations()
             }
             46 -> {
-                if (data == null || data.size < 18) return
-                val length = data[0].toInt() and 255
-                val state = data.last().toInt() and 255
-                if (data.size != length + 18 || state > 2) { LogManager.addLog("ERROR", "VM", "invalid preparation event"); return }
-                val target = String(data, 1, length, Charsets.UTF_8)
-                val job = android.util.Base64.encodeToString(data.copyOfRange(1 + length, 17 + length), android.util.Base64.NO_WRAP)
-                preparationState(target, job, state)
+                val event = PreparationEvent.read(data)
+                if (event == null) LogManager.addLog("ERROR", "VM", "Invalid preparation event bytes=${data?.size}")
+                else preparationState(event)
             }
             43 -> { /* RADIO_TALK: [group Ed25519:32][source Ed25519:32][stream:2][on:1] */
                 val event = parseRadioTalkEvent(data)
@@ -1252,6 +1268,7 @@ class ChatViewModel : ViewModel() {
         members.value.firstOrNull { it.ed25519 == peer }?.name?.takeIf { it.isNotEmpty() } ?: peer
 
     fun toggleMute() = CallController.toggleMute()
+    fun headsetNeedsBluetoothPermission() = CallController.headsetNeedsBluetoothPermission()
     fun setAudioRoute(r: AudioRoute) = CallController.setRoute(r)
 
     fun requestRegenerateKeys() {
@@ -1288,6 +1305,7 @@ class ChatViewModel : ViewModel() {
         clearInvite()
         inviteChannelId = channelId
         inviteRequestId = inviteRequestIds.getAndIncrement()
+        LocalDiscovery.bindWindow(inviteRequestId, clear = true)
         _inviteLink.value = InviteLinkState(pending = true)
         if (!NativeLib.requestInviteCandidates(channelId)) {
             _inviteLink.value = InviteLinkState()
@@ -1296,18 +1314,87 @@ class ChatViewModel : ViewModel() {
         LogManager.addLog("INFO", "VM", "requestInvite ch=$channelId")
     }
 
-    fun requestInviteLink(channelId: String, target: String) {
-        if (inviteChannelId != channelId) return
+    fun requestInviteLink(channelId: String, target: String?, recipient: LocalDevice? = null) {
+        if (inviteChannelId != channelId || _inviteLink.value.restarting) return
+        inviteRediscovery?.cancel()
+        inviteRecipient = recipient
         val request = inviteRequestIds.getAndIncrement()
-        if (!NativeLib.requestInviteLink(channelId, target, request)) {
+        if (!NativeLib.requestInviteLink(channelId, target, request, recipient)) {
             revokeInviteRequest()
-            _inviteLink.value = InviteLinkState()
+            _inviteLink.value = InviteLinkState(manualNode = target)
             LogManager.addLog("ERROR", "INVITE", "Link request rejected ch=$channelId target=$target")
             return
         }
         inviteRequestId = request
-        _inviteLink.value = InviteLinkState(pending = true)
-        LogManager.addLog("INFO", "VM", "requestInviteLink ch=$channelId target=$target")
+        LocalDiscovery.bindWindow(request)
+        _inviteLink.value = InviteLinkState(pending = true, manualNode = target)
+        LogManager.addLog("INFO", "VM", "requestInviteLink ch=$channelId target=$target recipient=${recipient?.address}")
+    }
+
+    fun sendLocalInvite(device: LocalDevice) {
+        val channel = inviteChannelId ?: return
+        val state = _inviteLink.value
+        val link = state.link ?: return
+        if (state.pending || state.rediscovering || LocalDiscovery.delivery.value?.pending == true) return
+        LocalDiscovery.clearDelivery()
+        if (state.manualNode != null) LocalDiscovery.send(device, link, inviteRequestId)
+        else requestInviteLink(channel, null, device)
+    }
+
+    fun allowInviteSockets(allow: Boolean) {
+        val state = _inviteLink.value
+        val self = state.hiddenNode ?: return
+        val channel = inviteChannelId ?: return
+        val request = inviteRequestId
+        val recipient = inviteRecipient
+        inviteRecipient = null
+        _inviteLink.value = state.copy(hiddenNode = null, pending = allow, restarting = allow)
+        if (!allow) return
+        val provider = ChatApplication.instance.configProvider
+        val change = provider.changes.submit("allow sockets for invitation") {
+            withContext(Dispatchers.IO) {
+                provider.setHideMySockets(false)
+                check(NativeLib.restart(provider.getString("db.path") ?: "", provider.getInt("control.port"),
+                    provider.buildConfigText().await())) { "invitation network restart rejected" }
+            }
+        }
+        viewModelScope.launch {
+            try {
+                change.await()
+                // restart только ставит запрос в очередь, ждём новый работающий instance.
+                val ready = kotlinx.coroutines.withTimeoutOrNull(30_000L) {
+                    while (!NativeLib.isReady() && request == inviteRequestId) delay(100)
+                    true
+                } == true
+                if (inviteChannelId != channel || inviteRequestId != request) return@launch
+                check(ready) { "invitation network restart timeout" }
+                LocalDiscovery.bindWindow(0L, clear = true)
+                _inviteLink.value = InviteLinkState(pending = true, manualNode = state.manualNode)
+                requestInviteLink(channel, self)
+                val resumed = inviteRequestId
+                if (!_inviteLink.value.pending) return@launch
+                _inviteLink.value = _inviteLink.value.copy(manualNode = state.manualNode, rediscovering = recipient != null)
+                if (recipient != null) inviteRediscovery = viewModelScope.launch rediscover@{
+                    val found = kotlinx.coroutines.withTimeoutOrNull(30_000L) {
+                        val link = _inviteLink.first { !it.pending }.link ?: return@withTimeoutOrNull null
+                        LocalDiscovery.devices.first { list -> list.any { it.address == recipient.address } }
+                        link
+                    }
+                    if (resumed != inviteRequestId || inviteChannelId != channel) return@rediscover
+                    _inviteLink.value = _inviteLink.value.copy(rediscovering = false)
+                    if (found != null) LocalDiscovery.send(recipient, found, resumed)
+                    else {
+                        LogManager.addLog("WARN", "INVITE", "Recipient unavailable after restart ch=$channel")
+                        LocalDiscovery.failed(recipient)
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) {
+                LogManager.addLog("ERROR", "INVITE", "Allow sockets failed ch=$channel: ${e.message}")
+                if (inviteRequestId == request) _inviteLink.value = InviteLinkState(errorRes = R.string.invite_core_unavailable,
+                    manualNode = state.manualNode)
+            }
+        }
     }
 
     fun clearInvite(channelId: String? = null) {
@@ -1319,6 +1406,9 @@ class ChatViewModel : ViewModel() {
     }
 
     private fun revokeInviteRequest() {
+        inviteRediscovery?.cancel(); inviteRediscovery = null
+        inviteRecipient = null
+        LocalDiscovery.bindWindow(0L, clear = true)
         val request = inviteRequestId
         inviteRequestId = 0
         if (request != 0L && NativeLib.isReady() && !NativeLib.cancelInviteLink(request)) {
@@ -1348,6 +1438,7 @@ class ChatViewModel : ViewModel() {
         val r = repo ?: return
         if (_currentChannel.value?.id != chId) return
         val anchor = _historyAnchor.value
+        val requested = chatTimeUs()
         val revision = ++messageRefreshRevision
         viewModelScope.launch {
             val (rows, originals) = withContext(Dispatchers.IO) {
@@ -1358,7 +1449,9 @@ class ChatViewModel : ViewModel() {
                 }
                 rows to loaded
             } ?: return@launch
-            if (repo !== r || _currentChannel.value?.id != chId || revision != messageRefreshRevision) return@launch
+            val stale = repo !== r || _currentChannel.value?.id != chId || revision != messageRefreshRevision
+            chatTiming { "refresh ch=$chId rev=$revision n=${rows.size} stale=$stale total_us=${chatTimeUs() - requested}" }
+            if (stale) return@launch
             _messages.value = rows.map(::withFeedback)
             _replyOriginals.value = originals
             if (anchor.isEmpty()) pendingLatestJump?.let { _messageJump.value = it; pendingLatestJump = null }
@@ -1663,6 +1756,7 @@ class ChatViewModel : ViewModel() {
             _linkJoin.value = LinkJoinState(link, channelId, peer, pending = false, result = -7, serverAddition = serverAddition); return null
         }
         val request = NativeLib.nextJoinRequest()
+        chatTiming { "join request=$request" }
         LogManager.addLog("INFO", "JOIN", "invitation requested request=$request ch=$channelId peer=$peer server=$serverAddition")
         _linkJoin.value = LinkJoinState(link, channelId, peer, request = request, serverAddition = serverAddition)
         val result = if (serverAddition) NativeLib.addServer(channelId, link, request) else repo?.joinChannel(link, request) ?: -7
@@ -1946,8 +2040,9 @@ class ChatViewModel : ViewModel() {
     /** Cache-файл передаётся native только после успешного чтения метаданных. */
     fun sendVideoMessage(filePath: String, target: ConversationTarget, reply: ChannelReply? = replyFor(target),
                          clearReply: Boolean = true): Deferred<Boolean> = viewModelScope.async {
-        val job = java.util.UUID.randomUUID().toString()
-        preparationState(target.nativeId, job, 0)
+        val job = java.util.UUID.randomUUID()
+        val metadata = PreparationEvent(target.nativeId, job, 0, PreparationProgress(PreparationStage.Video, null))
+        preparationState(metadata)
         var accepted = false
         var saved = false
         try {
@@ -1961,7 +2056,10 @@ class ChatViewModel : ViewModel() {
                     reply?.message?.messageId.orEmpty(), request, (target as? ConversationTarget.Pm)?.generation ?: 0,
                     reply?.quote.orEmpty()).also { accepted = it }
             }
-            saved = submitMessage(target.nativeId, reply, queue = queue)
+            saved = submitMessage(target.nativeId, reply) { request ->
+                // После приёма за работу отвечает UUID ядра. Метаданные не должны заслонять его прогресс.
+                queue(request).also { if (it) preparationState(metadata.copy(state = 1)) }
+            }
             if (!saved && job !in discardedPreparationJobs) _messageSendFailed.value = true
             if (saved && clearReply) finishReply(reply)
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -1969,7 +2067,7 @@ class ChatViewModel : ViewModel() {
             LogManager.addLog("ERROR", "VM", "video failed target=${target.nativeId}: ${e.message}")
             _messageSendFailed.value = true
         } finally {
-            preparationState(target.nativeId, job, if (saved) 1 else 2)
+            if (!accepted) preparationState(metadata.copy(state = 2))
             withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { cleanupAttachmentCache(filePath, !accepted) }
         }
         saved
@@ -2111,7 +2209,8 @@ class ChatViewModel : ViewModel() {
         } catch (e: Exception) { LogManager.addLog("ERROR", "Attachment", "Cache cleanup failed path=$filePath: $e") }
     }
 
-    suspend fun copyUriToCache(context: Context, uri: Uri, fileName: String): String? {
+    /** Вызывать из IO. Размер документа нужен только для индикации, прогресс приходит в Main до передачи файла ядру. */
+    suspend fun copyUriToCache(context: Context, uri: Uri, fileName: String, expected: Long, progress: (Int) -> Unit): String? {
         var cacheFile: File? = null
         try {
             val name = fileName.substringAfterLast('/').substringAfterLast('\\')
@@ -2123,12 +2222,20 @@ class ChatViewModel : ViewModel() {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(outputFile).use { output ->
                     val buffer = ByteArray(65536); var size = 0L
+                    var reported = 0
+                    var nextUpdate = android.os.SystemClock.elapsedRealtime() + 100
                     while (true) {
                         kotlinx.coroutines.currentCoroutineContext().ensureActive()
                         val n = input.read(buffer)
                         if (n < 0) break
                         size += n; check(size <= 1024L * 1024 * 1024) { AppLanguage.text(R.string.file_too_large) }
                         output.write(buffer, 0, n)
+                        if (expected > 0 && android.os.SystemClock.elapsedRealtime() >= nextUpdate) {
+                            val percent = (size * 100 / expected).coerceAtMost(99).toInt()
+                            if (percent != reported) withContext(Dispatchers.Main.immediate) { progress(percent) }
+                            reported = percent
+                            nextUpdate = android.os.SystemClock.elapsedRealtime() + 100
+                        }
                     }
                 }
             } ?: throw IllegalStateException(AppLanguage.text(R.string.attachment_open_failed))

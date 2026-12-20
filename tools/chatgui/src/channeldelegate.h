@@ -15,7 +15,7 @@ enum ChannelDataRole {
     ChannelPeersOnlineRole      = Qt::UserRole + 3,  /* int >= 0: зелёная полоса и счётчик онлайн-пиров, максимум "9+". */
     ChannelAutoConnectActiveRole = Qt::UserRole + 4, /* bool: жёлтая полоса, если нет онлайн-пиров. */
     ChannelUnreadCountRole      = Qt::UserRole + 6,  /* int >= 0: непрочитанные; 0 скрывает значок, максимум "99+". */
-    ChannelLastMsgAtRole        = Qt::UserRole + 7,  /* qint64: timestamp для списка, делегат его не рисует. */
+    ChannelLastMsgAtRole        = Qt::UserRole + 7,  /* qint64: время последнего сообщения, мс UTC. */
     ChannelDmOnlineRole         = Qt::UserRole + 11, /* bool: зелёная/красная точка PM по наличию живого BGP-пути. */
     ChannelDmGenerationRole     = Qt::UserRole + 12, /* quint64: поколение истории PM для списка, не рисуется. */
     ChannelClipboardIconRole    = Qt::UserRole + 13, /* QIcon: жёлтый значок полученного от участника буфера. */
@@ -34,9 +34,11 @@ public:
     /* Рисует роли index в option.rect активным заимствованным painter, учитывая выбор/hover и палитру. */
     void paint(QPainter *painter, const QStyleOptionViewItem &option,
                const QModelIndex &index) const override;
+
     /* Возвращает 200×56 для всех строк, включая секции; view задаёт фактическую ширину. */
     QSize sizeHint(const QStyleOptionViewItem &option,
                    const QModelIndex &index) const override;
+
     static QRect radioRect(const QStyleOptionViewItem& option, const QModelIndex& index); // Общая геометрия рисунка и кнопки PTT.
     static QRect clipboardRect(const QStyleOptionViewItem& option, const QModelIndex& index); // Единая область уведомления для paint/click.
     bool editorEvent(QEvent* event, QAbstractItemModel* model, const QStyleOptionViewItem& option, const QModelIndex& index) override;

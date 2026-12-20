@@ -28,9 +28,14 @@
 #include "test_utils.h"
 #include "test_membership.h"
 #include "stream_address_fixture.h"
-/* Private-состояние нужно только для воспроизведения границы INFO_RESP/idle без случайных задержек сети. */
+/* Наблюдаем запросы зрителя до передачи владения ETCP только в стенде failover. */
+static int stream_fixture_send(struct ETCP_CONN *conn, struct ll_entry *entry);
+#define etcp_send stream_fixture_send
 #include "../src/stream/stream_network.c"
+#undef etcp_send
 #include "../src/stream/stream_audio_meter.h"
+#include "../src/stream/stream_latency.h"
+#include "../src/stream/stream_video_output_meter.h"
 
 #define GROUP1 UINT64_C(710001)
 #define GROUP2 UINT64_C(710002)
@@ -121,6 +126,7 @@ static size_t stale_select_length;
 static etcp_recv_fn pressure_handlers[4];
 /* Один ускоренный uasync обслуживает все узлы стенда. CPU задаётся явно, физическая нагрузка — отдельный стенд. */
 static int simulated_cpu = 30;
+static int cross_idle_tick; // Однократно перейти через границу 100 мкс после снимка времени в network_tick.
 static unsigned global_data[4];
 static unsigned automatic_data[4], automatic_gaps[4], automatic_end[4], automatic_probes[4], automatic_accepts;
 static uint64_t automatic_next[4];
@@ -177,6 +183,11 @@ char *__wrap_u_strdup_impl(const char *text, const char *location) {
 err_t __real_uasync_get_load(struct UASYNC *async, struct uasync_load *load);
 err_t __wrap_uasync_get_load(struct UASYNC *async, struct uasync_load *load) {
     err_t result = __real_uasync_get_load(async, load);
+    if (cross_idle_tick) {
+        cross_idle_tick = 0;
+        uint64_t start = get_time_tb();
+        while (get_time_tb() == start) {}
+    }
     if (simulated_cpu && result == ERR_OK) { load->average_percent = load->current_percent = simulated_cpu; load->valid = 1; }
     return result;
 }
@@ -412,13 +423,14 @@ static void run_until(unsigned *value, unsigned expected_value) {
 }
 
 /* Дожидаемся именно Merkle-профиля, не копируем stream-опции вручную между ядрами. */
-static void wait_state(unsigned receiver, unsigned member, uint64_t group, uint64_t epoch, int subscribed) {
+static void wait_state_while(unsigned receiver, unsigned member, uint64_t group, uint64_t epoch, int subscribed, void (*progress)(void)) {
     uint64_t deadline = get_time_tb() + 150000;
     while (get_time_tb() < deadline) {
         struct stream_member_state state;
         int result = stream_member_load(nodes[receiver], group, stream_address_read(nodes[member]->my_ed25519_pubkey), &state, NULL);
         if (result == STREAM_OK && (subscribed ? stream_member_has_subscription(&state, stream_address_read(nodes[0]->my_ed25519_pubkey), epoch)
                                              : state.published && state.source.source_epoch == epoch)) return;
+        if (progress) progress();
         test_clock_poll(ua, 100);
     }
     DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "Merkle stream state timeout receiver=%u member=%u group=%llu epoch=%llx",
@@ -442,6 +454,10 @@ static void wait_state(unsigned receiver, unsigned member, uint64_t group, uint6
         }
     }
     CHECK(0);
+}
+
+static void wait_state(unsigned receiver, unsigned member, uint64_t group, uint64_t epoch, int subscribed) {
+    wait_state_while(receiver, member, group, epoch, subscribed, NULL);
 }
 
 static void profile(unsigned node, uint64_t group, char json[MS_USERINFO_MAX + 1], uint8_t signature[64], uint64_t *version) {
@@ -703,6 +719,44 @@ static void test_pending_down(void) {
 }
 
 /* Источник -> relay -> получатель; данные передаются через raw ETCP, никаких прямых stream_ingest в этой проверке. */
+static void test_link_quality(void) {
+    uint64_t now = 4000000;
+    struct ETCP_LINK stale = {.initialized = 1, .link_status = 1, .data_rtt_us = 100000, .data_rtt_sample_us = 1};
+    struct ETCP_LINK second = {.next = &stale, .initialized = 1, .link_status = 1, .data_rtt_us = 7000,
+        .data_rtt_sample_us = now - 2, .data_jitter_us = 800, .data_jitter_valid = 1,
+        .rx_data_time_us = now - 2, .rx_order.samples = 4, .rx_order.reordered = ETCP_LINK_REORDER_LIMIT};
+    struct ETCP_LINK first = {.next = &second, .initialized = 1, .link_status = 1, .data_rtt_us = 3000,
+        .data_rtt_sample_us = now - 1, .data_jitter_us = 1700,
+        .rx_data_time_us = now - 1, .rx_order.samples = 4};
+    struct ETCP_CONN conn = {.links = &first, .diagnostic_id = 1};
+    struct stream_telemetry_row row = {0};
+    telemetry_rtt(&conn, now, &row);
+    CHECK(row.rtt_min_us == 3000 && row.rtt_max_us == 7000 && row.jitter_us == 800 && (row.flags & STREAM_TELEMETRY_JITTER));
+    telemetry_order(&conn, now, &row);
+    CHECK((row.flags & STREAM_TELEMETRY_ORDER_KNOWN) && !(row.flags & STREAM_TELEMETRY_ORDERED));
+    second.link_status = 0;
+    row = (struct stream_telemetry_row){0};
+    telemetry_rtt(&conn, now, &row); telemetry_order(&conn, now, &row);
+    CHECK(row.rtt_min_us == 3000 && row.rtt_max_us == 3000 && !(row.flags & STREAM_TELEMETRY_JITTER));
+    CHECK((row.flags & STREAM_TELEMETRY_ORDERED) && (row.flags & STREAM_TELEMETRY_ORDER_KNOWN));
+    row = (struct stream_telemetry_row){0};
+    telemetry_rtt(&conn, now + STREAM_LINK_SAMPLE_US, &row); telemetry_order(&conn, now + STREAM_LINK_SAMPLE_US, &row);
+    CHECK(!row.rtt_min_us && !row.flags);
+    struct stream_peer peer = {0};
+    telemetry_loss(&peer, &conn, 1000, &row);
+    conn.diagnostic_attempt_acks = 90; conn.diagnostic_fast_losses = 7; conn.diagnostic_rtos = 3;
+    telemetry_loss(&peer, &conn, 5999, &row); CHECK(!(row.flags & STREAM_TELEMETRY_LOSS));
+    telemetry_loss(&peer, &conn, 6000, &row); CHECK((row.flags & STREAM_TELEMETRY_LOSS) && row.loss_permille == 100);
+    conn.diagnostic_attempt_acks += 20;
+    row = (struct stream_telemetry_row){0};
+    telemetry_loss(&peer, &conn, 10999, &row); CHECK((row.flags & STREAM_TELEMETRY_LOSS) && row.loss_permille == 100);
+    telemetry_loss(&peer, &conn, 11000, &row); CHECK((row.flags & STREAM_TELEMETRY_LOSS) && !row.loss_permille);
+    row = (struct stream_telemetry_row){0};
+    telemetry_loss(&peer, &conn, 16000, &row); CHECK(!(row.flags & STREAM_TELEMETRY_LOSS));
+    conn.reset_id++;
+    telemetry_loss(&peer, &conn, 20000, &row); CHECK(!(row.flags & STREAM_TELEMETRY_LOSS));
+}
+
 static void test_network(void) {
     debug_level_t previous_video = g_debug_config.category_levels[DEBUG_CATEGORY_VIDEO];
     debug_set_category_level(DEBUG_CATEGORY_VIDEO, DEBUG_LEVEL_DEBUG); debug_set_log_hook(capture_stream_report);
@@ -751,10 +805,19 @@ static void test_network(void) {
     while ((offered = queue_data_get(waiting->control))) {
         waiting->reply_count--; queue_dgram_free(offered); queue_entry_free(offered); queue_resume_callback(waiting->control);
     }
+    CHECK(!waiting->idle && !waiting->reply_count);
+    struct stream_address other_address = stream_address_read(nodes[2]->my_ed25519_pubkey);
+    struct stream_peer *expired = peer_open(supplier, other_address);
+    CHECK(expired && !expired->flows && !expired->control->count);
+    expired->idle = get_time_tb() - STREAM_LEASE_TB;
     if (supplier->timer) uasync_cancel_timeout(ua, supplier->timer);
+    cross_idle_tick = 1;
     supplier->timer = NULL; network_tick(supplier);
+    CHECK(!cross_idle_tick);
+    CHECK(!peer_find(supplier, other_address));
     CHECK(peer_find(supplier, stream_address_read(nodes[1]->my_ed25519_pubkey)) == waiting && waiting->own_epoch == retained_epoch);
-    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] INFO_RESP refreshes expired idle session before SUBSCRIBE; epoch retained");
+    CHECK(waiting->idle && get_time_tb() - waiting->idle < STREAM_LEASE_TB);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] INFO_RESP retains epoch across tick boundary before SUBSCRIBE, expired peer released");
     for (unsigned i = 1; i < 4; i++) {
         saved_raw[i] = nodes[i]->api_bindings.callbacks[ETCP_ID_STREAM]; CHECK(saved_raw[i] != NULL);
         CHECK(etcp_bind(nodes[i], ETCP_ID_STREAM, network_raw) == 0);
@@ -772,6 +835,21 @@ static void test_network(void) {
         }
         CHECK(info.blocks == 1 && info.start == 1 && info.next == 2 && info.handle);
     }
+    struct stream_frame_meter *meter = stream_frame_meter_create(); CHECK(meter);
+    stream_frame_meter_retain(meter);
+    struct ETCP_CONN *upstream_conn = node_conn_direct_get_conn(up[0]->peer->ncd); CHECK(upstream_conn);
+    stream_network_frame_losses(nodes[1], &origin.descriptor, meter, 100000);
+    upstream_conn->diagnostic_rx_repaired += 3; upstream_conn->diagnostic_rx_unrepaired += 2;
+    stream_network_frame_losses(nodes[1], &origin.descriptor, meter, 200000);
+    struct stream_descriptor other_epoch = origin.descriptor; other_epoch.source_epoch ^= 1;
+    stream_network_frame_losses(nodes[1], &other_epoch, meter, 300000);
+    struct stream_frame_loss loss[3]; uint64_t cursor = 0, dropped = 0;
+    CHECK(stream_frame_meter_loss_read(meter, &cursor, UINT64_MAX, loss, 3, &dropped) == 3 && !dropped);
+    CHECK(loss[0].connections == 1 && !loss[0].measured);
+    CHECK(loss[1].connections == 1 && loss[1].measured == 1 && loss[1].repaired == 3 && loss[1].unrepaired == 2);
+    CHECK(!loss[2].connections && !loss[2].measured);
+    stream_frame_meter_release(meter); stream_frame_meter_release(meter);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] receiver RX loss counts one supplier over eight parts and excludes another epoch");
     struct stream_buffer_positions positions;
     CHECK(stream_network_buffer_positions(nodes[3], &origin.descriptor, &positions) == STREAM_OK);
     CHECK(positions.first == 0 && positions.head == 2 && positions.count == 1 && positions.total == 1);
@@ -841,16 +919,38 @@ static void test_network(void) {
     do {
         test_clock_poll(ua, 100);
         CHECK(stream_network_telemetry(nodes[2], &origin.descriptor, &telemetry) == STREAM_OK);
-    } while ((telemetry.count != 2 || !telemetry.rows[0].sample || !telemetry.rows[1].sample) && get_time_tb() < deadline);
+    } while ((telemetry.count != 2 || !telemetry.rows[0].rtt_min_us || !telemetry.rows[1].rtt_min_us
+        || !(telemetry.rows[0].flags & STREAM_TELEMETRY_JITTER) || !(telemetry.rows[1].flags & STREAM_TELEMETRY_JITTER)
+        || !(telemetry.rows[0].flags & STREAM_TELEMETRY_ORDER_KNOWN) || !(telemetry.rows[1].flags & STREAM_TELEMETRY_ORDER_KNOWN))
+        && get_time_tb() < deadline);
     CHECK(telemetry.count == 2 && stream_address_equal(telemetry.rows[0].node, stream_address_read(nodes[3]->my_ed25519_pubkey)) && stream_address_equal(telemetry.rows[1].node, stream_address_read(nodes[1]->my_ed25519_pubkey)));
     CHECK(telemetry.rows[0].sample && telemetry.rows[1].sample);
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK(telemetry.rows[i].rtt_min_us && telemetry.rows[i].rtt_min_us <= telemetry.rows[i].rtt_max_us);
+        CHECK(telemetry.rows[i].flags & STREAM_TELEMETRY_JITTER);
+        CHECK(telemetry.rows[i].flags & STREAM_TELEMETRY_ORDER_KNOWN);
+    }
     drop_telemetry = 1; test_clock_run_for(ua, 7000);
     CHECK(stream_network_telemetry(nodes[2], &origin.descriptor, &telemetry) == STREAM_OK);
     CHECK((telemetry.rows[0].flags & STREAM_TELEMETRY_STALE) && !(telemetry.rows[1].flags & STREAM_TELEMETRY_STALE));
     drop_telemetry = 0; test_clock_run_for(ua, 5000);
     CHECK(stream_network_telemetry(nodes[2], &origin.descriptor, &telemetry) == STREAM_OK);
     CHECK(!(telemetry.rows[0].flags & STREAM_TELEMETRY_STALE) && !(telemetry.rows[1].flags & STREAM_TELEMETRY_STALE));
-    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] telemetry through relay: 200ms updates, stale upstream after 400ms, fresh local and recovery");
+    struct stream_peer *first_sender = peer_find(supplier, stream_address_read(nodes[1]->my_ed25519_pubkey));
+    struct stream_peer *last_sender = peer_find(stream_network_get(nodes[1]), stream_address_read(nodes[2]->my_ed25519_pubkey));
+    CHECK(first_sender && last_sender);
+    /* Разные ранее рассчитанные окна двух переходов, без привязки теста к моментам ACK на TCP/UDP. */
+    first_sender->loss.checked_ms = last_sender->loss.checked_ms = get_time_tb() / 10;
+    first_sender->loss.valid = last_sender->loss.valid = 1;
+    first_sender->loss.permille = 27; last_sender->loss.permille = 64;
+    deadline = get_time_tb() + 12000;
+    do {
+        test_clock_poll(ua, 100);
+        CHECK(stream_network_telemetry(nodes[2], &origin.descriptor, &telemetry) == STREAM_OK);
+    } while ((telemetry.count != 2 || telemetry.rows[0].loss_permille != 27 || telemetry.rows[1].loss_permille != 64) && get_time_tb() < deadline);
+    CHECK(telemetry.count == 2 && telemetry.rows[0].loss_permille == 27 && telemetry.rows[1].loss_permille == 64);
+    CHECK((telemetry.rows[0].flags & STREAM_TELEMETRY_LOSS) && (telemetry.rows[1].flags & STREAM_TELEMETRY_LOSS));
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] telemetry through relay: RTT/jitter/order/loss per hop, stale upstream and recovery");
     /* Замкнуть сохранённую цепочку обратно в node1 нельзя, даже при актуальной Merkle-подписке. */
     struct STREAM_RECEIVE *loop = NULL;
     CHECK(stream_receive_open(subscribers[1], stream_address_read(nodes[2]->my_ed25519_pubkey), 0, 1, &loop) == STREAM_OK);
@@ -939,11 +1039,23 @@ static void test_network(void) {
     CHECK(stream_receive_get_info(down[0], &info) == STREAM_OK && info.state == STREAM_RECEIVE_CLOSED
           && info.reason == STREAM_REASON_TRANSPORT);
     for (unsigned i = 0; i < 8; i++) { stream_receive_close(up[i]); stream_receive_close(down[i]); }
-    stream_receive_close(parallel); stream_close(parallel_subscriber); stream_close(parallel_publisher);
+    stream_receive_close(parallel);
+    struct stream_encoder *pending_encoder = NULL;
+    const uint8_t *pending_parts[RS_MAX_BLOCKS]; size_t pending_size = 0;
+    CHECK(stream_encoder_create(&pending_encoder, &parallel_info.descriptor, nodes[3]->my_ed25519_privkey) == STREAM_OK);
+    CHECK(stream_encoder_encode(pending_encoder, 2, 1, 0, expected, sizeof(expected), pending_parts, &pending_size) == STREAM_OK);
+    CHECK(stream_ingest_block(nodes[1], pending_parts[0], pending_size) == STREAM_OK);
+    /* Только call_soon: работа передана worker, posted completion ещё не доставлен. */
+    uasync_drain_immediate(ua);
+    CHECK(parallel_data == 2);
+    stream_close(parallel_subscriber); stream_close(parallel_publisher);
+    stream_encoder_destroy(pending_encoder);
     for (unsigned i = 1; i < 4; i++) CHECK(etcp_bind(nodes[i], ETCP_ID_STREAM, saved_raw[i]) == 0);
     CHECK(etcp_router_bind(nodes[3], ETCP_RT_ID_STREAM, saved_route) == 0);
     for (unsigned i = 1; i < 3; i++) stream_close(subscribers[i]); stream_close(publisher);
     test_clock_run_for(ua, 1000);
+    CHECK(parallel_data == 2);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] close with signature verification in flight suppresses late DATA");
     stream_set_event_callback(nodes[1], on_stream, NULL); stream_set_event_callback(nodes[2], NULL, NULL);
     for (unsigned i = 0; i < 2; i++) topo_group_peer_close(connections[i]);
     debug_set_log_hook(NULL); debug_set_category_level(DEBUG_CATEGORY_VIDEO, previous_video);
@@ -1202,7 +1314,19 @@ static void test_recovery_scenarios(void) {
             CHECK(r.accepted == 8 && r.frames && r.expired_offers >= 8 && !r.expired_rejections);
         }
         r.delay_ms = wifi ? 100 : 0;
-        recovery_run(&r, 3000); CHECK(r.frames >= (scenario == 5 || scenario == 8 ? 1 : 50));
+        /* Открытие подписок и сборка первого KEY предшествуют замеру непрерывной доставки. */
+        uint64_t start_ms = get_time_tb() / 10;
+        while (!r.frames && get_time_tb() / 10 - start_ms < 3000) recovery_run(&r, 20);
+        if (!r.frames) DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "recovery startup timeout scenario=%u sent=%llu accepts=%u",
+            scenario, (unsigned long long)r.sent, r.accepts);
+        CHECK(r.frames);
+        uint64_t initial_frames = r.frames;
+        uint64_t startup_ms = get_time_tb() / 10 - start_ms;
+        recovery_run(&r, 3000);
+        DEBUG_INFO(DEBUG_CATEGORY_STREAM, "recovery warmup scenario=%u paused=%d startup_ms=%llu sent=%llu frames=%llu->%llu accepts=%u",
+            scenario, r.paused, (unsigned long long)startup_ms, (unsigned long long)r.sent,
+            (unsigned long long)initial_frames, (unsigned long long)r.frames, r.accepts);
+        CHECK(r.paused || r.frames - initial_frames >= 50);
         if (scenario == 5) CHECK(r.accepted == 8 && !r.media_gaps);
         r.maximum_gap_ms = r.maximum_lag_ms = 0;
         struct ETCP_CONN *conn = instance_find_conn(nodes[0], nodes[1]->node_id); CHECK(conn && conn->links_up);
@@ -1891,7 +2015,7 @@ static void test_profile_atomicity(void) {
     uint64_t before_version, after_version;
     profile(0, GROUP1, before, before_signature, &before_version); root_hash(0, GROUP1, before_hash);
     memset(huge, 'p', MS_USERINFO_MAX); huge[MS_USERINFO_MAX] = 0;
-    struct chat_profile_option options[] = {{"stream_source", "0000000000000001:8:2:1189:0"}, {"stream_subscriptions", huge}};
+    struct chat_profile_option options[] = {{"stream_source", "0000000000000001:8:2:1189:0:64:3"}, {"stream_subscriptions", huge}};
     CHECK(chat_core_set_my_profile_options(nodes[0], CHANNEL1, options, 2) < 0);
     profile(0, GROUP1, after, after_signature, &after_version); root_hash(0, GROUP1, after_hash);
     CHECK(!strcmp(before, after) && before_version == after_version && !memcmp(before_signature, after_signature, 64));
@@ -2025,8 +2149,8 @@ static void relay_test_status(struct ETCP_CONN *conn, struct ll_entry *entry) {
 }
 
 /* Фиксируем принятую Merkle/BGP-опцию перед stream callback; PROFILE без нужной подписки не является поставщиком. */
-static void relay_test_provider(const uint8_t ed[32], const char *channel, void *arg) {
-    (void)arg;
+static void relay_test_provider(const uint8_t ed[32], const char *channel, enum member_change change, void *arg) {
+    (void)arg; (void)change;
     if (!relay_race.watch_provider || relay_race.provider_tb || memcmp(ed, nodes[1]->my_ed25519_pubkey, 32)
         || !channel || strcmp(channel, CHANNEL2)) return;
     struct stream_member_state member;
@@ -2558,6 +2682,7 @@ static void test_member_format(void) {
     struct stream_member_state parsed;
     CHECK(stream_member_parse(GROUP1, STREAM_TEST_ADDR(1), json, &parsed) == STREAM_OK);
     CHECK(parsed.published && parsed.audio_enabled && parsed.source.source_epoch == 2 && parsed.count == 2);
+    CHECK(parsed.rs_limits.max_k == 64 && parsed.rs_limits.parity8 == 3);
     CHECK(stream_address_equal(parsed.subscriptions[1].source, STREAM_TEST_ADDR(UINT64_MAX)) && parsed.subscriptions[1].source_epoch == UINT64_MAX);
     CHECK(!parsed.subscriptions[0].relay_only && parsed.subscriptions[1].relay_only);
     const char *bad[] = {
@@ -2716,6 +2841,61 @@ static void test_delayed_media_reader(void) {
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] delayed media readers: 6s pause, live progress without restart, exact remote/local FIN drain");
 }
 
+static void test_live_startup_queue(unsigned n, unsigned r) {
+    struct STREAM_HANDLE *publisher = NULL, *remote = NULL;
+    const uint64_t group = topo_groups_channel_slot(nodes[0]->topo_groups, CHANNEL1);
+    const struct stream_address source = stream_address_read(nodes[0]->my_ed25519_pubkey);
+    const struct stream_parameters params = {.n = n, .r = r, .block_size = n == 1 ? STREAM_DIRECT_SIZE : 1300};
+    CHECK(stream_publish_open(nodes[0], group, &params, &publisher) == STREAM_OK);
+    CHECK(stream_media_enable(publisher, 0) == STREAM_OK);
+    struct stream_info info; CHECK(stream_get_info(publisher, &info) == STREAM_OK);
+    uint8_t video[8] = {1}, wire[512]; size_t length;
+    const unsigned stripes = n == 1 ? 2 : 0;
+    struct stream_media_block media = {.format = {64, 64, 0, STREAM_MEDIA_H264, 0, 1, stripes, {stripes ? 32 : 0}},
+        .video_count = stripes ? stripes : 1};
+    for (unsigned i = 0; i < media.video_count; i++) media.video[i] = (struct stream_media_video){1, 0, sizeof(video), 0,
+        sizeof(video), STREAM_MEDIA_KEY, video, i};
+    CHECK(stream_media_encode(&media, wire, sizeof(wire), &length) == STREAM_OK);
+    CHECK(stream_publish_block(publisher, wire, length) == STREAM_OK);
+    wait_state(1, 0, GROUP1, info.descriptor.source_epoch, 0);
+    CHECK(stream_media_open(nodes[1], GROUP1, source, info.descriptor.source_epoch, STREAM_MEDIA_TRACK_VIDEO, &remote) == STREAM_OK);
+    struct stream_frame_timing pending = {.valid = 1, .video = 1, .first_frame = 2, .first_pts = 33333};
+    uint64_t handle = 0;
+    for (unsigned count = 5; count >= 4; count--) {
+        pending.started = count; pending.last_frame = count + 1; pending.last_pts = count * 33333u;
+        stream_publish_pending(publisher, &pending);
+        struct stream_media_status status;
+        uint64_t deadline = get_time_tb() + 100000;
+        const uint64_t after = get_time_tb() / 10;
+        do {
+            test_clock_poll(ua, 100);
+            CHECK(stream_media_get_status(remote, &status) == STREAM_OK);
+        } while ((!status.initialized || status.startup.sampled < n - r
+            || (n == 1 && status.startup.single.frames != count)
+            || (count == 5 && status.startup.drained) || (count == 4 && status.startup.drained_ms < after)) && get_time_tb() < deadline);
+        DEBUG_INFO(DEBUG_CATEGORY_STREAM, "startup fixture n=%u r=%u sender_frames=%u known=%u drained=%u edge_pts=%lld",
+                   n, r, count, status.startup.sampled, status.startup.drained, (long long)status.video_us);
+        CHECK(status.initialized && status.video_stripes == stripes && !status.local_source);
+        CHECK(status.startup.required == n - r && status.startup.sampled >= n - r);
+        CHECK(count == 5 ? status.startup.drained == 0 && !status.startup.drained_ms
+                         : status.startup.drained >= n - r && status.startup.drained_ms >= after);
+        if (n == 1) {
+            const struct stream_startup_queue *queue = &status.startup.single;
+            CHECK(queue->known && queue->frames == count && stream_address_equal(queue->peer, source));
+            CHECK(queue->handle && (!handle || handle == queue->handle));
+            handle = queue->handle;
+        }
+    }
+    struct ETCP_CONN *tx = instance_find_conn(nodes[0], nodes[1]->node_id);
+    CHECK(tx && tx->rs_stream_limits.max_k == (stripes ? ETCP_RS_DEFAULT_STREAM_K : 0));
+    stream_close(remote); stream_close(publisher); test_clock_run_for(ua, 1000);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] live startup queue n=%u r=%u: real DATA hops publish 5 then 4 pending frames", n, r);
+}
+
+static void test_live_startup_queues(void) {
+    test_live_startup_queue(1, 0); test_live_startup_queue(8, 0); test_live_startup_queue(8, 2);
+}
+
 static struct {
     etcp_recv_fn viewer_receive, source_receive;
     struct ll_entry *held_info;
@@ -2821,11 +3001,11 @@ static void test_partial_bootstrap_and_end(void) {
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] completed receive releases upstream while retaining reader and shared transport");
 }
 
-static struct { unsigned data, gaps, ends; } tail_delivery;
+static struct { unsigned data, gaps, ends; size_t size; } tail_delivery;
 static void tail_event(struct UTUN_INSTANCE *inst, const struct stream_event *event, void *arg) {
     (void)inst; (void)arg;
     if (event->type == STREAM_EVENT_DATA) {
-        CHECK(event->first_seq == tail_delivery.data && event->length == 256);
+        CHECK(event->first_seq == tail_delivery.data && event->length == tail_delivery.size);
         for (size_t i = 0; i < event->length; i++) CHECK(event->data[i] == 0x40 + event->first_seq);
         tail_delivery.data++;
     } else if (event->type == STREAM_EVENT_GAP) tail_delivery.gaps++;
@@ -2833,9 +3013,10 @@ static void tail_event(struct UTUN_INSTANCE *inst, const struct stream_event *ev
 }
 
 /* Подписанный END быстрой части не доказывает отсутствие хвоста другой части у relay. */
-static void test_delayed_relay_tail(int missing) {
+static void test_delayed_relay_tail(int missing, int direct) {
     struct STREAM_HANDLE *publisher = NULL, *relay = NULL, *viewer = NULL;
     struct stream_parameters params = {.n = 2, .r = 0, .block_size = STREAM_RS_DEFAULT_SIZE};
+    if (direct) params = (struct stream_parameters){.n = 1, .block_size = STREAM_DIRECT_SIZE};
     CHECK(stream_publish_open(nodes[0], topo_groups_channel_slot(nodes[0]->topo_groups, CHANNEL1), &params, &publisher) == STREAM_OK);
     struct stream_info origin; CHECK(stream_get_info(publisher, &origin) == STREAM_OK);
     struct stream_descriptor remote_key = origin.descriptor; remote_key.group_id = GROUP1;
@@ -2844,46 +3025,183 @@ static void test_delayed_relay_tail(int missing) {
     CHECK(stream_subscribe_manual_open(nodes[1], GROUP1, stream_address_read(nodes[0]->my_ed25519_pubkey), &relay) == STREAM_OK);
     CHECK(stream_subscribe_manual_open(nodes[2], GROUP1, stream_address_read(nodes[0]->my_ed25519_pubkey), &viewer) == STREAM_OK);
     wait_state(2, 1, GROUP1, origin.descriptor.source_epoch, 1);
-    uint8_t payload[256];
+    uint8_t payload[12000]; size_t payload_size = direct ? sizeof(payload) : 256;
     for (unsigned seq = 0; seq < 2; seq++) {
-        memset(payload, 0x40 + seq, sizeof(payload)); CHECK(stream_publish_block(publisher, payload, sizeof(payload)) == STREAM_OK);
+        memset(payload, 0x40 + seq, payload_size); CHECK(stream_publish_block(publisher, payload, payload_size) == STREAM_OK);
     }
     CHECK(stream_publish_finish(publisher) == STREAM_OK);
     struct stream_local local; CHECK(stream_local_get(nodes[0], &origin.descriptor, &local) == STREAM_OK);
     const uint8_t *part; size_t length; uint64_t actual;
-    for (unsigned seq = 0; seq < 2; seq++) for (unsigned sub = 0; sub < 2; sub++) {
-        if (seq == 1 && sub == 1) continue;
+    for (unsigned seq = 0; seq < 2; seq++) for (unsigned sub = 0; sub < params.n; sub++) {
+        if (seq == 1 && sub == params.n - 1) continue;
         CHECK(stream_buffer_read(local.buffer, seq, sub, &part, &length, &actual) == STREAM_OK);
         CHECK(stream_ingest_block(nodes[1], part, length) == STREAM_OK);
     }
     CHECK(stream_ingest_end(nodes[1], &remote_key, local.end, STREAM_END_SIZE) == STREAM_OK);
-    memset(&tail_delivery, 0, sizeof(tail_delivery)); stream_set_event_callback(nodes[2], tail_event, NULL);
+    memset(&tail_delivery, 0, sizeof(tail_delivery)); tail_delivery.size = payload_size;
+    stream_set_event_callback(nodes[2], tail_event, NULL);
     struct STREAM_RECEIVE *receives[2] = {0};
-    for (unsigned sub = 0; sub < 2; sub++) CHECK(stream_receive_open(viewer, stream_address_read(nodes[1]->my_ed25519_pubkey), sub, 0, &receives[sub]) == STREAM_OK);
+    for (unsigned sub = 0; sub < params.n; sub++) CHECK(stream_receive_open(viewer, stream_address_read(nodes[1]->my_ed25519_pubkey), sub, 0, &receives[sub]) == STREAM_OK);
     run_until(&tail_delivery.data, 1); test_clock_run_for(ua, 2000);
-    struct stream_receive_info slow; CHECK(stream_receive_get_info(receives[1], &slow) == STREAM_OK);
+    struct stream_receive_info slow; CHECK(stream_receive_get_info(receives[params.n - 1], &slow) == STREAM_OK);
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "relay delayed tail: data=%u gaps=%u ends=%u slow_state=%d next=%llu before_missing_DATA",
         tail_delivery.data, tail_delivery.gaps, tail_delivery.ends, slow.state, (unsigned long long)slow.next);
     CHECK(tail_delivery.data == 1 && !tail_delivery.gaps && !tail_delivery.ends && slow.state == STREAM_RECEIVE_ACTIVE && slow.next == 1);
     if (missing) stream_local_progress(nodes[1], &remote_key, 2); /* Все upstream подтвердили пропуск хвоста. */
     else {
-        CHECK(stream_buffer_read(local.buffer, 1, 1, &part, &length, &actual) == STREAM_OK);
+        CHECK(stream_buffer_read(local.buffer, 1, params.n - 1, &part, &length, &actual) == STREAM_OK);
         CHECK(stream_ingest_block(nodes[1], part, length) == STREAM_OK);
         run_until(&tail_delivery.data, 2);
     }
     run_until(&tail_delivery.ends, 1); CHECK(tail_delivery.gaps == (unsigned)missing && tail_delivery.data == (missing ? 1u : 2u));
-    for (unsigned sub = 0; sub < 2; sub++) stream_receive_close(receives[sub]);
+    for (unsigned sub = 0; sub < params.n; sub++) stream_receive_close(receives[sub]);
     stream_close(viewer); stream_close(relay); stream_close(publisher); test_clock_run_for(ua, 1000);
     stream_set_event_callback(nodes[2], NULL, NULL);
-    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] early signed END waits for relay tail: confirmed_missing=%d data=%u gaps=%u end=%u",
-        missing, tail_delivery.data, tail_delivery.gaps, tail_delivery.ends);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] early signed END waits for relay tail: direct=%d confirmed_missing=%d data=%u gaps=%u end=%u",
+        direct, missing, tail_delivery.data, tail_delivery.gaps, tail_delivery.ends);
+}
+
+static void wait_rs_limits(unsigned from, unsigned to, unsigned k, unsigned r8) {
+    const uint64_t deadline = get_time_tb() + 150000;
+    do {
+        struct ETCP_CONN *conn = instance_find_conn(nodes[from], nodes[to]->node_id);
+        if (conn && conn->rs_stream_limits.max_k == k && conn->rs_stream_limits.parity8 == r8) return;
+        test_clock_poll(ua, 100);
+    } while (get_time_tb() < deadline);
+    struct ETCP_CONN *conn = instance_find_conn(nodes[from], nodes[to]->node_id);
+    DEBUG_ERROR(DEBUG_CATEGORY_STREAM, "RS limits timeout from=%u to=%u expected=%u/%u actual=%u/%u", from, to, k, r8,
+        conn ? conn->rs_stream_limits.max_k : 0, conn ? conn->rs_stream_limits.parity8 : 0);
+    CHECK(0);
+}
+
+static int viewer_sees_relay(unsigned viewer, struct stream_address relay, struct stream_address author, uint64_t epoch) {
+    struct stream_member_state state;
+    return stream_member_load(nodes[viewer], GROUP1, relay, &state, NULL) == STREAM_OK
+        && stream_member_has_subscription(&state, author, epoch);
+}
+
+/* Целый кадр прямой отправки (одна полоса). Метка должна дойти и до выдачи relay. */
+static void publish_low_latency_frame(struct STREAM_HANDLE *publisher, unsigned frame) {
+    uint8_t video[8] = {1}, wire[512]; size_t length;
+    struct stream_media_block media = {.format = {64, 64, 0, STREAM_MEDIA_H264, 0, 1, 1}, .video_count = 1};
+    media.video[0] = (struct stream_media_video){frame, (frame - 1) * 33333u, sizeof(video), 0, sizeof(video), STREAM_MEDIA_KEY, video};
+    CHECK(stream_media_encode(&media, wire, sizeof(wire), &length) == STREAM_OK);
+    CHECK(stream_publish_block(publisher, wire, length) == STREAM_OK);
+}
+
+struct rs_video_source {
+    struct STREAM_HANDLE *publisher;
+    unsigned frame;
+    void *timer;
+};
+
+/* Обмен профилями участников может длиться дольше срока активности одной DATA. До проверки паузы эфир непрерывен. */
+static void rs_video_tick(void *arg) {
+    struct rs_video_source *source = arg;
+    publish_low_latency_frame(source->publisher, ++source->frame);
+    source->timer = uasync_set_timeout(ua, 5000, source, rs_video_tick, "rs_video");
+    CHECK(source->timer);
+}
+
+static void test_relay_rs_limits(void) {
+    for (unsigned i = 0; i < 4; i++) CHECK(utun_set_client_activity(nodes[i], CLIENT_ACTIVITY_ACTIVE) == 0);
+    const unsigned source_node[] = {1, 3};
+    const struct etcp_rs_limits limits[] = {{32, 2}, {128, 5}};
+    struct rs_video_source video[2] = {0};
+    struct STREAM_HANDLE *publish[2] = {0}, *relay[2] = {0}, *viewer[2] = {0};
+    struct STREAM_RECEIVE *in[2] = {0}, *out[2] = {0}, *other = NULL;
+    struct STREAM_HANDLE *other_viewer = NULL;
+    const struct stream_address relay_addr = stream_address_read(nodes[0]->my_ed25519_pubkey);
+    for (unsigned i = 0; i < 2; i++) {
+        const unsigned n = source_node[i];
+        const struct stream_address author = stream_address_read(nodes[n]->my_ed25519_pubkey);
+        const struct stream_parameters params = {.n = 1, .block_size = STREAM_DIRECT_SIZE, .rs_limits = limits[i]};
+        CHECK(stream_publish_open(nodes[n], GROUP1, &params, &publish[i]) == STREAM_OK);
+        CHECK(stream_media_enable(publish[i], 0) == STREAM_OK);
+        video[i].publisher = publish[i]; rs_video_tick(&video[i]);
+        struct stream_info info; CHECK(stream_get_info(publish[i], &info) == STREAM_OK);
+        const uint64_t epoch = info.descriptor.source_epoch;
+        wait_state(0, n, GROUP1, epoch, 0); wait_state(2, n, GROUP1, epoch, 0);
+        CHECK(stream_subscribe_manual_open(nodes[0], GROUP1, author, &relay[i]) == STREAM_OK);
+        CHECK(stream_receive_open(relay[i], author, 0, 0, &in[i]) == STREAM_OK);
+        wait_rs_limits(n, 0, limits[i].max_k, limits[i].parity8);
+        const uint64_t deadline = get_time_tb() + 150000;
+        int decoded, viewer_ready, other_ready;
+        do {
+            struct stream_local local;
+            decoded = stream_local_get(nodes[0], &info.descriptor, &local) == STREAM_OK && local.decoded;
+            viewer_ready = viewer_sees_relay(2, relay_addr, author, epoch);
+            other_ready = i || viewer_sees_relay(3, relay_addr, author, epoch);
+            if (decoded && viewer_ready && other_ready) break;
+            test_clock_poll(ua, 100);
+        } while (get_time_tb() < deadline);
+        if (!decoded || !viewer_ready || !other_ready) DEBUG_ERROR(DEBUG_CATEGORY_STREAM,
+            "RS relay timeout author=%u epoch=%llx decoded=%d viewer2=%d viewer3_required=%d viewer3_ready=%d",
+            n, (unsigned long long)epoch, decoded, viewer_ready, !i, other_ready);
+        CHECK(decoded && viewer_ready && other_ready);
+        CHECK(stream_subscribe_manual_open(nodes[2], GROUP1, author, &viewer[i]) == STREAM_OK);
+        CHECK(stream_receive_open(viewer[i], relay_addr, 0, 0, &out[i]) == STREAM_OK);
+        wait_rs_limits(0, 2, 32, limits[i].parity8);
+        if (!i) {
+            wait_state(3, n, GROUP1, epoch, 0);
+            CHECK(stream_subscribe_manual_open(nodes[3], GROUP1, author, &other_viewer) == STREAM_OK);
+            CHECK(stream_receive_open(other_viewer, relay_addr, 0, 0, &other) == STREAM_OK);
+            wait_rs_limits(0, 3, 32, 2);
+        }
+    }
+    struct ETCP_CONN *conn = instance_find_conn(nodes[0], nodes[2]->node_id); CHECK(conn);
+    const uint64_t generation = conn->reset_id;
+    // Остановить выход только к зрителю 2. Два эфира делят его очередь, зритель 3 продолжает принимать первый эфир.
+    struct ll_queue *queue = conn->send_input_q;
+    while (queue->count) test_clock_poll(ua, 100);
+    queue_callback_fn callback = queue->callback; void *callback_arg = queue->callback_arg;
+    CHECK(callback); queue_set_callback(queue, NULL, NULL);
+    for (unsigned i = 0; i < 2; i++) publish_low_latency_frame(publish[i], ++video[i].frame);
+    test_clock_run_for(ua, 2500);
+    CHECK(!conn->rs_budget.limited);
+    test_clock_run_for(ua, 6500);
+    struct ETCP_CONN *other_conn = instance_find_conn(nodes[0], nodes[3]->node_id);
+    CHECK(conn->rs_budget.limited && !conn->rs_budget.parity_Bps && conn->rs_stream_limits.max_k == 32);
+    struct stream_peer *stalled = peer_find(stream_network_get(nodes[0]), stream_address_read(nodes[2]->my_ed25519_pubkey));
+    CHECK(stalled && conn->stream_queued_bytes && conn->stream_queued_bytes == stalled->load.queued.bytes);
+    CHECK(other_conn && other_conn->rs_stream_limits.max_k == 32 && !other_conn->rs_budget.limited);
+    queue_set_callback(queue, callback, callback_arg); queue_resume_callback(queue);
+    test_clock_run_for(ua, 1000);
+    CHECK(!conn->stream_queued_bytes && !stalled->load.queued.bytes);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] relay RS paused for the stalled viewer only, both streams retained");
+    CHECK(stream_publish_set_rs_limits(publish[1], (struct etcp_rs_limits){64, 4}) == STREAM_OK);
+    wait_rs_limits(3, 0, 64, 4); wait_rs_limits(0, 2, 32, 4); wait_rs_limits(0, 3, 32, 2);
+    CHECK(conn == instance_find_conn(nodes[0], nodes[2]->node_id) && conn->reset_id == generation);
+    stream_receive_close(out[0]); stream_close(viewer[0]);
+    wait_rs_limits(0, 2, 64, 4); wait_rs_limits(0, 3, 32, 2);
+    wait_rs_limits(2, 0, 0, 0);
+    for (unsigned i = 0; i < 2; i++) uasync_cancel_timeout(ua, video[i].timer);
+    const uint32_t revision = conn->rs_policy_revision;
+    test_clock_run_for(ua, STREAM_LOW_LATENCY_TB / 2);
+    publish_low_latency_frame(publish[1], ++video[1].frame);
+    test_clock_run_for(ua, STREAM_LOW_LATENCY_TB / 2 + 2 * STREAM_TICK_TB);
+    CHECK(conn->rs_policy_revision == revision && conn->rs_stream_limits.max_k == 64);
+    CHECK(other_conn && !other_conn->rs_stream_limits.max_k);
+    test_clock_run_for(ua, STREAM_LOW_LATENCY_TB / 2 + 2 * STREAM_TICK_TB);
+    CHECK(!conn->rs_stream_limits.max_k && !conn->rs_budget.limited && conn->rs_policy_revision == revision + 1);
+    CHECK(out[1]->info.state == STREAM_RECEIVE_ACTIVE && out[1]->info.blocks == video[1].frame);
+    publish_low_latency_frame(publish[1], ++video[1].frame);
+    wait_rs_limits(0, 2, 64, 4);
+    CHECK(conn->reset_id == generation && conn->rs_policy_revision == revision + 2);
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] Low Latency extends with video only, expires independently and resumes on same relay session");
+    stream_receive_close(out[1]); stream_close(viewer[1]);
+    wait_rs_limits(0, 2, 0, 0);
+    stream_receive_close(other); stream_close(other_viewer);
+    wait_rs_limits(0, 3, 0, 0);
+    for (unsigned i = 0; i < 2; i++) { stream_receive_close(in[i]); stream_close(relay[i]); stream_close(publish[i]); }
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] signed live RS limits aggregate by neighbour and clear after the last relay flow");
 }
 
 /* Объявление источника ждёт спящего пира; foreground возобновляет настоящий Merkle-обмен. */
 static void test_sources_after_wake(void) {
     debug_level_t level = g_debug_config.category_levels[DEBUG_CATEGORY_KEEPALIVE];
     debug_set_category_level(DEBUG_CATEGORY_KEEPALIVE, DEBUG_LEVEL_INFO);
-    /* Предыдущий recovery оставляет центральный mobile-узел в standby; здесь спит только проверяемый получатель. */
+    /* В этом сценарии спит только проверяемый получатель. */
     CHECK(utun_set_client_activity(nodes[0], CLIENT_ACTIVITY_ACTIVE) == 0);
     CHECK(utun_set_client_activity(nodes[2], 1) == 0);
     /* Каналы стенда внесены напрямую в БД после init; ждём первого обновления кеша chat_sync (5 с). */
@@ -3353,7 +3671,40 @@ static void test_source_offline(void) {
 #include "test_stream_paths.h"
 #include "test_stream_live.h"
 
+static void test_video_output_meter(void) {
+    struct stream_video_output_meter *m = stream_video_output_meter_create(); CHECK(m);
+    CHECK(stream_video_output_meter_retain(m) == m);
+    stream_video_output_meter_release(m);
+    stream_video_output_meter_frame(m, 1000, 0); // Скрытый плеер не измеряем.
+    struct stream_video_output_sample sample = stream_video_output_meter_collect(m, 2000, 1);
+    CHECK(sample.pause_us == UINT64_MAX && sample.pts_us < 0);
+    stream_video_output_meter_active(m, 1);
+    sample = stream_video_output_meter_collect(m, 3000, 1);
+    CHECK(sample.pause_us == UINT64_MAX && sample.pts_us < 0);
+    stream_video_output_meter_frame(m, 83000, 0);
+    stream_video_output_meter_frame(m, 100000, 17000);
+    sample = stream_video_output_meter_collect(m, 110000, 1);
+    CHECK(sample.pause_us == 17000 && sample.pts_us == 17000);
+    sample = stream_video_output_meter_collect(m, 3100000, 1);
+    CHECK(sample.pause_us == 3000000 && sample.pts_us == 17000);
+    sample = stream_video_output_meter_collect(m, 6100000, 1);
+    CHECK(sample.pause_us == 6000000 && sample.pts_us == 17000);
+    stream_video_output_meter_frame(m, 6200000, 34000);
+    sample = stream_video_output_meter_collect(m, 6210000, 1);
+    CHECK(sample.pause_us == 6100000 && sample.pts_us == 34000);
+    stream_video_output_meter_frame(m, 6217000, 51000);
+    stream_video_output_meter_active(m, 0);
+    sample = stream_video_output_meter_collect(m, 9000000, 1);
+    CHECK(sample.pause_us == 17000 && sample.pts_us < 0);
+    stream_video_output_meter_active(m, 1);
+    stream_video_output_meter_frame(m, 10000000, 68000);
+    sample = stream_video_output_meter_collect(m, 11000000, 0);
+    CHECK(sample.pause_us == UINT64_MAX && sample.pts_us == 68000);
+    stream_video_output_meter_release(m);
+}
+
 static void test_statistics(void) {
+    test_video_output_meter();
     struct UASYNC *ua = nodes[0]->ua;
     struct STREAM_HANDLE *publisher = NULL, *viewer = NULL, *second = NULL;
     struct stream_parameters parameters = {.n=1, .r=0, .block_size=STREAM_RS_DEFAULT_SIZE};
@@ -3395,6 +3746,7 @@ static void test_statistics(void) {
     for (unsigned i=0; i<samples; i++) {
         const struct stream_stat_sample *sample = &history[0].samples[i];
         CHECK(sample->v[ST_DT] >= 3000 && sample->v[ST_PAUSE_MS] <= sample->v[ST_AUDIO_OBSERVED]);
+        CHECK(sample->v[ST_VIDEO_OUTPUT_LAG_MS] == UINT64_MAX && sample->v[ST_VIDEO_PAUSE_MAX_MS] == UINT64_MAX);
         if (!sample->v[ST_AUDIO_OBSERVED]) {
             CHECK(sample->v[ST_PAUSE_MAX] == UINT64_MAX && !sample->v[ST_PAUSES] && !sample->v[ST_PAUSED]); startup = 1;
         } else if (sample->v[ST_AUDIO_OBSERVED] == 20) {
@@ -3405,6 +3757,42 @@ static void test_statistics(void) {
         }
     }
     CHECK(startup && healthy && glitch); u_free(history); history = NULL;
+    /* Два плеера одного узла. Отстаёт первый, длиннее пауза у второго. */
+    CHECK(stream_media_enable(viewer, STREAM_MEDIA_TRACK_VIDEO) == STREAM_OK);
+    struct stream_video_output_meter *slow = stream_media_video_output_meter(viewer);
+    struct stream_video_output_meter *frozen = stream_media_video_output_meter(second);
+    CHECK(slow && frozen && slow != frozen);
+    stream_video_output_meter_active(slow, 1); stream_video_output_meter_active(frozen, 1);
+    stream_video_output_meter_frame(frozen, stream_latency_now(), 180000);
+    media.video[0].frame_id = 2; media.video[0].pts_us = 180000; media.audio_count = 0;
+    CHECK(stream_media_encode(&media, wire_media, sizeof(wire_media), &length) == STREAM_OK);
+    CHECK(stream_publish_block(publisher, wire_media, length) == STREAM_OK);
+    deadline = get_time_tb() + 100000;
+    do {
+        CHECK(get_time_tb() < deadline); test_clock_poll(ua, 100);
+        CHECK(stream_media_get_status(second, &status) == STREAM_OK);
+    } while (status.video_us != 180000);
+    stream_local_head(nodes[1], &info.descriptor, 300000);
+    stream_video_output_meter_frame(slow, stream_latency_now(), 0);
+    test_clock_run_for(ua, 70000);
+    CHECK(stream_stats_read(nodes[0], GROUP1, info.descriptor.source_epoch, &history, &count) == STREAM_OK);
+    CHECK(count == 1 && history[0].count >= samples + 2);
+    const struct stream_stat_sample *latest_video = &history[0].samples[history[0].count - 1];
+    CHECK(latest_video->v[ST_LAG] == 120 && latest_video->v[ST_VIDEO_OUTPUT_LAG_MS] == 300);
+    CHECK(latest_video->v[ST_VIDEO_PAUSE_MAX_MS] > latest_video->v[ST_DT]);
+    CHECK(latest_video->v[ST_VIDEO_PAUSE_MAX_MS] > (latest_video - 1)->v[ST_VIDEO_PAUSE_MAX_MS]);
+    /* Скрытие убирает паузу в работе и PTS, не имитируя возобновление кадра. */
+    stream_video_output_meter_active(slow, 0); stream_video_output_meter_active(frozen, 0);
+    stream_video_output_meter_release(slow); stream_video_output_meter_release(frozen);
+    u_free(history); history = NULL;
+    test_clock_run_for(ua, 35000);
+    CHECK(stream_stats_read(nodes[0], GROUP1, info.descriptor.source_epoch, &history, &count) == STREAM_OK);
+    CHECK(count == 1 && history[0].count);
+    samples = history[0].count; latest_video = &history[0].samples[samples - 1];
+    CHECK(latest_video->v[ST_LAG] == 120 && latest_video->v[ST_VIDEO_OUTPUT_LAG_MS] == UINT64_MAX);
+    CHECK(latest_video->v[ST_VIDEO_PAUSE_MAX_MS] == UINT64_MAX);
+    u_free(history); history = NULL;
+    DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] signed video statistics include local delay and ongoing freeze, absent when hidden");
     CHECK(stream_stats_viewer_count(nodes[0], GROUP1, info.descriptor.source_epoch) == 1);
     CHECK(stream_stats_viewer_count(nodes[0], GROUP2, info.descriptor.source_epoch) == 0);
     CHECK(stream_stats_viewer_count(nodes[0], GROUP1, info.descriptor.source_epoch + 1) == 0);
@@ -3464,6 +3852,8 @@ int main(int argc, char **argv) {
     const char *mode = argc == 2 ? argv[1] : NULL;
 #ifdef STREAM_MEMBER_TEST_ONLY
     mode = "--member-only";
+#elif defined(STREAM_RECOVERY_TEST_ONLY)
+    mode = "--recovery-only";
 #elif defined(STREAM_RELAY_TEST_ONLY)
     mode = "--relay-only";
 #elif defined(STREAM_FAILOVER_TEST_ONLY)
@@ -3491,7 +3881,7 @@ int main(int argc, char **argv) {
     CHECK(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "TCP stream test ignores SIGPIPE; closed socket errors are handled by transport");
 #endif
-    test_member_format();
+    test_member_format(); test_link_quality();
     size_t allocations = u_get_allocated_count();
     test_clock_init(STREAM_TEST_CLOCK_STEP_TB); utun_instance_set_tun_init_enabled(0);
     ua = uasync_create(); CHECK(ua != NULL);
@@ -3553,19 +3943,21 @@ int main(int argc, char **argv) {
         CHECK(member_sync_start(nodes[0], instance_find_conn_by_key(nodes[0], nodes[i]->my_keys.public_key), CHANNEL1, NULL, NULL) == 0);
         CHECK(member_sync_start(nodes[i], instance_find_conn_by_key(nodes[i], nodes[0]->my_keys.public_key), CHANNEL1, NULL, NULL) == 0);
     }
-    if (mode && (!strcmp(mode, "--relay-only") || !strcmp(mode, "--lifecycle-only") || !strcmp(mode, "--wake-only")
+    if (mode && (!strcmp(mode, "--rs-policy-only") || !strcmp(mode, "--relay-only") || !strcmp(mode, "--lifecycle-only") || !strcmp(mode, "--wake-only")
         || !strcmp(mode, "--bootstrap-only") || !strcmp(mode, "--recovery-only") || !strcmp(mode, "--member-only")
         || !strcmp(mode, "--control-expiry-only") || !strcmp(mode, "--offline-only") || !strcmp(mode, "--failover-only")
         || !strcmp(mode, "--budget-only") || !strcmp(mode, "--overload-only") || !strcmp(mode, "--paths-only")
-        || !strcmp(mode, "--live-only") || !strcmp(mode, "--statistics-only") || !strcmp(mode, "--control-window-only"))) {
-        if (!strcmp(mode, "--statistics-only")) test_statistics();
+        || !strcmp(mode, "--live-only") || !strcmp(mode, "--statistics-only") || !strcmp(mode, "--control-window-only")
+        || !strcmp(mode, "--startup-queue-only"))) {
+        if (!strcmp(mode, "--rs-policy-only")) test_relay_rs_limits();
+        else if (!strcmp(mode, "--statistics-only")) test_statistics();
         else if (!strcmp(mode, "--member-only")) test_member_lifecycle();
         else if (!strcmp(mode, "--control-expiry-only")) test_control_expiry();
         else if (!strcmp(mode, "--control-window-only")) test_control_windows();
         else if (!strcmp(mode, "--relay-only")) test_supernode_relay();
         else if (!strcmp(mode, "--lifecycle-only")) {
             test_capacity_limits(); test_single_supplier_budget(); test_control_windows();
-            test_partial_bootstrap_and_end(); test_delayed_relay_tail(0); test_delayed_relay_tail(1);
+            test_partial_bootstrap_and_end(); test_delayed_relay_tail(0, 0); test_delayed_relay_tail(1, 0); test_delayed_relay_tail(0, 1);
         }
         else if (!strcmp(mode, "--bootstrap-only")) test_bootstrap();
         else if (!strcmp(mode, "--recovery-only")) test_recovery_scenarios();
@@ -3573,6 +3965,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(mode, "--overload-only")) test_overload_migration();
         else if (!strcmp(mode, "--paths-only")) test_paths();
         else if (!strcmp(mode, "--live-only")) test_live();
+        else if (!strcmp(mode, "--startup-queue-only")) test_live_startup_queues();
         else if (!strcmp(mode, "--budget-only")) test_shared_probe_budget();
         else if (!strcmp(mode, "--offline-only")) test_source_offline();
         else test_sources_after_wake();
@@ -3588,8 +3981,8 @@ int main(int argc, char **argv) {
         DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] isolated stream checks complete, no tracked allocations remain");
         return 0;
     }
+    test_relay_rs_limits();
     test_statistics();
-    test_recovery_scenarios();
     test_sources_after_wake();
     test_profile_atomicity();
     test_capacity_limits(); test_single_supplier_budget(); test_control_windows();
@@ -3753,8 +4146,8 @@ int main(int argc, char **argv) {
     DEBUG_INFO(DEBUG_CATEGORY_STREAM, "[PASS] CHAT stop keeps UTUN/core; source timer cancelled; stale signed options cleared on restart");
     for (unsigned i = 0; i < 4; i++) stream_set_event_callback(nodes[i], NULL, NULL);
     test_partial_bootstrap_and_end();
-    test_delayed_relay_tail(0); test_delayed_relay_tail(1);
-    test_delayed_media_reader();
+    test_delayed_relay_tail(0, 0); test_delayed_relay_tail(1, 0); test_delayed_relay_tail(0, 1);
+    test_delayed_media_reader(); test_live_startup_queues();
     test_viewer_radio_mute();
     for (unsigned i = 0; i < 3; i++) topo_group_peer_close(connections[i]);
     for (unsigned i = 0; i < 4; i++) utun_instance_destroy(nodes[i]);

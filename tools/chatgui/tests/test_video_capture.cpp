@@ -11,6 +11,8 @@
 #include <QProcess>
 #include <QTranslator>
 #include <QScopeGuard>
+#include <cstring>
+#include <utility>
 #ifdef TEST_CALL_VIDEO_ENGINE
 #include "../src/call_video_engine.h"
 #include "../../../src/call/call_video_port.h"
@@ -61,6 +63,9 @@ class TestSource : public VideoCaptureSource {
     QTimer timer;
     QByteArray device;
     int width = 16, height = 16;
+    qint32 focus = 20;
+    bool autofocus = true;
+    bool badFirstMjpeg = false;
 public:
     TestSource() {
         record("created"); timer.setInterval(33); timer.setTimerType(Qt::PreciseTimer);
@@ -70,10 +75,16 @@ public:
                 QVideoFrame raw(std::make_unique<StuckBuffer>()); raw.setStartTime(call_video_playout_now_us()); emit frame(raw); return;
             }
 #endif
-            QVideoFrame raw(QVideoFrameFormat(QSize(width, height), QVideoFrameFormat::Format_BGRX8888));
+            const bool badMjpeg = std::exchange(badFirstMjpeg, false) || device == "mjpeg-bad";
+            const auto format = badMjpeg ? QVideoFrameFormat::Format_Jpeg : QVideoFrameFormat::Format_BGRX8888;
+            QVideoFrame raw(QVideoFrameFormat(QSize(width, height), format));
             if (!raw.map(QVideoFrame::WriteOnly)) qFatal("test frame map failed");
-            QImage image(raw.bits(0), width, height, raw.bytesPerLine(0), QImage::Format_RGB32);
-            image.fill(device == "blue" ? Qt::blue : Qt::red); raw.unmap();
+            if (badMjpeg) std::memset(raw.bits(0), 0, raw.mappedBytes(0));
+            else {
+                QImage image(raw.bits(0), width, height, raw.bytesPerLine(0), QImage::Format_RGB32);
+                image.fill(device == "blue" ? Qt::blue : Qt::red);
+            }
+            raw.unmap();
             raw.setStartTime(call_video_playout_now_us()); emit frame(raw);
         });
     }
@@ -83,7 +94,8 @@ public:
     }
     bool start(const VideoCaptureConfig& config) override {
         const auto& id = config.device; const int w = config.width, h = config.height, fps = config.fps;
-        device = id; width = w; height = h; record("start:" + id);
+        device = id; width = w; height = h; record("start:" + id); badFirstMjpeg = id == "mjpeg-bad-first";
+        autofocus = true; focus = id == "blue" ? 70 : 20;
         if (id == "error") { emit error(cameraFailure()); return false; }
         if (id == "start-stall") QThread::sleep(60);
         timer.setInterval(id == "fast" ? 3 : 1000 / fps);
@@ -94,6 +106,23 @@ public:
         if (!device.isEmpty()) record("stop:" + device);
         if (device == "stop-stall") QThread::sleep(60);
         device.clear();
+    }
+    CameraControlResult cameraControls() override {
+        record("controls:" + device);
+        if (device == "no-controls") return {};
+        return {{{1, "Autofocus", CameraControlKind::Toggle, CameraControlUnit::Native, autofocus, 0, 1, 1, true, {}},
+            {2, "Focus", CameraControlKind::Integer, CameraControlUnit::Native, focus, 0, 100, 2, !autofocus, {}},
+            {3, "Exposure time", CameraControlKind::Integer, CameraControlUnit::Exposure100us, 300, 1, 1000, 1, true, {}},
+            {4, "Exposure mode", CameraControlKind::Choice, CameraControlUnit::Native, 3, 0, 3, 1, true, {{1, "Manual"}, {3, "Automatic"}}}}, {}};
+    }
+    QString setCameraControl(const CameraControl& control, qint32 value) override {
+        record("write:" + device + ':' + QByteArray::number(control.id));
+        if (control.id == 1) autofocus = value;
+        if (control.id == 2) {
+            if (value == 6) return QStringLiteral("Fixture rejected focus");
+            focus = value == 8 ? 10 : value;
+        }
+        return {};
     }
 };
 
@@ -137,6 +166,24 @@ private slots:
         for (int i = 0; i < 90; ++i) if (jitter.accept(1000000 + i * 1000000ll / 30 + (i % 2 ? 700 : -700))) ++accepted;
         QCOMPARE(accepted, 90u);
     }
+    void highInputCadence() {
+        for (const int input : {90, 120, 240, 480}) {
+            CallVideoCadence cadence(VideoCaptureRate::output(input));
+            qint64 last = -1; int count = 0;
+            for (int n = 0; n < input * 10; ++n) {
+                const qint64 pts = 1000000 + n * 1000000ll / input;
+                if (!cadence.accept(pts)) continue;
+                QVERIFY(pts > last);
+                // После первого кадра допускается ранняя подстройка фазы на четверть периода.
+                if (count > 1) QVERIFY(std::abs(pts - last - 1000000 / 60) <= 1000000 / input + 1);
+                last = pts; ++count;
+            }
+            QVERIFY(std::abs(count - 600) <= 1);
+            const auto resumed = last + 5000000;
+            QVERIFY(cadence.accept(resumed));
+            QVERIFY(!cadence.accept(resumed + 1000000 / input));
+        }
+    }
     void unicodeErrorSurvivesWorkerIpc() {
         auto capture = std::make_unique<VideoCapture>();
         QSignalSpy errors(capture.get(), &VideoCapture::failed);
@@ -146,6 +193,74 @@ private slots:
         const qint64 child = pid(); QVERIFY(child > 0);
         QTRY_VERIFY_WITH_TIMEOUT(!alive(child), 3000);
         DEBUG_INFO(DEBUG_CATEGORY_CALL, "camera Unicode error preserved through worker IPC: %s", qUtf8Printable(cameraFailure()));
+    }
+    void cameraRecoversAfterBadFirstMjpeg() {
+        VideoCapture capture(nullptr, VideoCapture::Usage::Stream);
+        QSignalSpy failure(&capture, &VideoCapture::failed), frames(&capture, &VideoCapture::frameReady);
+        unsigned drops = 0;
+        connect(&capture, &VideoCapture::frameDropped, this, [&](quint64, VideoCaptureDropCause cause) {
+            QCOMPARE(cause, VideoCaptureDropCause::Other); ++drops;
+        });
+        capture.configure({true, "mjpeg-bad-first", 16, 16, 15});
+        QTRY_VERIFY_WITH_TIMEOUT(!frames.isEmpty() || !failure.isEmpty(), 3000);
+        QVERIFY(failure.isEmpty());
+        QCOMPARE(drops, 1u);
+        QCOMPARE(log().count("start:mjpeg-bad-first"), 1);
+        QVERIFY(!log().contains("stop:mjpeg-bad-first"));
+    }
+    void cameraWatchdogIgnoresBadMjpeg() {
+        VideoCapture capture(nullptr, VideoCapture::Usage::Stream);
+        QSignalSpy failure(&capture, &VideoCapture::failed), frames(&capture, &VideoCapture::frameReady);
+        unsigned drops = 0;
+        connect(&capture, &VideoCapture::frameDropped, this, [&](quint64, VideoCaptureDropCause) { ++drops; });
+        QElapsedTimer elapsed; elapsed.start();
+        capture.configure({true, "mjpeg-bad", 16, 16, 15});
+        QTRY_COMPARE_WITH_TIMEOUT(failure.size(), 1, 6500);
+        QVERIFY(elapsed.elapsed() >= 5000);
+        QCOMPARE(failure.front().front().toString(), QStringLiteral("Camera stopped responding"));
+        QVERIFY(frames.isEmpty()); QVERIFY(drops > 5);
+        QTRY_VERIFY_WITH_TIMEOUT(!alive(pid()), 2500);
+    }
+    void cameraControlRequestsStayWithActiveCapture() {
+        VideoCapture capture(nullptr, VideoCapture::Usage::Stream);
+        QList<quint64> replies;
+        CameraControlResult result;
+        QSignalSpy failure(&capture, &VideoCapture::failed), frames(&capture, &VideoCapture::frameReady);
+        connect(&capture, &VideoCapture::cameraControlsReceived, this, [&](quint64 request, const CameraControlResult& reply) {
+            replies.append(request); result = reply;
+        });
+        QVERIFY(!capture.cameraControlsAvailable("red"));
+        capture.configure({true, "red", 16, 16, 30});
+        QTRY_VERIFY(capture.cameraControlsAvailable("red"));
+        QVERIFY(!capture.cameraControlsAvailable("blue"));
+        const auto read = capture.requestCameraControls("red"); QVERIFY(read);
+        QTRY_COMPARE(replies.size(), 1); QCOMPARE(replies.last(), read); QCOMPARE(result.controls.size(), 4);
+        QVERIFY(!log().contains("write:"));
+        QVERIFY(!result.controls[1].writable); QCOMPARE(result.controls[1].value, 20);
+        QCOMPARE(result.controls[2].unit, CameraControlUnit::Exposure100us);
+        QCOMPARE(result.controls[3].choices.last().value, 3);
+
+        QVERIFY(capture.requestCameraControls("red", 2, 8)); // Не должно дойти до драйвера с включённым автофокусом.
+        QTRY_COMPARE(replies.size(), 2); QVERIFY(!result.error.isEmpty()); QVERIFY(!log().contains("write:"));
+        QVERIFY(capture.requestCameraControls("red", 1, 0));
+        QTRY_COMPARE(replies.size(), 3); QVERIFY(result.error.isEmpty()); QVERIFY(result.controls[1].writable);
+        QVERIFY(capture.requestCameraControls("red", 2, 8));
+        QTRY_COMPARE(replies.size(), 4); QVERIFY(result.error.isEmpty()); QCOMPARE(result.controls[1].value, 10);
+        QVERIFY(capture.requestCameraControls("red", 2, 6));
+        QTRY_COMPARE(replies.size(), 5); QCOMPARE(result.error, QStringLiteral("Fixture rejected focus")); QCOMPARE(result.controls[1].value, 10);
+        const auto frameCount = frames.size(); QTRY_VERIFY(frames.size() > frameCount);
+        QCOMPARE(log().count("start:red"), 1); QCOMPARE(log().count("stop:red"), 0);
+
+        const auto old = capture.requestCameraControls("red"); QVERIFY(old);
+        capture.configure({true, "blue", 16, 16, 30});
+        QVERIFY(!capture.cameraControlsAvailable("red")); QVERIFY(!capture.cameraControlsAvailable("blue"));
+        QTRY_VERIFY(capture.cameraControlsAvailable("blue"));
+        QVERIFY(!replies.contains(old));
+        QVERIFY(capture.requestCameraControls("blue"));
+        QTRY_COMPARE(replies.size(), 6); QCOMPARE(result.controls[1].value, 70);
+        capture.configure({true, "no-controls", 16, 16, 30});
+        QTRY_VERIFY(capture.cameraControlsAvailable("no-controls")); QVERIFY(capture.requestCameraControls("no-controls"));
+        QTRY_COMPARE(replies.size(), 7); QVERIFY(result.controls.isEmpty()); QVERIFY(result.error.isEmpty()); QVERIFY(failure.isEmpty());
     }
     void fastCameraKeepsSelectedFps_data() {
         QTest::addColumn<int>("fps"); QTest::newRow("30") << 30; QTest::newRow("60") << 60;
@@ -200,6 +315,35 @@ private slots:
         const unsigned stopped = frames; capture->configure({false, "blue", size.width(), size.height()});
         QTest::qWait(150); QCOMPARE(frames, stopped); QCOMPARE(errors.size(), 0);
         const qint64 child = pid(); QVERIFY(child > 0); capture.reset(); QTRY_VERIFY_WITH_TIMEOUT(!alive(child), 3000);
+    }
+    void usbExposureCleanup_data() {
+        QTest::addColumn<QByteArray>("end");
+        QTest::newRow("crash") << QByteArray("crash");
+        QTest::newRow("error") << QByteArray("error");
+        QTest::newRow("timeout") << QByteArray("timeout");
+    }
+    void usbExposureCleanup() {
+        QFETCH(QByteArray, end);
+        qputenv("UTUN_CAMERA_TEST_EXPOSURE", end);
+        auto clear = qScopeGuard([] { qunsetenv("UTUN_CAMERA_TEST_EXPOSURE"); });
+        VideoCapture capture(nullptr, VideoCapture::Usage::Stream);
+        QSignalSpy errors(&capture, &VideoCapture::failed);
+        QSignalSpy stopped(&capture, &VideoCapture::stopped);
+        Heartbeat heartbeat;
+        capture.configure({true, "uvc-usb:test"});
+        QTRY_VERIFY_WITH_TIMEOUT(log().contains("exposure-set"), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(log().contains("catalog-request"), 3000);
+        QVERIFY(log().indexOf("exposure-set") < log().indexOf("catalog-request"));
+        if (end == "timeout") {
+            capture.stop();
+            QTRY_COMPARE_WITH_TIMEOUT(stopped.size(), 1, 4000);
+        } else {
+            QTRY_COMPARE_WITH_TIMEOUT(errors.size(), 1, 4000);
+            QTRY_VERIFY_WITH_TIMEOUT(!alive(pid()), 3000);
+        }
+        QCOMPARE(log().count("restore-worker"), end == "error" ? 0 : 1);
+        QCOMPARE(log().count("restore-local"), end == "error" ? 1 : 0);
+        QVERIFY(heartbeat.maximum < 150);
     }
     void bufferLifetime() {
         VideoCaptureBuffer creator, peer;
@@ -303,8 +447,43 @@ private slots:
 
 int main(int argc, char** argv) {
     QGuiApplication app(argc, argv); debug_config_init(); debug_set_level(DEBUG_LEVEL_INFO);
-    if (app.arguments().value(1) == "--video-capture-worker")
-        return video_capture_worker_run(app.arguments().value(2), std::make_unique<TestSource>(), app.arguments().value(3) == "stream");
+    if (app.arguments().value(1) == "--video-capture-worker") {
+        const auto purpose = app.arguments().value(3);
+        const auto end = qgetenv("UTUN_CAMERA_TEST_EXPOSURE");
+        if (!end.isEmpty()) {
+            using namespace VideoCaptureProtocol;
+            if (purpose == "restore-exposure") {
+                if (QByteArray::fromHex(app.arguments().value(2).toLatin1()) != "backup") return 2;
+                record("restore-worker"); return 0;
+            }
+            QLocalSocket socket;
+            socket.connectToServer(app.arguments().value(2));
+            if (!socket.waitForConnected(2000)) return 2;
+            Reader reader;
+            QObject::connect(&socket, &QLocalSocket::readyRead, [&] {
+                reader.read(socket, [&](quint8 type, quint64 generation, QDataStream& in) {
+                    in.skipRawData(int(in.device()->bytesAvailable()));
+                    if (type == Configure) {
+                        socket.write(packet(UsbExposure, generation, [](QDataStream& out) { out << QByteArray("backup"); }));
+                        if (end == "error") socket.write(packet(Error, generation, [](QDataStream& out) { out << QStringLiteral("USB error"); }));
+                        socket.flush(); record("exposure-set");
+                        if (end == "crash") QTimer::singleShot(100, [] { QCoreApplication::exit(1); });
+                    } else if (type == Refresh) {
+                        record("catalog-request");
+                    } else if (type == Quit && end == "error") {
+                        record("restore-local");
+                        socket.write(packet(UsbExposure, generation, [](QDataStream& out) { out << QByteArray(); }));
+                        socket.flush(); QTimer::singleShot(100, &app, &QCoreApplication::quit);
+                    }
+                    return true;
+                });
+            });
+            return app.exec();
+        }
+        const auto usage = purpose == "stream" ? VideoCapture::Usage::Stream : purpose == "recording"
+            ? VideoCapture::Usage::Recording : VideoCapture::Usage::Call;
+        return video_capture_worker_run(app.arguments().value(2), std::make_unique<TestSource>(), usage);
+    }
     if (app.arguments().value(1) == "--exit-probe") {
         auto capture = std::make_unique<VideoCapture>(); capture->configure({true, "stop-stall"});
         QTimer::singleShot(500, &app, &QCoreApplication::quit);

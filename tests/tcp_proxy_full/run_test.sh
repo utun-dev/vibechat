@@ -11,8 +11,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-UTUN_BIN="$SCRIPT_DIR/../../utun"
-LOG_DIR="$SCRIPT_DIR/log"
+source "$SCRIPT_DIR/netns.sh"
 CLIENT_PY="$SCRIPT_DIR/tcp_client.py"
 ECHO_PY="$SCRIPT_DIR/echo_server.py"
 STRESS_PY="$SCRIPT_DIR/stress_client.py"
@@ -28,81 +27,16 @@ PASS=0; FAIL=0
 
 setup_net() {
     echo "=== Setting up networking ==="
-    sysctl -w net.ipv4.conf.all.rp_filter=0
-
-    # policy routing: marked packets → TUN (priority 199)
-    ip rule add fwmark 1 priority 199 table 100 2>/dev/null || true
-    local gw
-    gw=$(ip route show default | awk '/via/ {print $3; exit}')
-    [ -n "$gw" ] && ip route replace default via "$gw" table 100 2>/dev/null || true
-
     # DNAT: unmarked packets to fake IPs → real localhost.
     # half-close echo (dedicated port, вне stress-диапазона 19090-19109) — ДО общего правила,
     # иначе порт перезапишется на ECHO_PORT.
-    iptables -t nat -C OUTPUT -d 10.200.100.1 -p tcp --dport "$HC_PORT" -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$HC_PORT" 2>/dev/null \
-        || iptables -t nat -A OUTPUT -d 10.200.100.1 -p tcp --dport "$HC_PORT" -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$HC_PORT"
+    iptables -t nat -A OUTPUT -d 10.200.100.1 -p tcp --dport "$HC_PORT" -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$HC_PORT"
     for i in $(seq 1 $N_IP); do
-        iptables -t nat -C OUTPUT -d "10.200.100.${i}" -p tcp -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$ECHO_PORT" 2>/dev/null \
-            || iptables -t nat -A OUTPUT -d "10.200.100.${i}" -p tcp -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$ECHO_PORT"
+        iptables -t nat -A OUTPUT -d "10.200.100.${i}" -p tcp -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$ECHO_PORT"
     done
     # conn_refused: .99 → порт без слушателя, exit получает ECONNREFUSED (иначе SYN уходит в tun_test_proxy и зацикливается)
-    iptables -t nat -C OUTPUT -d 10.200.100.99 -p tcp -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$REFUSED_PORT" 2>/dev/null \
-        || iptables -t nat -A OUTPUT -d 10.200.100.99 -p tcp -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$REFUSED_PORT"
+    iptables -t nat -A OUTPUT -d 10.200.100.99 -p tcp -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$REFUSED_PORT"
     echo "  Done"
-}
-
-setup_tun_route() {
-    for i in $(seq 1 60); do
-        if [ -e "/proc/sys/net/ipv4/conf/tun_test_proxy/rp_filter" ]; then
-            sysctl -w net.ipv4.conf.tun_test_proxy.rp_filter=0
-            ip route replace 10.200.100.0/24 dev tun_test_proxy table 100
-            ip route replace 10.200.100.0/24 dev tun_test_proxy          # main table anti-martian
-            echo "  tun route ready (${i}x0.3s)"
-            return 0
-        fi
-        sleep 0.3
-    done
-    echo "  WARN: tun_test_proxy not found after 18s"
-}
-
-cleanup_net() {
-    echo "=== Cleaning up networking ==="
-    iptables -t nat -D OUTPUT -d 10.200.100.1 -p tcp --dport "$HC_PORT" -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$HC_PORT" 2>/dev/null || true
-    for i in $(seq 1 $N_IP); do
-        iptables -t nat -D OUTPUT -d "10.200.100.${i}" -p tcp -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$ECHO_PORT" 2>/dev/null || true
-    done
-    iptables -t nat -D OUTPUT -d 10.200.100.99 -p tcp -m mark ! --mark 1 -j DNAT --to-destination 127.0.0.1:"$REFUSED_PORT" 2>/dev/null || true
-    ip rule del fwmark 1 priority 199 table 100 2>/dev/null || true
-    ip route del 10.200.100.0/24 dev tun_test_proxy table 100 2>/dev/null || true
-    ip route del 10.200.100.0/24 dev tun_test_proxy 2>/dev/null || true
-    ip route flush table 100 2>/dev/null || true
-    sysctl -w net.ipv4.conf.all.rp_filter=1
-    sysctl -w net.ipv4.conf.tun_test_proxy.rp_filter=1 2>/dev/null || true
-    echo "  Done"
-}
-
-cleanup() {
-    echo ""; echo "=== Cleanup ==="
-    kill $EXIT_PID 2>/dev/null || true
-    kill $INTER_PID 2>/dev/null || true
-    kill $CLIENT_PID 2>/dev/null || true
-    kill $ECHO_PID 2>/dev/null || true
-    wait $EXIT_PID 2>/dev/null || true
-    wait $INTER_PID 2>/dev/null || true
-    wait $CLIENT_PID 2>/dev/null || true
-    wait $ECHO_PID 2>/dev/null || true
-    sleep 0.5; cleanup_net
-}
-
-wait_for_etcp() {
-    for i in $(seq 1 40); do
-        grep -q "Connection UP" "$LOG_DIR/exit_utun.log" 2>/dev/null \
-            && grep -q "Connection UP" "$LOG_DIR/intermediate_utun.log" 2>/dev/null \
-            && grep -q "Connection UP" "$LOG_DIR/client_utun.log" 2>/dev/null \
-            && return 0
-        sleep 0.5
-    done
-    return 1
 }
 
 # -------- test runners --------
@@ -204,9 +138,6 @@ run_stress() {
 
 # -------- main --------
 
-if [ "$(id -u)" -ne 0 ]; then echo "ERROR: must be root"; exit 1; fi
-[ -x "$UTUN_BIN" ] || { echo "ERROR: utun not found. Build first."; exit 1; }
-
 echo "=== tcp_proxy full integration test ==="
 
 mkdir -p "$LOG_DIR"; rm -f "$LOG_DIR"/*.log
@@ -214,27 +145,9 @@ setup_net
 
 echo "Starting echo server on 127.0.0.1:$ECHO_PORT ..."
 python3 "$ECHO_PY" 127.0.0.1 "$ECHO_PORT" >"$LOG_DIR/echo.log" 2>&1 &
-ECHO_PID=$!; sleep 0.3
+SERVER_PID=$!; sleep 0.3
 
-echo "Starting utun exit ..."
-"$UTUN_BIN" -c "$SCRIPT_DIR/exit.conf" -f -l "$LOG_DIR/exit_utun.log" >"$LOG_DIR/exit_stdout.log" 2>&1 &
-EXIT_PID=$!
-
-echo "Starting utun intermediate ..."
-"$UTUN_BIN" -c "$SCRIPT_DIR/intermediate.conf" -f -l "$LOG_DIR/intermediate_utun.log" >"$LOG_DIR/intermediate_stdout.log" 2>&1 &
-INTER_PID=$!
-
-echo "Starting utun client ..."
-"$UTUN_BIN" -c "$SCRIPT_DIR/client.conf" -f -l "$LOG_DIR/client_utun.log" >"$LOG_DIR/client_stdout.log" 2>&1 &
-CLIENT_PID=$!
-
-trap cleanup EXIT
-
-setup_tun_route
-
-echo "Waiting for ETCP connection ..."
-wait_for_etcp || { echo "ERROR: ETCP timeout"; tail -20 "$LOG_DIR/client_utun.log"; exit 1; }
-echo "ETCP ready"; sleep 1
+start_proxy_nodes
 
 echo ""; echo "=== Running tests ==="
 

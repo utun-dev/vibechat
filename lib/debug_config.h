@@ -131,18 +131,21 @@ void debug_set_masks(debug_category_t categories, debug_level_t level);
 void debug_enable_timestamp(int enable);
 void debug_enable_function_name(int enable);
 void debug_enable_file_line(int enable);
+
 /* Открыть ненулевой file_path в append-режиме, только если файл ещё не открыт; путь заимствован. */
 void debug_set_output_file(const char* file_path);
 
 /* Заменить файл: truncate != 0 → обрезать, иначе append. NULL ничего не меняет.
  * Путь UTF-8 заимствован; успешное открытие выключает console_enabled; при отказе прежний FILE сохраняется. */
 void debug_enable_file_output(const char* file_path, int truncate);
+
 /* Ротация выключена после init. max_bytes=0 выключает; иначе >=4096, file_count=1..99
  * включая текущий файл. После примерно max_bytes: path → path.1 → ...; последний удаляется.
  * Только rename/remove, без сжатия. Строки не разрываются: превышение до одной строки.
  * Размер читается только при открытии; далее счётчик записанных байтов. Один процесс владеет путём.
  * 0/-1; повторная настройка и reopen сами по себе не ротируют. */
 int debug_set_file_rotation(uint64_t max_bytes, unsigned file_count);
+
 /* Начать новый лог немедленно (например, при запуске приложения); 0/-1.
  * Нужны открытый файл и включённая ротация; пустой файл не создаёт пустое поколение.
  * Ошибка ротации логируется; по возможности продолжается append, повтор через max_bytes. */
@@ -150,9 +153,11 @@ int debug_rotate_log(void);
 
 /* Закрыть файл; прежнее значение console_enabled не восстанавливается. */
 void debug_disable_file_output(void);
+
 /* Переоткрыть текущий путь в append-режиме: 0 — успех, -1 — ошибка с диагностикой.
  * При ошибке открытия сохраняет прежний поток; console_enabled не меняет. */
 int debug_reopen_log(void);
+
 /* Вывод в консоль разрешён только при отсутствии открытого файла. */
 void debug_enable_console(int enable);
 
