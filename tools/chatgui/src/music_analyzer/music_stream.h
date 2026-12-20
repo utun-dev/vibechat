@@ -1,5 +1,5 @@
 /* Мост от аудиоколбэка к виджету. Один подписанный источник, один GUI-читатель.
- * Снять подписку синхронно перед clear или уничтожением. Быстрые удары доступны через poll,
+ * Снять подписку синхронно перед clear или уничтожением. Быстрые удары доступны через drain,
  * не дожидаясь загрузки и выполнения ONNX. Модели работают в отдельном потоке. */
 #pragma once
 #include "music_analysis.h"
@@ -17,8 +17,8 @@ public:
     void microphone(const int16_t* pcm, unsigned frames, int channels, int64_t timeUs, uint64_t route, bool gap) noexcept;
     void clear(); // GUI, только при отключённом источнике.
     // GUI, на каждом тике. После newSegment отсчёт начинается с нуля. drums вызывается на каждом окне 5 мс.
-    void poll(const std::function<void()>& newSegment, const std::function<void(const DrumFrame&)>& drums,
-              const std::function<void(const Result&)>& result);
+    void drain(const std::function<void()>& newSegment, const std::function<void(const DrumFrame&)>& drums,
+               const std::function<void(const Result&)>& result);
     int64_t startUs() const { return firstUs; }
     int64_t endUs() const { return nextUs; }
     bool ready() const { return loaded.load(); }

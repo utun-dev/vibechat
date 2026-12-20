@@ -166,7 +166,7 @@ struct MusicWindow::Impl {
             capture.recover(); recoverAt = now + 250000;
         }
         int64_t attackAt = 0;
-        stream.poll([this] { chart->clear(); }, [&](const Music::DrumFrame& frame) {
+        stream.drain([this] { chart->clear(); }, [&](const Music::DrumFrame& frame) {
             chart->appendDrums(frame);
             const auto& p = frame.probability;
             emit window.drumProbabilities(frame.atUs, p[0], p[1], p[2]);

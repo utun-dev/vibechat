@@ -54,8 +54,8 @@ void Stream::copy(const float* stereo, const int16_t* mic, unsigned frames, int 
     }
 }
 
-void Stream::poll(const std::function<void()>& newSegment, const std::function<void(const DrumFrame&)>& drums,
-                  const std::function<void(const Result&)>& result) {
+void Stream::drain(const std::function<void()>& newSegment, const std::function<void(const DrumFrame&)>& drums,
+                   const std::function<void(const Result&)>& result) {
     Input b;
     if (unsigned missing = lost.exchange(0)) {
         DEBUG_WARN(DEBUG_CATEGORY_MEDIA, "Music analyzer: input discontinuity, lost_frames=%u queued=%zu", missing, audio.size());
